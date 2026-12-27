@@ -33,7 +33,7 @@
 星语将完整 Rust 输入法核心打包至本地：即使不开启「允许完全访问」，依然可以流畅使用全拼、8 套双拼、完整日语输入、台湾繁体转换与本机词频记忆。
 
 【核心特性】
-• 全拼与 8 套主流双拼：开箱即用全拼与超级简拼；内置小鹤、自然码、搜狗、微软、智能 ABC、紫光、拼音加加、国标 8 套双拼方案与 11 组模糊音。
+• 全拼与 8 套主流双拼：开箱即用全拼与超级简拼；内置小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等 8 套主流双拼方案与 11 组模糊音，支持单键 a/e/o 直出（小鹤/自然码/微软等不冲突方案）。
 • 纯正中·英·日三语输入：一键切换简体、台湾繁体、英文与完整日语输入法（支持 lla/xtsu 小假名与汉字假名转换）；长按元音快速输入欧洲变音字母（é à ü ñ ç）。
 • iPad 专属宽屏专业键盘：独立数字行、Tab AI 混输键、[ / ] 以词定字键与一键收起键盘。
 • 7 大万象官方可选专业词库：在宿主 App 中按需一键安装化学、医学、药品、动植物物种、诗词大全、国内方言、台风命名 7 套专业词库（CC-BY-4.0），安装后离线可用。
@@ -54,7 +54,7 @@ XingYu IME is a free, open-source (Apache-2.0), zero-ad, zero-telemetry trilingu
 The complete Rust IME engine runs directly inside the keyboard extension. Full Quanpin, 8 Shuangpin schemes, Japanese kana/kanji input, Taiwan Traditional conversion, and local frequency learning all work offline without turning on Allow Full Access.
 
 Key Features:
-• Quanpin & 8 Shuangpin Schemes: Super-shorthand Quanpin plus Xiaohe, Ziranma, Sogou, Microsoft, ABC, Ziguang, Jiajia, and GB Shuangpin with fuzzy pinyin support.
+• Quanpin & 8 Shuangpin Schemes: Super-shorthand Quanpin plus 8 mainstream Shuangpin schemes (Xiaohe, Ziranma, Microsoft, ABC, Ziguang, Jiajia, GuoBiao, etc.) with single-key a/e/o vowel support and 11 fuzzy pinyin pairs.
 • True CN · EN · JP Input: One-tap switching between Simplified Chinese, Taiwan Traditional, English, and full Japanese input (with small kana lla/xtsu and kanji conversion), plus long-press accented Latin letters.
 • Dedicated iPad Pro Layout: Full-width iPad keyboard featuring a dedicated number row, bracket partial-word commit ([ / ]), and dismiss key.
 • 7 Optional Specialty Dictionaries: Install Chemistry, Medicine, Pharmaceuticals, Flora & Fauna, Classical Poetry, Dialects, and Typhoon dictionaries (CC-BY-4.0) on demand in the host app for offline lookup.
