@@ -520,7 +520,7 @@ struct XingYuKeyboardView: View {
     private func emojiBody(skin: ResolvedSkin, isCompact: Bool) -> some View {
         let rowH: CGFloat = isCompact ? 32 : 42
         let rows: [[String]] = [
-            ["🇹🇼", "🇨🇳", "🇯🇵", "🇺🇸", "🇬🇧", "🇫🇷", "🇩🇪", "🇰🇷", "🇭🇰", "🇸🇬"],
+            ["😀", "😎", "🥳", "😴", "😭", "😮", "🤝", "👌", "🙌", "💪"],
             ["😊", "😂", "🤣", "🥹", "😍", "🤔", "😅", "🙏", "👍", "👏"],
             ["❤️", "🔥", "✨", "⭐", "🎉", "🚀", "💡", "⚡", "📌", "✅"],
             ["💻", "📱", "🎓", "📊", "📝", "📅", "☕", "🍜", "🍣", "🎮"],

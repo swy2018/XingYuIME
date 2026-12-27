@@ -103,7 +103,7 @@ struct MacSettingsView: View {
             }
 
             Section("三语专业特性与智能标点") {
-                Toggle("Emoji 与国旗候选（含 🇹🇼🇯🇵🇺🇸🇨🇳）", isOn: $emojiEnabled)
+                Toggle("展示 Emoji 候选", isOn: $emojiEnabled)
                     .onChange(of: emojiEnabled) { _ in _ = persistSettings() }
                 Toggle("数字后智能半角标点（如 3.14 / 12:30）", isOn: $smartPunct)
                     .onChange(of: smartPunct) { _ in _ = persistSettings() }

@@ -294,7 +294,7 @@ struct HostRootView: View {
                 }
 
                 Section("专业输入增强") {
-                    Toggle("Emoji 与国旗候选（含 🇹🇼🇯🇵🇺🇸🇨🇳）", isOn: $store.emojiEnabled)
+                    Toggle("展示 Emoji 候选", isOn: $store.emojiEnabled)
                         .onChange(of: store.emojiEnabled) { _ in _ = store.save() }
                     Toggle("数字后智能半角标点（3.14 / 12:30）", isOn: $store.smartPunct)
                         .onChange(of: store.smartPunct) { _ in _ = store.save() }
