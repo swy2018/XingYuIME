@@ -1,0 +1,560 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Download, Pin, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { api } from "../api";
+import { SwitchRow } from "../components/SwitchRow";
+import type {
+  CustomPhraseEntry,
+  DictSettings,
+  ExtraDictStatus,
+  PrefRecord,
+  XingYuSettings,
+} from "../types";
+
+interface DictPageProps {
+  settings: XingYuSettings;
+  prefs: PrefRecord[];
+  onPatchDict: (patch: Partial<DictSettings>) => void;
+  onInstallExtraDict: (id: string, name: string, approxSize: string) => Promise<ExtraDictStatus[] | null>;
+  onRemoveExtraDict: (id: string, name: string) => Promise<ExtraDictStatus[] | null>;
+  onPinWord: (schemaId: string, code: string, word: string) => Promise<void>;
+  onDeleteWord: (schemaId: string, code: string, word: string) => Promise<void>;
+  onClearPref: (schemaId: string, code: string, word: string) => Promise<void>;
+  onImportLegacy: () => Promise<void>;
+}
+
+export const DictPage: React.FC<DictPageProps> = ({
+  settings,
+  prefs,
+  onPatchDict,
+  onInstallExtraDict,
+  onRemoveExtraDict,
+  onPinWord,
+  onDeleteWord,
+  onClearPref,
+  onImportLegacy,
+}) => {
+  const dict = settings.dict;
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<"all" | "pin" | "delete">("all");
+  const [newSchema, setNewSchema] = useState("wanxiang_pro");
+  const [newCode, setNewCode] = useState("");
+  const [newWord, setNewWord] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [extraDicts, setExtraDicts] = useState<ExtraDictStatus[]>([]);
+  const [busyDictId, setBusyDictId] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.listExtraDicts().then(setExtraDicts).catch(() => {});
+  }, [dict.enabled_extra_dicts]);
+
+  const handleInstallExtraDict = async (item: ExtraDictStatus) => {
+    setBusyDictId(item.id);
+    try {
+      const list = await onInstallExtraDict(item.id, item.name, item.approx_size);
+      if (list) setExtraDicts(list);
+    } finally {
+      setBusyDictId(null);
+    }
+  };
+
+  const handleToggleExtraDict = (item: ExtraDictStatus, enable: boolean) => {
+    const cur = dict.enabled_extra_dicts ?? [];
+    const next = enable
+      ? Array.from(new Set([...cur, item.id]))
+      : cur.filter((id) => id !== item.id);
+    onPatchDict({ enabled_extra_dicts: next });
+  };
+
+  const handleRemoveExtraDict = async (item: ExtraDictStatus) => {
+    setBusyDictId(item.id);
+    try {
+      const list = await onRemoveExtraDict(item.id, item.name);
+      if (list) setExtraDicts(list);
+    } finally {
+      setBusyDictId(null);
+    }
+  };
+
+  // Custom phrases form (Sogou 自定义短语)
+  const [phraseAbbr, setPhraseAbbr] = useState("");
+  const [phraseRank, setPhraseRank] = useState(1);
+  const [phraseText, setPhraseText] = useState("");
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return prefs.filter((p) => {
+      if (filter === "pin" && p.op.kind !== "Pin") return false;
+      if (filter === "delete" && p.op.kind !== "Delete") return false;
+      if (!q) return true;
+      return (
+        p.code.toLowerCase().includes(q) ||
+        p.word.toLowerCase().includes(q) ||
+        p.schema_id.toLowerCase().includes(q)
+      );
+    });
+  }, [prefs, query, filter]);
+
+  const pinCount = prefs.filter((p) => p.op.kind === "Pin").length;
+  const delCount = prefs.filter((p) => p.op.kind === "Delete").length;
+
+  const handleAddPref = async (kind: "pin" | "delete") => {
+    if (!newCode.trim() || !newWord.trim()) return;
+    setBusy(true);
+    try {
+      if (kind === "pin") {
+        await onPinWord(newSchema, newCode.trim(), newWord.trim());
+      } else {
+        await onDeleteWord(newSchema, newCode.trim(), newWord.trim());
+      }
+      setNewCode("");
+      setNewWord("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddPhrase = () => {
+    const abbr = phraseAbbr.trim().toLowerCase();
+    const text = phraseText.trim();
+    if (!abbr || !text) return;
+    const entry: CustomPhraseEntry = {
+      abbr,
+      rank: Math.max(1, Math.min(9, phraseRank)),
+      text,
+      enabled: true,
+    };
+    const existsIdx = dict.custom_phrases.findIndex(
+      (p) => p.abbr === abbr && p.text === text
+    );
+    const next =
+      existsIdx >= 0
+        ? dict.custom_phrases.map((p, i) => (i === existsIdx ? entry : p))
+        : [entry, ...dict.custom_phrases];
+    onPatchDict({ custom_phrases: next });
+    setPhraseAbbr("");
+    setPhraseText("");
+  };
+
+  const handleDeletePhrase = (idx: number) => {
+    onPatchDict({
+      custom_phrases: dict.custom_phrases.filter((_, i) => i !== idx),
+    });
+  };
+
+  return (
+    <div className="stack">
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">词库、自定义短语与置顶删词</h1>
+          <p className="page-desc">
+            管理主词库更新、专业扩展词库、自定义短语与跨设备 CRDT 置顶/删词记忆。
+          </p>
+        </div>
+        <div className="page-actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={onImportLegacy}
+            disabled={busy}
+          >
+            <Download size={15} />
+            导入外部词频记忆
+          </button>
+        </div>
+      </div>
+
+      {/* 1. 词库自动更新与专业词库 */}
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">主词库与扩展词库</h2>
+            <p className="card-subtitle">
+              内置高精度拼音主词库、完整日语词库与个人词频记忆，支持一键导入已有词库。
+            </p>
+          </div>
+          <span className="badge badge-ok">离线优先 · 隐私安全</span>
+        </div>
+
+        <div className="grid-2" style={{ marginBottom: 12 }}>
+          <label className="field">
+            <span className="field-label">词库自动更新频率</span>
+            <select
+              className="select"
+              value={dict.auto_update_hours}
+              onChange={(e) =>
+                onPatchDict({ auto_update_hours: Number(e.target.value) })
+              }
+            >
+              <option value={8}>每 8 小时自动检查更新（推荐）</option>
+              <option value={24}>每天检查一次</option>
+              <option value={168}>每周检查一次</option>
+              <option value={0}>仅手动更新</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="switch-list">
+          <SwitchRow
+            title="启用细胞 / 专业扩展词库（游戏、学术、二次元、IT）"
+            description="按领域按需扩展游戏、学术、开发与流行新词，保持精准出词"
+            checked={dict.use_extended_dicts}
+            onChange={(v) => onPatchDict({ use_extended_dicts: v })}
+          />
+        </div>
+
+        <div
+          style={{
+            marginTop: 14,
+            padding: "10px 12px",
+            borderRadius: 10,
+            background: "var(--bg-surface-subtle)",
+            border: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12.5,
+            color: "var(--text-secondary)",
+          }}
+        >
+          <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <span>
+            <strong>个人词库严格隔离：</strong>
+            未登录时个人词频与置顶/删词 100% 仅保存在本机；登录自托管同步账号后也仅按您的账号 ID 私有隔离同步，绝不共享给其他用户，公开安装包中不包含任何个人词库。
+          </span>
+        </div>
+      </section>
+
+      {/* 1.5 万象官方 7 大专业可选扩展词库 */}
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">万象官方专业扩展词库（7 大领域按需自选）</h2>
+            <p className="card-subtitle">
+              直接按需从官方开源仓库下载安装（CC-BY-4.0），安装后全平台离线可用并实时热生效。
+            </p>
+          </div>
+          <span className="badge badge-accent">
+            已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 7}
+          </span>
+        </div>
+
+        <div>
+          {extraDicts.map((item) => {
+            const isWorking = busyDictId === item.id;
+            return (
+              <div key={item.id} className="item-row" style={{ gap: 12 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
+                    <span className="code-chip">{item.id}</span>
+                    <span className="badge badge-muted">{item.approx_size}</span>
+                    {item.installed && (
+                      <span className={`badge ${item.enabled ? "badge-ok" : "badge-muted"}`}>
+                        {item.enabled ? "已启用" : "已下载(未启用)"}
+                        {item.entry_count > 0 ? ` · ${item.entry_count.toLocaleString()} 词` : ""}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                    {item.description}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  {!item.installed ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busyDictId !== null}
+                      onClick={() => handleInstallExtraDict(item)}
+                    >
+                      <Download size={13} />
+                      {isWorking ? "下载中..." : "下载安装"}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${item.enabled ? "" : "btn-primary"}`}
+                        disabled={busyDictId !== null}
+                        onClick={() => handleToggleExtraDict(item, !item.enabled)}
+                      >
+                        {item.enabled ? "停用" : "启用"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busyDictId !== null}
+                        onClick={() => handleRemoveExtraDict(item)}
+                      >
+                        <Trash2 size={13} />
+                        卸载
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 2. 自定义短语（符号快捷码与日期时间宏） */}
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">自定义短语设置</h2>
+            <p className="card-subtitle">
+              输入缩写直出符号、邮箱或动态日期（支持 $year / $month / $day / $hour / $minute），5 端自动同步。
+            </p>
+          </div>
+          <span className="badge badge-accent">{dict.custom_phrases.length} 条</span>
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "140px 84px 1fr auto",
+            gap: 10,
+            alignItems: "end",
+            marginBottom: 14,
+          }}
+        >
+          <label className="field">
+            <span className="field-label">缩写编码</span>
+            <input
+              className="input"
+              placeholder="如 aaerfa / mymail"
+              value={phraseAbbr}
+              onChange={(e) => setPhraseAbbr(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">候选位</span>
+            <input
+              type="number"
+              className="input"
+              min={1}
+              max={9}
+              value={phraseRank}
+              onChange={(e) => setPhraseRank(Number(e.target.value) || 1)}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">展开内容</span>
+            <input
+              className="input"
+              placeholder="如 α / ✅ / name@example.com"
+              value={phraseText}
+              onChange={(e) => setPhraseText(e.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!phraseAbbr.trim() || !phraseText.trim()}
+            onClick={handleAddPhrase}
+          >
+            <Plus size={15} />
+            添加短语
+          </button>
+        </div>
+
+        <div>
+          {dict.custom_phrases.map((item, idx) => (
+            <div key={`${item.abbr}-${item.text}-${idx}`} className="item-row">
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span className="code-chip">{item.abbr}</span>
+                <span className="badge badge-muted">第 {item.rank} 位</span>
+                <strong style={{ fontSize: 14.5 }}>{item.text}</strong>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => handleDeletePhrase(idx)}
+              >
+                <Trash2 size={13} />
+                删除
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 3. CRDT 置顶与删词管理 */}
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">置顶与删词记忆（CRDT 多端同步）</h2>
+            <p className="card-subtitle">
+              按「方案 + 编码」精准隔离；打字时鼠标悬停在候选词上也能直接操作。
+            </p>
+          </div>
+          <div style={{ position: "relative", minInlineSize: 210 }}>
+            <Search
+              size={15}
+              style={{
+                position: "absolute",
+                left: 11,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+                pointerEvents: "none",
+              }}
+            />
+            <input
+              className="input"
+              style={{ paddingInlineStart: 34 }}
+              placeholder="搜索编码或词条..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "140px 1fr 1fr auto auto",
+            gap: 10,
+            alignItems: "end",
+            marginBottom: 14,
+          }}
+        >
+          <label className="field">
+            <span className="field-label">方案</span>
+            <select
+              className="select"
+              value={newSchema}
+              onChange={(e) => setNewSchema(e.target.value)}
+            >
+              <option value="wanxiang_pro">简体双拼</option>
+              <option value="wanxiang_pro_tw">台湾正体</option>
+              <option value="jaroomaji">日语模式</option>
+            </select>
+          </label>
+          <label className="field">
+            <span className="field-label">编码</span>
+            <input
+              className="input"
+              placeholder="woui"
+              value={newCode}
+              onChange={(e) => setNewCode(e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">词条</span>
+            <input
+              className="input"
+              placeholder="卧室"
+              value={newWord}
+              onChange={(e) => setNewWord(e.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || !newCode.trim() || !newWord.trim()}
+            onClick={() => handleAddPref("pin")}
+          >
+            <Plus size={15} />
+            固定首位
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={busy || !newCode.trim() || !newWord.trim()}
+            onClick={() => handleAddPref("delete")}
+          >
+            <Trash2 size={15} />
+            隐藏删词
+          </button>
+        </div>
+
+        <div style={{ marginBottom: 12 }}>
+          <div className="segmented" role="group" aria-label="筛选规则类型">
+            <button
+              type="button"
+              className="seg-opt"
+              aria-pressed={filter === "all"}
+              onClick={() => setFilter("all")}
+            >
+              全部 ({prefs.length})
+            </button>
+            <button
+              type="button"
+              className="seg-opt"
+              aria-pressed={filter === "pin"}
+              onClick={() => setFilter("pin")}
+            >
+              已置顶 ({pinCount})
+            </button>
+            <button
+              type="button"
+              className="seg-opt"
+              aria-pressed={filter === "delete"}
+              onClick={() => setFilter("delete")}
+            >
+              已隐藏 ({delCount})
+            </button>
+          </div>
+        </div>
+
+        {filtered.length === 0 ? (
+          <div
+            style={{
+              padding: "28px 12px",
+              textAlign: "center",
+              color: "var(--text-secondary)",
+              fontSize: 13.5,
+            }}
+          >
+            {prefs.length === 0
+              ? "还没有置顶或删词记录，可在上方新增或点右上角导入外部词频记忆。"
+              : "没有匹配当前筛选条件的记录。"}
+          </div>
+        ) : (
+          <div>
+            {filtered.map((rec) => (
+              <div
+                key={`${rec.schema_id}:${rec.code}:${rec.word}`}
+                className="item-row"
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span
+                    className={`badge ${
+                      rec.op.kind === "Pin" ? "badge-accent" : "badge-danger"
+                    }`}
+                  >
+                    {rec.op.kind === "Pin" ? (
+                      <>
+                        <Pin size={11} /> 固定第 {rec.op.slot} 位
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 size={11} /> 已屏蔽
+                      </>
+                    )}
+                  </span>
+                  <strong style={{ fontSize: 15 }}>{rec.word}</strong>
+                  <span className="code-chip">{rec.code}</span>
+                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    {rec.schema_id}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onClearPref(rec.schema_id, rec.code, rec.word)}
+                >
+                  <RotateCcw size={13} />
+                  还原默认
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

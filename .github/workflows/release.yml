@@ -1,0 +1,304 @@
+name: XingYu IME Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  test-rust:
+    name: Verify Rust Workspace Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --locked
+
+  build-windows:
+    name: Package Windows (x64 + x86 + Studio)
+    needs: [test-rust]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: "10"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "apps/xingyu-studio/pnpm-lock.yaml"
+      - run: cargo build -p xingyu-ffi --release --locked
+      - name: Build XingYu Studio (Tauri 2)
+        working-directory: apps/xingyu-studio
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm tauri build --no-bundle
+      - name: Build & Package Windows Release Zip
+        run: |
+          cmake -S platforms/windows -B platforms/windows/build -A x64
+          cmake --build platforms/windows/build --config Release
+          cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
+          cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
+          New-Item -ItemType Directory -Force -Path dist-win\x86 | Out-Null
+          Copy-Item target\release\xingyu_ffi.dll dist-win\
+          Copy-Item platforms\windows\build\Release\XingYuServer.exe dist-win\
+          Copy-Item platforms\windows\build\Release\XingYuTSF.dll dist-win\
+          Copy-Item platforms\windows\build_x86\Release\XingYuTSF.dll dist-win\x86\
+          Copy-Item apps\xingyu-studio\src-tauri\target\release\xingyu-studio.exe dist-win\
+          Copy-Item assets\icons\xingyu.ico dist-win\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, PRIVACY.md dist-win\
+          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
+            if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows release file: $f" }
+          }
+          Compress-Archive -Path dist-win\* -DestinationPath XingYuIME-Windows-x64-x86.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows
+          if-no-files-found: error
+          path: XingYuIME-Windows-x64-x86.zip
+
+  build-android-unsigned:
+    name: Build Android arm64 APK (Unsigned, No Secrets)
+    needs: [test-rust]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: "9.9.4"
+      - name: Compile 16KB-aligned arm64 .so & unsigned release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}"
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android28-clang"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android28-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          cargo build -p xingyu-ffi --release --target aarch64-linux-android --locked
+          mkdir -p platforms/android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libxingyu_ffi.so platforms/android/app/src/main/jniLibs/arm64-v8a/libxingyu_ffi.so
+          "${TOOLCHAIN}/llvm-readelf" -l platforms/android/app/src/main/jniLibs/arm64-v8a/libxingyu_ffi.so | awk '
+            /LOAD/ {
+              count++
+              align = strtonum($NF)
+              if (align < 16384) { print "FAIL: LOAD alignment < 16KB"; exit 1 }
+            }
+            END {
+              if (count == 0) { print "FAIL: no ELF LOAD segments"; exit 1 }
+            }'
+          (cd platforms/android && gradle assembleRelease --no-daemon)
+          RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          unzip -l "${RAW_APK}" | grep -q "lib/arm64-v8a/libxingyu_ffi.so"
+          unzip -l "${RAW_APK}" | grep -q "assets/THIRD_PARTY_NOTICES.md"
+          unzip -l "${RAW_APK}" | grep -q "assets/LICENSE"
+          mkdir -p android-staging
+          ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -name zipalign | sort -V | tail -n 1)"
+          "${ZIPALIGN}" -f -P 16 4 "${RAW_APK}" android-staging/app-release-aligned-unsigned.apk
+          "${ZIPALIGN}" -c -P 16 -v 4 android-staging/app-release-aligned-unsigned.apk | grep -q "Verification successful"
+          cp LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md android-staging/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-unsigned-staging
+          if-no-files-found: error
+          path: android-staging/
+
+  sign-android:
+    name: Sign & Verify Android Release APK (Isolated Secrets)
+    needs: [build-android-unsigned]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-unsigned-staging
+          path: android-staging
+      - name: Sign APK with apksigner & verify signature + 16KB alignment
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${KEYSTORE_B64}" || -z "${KEYSTORE_PASS}" || -z "${KEY_ALIAS}" || -z "${KEY_PASS}" ]]; then
+            echo "ERROR: Missing Android release signing secrets (ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASS / ANDROID_KEY_ALIAS / ANDROID_KEY_PASS)."
+            echo "Refusing to publish an un-installable unsigned Android release APK."
+            exit 1
+          fi
+          KS_PATH="${RUNNER_TEMP}/xingyu-release.jks"
+          trap 'rm -f "${KS_PATH}"' EXIT
+          echo "${KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -name zipalign | sort -V | tail -n 1)"
+          mkdir -p dist-android
+          "${APKSIGNER}" sign \
+            --ks "${KS_PATH}" \
+            --ks-pass env:KEYSTORE_PASS \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass env:KEY_PASS \
+            --out dist-android/XingYuIME-Android-arm64-signed.apk \
+            android-staging/app-release-aligned-unsigned.apk
+          "${APKSIGNER}" verify --verbose dist-android/XingYuIME-Android-arm64-signed.apk
+          "${ZIPALIGN}" -c -P 16 -v 4 dist-android/XingYuIME-Android-arm64-signed.apk | grep -q "Verification successful"
+          cp android-staging/LICENSE android-staging/THIRD_PARTY_NOTICES.md android-staging/PRIVACY.md dist-android/
+          (cd dist-android && zip -r "${GITHUB_WORKSPACE}/XingYuIME-Android-arm64-signed.zip" .)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-android
+          if-no-files-found: error
+          path: XingYuIME-Android-arm64-signed.zip
+
+  build-macos-unsigned:
+    name: Build macOS Universal2 (Unsigned, No Secrets)
+    needs: [test-rust]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build macOS Universal2 IMK App
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          brew install xcodegen
+          chmod +x platforms/apple/scripts/build_xcframework.sh
+          ./platforms/apple/scripts/build_xcframework.sh macos
+          (cd platforms/apple && xcodegen generate)
+          xcodebuild \
+            -project platforms/apple/XingYuIME.xcodeproj \
+            -scheme XingYuIME_macOS \
+            -configuration Release \
+            -derivedDataPath platforms/apple/build/macos \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          PROD_DIR="platforms/apple/build/macos/Build/Products/Release"
+          APP="${PROD_DIR}/XingYuIME.app"
+          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64 x86_64
+          test -f "${APP}/Contents/Resources/LICENSE"
+          test -f "${APP}/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          test -f "${APP}/Contents/Resources/PRIVACY.md"
+          mkdir -p macos-staging
+          (cd "${PROD_DIR}" && ditto -c -k --keepParent XingYuIME.app "${GITHUB_WORKSPACE}/macos-staging/XingYuIME-unsigned.zip")
+          cp platforms/apple/macOS/XingYuIME.entitlements macos-staging/
+          cp LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md macos-staging/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-unsigned-staging
+          if-no-files-found: error
+          path: macos-staging/
+
+  sign-and-notarize-macos:
+    name: Sign & Notarize macOS Universal2 (Isolated Secrets)
+    needs: [build-macos-unsigned]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos-unsigned-staging
+          path: macos-staging
+      - name: Developer ID Sign & Notarize (when Apple secrets are configured)
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          NOTARY_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          NOTARY_PASS: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          NOTARY_TEAM: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/macos-sign"
+          mkdir -p "${WORK_DIR}"
+          ditto -x -k macos-staging/XingYuIME-unsigned.zip "${WORK_DIR}"
+          APP="${WORK_DIR}/XingYuIME.app"
+          cp macos-staging/LICENSE macos-staging/THIRD_PARTY_NOTICES.md macos-staging/PRIVACY.md "${WORK_DIR}/"
+
+          if [[ -n "${CERT_P12_B64}" && -n "${SIGN_ID}" && -n "${NOTARY_ID}" && -n "${NOTARY_PASS}" && -n "${NOTARY_TEAM}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/xingyu-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            P12_PATH="${RUNNER_TEMP}/cert.p12"
+            trap 'rm -f "${P12_PATH}" "${RUNNER_TEMP}/notary-submit.zip"; security delete-keychain "${KEYCHAIN_PATH}" 2>/dev/null || true' EXIT
+            echo "${CERT_P12_B64}" | base64 --decode > "${P12_PATH}"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${P12_PATH}" -P "${CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}"
+            codesign --force --deep --options runtime --timestamp \
+              --entitlements macos-staging/XingYuIME.entitlements \
+              --sign "${SIGN_ID}" "${APP}"
+            codesign --verify --deep --strict --verbose=2 "${APP}"
+            ditto -c -k --keepParent "${APP}" "${RUNNER_TEMP}/notary-submit.zip"
+            xcrun notarytool submit "${RUNNER_TEMP}/notary-submit.zip" \
+              --apple-id "${NOTARY_ID}" --password "${NOTARY_PASS}" --team-id "${NOTARY_TEAM}" --wait
+            xcrun stapler staple "${APP}"
+            spctl --assess --type exec --verbose=2 "${APP}"
+            (cd "${WORK_DIR}" && zip -r -y "${GITHUB_WORKSPACE}/XingYuIME-macOS-Universal2-signed-notarized.zip" XingYuIME.app LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md)
+          else
+            (cd "${WORK_DIR}" && zip -r -y "${GITHUB_WORKSPACE}/XingYuIME-macOS-Universal2-unsigned.zip" XingYuIME.app LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md)
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: XingYuIME-macOS-Universal2-*.zip
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [build-windows, sign-android, sign-and-notarize-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify final release assets, generate SHA256SUMS & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -f XingYuIME-Windows-x64-x86.zip
+          test -f XingYuIME-Android-arm64-signed.zip
+          ls XingYuIME-macOS-Universal2-*.zip >/dev/null
+          shopt -s nullglob
+          leaked=(*staging* *.entitlements *unsigned*.apk)
+          if (( ${#leaked[@]} > 0 )); then
+            echo "ERROR: Intermediate unsigned/staging artifacts leaked into release-assets: ${leaked[*]}"
+            exit 1
+          fi
+          sha256sum XingYuIME-*.zip > SHA256SUMS.txt
+          gh release create "${RELEASE_TAG}" --verify-tag --generate-notes --title "XingYu IME ${RELEASE_TAG}" XingYuIME-*.zip SHA256SUMS.txt

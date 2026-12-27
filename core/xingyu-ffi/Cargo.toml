@@ -1,0 +1,19 @@
+[package]
+name = "xingyu-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "xingyu_ffi"
+crate-type = ["cdylib", "staticlib"]
+doctest = false
+
+[dependencies]
+xingyu-core = { path = "../xingyu-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

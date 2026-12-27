@@ -1,0 +1,562 @@
+use crate::skins::{CustomSkinEntry, SkinOverrides};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FuzzyPinyinSettings {
+    pub enabled: bool,
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub l_n: bool,
+    pub f_h: bool,
+    pub r_l: bool,
+    pub an_ang: bool,
+    pub en_eng: bool,
+    pub in_ing: bool,
+    pub ian_iang: bool,
+    pub uan_uang: bool,
+}
+
+impl Default for FuzzyPinyinSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            z_zh: false,
+            c_ch: false,
+            s_sh: false,
+            l_n: false,
+            f_h: false,
+            r_l: false,
+            an_ang: false,
+            en_eng: false,
+            in_ing: false,
+            ian_iang: false,
+            uan_uang: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct InputSettings {
+    pub schema_id: String,
+    /// "quanpin" (default) | "shuangpin"
+    pub input_mode: String,
+    /// "xiaohe" | "ziranma" | "sogou" | "ms" | "abc" | "ziguang" | "pyjj" | "gb"
+    pub shuangpin_scheme: String,
+    pub initial_chinese: bool,
+    pub full_shape_default: bool,
+    pub page_size: u8,
+    pub xiaohe_aux_enabled: bool,
+    pub chaifen_default_on: bool,
+    /// Quanpin super-jianpin (e.g. rwkk -> 让我看看, zg -> 中国), enabled by default in Quanpin
+    pub super_jianpin: bool,
+    /// Shuangpin last-syllable initial abbreviation (e.g. bir -> 比如)
+    pub last_initial_enabled: bool,
+    pub partial_commit_brackets: bool,
+    pub emoji_enabled: bool,
+    pub kaomoji_shortcut_only: bool,
+    pub full_pinyin_preedit: bool,
+    pub ascii_punct_default: bool,
+    pub learn_freq: bool,
+    pub learn_new_word: bool,
+    pub pinyin_correction: bool,
+    pub symbol_pair_completion: bool,
+    pub smart_punct_after_number: bool,
+    pub url_email_completion: bool,
+    pub brand_case_autocorrect: bool,
+    pub fuzzy: FuzzyPinyinSettings,
+}
+
+impl Default for InputSettings {
+    fn default() -> Self {
+        Self {
+            schema_id: "wanxiang_pro".to_string(),
+            input_mode: "quanpin".to_string(),
+            shuangpin_scheme: "xiaohe".to_string(),
+            initial_chinese: true,
+            full_shape_default: false,
+            page_size: 9,
+            xiaohe_aux_enabled: false,
+            chaifen_default_on: false,
+            super_jianpin: true,
+            last_initial_enabled: true,
+            partial_commit_brackets: true,
+            emoji_enabled: true,
+            kaomoji_shortcut_only: true,
+            full_pinyin_preedit: true,
+            ascii_punct_default: false,
+            learn_freq: true,
+            learn_new_word: true,
+            pinyin_correction: false,
+            symbol_pair_completion: false,
+            smart_punct_after_number: false,
+            url_email_completion: true,
+            brand_case_autocorrect: true,
+            fuzzy: FuzzyPinyinSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FloatingBarSettings {
+    pub show_floating_bar: bool,
+    pub auto_hide_edge: bool,
+    pub show_taskbar_mode_icon: bool,
+    pub show_cn_en_btn: bool,
+    pub show_trad_ja_btn: bool,
+    pub show_punct_btn: bool,
+    pub show_ai_badge_btn: bool,
+    pub show_symbol_btn: bool,
+    pub show_settings_btn: bool,
+}
+
+impl Default for FloatingBarSettings {
+    fn default() -> Self {
+        Self {
+            show_floating_bar: true,
+            auto_hide_edge: false,
+            show_taskbar_mode_icon: true,
+            show_cn_en_btn: true,
+            show_trad_ja_btn: true,
+            show_punct_btn: true,
+            show_ai_badge_btn: true,
+            show_symbol_btn: true,
+            show_settings_btn: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme: String,
+    pub dark_theme: String,
+    pub follow_system_theme: bool,
+    /// "horizontal" | "vertical"
+    pub orientation: String,
+    pub cursor_follow: bool,
+    pub font_family: String,
+    pub english_font_family: String,
+    pub override_skin_font: bool,
+    pub font_size: f32,
+    pub font_weight: u16,
+    /// DirectWrite contrast boost (1.0 = default, 1.35-1.6 = crisp fuller strokes on light bg)
+    pub font_contrast: f32,
+    pub label_same_size: bool,
+    pub label_spacing: f32,
+    pub candidate_spacing: f32,
+    pub corner_radius: f32,
+    pub hover_toolbar_enabled: bool,
+    pub hover_delay_ms: u32,
+    pub acrylic_backdrop: bool,
+    pub show_comment_badges: bool,
+    pub floating_bar: FloatingBarSettings,
+    pub skin_overrides: SkinOverrides,
+    pub custom_skins: Vec<CustomSkinEntry>,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: "porcelain_slate_light".to_string(),
+            dark_theme: "porcelain_slate_dark".to_string(),
+            follow_system_theme: true,
+            orientation: "horizontal".to_string(),
+            cursor_follow: true,
+            font_family: "system".to_string(),
+            english_font_family: "system".to_string(),
+            override_skin_font: true,
+            font_size: 13.5,
+            font_weight: 400,
+            font_contrast: 1.45,
+            label_same_size: true,
+            label_spacing: 2.0,
+            candidate_spacing: 14.0,
+            corner_radius: 10.0,
+            hover_toolbar_enabled: true,
+            hover_delay_ms: 140,
+            acrylic_backdrop: false,
+            show_comment_badges: false,
+            floating_bar: FloatingBarSettings::default(),
+            skin_overrides: SkinOverrides::default(),
+            custom_skins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub trigger_mode: String,
+    pub endpoint_url: String,
+    pub api_token: String,
+    pub timeout_ms: u64,
+    pub model_label: String,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            // A05: Default OFF (opt-in) to match PRIVACY.md zero-network-by-default guarantee
+            enabled: false,
+            trigger_mode: "on_demand_tab".to_string(),
+            endpoint_url: String::new(),
+            api_token: String::new(),
+            timeout_ms: 8000,
+            model_label: "UnimeType 0.8B".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HotkeySettings {
+    /// "shift" | "lshift" | "rshift" | "ctrl" | "none"
+    pub cn_en_switch: String,
+    pub shift_commit_ascii: bool,
+    /// "commit_raw" | "clear"
+    pub enter_key_behavior: String,
+    /// "none" | "semicolon_quote" | "ctrl_lr" | "shift_lr"
+    pub second_third_cand_key: String,
+    pub page_comma_period: bool,
+    pub page_minus_equal: bool,
+    pub page_brackets: bool,
+    pub page_mouse_wheel: bool,
+    pub toggle_tw: String,
+    pub toggle_ja: String,
+    pub accent_picker: String,
+    pub candidate_menu: String,
+    pub kaomoji: String,
+    pub toggle_chaifen: String,
+    pub ai_trigger: String,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            cn_en_switch: "shift".to_string(),
+            shift_commit_ascii: true,
+            enter_key_behavior: "commit_raw".to_string(),
+            second_third_cand_key: "none".to_string(),
+            page_comma_period: true,
+            page_minus_equal: true,
+            page_brackets: false,
+            page_mouse_wheel: true,
+            toggle_tw: "Ctrl+Shift+F".to_string(),
+            toggle_ja: "Ctrl+Shift+J".to_string(),
+            accent_picker: "Ctrl+Shift+'".to_string(),
+            candidate_menu: "F2".to_string(),
+            kaomoji: "Ctrl+Shift+E".to_string(),
+            toggle_chaifen: "Ctrl+C".to_string(),
+            ai_trigger: "Tab".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomPhraseEntry {
+    pub abbr: String,
+    pub rank: u8,
+    pub text: String,
+    pub enabled: bool,
+}
+
+impl Default for CustomPhraseEntry {
+    fn default() -> Self {
+        Self {
+            abbr: String::new(),
+            rank: 1,
+            text: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DictSettings {
+    /// Hours between automatic dictionary updates (0 = manual only)
+    pub auto_update_hours: u32,
+    pub use_extended_dicts: bool,
+    pub custom_phrases: Vec<CustomPhraseEntry>,
+    /// User-selected optional Wanxiang specialty dictionaries (allowlisted IDs: huaxue, yixue, yaopin, wuzhong, shici, fangyan, taifeng)
+    pub enabled_extra_dicts: Vec<String>,
+}
+
+impl Default for DictSettings {
+    fn default() -> Self {
+        Self {
+            auto_update_hours: 8,
+            use_extended_dicts: true,
+            custom_phrases: vec![
+                CustomPhraseEntry { abbr: "rq".into(), rank: 1, text: "$year-$month-$day".into(), enabled: true },
+                CustomPhraseEntry { abbr: "sj".into(), rank: 1, text: "$hour:$minute".into(), enabled: true },
+                CustomPhraseEntry { abbr: "aerfa".into(), rank: 1, text: "α".into(), enabled: true },
+                CustomPhraseEntry { abbr: "qiuhe".into(), rank: 1, text: "∑".into(), enabled: true },
+                CustomPhraseEntry { abbr: "sanjiao".into(), rank: 1, text: "△".into(), enabled: true },
+                CustomPhraseEntry { abbr: "dui".into(), rank: 1, text: "✅".into(), enabled: true },
+            ],
+            enabled_extra_dicts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppCompatSettings {
+    /// Automatically enable DirectX / fullscreen game UI-Less + non-inline compatibility for all games (like Sogou)
+    pub auto_game_compat: bool,
+    /// Remember independent CN/EN state per foreground app window (Sogou style)
+    pub per_app_state_memory: bool,
+    pub non_inline_apps: Vec<String>,
+    pub english_default_apps: Vec<String>,
+}
+
+impl Default for AppCompatSettings {
+    fn default() -> Self {
+        Self {
+            auto_game_compat: true,
+            per_app_state_memory: true,
+            non_inline_apps: Vec::new(),
+            english_default_apps: vec![
+                "cmd.exe".into(),
+                "pwsh.exe".into(),
+                "powershell.exe".into(),
+                "wt.exe".into(),
+                "windowsterminal.exe".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AdvancedSettings {
+    pub block_image_stickers: bool,
+    pub local_typing_stats: bool,
+    pub clipboard_quick_paste: bool,
+    pub start_on_boot: bool,
+}
+
+impl Default for AdvancedSettings {
+    fn default() -> Self {
+        Self {
+            block_image_stickers: true,
+            local_typing_stats: true,
+            clipboard_quick_paste: true,
+            start_on_boot: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SyncSettings {
+    pub server_url: String,
+    pub auto_sync_minutes: u32,
+    pub sync_settings: bool,
+    pub sync_prefs: bool,
+    pub sync_userdb: bool,
+    /// NEW-PRIV02: Explicit opt-in required to allow cleartext HTTP on private LAN (RFC1918/.local) sync nodes.
+    pub allow_lan_http: bool,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            auto_sync_minutes: 15,
+            sync_settings: true,
+            sync_prefs: true,
+            sync_userdb: true,
+            allow_lan_http: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct XingYuSettings {
+    pub schema_version: u32,
+    pub updated_at_ms: i64,
+    pub input: InputSettings,
+    pub appearance: AppearanceSettings,
+    pub ai: AiSettings,
+    pub hotkeys: HotkeySettings,
+    pub dict: DictSettings,
+    pub app_compat: AppCompatSettings,
+    pub advanced: AdvancedSettings,
+    pub sync: SyncSettings,
+}
+
+impl Default for XingYuSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            updated_at_ms: 0,
+            input: InputSettings::default(),
+            appearance: AppearanceSettings::default(),
+            ai: AiSettings::default(),
+            hotkeys: HotkeySettings::default(),
+            dict: DictSettings::default(),
+            app_compat: AppCompatSettings::default(),
+            advanced: AdvancedSettings::default(),
+            sync: SyncSettings::default(),
+        }
+    }
+}
+
+impl XingYuSettings {
+    pub fn load_or_default(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    backup_corrupt_file(path);
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let data = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        atomic_write_bytes(path, &data)
+    }
+
+    /// LWW merge: adopts remote settings if remote timestamp is strictly newer.
+    /// SYNC01 / NEW-PRIV01 / NEW-PRIV04: Strictly preserves per-device AI opt-in/endpoint/token,
+    /// per-device sync consent/node settings, per-device app_compat process lists, and local custom phrases
+    /// when `sync_prefs` is disabled.
+    pub fn merge_remote(&mut self, remote: &XingYuSettings) -> bool {
+        if remote.updated_at_ms > self.updated_at_ms {
+            let local_ai_enabled = self.ai.enabled;
+            let local_ai_endpoint = self.ai.endpoint_url.clone();
+            let local_ai_token = self.ai.api_token.clone();
+            let local_sync = self.sync.clone();
+            let local_app_compat = self.app_compat.clone();
+            let local_custom_phrases = self.dict.custom_phrases.clone();
+            *self = remote.clone();
+            self.ai.enabled = local_ai_enabled;
+            self.ai.endpoint_url = local_ai_endpoint;
+            self.ai.api_token = local_ai_token;
+            self.sync = local_sync;
+            self.app_compat = local_app_compat;
+            if !self.sync.sync_prefs {
+                self.dict.custom_phrases = local_custom_phrases;
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn backup_corrupt_file(path: &Path) {
+    if path.exists() {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".corrupt");
+        let dst = Path::new(&os);
+        if fs::copy(path, dst).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(lp_existing: *const u16, lp_new: *const u16, dw_flags: u32) -> i32;
+    }
+    let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, target)
+}
+
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stem = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "xingyu".into());
+    let tmp = parent.join(format!(
+        "{stem}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    match replace_file_atomic(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backward_compat_deserializes_v1_settings_cleanly() {
+        let v1_json = r#"{"schema_version":1,"updated_at_ms":100,"input":{"schema_id":"wanxiang_pro","page_size":9}}"#;
+        let parsed: XingYuSettings = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(parsed.input.schema_id, "wanxiang_pro");
+        assert!(parsed.app_compat.auto_game_compat);
+        assert!(parsed.appearance.floating_bar.show_floating_bar);
+        assert!(!parsed.dict.custom_phrases.is_empty());
+    }
+}

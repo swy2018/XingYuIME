@@ -1,0 +1,327 @@
+export interface FuzzyPinyinSettings {
+  enabled: boolean;
+  z_zh: boolean;
+  c_ch: boolean;
+  s_sh: boolean;
+  l_n: boolean;
+  f_h: boolean;
+  r_l: boolean;
+  an_ang: boolean;
+  en_eng: boolean;
+  in_ing: boolean;
+  ian_iang: boolean;
+  uan_uang: boolean;
+}
+
+export interface InputSettings {
+  schema_id: string;
+  input_mode: string;
+  shuangpin_scheme: string;
+  initial_chinese: boolean;
+  full_shape_default: boolean;
+  page_size: number;
+  xiaohe_aux_enabled: boolean;
+  chaifen_default_on: boolean;
+  super_jianpin: boolean;
+  last_initial_enabled: boolean;
+  partial_commit_brackets: boolean;
+  emoji_enabled: boolean;
+  kaomoji_shortcut_only: boolean;
+  full_pinyin_preedit: boolean;
+  ascii_punct_default: boolean;
+  learn_freq: boolean;
+  learn_new_word: boolean;
+  pinyin_correction: boolean;
+  symbol_pair_completion: boolean;
+  smart_punct_after_number: boolean;
+  url_email_completion: boolean;
+  brand_case_autocorrect: boolean;
+  fuzzy: FuzzyPinyinSettings;
+}
+
+export interface FloatingBarSettings {
+  show_floating_bar: boolean;
+  auto_hide_edge: boolean;
+  show_taskbar_mode_icon: boolean;
+  show_cn_en_btn: boolean;
+  show_trad_ja_btn: boolean;
+  show_punct_btn: boolean;
+  show_ai_badge_btn: boolean;
+  show_symbol_btn: boolean;
+  show_settings_btn: boolean;
+}
+
+export interface SkinPreset {
+  id: string;
+  name: string;
+  category: "light" | "dark" | "creative" | string;
+  mode: "light" | "dark" | string;
+  tagline: string;
+  fill_style: "solid" | "linear" | string;
+  panel_bg: string;
+  panel_bg2: string;
+  gradient_angle: number;
+  panel_border: string;
+  border_width: number;
+  panel_opacity: number;
+  shadow_strength: number;
+  divider_visible: boolean;
+  divider_color: string;
+  preedit_text: string;
+  text_color: string;
+  label_color: string;
+  comment_color: string;
+  highlight_style: "bar" | "pill" | "underline" | "outline" | "block" | string;
+  hilite_bg: string;
+  hilite_border: string;
+  hilite_text: string;
+  hilite_label: string;
+  accent_color: string;
+  pill_bg: string;
+  pill_border: string;
+  pill_hover_bg: string;
+  corner_radius: number;
+  highlight_radius: number;
+  padding_x: number;
+  padding_y: number;
+}
+
+export interface SkinOverrides {
+  fill_style?: string;
+  panel_bg?: string;
+  panel_bg2?: string;
+  gradient_angle?: number;
+  panel_border?: string;
+  border_width?: number;
+  panel_opacity?: number;
+  shadow_strength?: number;
+  divider_visible?: boolean;
+  divider_color?: string;
+  preedit_text?: string;
+  text_color?: string;
+  label_color?: string;
+  comment_color?: string;
+  highlight_style?: string;
+  hilite_bg?: string;
+  hilite_border?: string;
+  hilite_text?: string;
+  hilite_label?: string;
+  accent_color?: string;
+  corner_radius?: number;
+  highlight_radius?: number;
+  padding_x?: number;
+  padding_y?: number;
+}
+
+export interface CustomSkinEntry {
+  id: string;
+  name: string;
+  base_id: string;
+  overrides: SkinOverrides;
+}
+
+export interface AppearanceSettings {
+  theme: string;
+  dark_theme: string;
+  follow_system_theme: boolean;
+  orientation: string;
+  cursor_follow: boolean;
+  font_family: string;
+  english_font_family: string;
+  override_skin_font: boolean;
+  font_size: number;
+  font_weight: number;
+  font_contrast: number;
+  label_same_size: boolean;
+  label_spacing: number;
+  candidate_spacing: number;
+  corner_radius: number;
+  hover_toolbar_enabled: boolean;
+  hover_delay_ms: number;
+  acrylic_backdrop: boolean;
+  show_comment_badges: boolean;
+  floating_bar: FloatingBarSettings;
+  skin_overrides: SkinOverrides;
+  custom_skins: CustomSkinEntry[];
+}
+
+export interface AiSettings {
+  enabled: boolean;
+  trigger_mode: string;
+  endpoint_url: string;
+  api_token: string;
+  timeout_ms: number;
+  model_label: string;
+}
+
+export interface HotkeySettings {
+  cn_en_switch: string;
+  shift_commit_ascii: boolean;
+  enter_key_behavior: string;
+  second_third_cand_key: string;
+  page_comma_period: boolean;
+  page_minus_equal: boolean;
+  page_brackets: boolean;
+  page_mouse_wheel: boolean;
+  toggle_tw: string;
+  toggle_ja: string;
+  accent_picker: string;
+  candidate_menu: string;
+  kaomoji: string;
+  toggle_chaifen: string;
+  ai_trigger: string;
+}
+
+export interface CustomPhraseEntry {
+  abbr: string;
+  rank: number;
+  text: string;
+  enabled: boolean;
+}
+
+export interface ExtraDictStatus {
+  id: string;
+  name: string;
+  name_en: string;
+  description: string;
+  approx_size: string;
+  download_url: string;
+  installed: boolean;
+  enabled: boolean;
+  size_bytes: number;
+  entry_count: number;
+}
+
+export interface DictSettings {
+  auto_update_hours: number;
+  use_extended_dicts: boolean;
+  custom_phrases: CustomPhraseEntry[];
+  enabled_extra_dicts: string[];
+}
+
+export interface AppCompatSettings {
+  auto_game_compat: boolean;
+  per_app_state_memory: boolean;
+  non_inline_apps: string[];
+  english_default_apps: string[];
+}
+
+export interface AdvancedSettings {
+  block_image_stickers: boolean;
+  local_typing_stats: boolean;
+  clipboard_quick_paste: boolean;
+  start_on_boot: boolean;
+}
+
+export interface SyncSettings {
+  server_url: string;
+  auto_sync_minutes: number;
+  sync_settings: boolean;
+  sync_prefs: boolean;
+  sync_userdb: boolean;
+  allow_lan_http: boolean;
+}
+
+export interface XingYuSettings {
+  schema_version: number;
+  updated_at_ms: number;
+  input: InputSettings;
+  appearance: AppearanceSettings;
+  ai: AiSettings;
+  hotkeys: HotkeySettings;
+  dict: DictSettings;
+  app_compat: AppCompatSettings;
+  advanced: AdvancedSettings;
+  sync: SyncSettings;
+}
+
+export type PrefOp =
+  | { kind: "Pin"; slot: number }
+  | { kind: "Delete" }
+  | { kind: "Cleared" };
+
+export interface PrefRecord {
+  schema_id: string;
+  code: string;
+  word: string;
+  op: PrefOp;
+  updated_at_ms: number;
+  device_id: string;
+}
+
+export interface UserProfile {
+  user_id: string;
+  username: string;
+  email: string;
+  created_at: string;
+}
+
+export interface DeviceInfo {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  last_sync_at: string | null;
+}
+
+export interface SessionView {
+  user: UserProfile;
+  device_id: string;
+  server_url: string;
+}
+
+export interface AccountSummary {
+  user: UserProfile;
+  devices: DeviceInfo[];
+  server_rev: number;
+  active_pref_count: number;
+  userdb_size_bytes: number;
+}
+
+export interface MergeStats {
+  applied: number;
+  ignored: number;
+}
+
+export interface SyncOutcome {
+  server_rev: number;
+  settings_updated: boolean;
+  prefs_merged: MergeStats;
+  userdb_updated: boolean;
+}
+
+export interface SyncNowView {
+  outcome: SyncOutcome;
+  settings: XingYuSettings;
+  prefs: PrefRecord[];
+  sync_rev: number;
+}
+
+export interface AiHealthReport {
+  reachable: boolean;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface BootstrapState {
+  settings: XingYuSettings;
+  prefs: PrefRecord[];
+  session: SessionView | null;
+  sync_rev: number;
+  platform: string;
+  hostname: string;
+  device_id: string;
+  data_dir: string;
+  has_windows_server: boolean;
+  server_running: boolean;
+  builtin_skins: SkinPreset[];
+}
+
+export type NavSection =
+  | "common"
+  | "appearance"
+  | "keys"
+  | "dict"
+  | "advanced"
+  | "ai"
+  | "account"
+  | "ecosystem";

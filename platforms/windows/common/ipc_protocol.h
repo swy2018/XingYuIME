@@ -1,0 +1,119 @@
+#pragma once
+#include <windows.h>
+#include <cstdint>
+#include <string>
+
+namespace xingyu::ipc {
+
+inline constexpr uint32_t kProtocolVersion = 2;
+// Shared ceiling for commit/preedit/snapshot strings across PipeServer & XingYuTSF (IPC08)
+inline constexpr uint32_t kMaxIpcPayloadBytes = 1024 * 1024;
+
+// Per-session pipe name isolates multi-user / RDP sessions cleanly across UWP, Medium, and High IL
+inline std::wstring GetSessionPipeName() {
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    return L"\\\\.\\pipe\\XingYuIME_v1_S" + std::to_wstring(sid);
+}
+
+// Per-session read-only shared state page (written by XingYuServer via seqlock, read-only by XingYuTSF)
+inline std::wstring GetSessionStateShmName() {
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    return L"Local\\XingYuIME_State_v2_S" + std::to_wstring(sid);
+}
+
+struct SharedImeState {
+    uint32_t version;
+    volatile LONG seqlock;          // even = stable, odd = write in progress (IPC02 seqlock)
+    volatile LONG state_flags;      // kRespFlag*
+    volatile LONG is_composing;
+    volatile LONG state_revision;
+    volatile LONG owner_session_id; // isolates composing state strictly to active owner TIP
+};
+static_assert(sizeof(SharedImeState) == 24, "SharedImeState ABI must match identically across x86 and x64");
+
+enum class MsgType : uint32_t {
+    KeyDown = 1,
+    KeyUp = 2,
+    UpdateCaretRect = 3,
+    FocusIn = 4,          // payload: UTF-8 process basename (e.g. "League of Legends.exe")
+    FocusOut = 5,
+    SelectCandidate = 6,  // payload: int32_t candidate_index (0-based on current page)
+    ReloadSettings = 7,
+    Ping = 8,
+    ShowDemo = 9,
+    SetUiPolicy = 10,     // header.ui_policy = ServerDraw | HostDraw; payload = uint32_t target_revision
+    GetSnapshot = 11,     // returns latest atomic state_revision + state_flags + snapshot_bytes
+    ToggleMode = 12,      // payload: uint32_t (0=cn/en, 1=tw, 2=ja, 3=punct, 4=accent)
+    ShiftTap = 13,        // dedicated Shift tap CN/EN toggle (respects shift_commit_ascii)
+    CancelComposition = 14,
+    DrainPendingCommit = 15, // W12: owner TSF pulls mouse-selected commit into its ITfContext
+    RegisterNotifyHwnd = 16, // W12: payload = uint64_t HWND for instant commit wake
+};
+
+enum class UiPolicy : uint32_t {
+    Unknown = 0,     // First frame before TIP calls BeginUIElement(&pbShow)
+    ServerDraw = 1,  // Host returned pbShow=TRUE -> XingYuServer draws Direct2D
+    HostDraw = 2,    // Host returned pbShow=FALSE (DX/game UI-Less) -> Host HUD draws
+};
+
+inline constexpr uint32_t kReqFlagSensitive = 1u << 0;
+inline constexpr uint32_t kReqFlagWantSnapshot = 1u << 1;
+inline constexpr uint32_t kReqFlagForegroundThread = 1u << 2;
+inline constexpr uint32_t kReqFlagUnverifiedAiBlocked = 1u << 3;
+
+inline constexpr uint32_t kRespFlagAsciiMode = 1u << 0;
+inline constexpr uint32_t kRespFlagAiLoading = 1u << 1;
+inline constexpr uint32_t kRespFlagModeTw = 1u << 2;
+inline constexpr uint32_t kRespFlagModeJa = 1u << 3;
+inline constexpr uint32_t kRespFlagAsciiPunct = 1u << 4;
+inline constexpr uint32_t kRespFlagShiftSwitch = 1u << 5;
+inline constexpr uint32_t kRespFlagPendingCommit = 1u << 6;
+
+struct KeyPayload {
+    int32_t keycode; // X11/IBus keycode
+    int32_t mask;    // Shift=1<<0, Lock=1<<1, Ctrl=1<<2, Alt=1<<3, Release=1<<30
+};
+
+struct RectPayload {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+struct SelectCandidatePayload {
+    int32_t index;
+    uint32_t expected_revision;
+};
+
+struct DrainCommitPayload {
+    uint64_t ack_commit_seq;
+};
+
+struct RequestHeader {
+    uint32_t version = kProtocolVersion;
+    uint32_t type = 0;
+    uint32_t session_id = 0;
+    uint32_t context_epoch = 0;
+    uint32_t seq = 0;
+    uint32_t ui_policy = 0;
+    uint32_t flags = 0;
+    uint32_t payload_bytes = 0;
+};
+static_assert(sizeof(RequestHeader) == 32, "RequestHeader wire size must be 32 bytes");
+
+struct ResponseHeader {
+    uint32_t version = kProtocolVersion;
+    uint32_t handled = 0;        // 1 if IME ate key
+    uint32_t is_composing = 0;   // 1 if composition active
+    uint32_t state_flags = 0;    // kRespFlag*
+    uint32_t state_revision = 0; // monotonic state version
+    uint32_t commit_bytes = 0;   // UTF-8 commit string following header
+    uint32_t preedit_bytes = 0;  // UTF-8 preedit string following commit
+    uint32_t snapshot_bytes = 0; // Optional UTF-8 JSON snapshot following preedit
+};
+static_assert(sizeof(ResponseHeader) == 32, "ResponseHeader wire size must be 32 bytes");
+
+} // namespace xingyu::ipc

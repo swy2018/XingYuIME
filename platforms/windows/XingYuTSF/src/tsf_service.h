@@ -1,0 +1,221 @@
+#pragma once
+#include <windows.h>
+#include <msctf.h>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include "ipc_protocol.h"
+#include "ui_elements.h"
+
+namespace xingyu::tsf {
+
+// Brand-new clean-room GUIDs exclusively for XingYu IME (zero overlap with Weasel or any 3rd-party IME)
+// CLSID: {8B4C2A1E-7F93-4D6B-9E12-5A8C3F1D6B01}
+inline constexpr GUID CLSID_XingYuTextService = {
+    0x8b4c2a1e, 0x7f93, 0x4d6b, { 0x9e, 0x12, 0x5a, 0x8c, 0x3f, 0x1d, 0x6b, 0x01 }
+};
+// Language Profile GUID: {8B4C2A1E-7F93-4D6B-9E12-5A8C3F1D6B02}
+inline constexpr GUID GUID_XingYuProfile = {
+    0x8b4c2a1e, 0x7f93, 0x4d6b, { 0x9e, 0x12, 0x5a, 0x8c, 0x3f, 0x1d, 0x6b, 0x02 }
+};
+
+class XingYuTextService final
+    : public ITfTextInputProcessorEx
+    , public ITfKeyEventSink
+    , public ITfThreadMgrEventSink
+    , public ITfCompositionSink {
+public:
+    XingYuTextService();
+    ~XingYuTextService();
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    // ITfTextInputProcessor / Ex
+    STDMETHODIMP Activate(ITfThreadMgr* ptim, TfClientId tid) override;
+    STDMETHODIMP ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD dwFlags) override;
+    STDMETHODIMP Deactivate() override;
+
+    // ITfKeyEventSink (OnTestKey* is strictly pure prediction; OnKey* executes 1-RTT IPC & TSF edits)
+    STDMETHODIMP OnSetFocus(BOOL fForeground) override;
+    STDMETHODIMP OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* pfEaten) override;
+
+    // ITfThreadMgrEventSink
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) override;
+    STDMETHODIMP OnPushContext(ITfContext* pic) override;
+    STDMETHODIMP OnPopContext(ITfContext* pic) override;
+
+    // ITfCompositionSink
+    STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
+
+    // EditSession helpers (safe under both sync and async edit sessions via AddRef + epoch/gen/seq guards)
+    bool IsEpochCurrent(uint32_t expected_epoch) const { return context_epoch_ == expected_epoch; }
+    bool IsCompositionGenCurrent(uint32_t expected_epoch, uint64_t expected_gen) const {
+        return context_epoch_ == expected_epoch && comp_gen_ == expected_gen;
+    }
+    bool IsPreeditSeqCurrent(uint32_t expected_epoch, uint64_t expected_gen, uint64_t expected_seq) const {
+        return context_epoch_ == expected_epoch && comp_gen_ == expected_gen && preedit_seq_ == expected_seq;
+    }
+    void SetActiveComposition(ITfComposition* comp, ITfContext* ctx);
+    void SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx);
+    void ClearPendingEndComposition(ITfComposition* expected);
+    bool IsPendingEndComposition(ITfComposition* comp) const {
+        return pending_end_comp_ && pending_end_comp_ == comp;
+    }
+    bool TryClearPendingEndComposition();
+    void OnAsyncPendingEndCompleted(ITfComposition* target_comp, uint64_t async_id, bool succeeded);
+    void OnAsyncPendingEndAbandoned(ITfComposition* target_comp, uint64_t async_id);
+    ITfComposition* GetCompositionForContext(ITfContext* ctx) const {
+        return (composition_ && composition_ctx_ == ctx) ? composition_ : nullptr;
+    }
+    void ClearCompositionRef(ITfComposition* expected);
+    bool DetachActiveComposition(ITfContext* only_for_ctx, ITfComposition** out_comp, ITfContext** out_ctx);
+    void OnAsyncCommitCompleted(ITfContext* ctx, uint32_t epoch, uint64_t commit_id, bool succeeded, const std::wstring& text);
+    void OnAsyncCommitAbandoned(uint64_t commit_id);
+    void PumpPendingCommits();
+    void DropPendingCommitsForOtherContext();
+
+private:
+    struct IpcReply {
+        bool ok = false;
+        bool handled = false;
+        bool is_composing = false;
+        uint32_t state_flags = 0;
+        uint32_t state_revision = 0;
+        std::string commit_utf8;
+        std::string preedit_utf8;
+        std::string snapshot_json;
+    };
+
+    bool EnsurePipe();
+    void TryLaunchServerThrottled();
+    void ClosePipe();
+    void EnsureSharedState();
+    void CloseSharedState();
+    void SyncSharedState();
+    bool PipeWriteExact(const void* buf, size_t len, DWORD timeout_ms);
+    bool PipeReadExact(void* buf, size_t len, DWORD timeout_ms);
+    IpcReply RoundTrip(xingyu::ipc::MsgType type, const void* payload, uint32_t payload_len, uint32_t extra_flags = 0);
+
+    enum class ContextSensitivity {
+        Normal,
+        PasswordOrDisabled,
+        Unverified,
+    };
+
+    ContextSensitivity QueryContextSensitivity(ITfContext* pic);
+    bool IsContextInFocusedDoc(ITfContext* pic) const;
+    bool ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, const BYTE ks[256], ContextSensitivity* out_sens = nullptr);
+    void ApplyStateFlags(uint32_t flags, bool composing, uint32_t revision);
+    void HandleServerReply(ITfContext* pic, const IpcReply& reply);
+
+    void SendFocusIn(ITfDocumentMgr* pdim);
+    void SendFocusOut();
+    void SendCaretRect(ITfContext* pic);
+    void SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision);
+    void SelectCandidateFromHost(UINT index, uint32_t expected_revision);
+    void AbortCompositionFromHost();
+    void ToggleModeFromLangBar();
+
+    // TSF Composition & UIElement management (strictly called on STA thread)
+    void CommitText(ITfContext* pic, const std::string& utf8);
+    void UpdateCompositionText(ITfContext* pic, const std::wstring& text);
+    void EndActiveComposition();
+    void SyncUiElements(ITfContext* pic, bool is_composing, const std::wstring& preedit, const std::string& snapshot_json, uint32_t revision);
+    void EndUiElements();
+
+    // Lightweight STA window for HostDraw AI polling & instant W12 mouse-commit wakeup
+    void EnsurePollWindow();
+    void DestroyPollWindow();
+    void UpdateAiPollTimer();
+    void PollUiLessSnapshot();
+    void DrainServerMouseCommit();
+    static LRESULT CALLBACK PollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+    std::atomic<ULONG> ref_count_{ 1 };
+    ITfThreadMgr* thread_mgr_ = nullptr;
+    ITfUIElementMgr* ui_elem_mgr_ = nullptr;
+    ITfLangBarItemMgr* langbar_mgr_ = nullptr;
+    ITfDocumentMgr* active_doc_mgr_ = nullptr;
+    ITfContext* active_ctx_ = nullptr;
+    ITfComposition* composition_ = nullptr;
+    ITfContext* composition_ctx_ = nullptr;
+    // W07: Isolate committed-but-unended compositions so HostDraw preedit NEVER overwrites committed text!
+    ITfComposition* pending_end_comp_ = nullptr;
+    ITfContext* pending_end_ctx_ = nullptr;
+    bool pending_end_async_inflight_ = false;
+    uint64_t pending_end_async_id_ = 0;
+    uint32_t pending_end_retries_ = 0;
+    // W08: Per-(ITfContext, epoch) serialized FIFO commit queue so retries never cross-contaminate or invert order!
+    struct PendingCommit {
+        ITfContext* ctx = nullptr;
+        uint32_t epoch = 0;
+        std::wstring text;
+    };
+    std::deque<PendingCommit> pending_commits_;
+    bool commit_async_inflight_ = false;
+    ITfContext* commit_async_ctx_ = nullptr;
+    uint32_t commit_async_epoch_ = 0;
+    uint64_t commit_async_id_ = 0;
+    uint64_t next_commit_async_id_ = 1;
+    uint64_t last_acked_commit_seq_ = 0;
+
+    XingYuCandidateUIElement* cand_elem_ = nullptr;
+    XingYuReadingUIElement* reading_elem_ = nullptr;
+    XingYuLangBarButton* langbar_btn_ = nullptr;
+    DWORD cand_elem_id_ = TF_INVALID_UIELEMENTID;
+    DWORD reading_elem_id_ = TF_INVALID_UIELEMENTID;
+
+    TfClientId client_id_ = TF_CLIENTID_NULL;
+    DWORD thread_mgr_sink_cookie_ = TF_INVALID_COOKIE;
+    HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    HANDLE io_event_ = nullptr;
+    HANDLE shm_handle_ = nullptr;
+    const xingyu::ipc::SharedImeState* shm_view_ = nullptr;
+    LONG last_shm_seq_ = 0;
+
+    HWND poll_hwnd_ = nullptr;
+    bool ai_poll_running_ = false;
+    int poll_fail_streak_ = 0;
+
+    uint32_t session_id_ = 0;
+    uint32_t context_epoch_ = 1;
+    uint64_t comp_gen_ = 1;
+    uint64_t preedit_seq_ = 0;
+    uint32_t seq_ = 0;
+    uint32_t last_revision_ = 0;
+    uint32_t last_ui_revision_ = 0;
+    ULONGLONG last_launch_tick_ = 0;
+    RECT last_sent_caret_{};
+    bool has_sent_caret_ = false;
+    bool notify_hwnd_registered_ = false;
+    xingyu::ipc::UiPolicy ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
+
+    // Pure-local key prediction cache (zero IPC in OnTestKey*; synced <5ns read-only from shared memory)
+    bool cached_composing_ = false;
+    bool cached_ascii_mode_ = false;
+    bool cached_ascii_punct_ = false;
+    bool cached_shift_switch_ = true;
+    bool cached_ai_loading_ = false;
+
+    // Independent left/right Shift tap state machine (balanced KeyDown/KeyUp, zero stuck Shift in games!)
+    UINT shift_tap_vk_ = 0;
+    ULONGLONG shift_press_tick_ = 0;
+    bool shift_cancelled_ = false;
+
+    std::string proc_basename_utf8_;
+};
+
+extern std::atomic<long> g_dll_ref_count;
+extern HINSTANCE g_hinst;
+
+} // namespace xingyu::tsf

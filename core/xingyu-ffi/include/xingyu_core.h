@@ -1,0 +1,88 @@
+#ifndef XINGYU_CORE_H
+#define XINGYU_CORE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct XingYuHandle XingYuHandle;
+typedef void (*XingYuWakeCallback)(void* userdata, uint64_t revision);
+
+XingYuHandle* xingyu_open(const char* data_dir_utf8);
+void xingyu_close(XingYuHandle* handle);
+void xingyu_free_string(char* ptr);
+
+int xingyu_attach_rime(
+    XingYuHandle* handle,
+    const char* dll_path,
+    const char* shared_dir,
+    const char* user_dir);
+
+int xingyu_reload_settings(XingYuHandle* handle);
+int xingyu_clear_composition(XingYuHandle* handle);
+
+int xingyu_set_wake_callback(XingYuHandle* handle, XingYuWakeCallback cb, void* userdata);
+int xingyu_set_ephemeral_mode(XingYuHandle* handle, int enabled);
+int xingyu_flush_user_freq(XingYuHandle* handle);
+char* xingyu_list_extra_dicts_json(XingYuHandle* handle);
+char* xingyu_install_extra_dict(XingYuHandle* handle, const char* dict_id);
+char* xingyu_remove_extra_dict(XingYuHandle* handle, const char* dict_id);
+uint64_t xingyu_get_state_revision(XingYuHandle* handle);
+char* xingyu_focus_app(XingYuHandle* handle, const char* process_name_utf8);
+char* xingyu_shift_tap(XingYuHandle* handle);
+char* xingyu_toggle_mode(XingYuHandle* handle, unsigned int mode_cmd);
+
+char* xingyu_process_key(XingYuHandle* handle, int keycode, int mask);
+char* xingyu_process_key_ex(XingYuHandle* handle, int keycode, int mask, int sensitive);
+char* xingyu_select_candidate(XingYuHandle* handle, int index);
+char* xingyu_select_candidate_rev(XingYuHandle* handle, int index, uint64_t expected_revision);
+char* xingyu_get_snapshot_json(XingYuHandle* handle);
+char* xingyu_candidate_action(
+    XingYuHandle* handle,
+    const char* action,
+    const char* schema_id,
+    const char* code,
+    const char* word,
+    int from_pos,
+    const char* neighbor_word);
+
+char* xingyu_get_settings_json(XingYuHandle* handle);
+char* xingyu_get_resolved_skin_json(XingYuHandle* handle);
+char* xingyu_get_builtin_skins_json(void);
+int xingyu_update_settings_json(XingYuHandle* handle, const char* json_utf8);
+char* xingyu_get_active_prefs_json(XingYuHandle* handle);
+int xingyu_import_legacy_rime_prefs(XingYuHandle* handle, const char* rime_dir);
+
+char* xingyu_trigger_ai(XingYuHandle* handle, const char* context_utf8);
+char* xingyu_ai_health(XingYuHandle* handle);
+char* xingyu_sync_now(XingYuHandle* handle);
+char* xingyu_get_session_json(XingYuHandle* handle);
+char* xingyu_auth_register(
+    XingYuHandle* handle,
+    const char* server_url,
+    const char* username,
+    const char* email,
+    const char* password,
+    const char* device_name,
+    const char* platform);
+char* xingyu_auth_login(
+    XingYuHandle* handle,
+    const char* server_url,
+    const char* identifier,
+    const char* password,
+    const char* device_name,
+    const char* platform);
+int xingyu_auth_logout(XingYuHandle* handle);
+char* xingyu_delete_account(XingYuHandle* handle);
+char* xingyu_delete_account_for(
+    XingYuHandle* handle,
+    const char* expected_user_id,
+    const char* expected_server_url);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // XINGYU_CORE_H

@@ -1,0 +1,4 @@
+module XingYuCore {
+    header "xingyu_core.h"
+    export *
+}

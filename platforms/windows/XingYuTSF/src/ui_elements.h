@@ -1,0 +1,177 @@
+#pragma once
+#include <windows.h>
+#include <msctf.h>
+#include <ctffunc.h>
+#include <atomic>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace xingyu::tsf {
+
+// {8B4C2A1E-7F93-4D6B-9E12-5A8C3F1D6B10}
+inline constexpr GUID GUID_XingYuCandidateUIElement = {
+    0x8b4c2a1e, 0x7f93, 0x4d6b, { 0x9e, 0x12, 0x5a, 0x8c, 0x3f, 0x1d, 0x6b, 0x10 }
+};
+// {8B4C2A1E-7F93-4D6B-9E12-5A8C3F1D6B11}
+inline constexpr GUID GUID_XingYuReadingUIElement = {
+    0x8b4c2a1e, 0x7f93, 0x4d6b, { 0x9e, 0x12, 0x5a, 0x8c, 0x3f, 0x1d, 0x6b, 0x11 }
+};
+
+struct UiLessSnapshot {
+    std::wstring preedit;
+    int page_size = 9;
+    int current_page = 0;
+    int highlighted_index = 0;
+    std::vector<std::wstring> candidates;
+};
+
+// Parses compact CompositionSnapshot JSON into UiLessSnapshot (zero external deps, safe on malformed input)
+bool ParseUiLessSnapshotJson(const std::string& json, UiLessSnapshot& out);
+
+// Implements ITfUIElement + ITfCandidateListUIElement + ITfCandidateListUIElementBehavior
+// All getters read strictly from local DLL memory (zero IPC inside getters!).
+class XingYuCandidateUIElement final : public ITfCandidateListUIElementBehavior {
+public:
+    XingYuCandidateUIElement();
+    ~XingYuCandidateUIElement();
+
+    void SetDocumentMgr(ITfDocumentMgr* pdim);
+    void UpdateSnapshot(const UiLessSnapshot& snap, uint32_t revision);
+    void ClearSnapshot() {
+        snap_ = {};
+        snapshot_revision_ = 0;
+        has_host_selection_ = false;
+        host_selection_invalidated_ = false;
+        host_selected_text_.clear();
+    }
+    void SetShown(BOOL shown) { shown_ = shown; }
+    void ClearCallbacks() {
+        on_finalize = nullptr;
+        on_abort = nullptr;
+        on_host_show = nullptr;
+    }
+
+    std::function<void(UINT, uint32_t)> on_finalize;
+    std::function<void()> on_abort;
+    std::function<void(BOOL)> on_host_show;
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    // ITfUIElement
+    STDMETHODIMP GetDescription(BSTR* pbstrDescription) override;
+    STDMETHODIMP GetGUID(GUID* pguid) override;
+    STDMETHODIMP Show(BOOL bShow) override;
+    STDMETHODIMP IsShown(BOOL* pbShow) override;
+
+    // ITfCandidateListUIElement
+    STDMETHODIMP GetUpdatedFlags(DWORD* pdwFlags) override;
+    STDMETHODIMP GetDocumentMgr(ITfDocumentMgr** ppdim) override;
+    STDMETHODIMP GetCount(UINT* puCount) override;
+    STDMETHODIMP GetSelection(UINT* puIndex) override;
+    STDMETHODIMP GetString(UINT uIndex, BSTR* pstr) override;
+    STDMETHODIMP GetPageIndex(UINT* pIndex, UINT uSize, UINT* puPageCnt) override;
+    STDMETHODIMP SetPageIndex(UINT* pIndex, UINT uPageCnt) override;
+    STDMETHODIMP GetCurrentPage(UINT* puPage) override;
+
+    // ITfCandidateListUIElementBehavior
+    STDMETHODIMP SetSelection(UINT nIndex) override;
+    STDMETHODIMP Finalize() override;
+    STDMETHODIMP Abort() override;
+
+private:
+    std::atomic<ULONG> ref_count_{ 1 };
+    ITfDocumentMgr* doc_mgr_ = nullptr;
+    BOOL shown_ = FALSE;
+    UiLessSnapshot snap_;
+    uint32_t snapshot_revision_ = 0;
+    bool has_host_selection_ = false;
+    bool host_selection_invalidated_ = false;
+    std::wstring host_selected_text_;
+};
+
+// Implements ITfUIElement + ITfReadingInformationUIElement for games displaying reading/preedit HUD
+class XingYuReadingUIElement final : public ITfReadingInformationUIElement {
+public:
+    XingYuReadingUIElement();
+    ~XingYuReadingUIElement();
+
+    void SetContext(ITfContext* pic);
+    void UpdatePreedit(const std::wstring& preedit);
+    void SetShown(BOOL shown) { shown_ = shown; }
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    // ITfUIElement
+    STDMETHODIMP GetDescription(BSTR* pbstrDescription) override;
+    STDMETHODIMP GetGUID(GUID* pguid) override;
+    STDMETHODIMP Show(BOOL bShow) override;
+    STDMETHODIMP IsShown(BOOL* pbShow) override;
+
+    // ITfReadingInformationUIElement
+    STDMETHODIMP GetUpdatedFlags(DWORD* pdwFlags) override;
+    STDMETHODIMP GetContext(ITfContext** ppic) override;
+    STDMETHODIMP GetString(BSTR* pstr) override;
+    STDMETHODIMP GetMaxReadingStringLength(UINT* pcchMax) override;
+    STDMETHODIMP GetErrorIndex(UINT* pErrorIndex) override;
+    STDMETHODIMP IsVerticalOrderPreferred(BOOL* pfVertical) override;
+
+private:
+    std::atomic<ULONG> ref_count_{ 1 };
+    ITfContext* ctx_ = nullptr;
+    BOOL shown_ = FALSE;
+    std::wstring preedit_;
+};
+
+// Minimalist Windows 11 Taskbar Input Mode Badge (中 / 英 / 繁 / あ) via GUID_LBI_INPUTMODE
+class XingYuLangBarButton final
+    : public ITfLangBarItemButton
+    , public ITfSource {
+public:
+    explicit XingYuLangBarButton(const GUID& service_clsid);
+    ~XingYuLangBarButton();
+
+    void SetModeBadge(wchar_t badge_char, const wchar_t* tooltip);
+    void ClearCallbacks() { on_click = nullptr; }
+    std::function<void()> on_click;
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    // ITfLangBarItem
+    STDMETHODIMP GetInfo(TF_LANGBARITEMINFO* pInfo) override;
+    STDMETHODIMP GetStatus(DWORD* pdwStatus) override;
+    STDMETHODIMP Show(BOOL fShow) override;
+    STDMETHODIMP GetTooltipString(BSTR* pbstrToolTip) override;
+
+    // ITfLangBarItemButton
+    STDMETHODIMP OnClick(TfLBIClick click, POINT pt, const RECT* prcArea) override;
+    STDMETHODIMP InitMenu(ITfMenu*) override { return E_NOTIMPL; }
+    STDMETHODIMP OnMenuSelect(UINT) override { return E_NOTIMPL; }
+    STDMETHODIMP GetIcon(HICON* phIcon) override;
+    STDMETHODIMP GetText(BSTR* pbstrText) override;
+
+    // ITfSource
+    STDMETHODIMP AdviseSink(REFIID riid, IUnknown* punk, DWORD* pdwCookie) override;
+    STDMETHODIMP UnadviseSink(DWORD dwCookie) override;
+
+private:
+    HICON RenderGlyphIcon(wchar_t ch) const;
+
+    std::atomic<ULONG> ref_count_{ 1 };
+    GUID clsid_{};
+    wchar_t badge_ = L'中';
+    std::wstring tooltip_ = L"星语输入法（中文）";
+    ITfLangBarItemSink* sink_ = nullptr;
+    DWORD sink_cookie_ = 0;
+};
+
+} // namespace xingyu::tsf

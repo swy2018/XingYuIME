@@ -1,0 +1,22 @@
+[package]
+name = "xingyu-sync-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xingyu-core = { path = "../../core/xingyu-core" }
+axum = { version = "0.8", features = ["json"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+argon2 = "0.5"
+jsonwebtoken = "9"
+rand = "0.8"
+base64 = "0.22"
+tower-http = { version = "0.6", features = ["limit", "cors"] }

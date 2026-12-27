@@ -1,0 +1,47 @@
+name: XingYu IME Manual Smoke Build
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  rust-core-and-sync:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release -p xingyu-ffi -p xingyu-sync-server --locked
+
+  windows-native-and-studio:
+    needs: rust-core-and-sync
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: "10"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/xingyu-studio/pnpm-lock.yaml
+      - name: Build XingYuServer & XingYuTSF
+        run: |
+          cmake -S platforms/windows -B platforms/windows/build -A x64
+          cmake --build platforms/windows/build --config Release
+      - name: Build Tauri 2 XingYu Studio
+        working-directory: apps/xingyu-studio
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm tauri build --no-bundle
