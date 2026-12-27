@@ -276,7 +276,7 @@ public enum HexColor {
 }
 
 public extension String {
-    /// Grapheme-cluster safe first character (respects emoji & national flags like 🇹🇼, P0-08).
+    /// Grapheme-cluster safe first character (respects multi-scalar emoji sequences, P0-08).
     var firstGrapheme: String {
         guard let first = self.first else { return "" }
         return String(first)
