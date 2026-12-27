@@ -67,29 +67,26 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm tauri build --no-bundle
 
-      - name: Assemble & verify unified Windows runtime layout
+      - name: Assemble unified runtime & build Windows Inno Setup installer
         run: |
-          New-Item -ItemType Directory -Force -Path dist-win\x86 | Out-Null
-          Copy-Item target\release\xingyu_ffi.dll dist-win\
-          Copy-Item platforms\windows\build\Release\XingYuServer.exe dist-win\
-          Copy-Item platforms\windows\build\Release\XingYuTSF.dll dist-win\
-          Copy-Item platforms\windows\build_x86\Release\XingYuTSF.dll dist-win\x86\
-          Copy-Item apps\xingyu-studio\src-tauri\target\release\xingyu-studio.exe dist-win\
-          Copy-Item assets\icons\xingyu.ico dist-win\
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, PRIVACY.md dist-win\
+          pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version "1.0.0"
           foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows runtime file: $f" }
           }
-          # Verify WoW64 x86 TSF parent-dir lookup resolves dist-win\XingYuServer.exe
           $parentServer = Join-Path (Split-Path (Resolve-Path "dist-win\x86\XingYuTSF.dll") -Parent) "..\XingYuServer.exe"
           if (-not (Test-Path $parentServer)) { throw "x86 TSF cannot locate ..\XingYuServer.exe" }
+          if (-not (Test-Path "dist-installer\XingYuIME-1.0.0-Setup-x64.exe")) { throw "Missing Inno Setup installer" }
+          if (-not (Test-Path "dist-installer\XingYuIME-1.0.0-Setup-x64.exe.sha256")) { throw "Missing installer SHA256" }
 
-      - name: Upload unified Windows binaries
+      - name: Upload Windows Setup Installer & unified binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: xingyu-windows-x64-x86
           if-no-files-found: error
-          path: dist-win/
+          path: |
+            dist-installer/XingYuIME-*-Setup-x64.exe
+            dist-installer/XingYuIME-*-Setup-x64.exe.sha256
+            dist-win/
 
   android-arm64-apk:
     name: Android arm64-v8a APK (16KB Aligned)

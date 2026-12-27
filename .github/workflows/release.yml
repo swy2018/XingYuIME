@@ -43,29 +43,30 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm tauri build --no-bundle
-      - name: Build & Package Windows Release Zip
+      - name: Build Windows C++, Inno Setup Installer & Portable Zip
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          if ($env:RELEASE_TAG -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid release tag '$($env:RELEASE_TAG)'. Expected semantic tag like v1.0.0 or v1.0.0-rc.1."
+          }
+          $ver = $Matches[1]
           cmake -S platforms/windows -B platforms/windows/build -A x64
           cmake --build platforms/windows/build --config Release
           cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
           cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
-          New-Item -ItemType Directory -Force -Path dist-win\x86 | Out-Null
-          Copy-Item target\release\xingyu_ffi.dll dist-win\
-          Copy-Item platforms\windows\build\Release\XingYuServer.exe dist-win\
-          Copy-Item platforms\windows\build\Release\XingYuTSF.dll dist-win\
-          Copy-Item platforms\windows\build_x86\Release\XingYuTSF.dll dist-win\x86\
-          Copy-Item apps\xingyu-studio\src-tauri\target\release\xingyu-studio.exe dist-win\
-          Copy-Item assets\icons\xingyu.ico dist-win\
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, PRIVACY.md dist-win\
+          pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
           foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows release file: $f" }
           }
-          Compress-Archive -Path dist-win\* -DestinationPath XingYuIME-Windows-x64-x86.zip
+          New-Item -ItemType Directory -Force -Path release-win-out | Out-Null
+          Copy-Item "dist-installer\XingYuIME-$ver-Setup-x64.exe" "release-win-out\"
+          Compress-Archive -Force -Path dist-win\* -DestinationPath "release-win-out\XingYuIME-$ver-Windows-Portable-x64-x86.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
           if-no-files-found: error
-          path: XingYuIME-Windows-x64-x86.zip
+          path: release-win-out/
 
   build-android-unsigned:
     name: Build Android arm64 APK (Unsigned, No Secrets)
@@ -143,36 +144,61 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -z "${KEYSTORE_B64}" || -z "${KEYSTORE_PASS}" || -z "${KEY_ALIAS}" || -z "${KEY_PASS}" ]]; then
-            echo "ERROR: Missing Android release signing secrets (ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASS / ANDROID_KEY_ALIAS / ANDROID_KEY_PASS)."
-            echo "Refusing to publish an un-installable unsigned Android release APK."
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "ERROR: Invalid release tag '${RELEASE_TAG}'. Expected semantic tag like v1.0.0."
             exit 1
           fi
-          KS_PATH="${RUNNER_TEMP}/xingyu-release.jks"
-          trap 'rm -f "${KS_PATH}"' EXIT
-          echo "${KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+          VER="${BASH_REMATCH[1]}"
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
           ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -name zipalign | sort -V | tail -n 1)"
+          KS_PATH="${RUNNER_TEMP}/xingyu-release.jks"
+          trap 'rm -f "${KS_PATH}"' EXIT
           mkdir -p dist-android
-          "${APKSIGNER}" sign \
-            --ks "${KS_PATH}" \
-            --ks-pass env:KEYSTORE_PASS \
-            --ks-key-alias "${KEY_ALIAS}" \
-            --key-pass env:KEY_PASS \
-            --out dist-android/XingYuIME-Android-arm64-signed.apk \
-            android-staging/app-release-aligned-unsigned.apk
-          "${APKSIGNER}" verify --verbose dist-android/XingYuIME-Android-arm64-signed.apk
-          SIGN_ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 dist-android/XingYuIME-Android-arm64-signed.apk)"
+          # REL02: Reject partial Android signing secret configuration; only fall back to community signing when ALL 4 secrets are absent!
+          SET_COUNT=0
+          [[ -n "${KEYSTORE_B64}" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "${KEYSTORE_PASS}" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "${KEY_ALIAS}" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "${KEY_PASS}" ]] && SET_COUNT=$((SET_COUNT + 1))
+          if (( SET_COUNT > 0 && SET_COUNT < 4 )); then
+            echo "ERROR: Partial Android signing secrets detected (${SET_COUNT}/4 set). Configure all four of ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASS, ANDROID_KEY_ALIAS, ANDROID_KEY_PASS."
+            exit 1
+          fi
+          if (( SET_COUNT == 4 )); then
+            echo "${KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+            APK_NAME="XingYuIME-${VER}-Android-arm64.apk"
+            "${APKSIGNER}" sign \
+              --ks "${KS_PATH}" \
+              --ks-pass env:KEYSTORE_PASS \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --key-pass env:KEY_PASS \
+              --out "dist-android/${APK_NAME}" \
+              android-staging/app-release-aligned-unsigned.apk
+          else
+            echo "::warning::No Android release signing secrets configured; signing installable community APK with ephemeral CI key (in-place upgrades between community releases require reinstall)."
+            APK_NAME="XingYuIME-${VER}-Android-arm64-community.apk"
+            keytool -genkeypair -v -keystore "${KS_PATH}" -storepass "xingyu-community" \
+              -alias "xingyu-community" -keypass "xingyu-community" -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=XingYu IME Community, OU=OpenSource, O=XingYu IME, C=CN"
+            "${APKSIGNER}" sign \
+              --ks "${KS_PATH}" \
+              --ks-pass "pass:xingyu-community" \
+              --ks-key-alias "xingyu-community" \
+              --key-pass "pass:xingyu-community" \
+              --out "dist-android/${APK_NAME}" \
+              android-staging/app-release-aligned-unsigned.apk
+          fi
+          "${APKSIGNER}" verify --verbose "dist-android/${APK_NAME}"
+          SIGN_ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 "dist-android/${APK_NAME}")"
           grep -Fq "Verification successful" <<< "${SIGN_ALIGN_OUT}"
-          cp android-staging/LICENSE android-staging/THIRD_PARTY_NOTICES.md android-staging/PRIVACY.md dist-android/
-          (cd dist-android && zip -r "${GITHUB_WORKSPACE}/XingYuIME-Android-arm64-signed.zip" .)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-android
           if-no-files-found: error
-          path: XingYuIME-Android-arm64-signed.zip
+          path: dist-android/
 
   build-macos-unsigned:
     name: Build macOS Universal2 (Unsigned, No Secrets)
@@ -296,15 +322,71 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cd release-assets
-          test -f XingYuIME-Windows-x64-x86.zip
-          test -f XingYuIME-Android-arm64-signed.zip
-          ls XingYuIME-macOS-Universal2-*.zip >/dev/null
-          shopt -s nullglob
-          leaked=(*staging* *.entitlements *unsigned*.apk)
-          if (( ${#leaked[@]} > 0 )); then
-            echo "ERROR: Intermediate unsigned/staging artifacts leaked into release-assets: ${leaked[*]}"
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "ERROR: Invalid release tag '${RELEASE_TAG}'"
             exit 1
           fi
-          sha256sum XingYuIME-*.zip > SHA256SUMS.txt
-          gh release create "${RELEASE_TAG}" --verify-tag --generate-notes --title "XingYu IME ${RELEASE_TAG}" XingYuIME-*.zip SHA256SUMS.txt
+          VER="${BASH_REMATCH[1]}"
+          cd release-assets
+          shopt -s nullglob dotglob
+          win_setup="XingYuIME-${VER}-Setup-x64.exe"
+          win_zip="XingYuIME-${VER}-Windows-Portable-x64-x86.zip"
+          android_apks=("XingYuIME-${VER}-Android-arm64.apk" "XingYuIME-${VER}-Android-arm64-community.apk")
+          macos_zips=(XingYuIME-macOS-Universal2-signed-notarized.zip XingYuIME-macOS-Universal2-unsigned.zip)
+
+          test -f "${win_setup}" || { echo "Missing ${win_setup}"; exit 1; }
+          test -f "${win_zip}" || { echo "Missing ${win_zip}"; exit 1; }
+          found_apks=()
+          for f in "${android_apks[@]}"; do [[ -f "$f" ]] && found_apks+=("$f"); done
+          (( ${#found_apks[@]} == 1 )) || { echo "Expected exactly 1 Android APK for v${VER}, found ${#found_apks[@]}"; exit 1; }
+          android_apk="${found_apks[0]}"
+          found_macos=()
+          for f in "${macos_zips[@]}"; do [[ -f "$f" ]] && found_macos+=("$f"); done
+          (( ${#found_macos[@]} == 1 )) || { echo "Expected exactly 1 macOS Universal2 zip, found ${#found_macos[@]}"; exit 1; }
+          macos_zip="${found_macos[0]}"
+
+          # REL01: Strict allowlist check — every downloaded file in release-assets must be one of the 4 exact final assets!
+          FINAL_FILES=("${win_setup}" "${win_zip}" "${android_apk}" "${macos_zip}")
+          for entry in *; do
+            allowed=0
+            for ok in "${FINAL_FILES[@]}"; do
+              [[ "${entry}" == "${ok}" ]] && { allowed=1; break; }
+            done
+            if (( allowed == 0 )); then
+              echo "ERROR: Unexpected intermediate or extra file in release-assets: ${entry}"
+              exit 1
+            fi
+          done
+
+          # REL04: Generate and strictly verify ALL per-file .sha256 sidecars and SHA256SUMS.txt from the final artifacts!
+          sha256sum "${FINAL_FILES[@]}" > SHA256SUMS.txt
+          sha256sum "${win_setup}" > "${win_setup}.sha256"
+          sha256sum "${android_apk}" > "${android_apk}.sha256"
+          sha256sum -c SHA256SUMS.txt
+          sha256sum -c "${win_setup}.sha256"
+          sha256sum -c "${android_apk}.sha256"
+
+          # REL03: Explicitly disclose ephemeral community Android signing when applicable so users never hit silent upgrade failure.
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## 星语输入法 XingYu IME ${RELEASE_TAG}
+
+          - **官方网站 (Website)**: https://swy2018.github.io/XingYuIME/
+          - **Windows 10/11 (x64 + x86 WoW64)**: 推荐下载单文件安装向导 \`${win_setup}\`（自动注册 64 位与 32 位 TSF 输入法、保留个人词库），或绿色包 \`${win_zip}\`。
+          - **macOS 13+ Universal2 (Apple Silicon + Intel)**: 下载 \`${macos_zip}\`，解压将 \`XingYuIME.app\` 放入 \`~/Library/Input Methods/\` 后注销重登启用。
+          - **Android 9–16 (arm64-v8a · 16KB 对齐)**: 下载 \`${android_apk}\`。
+          - **iPhone & iPad**: 详见仓库 \`platforms/apple/APP_STORE_SUBMISSION.md\`。
+          EOF
+          if [[ "${android_apk}" == *-community.apk ]]; then
+            cat >> "${NOTES_FILE}" <<'EOF'
+
+          > **Android 社区签名提示**：此版本 Android APK 使用 CI 临时社区密钥签名；后续升级至新版本或正式签名版前，请先卸载旧版并注意提前备份/同步个人词库（配置仓库 `ANDROID_KEYSTORE_B64` 等 4 项 Secrets 后将自动产出可覆盖升级的正式签名 APK）。
+          EOF
+          fi
+
+          gh release create "${RELEASE_TAG}" --verify-tag --notes-file "${NOTES_FILE}" --title "星语输入法 XingYu IME ${RELEASE_TAG}" \
+            "${win_setup}" "${win_setup}.sha256" \
+            "${win_zip}" \
+            "${android_apk}" "${android_apk}.sha256" \
+            "${macos_zip}" \
+            SHA256SUMS.txt

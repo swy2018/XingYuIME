@@ -1,5 +1,8 @@
 # Build artifacts
 /target/
+/dist-win/
+/dist-installer/
+/dist-xcframework/
 **/target/
 **/node_modules/
 **/dist/

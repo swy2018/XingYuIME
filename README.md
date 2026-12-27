@@ -3,7 +3,11 @@
 **面向中·英·日三语专业人士的商业级、零广告、零遥测、免费开源五端输入法**  
 *Commercial-Grade, Zero-Telemetry, Open-Source Trilingual (CN / EN / JP) IME for Windows, macOS, Android, iOS & iPadOS.*
 
+[![Website](https://img.shields.io/badge/Website-swy2018.github.io%2FXingYuIME-1D57D8.svg)](https://swy2018.github.io/XingYuIME/)
+[![Releases](https://img.shields.io/github/v/release/swy2018/XingYuIME?color=2563EB)](https://github.com/swy2018/XingYuIME/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563EB.svg)](LICENSE)
+
+> **官方网站**：[https://swy2018.github.io/XingYuIME/](https://swy2018.github.io/XingYuIME/)（中 / EN / 日本語三语官网、13 套皮肤在线实时预览与五端直达下载）
 
 ---
 
@@ -28,7 +32,7 @@
 
 | 平台 | 实现路径 | 核心技术 | 分发形态 |
 |---|---|---|---|
-| **Windows (x64 + x86)** | [`platforms/windows/`](platforms/windows/) + [`apps/xingyu-studio/`](apps/xingyu-studio/) | 原生 C++ TSF + Direct2D/DirectComposition + Rust Core + Tauri 2 设置中心 | GitHub Releases |
+| **Windows (x64 + x86)** | [`platforms/windows/`](platforms/windows/) + [`apps/xingyu-studio/`](apps/xingyu-studio/) | 原生 C++ TSF + Direct2D/DirectComposition + Rust Core + Tauri 2 设置中心 | Inno Setup `.exe` 安装程序 & 绿色 `.zip` |
 | **Android (API 26–36)** | [`platforms/android/`](platforms/android/) | Rust `arm64-v8a` JNI（**16KB ELF 页对齐**）+ 原生 Kotlin `InputMethodService` + Material 设置中心 | GitHub Releases (`.apk`) |
 | **macOS Universal2 (Intel + Apple Silicon)** | [`platforms/apple/macOS/`](platforms/apple/macOS/) | Swift 原生 `IMKInputController` + 悬浮 `NSPanel` + SwiftUI 设置中心（`arm64` + `x86_64`） | GitHub Releases (`.app`/`.dmg`) |
 | **iPhone (iOS 16+)** | [`platforms/apple/iOS/`](platforms/apple/iOS/) | SwiftUI 宿主 App + `UIInputViewController`（无完全访问 100% 离线可用，<20MB 内存） | Apple App Store（免费） |
@@ -60,12 +64,14 @@ cd platforms/android && gradle assembleDebug
 cd platforms/apple && xcodegen generate
 ```
 
-### 4. Windows TSF (x64 + x86) & Studio 设置中心
+### 4. Windows TSF (x64 + x86)、Studio 设置中心与 Inno Setup 正式安装包
 ```powershell
 cargo build -p xingyu-ffi --release
 cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build platforms/windows/build --config Release
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
+# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.0.0-Setup-x64.exe + .sha256)
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.0.0
 ```
 
 ---
