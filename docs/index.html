@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f9fc">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c1322">
-  <meta name="description" content="星语输入法（XingYu IME）是一款开源、免费、零遥测、零广告的商业级中英日三语跨平台输入法，覆盖 Windows、macOS、Android、iPhone 与 iPad，支持全拼/8大双拼、万象7大专业词库、13套内置皮肤与本地/自托管 AI 混输。">
-  <title>星语输入法 · XingYu IME — 开源商业级中英日三语五端输入法</title>
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8fafd">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a101d">
+  <meta name="description" content="星语输入法（XingYu IME）是一款开源、免费、零广告、零遥测的中英日三语五端输入法，覆盖 Windows、macOS、Android、iPhone 与 iPad。">
+  <title>星语输入法 · XingYu IME — 开源中英日三语五端输入法</title>
   <link rel="icon" type="image/webp" href="assets/xingyu-icon.webp">
   <link rel="icon" type="image/png" href="assets/xingyu-icon.png">
   <link rel="stylesheet" href="styles.css">
@@ -21,10 +21,10 @@
       <a class="brand" href="#top" aria-label="星语输入法 XingYu IME">
         <picture>
           <source type="image/webp" srcset="assets/xingyu-icon.webp">
-          <img src="assets/xingyu-icon.png" width="38" height="38" alt="">
+          <img src="assets/xingyu-icon.png" width="34" height="34" alt="">
         </picture>
-        <span class="brand-name"><span data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力">星语输入法</span> <small>· XingYu</small></span>
-        <span class="version-tag" id="header-version" aria-label="Version 1.0.0">1.0.0</span>
+        <span class="brand-name" data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力">星语输入法</span>
+        <span class="brand-ver" id="header-version" aria-label="Version 1.0.0">v1.0.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -41,11 +41,11 @@
         >菜单</button>
 
         <ul id="site-menu" class="site-menu" popover="auto">
-          <li><a href="#playground" data-zh="交互体验" data-en="Live Demo" data-ja="体験デモ">交互体验</a></li>
-          <li><a href="#workflows" data-zh="实机界面" data-en="Studio" data-ja="設定画面">实机界面</a></li>
-          <li><a href="#download" data-zh="五端下载" data-en="Download" data-ja="ダウンロード">五端下载</a></li>
-          <li><a href="#dicts" data-zh="专业词库" data-en="Dictionaries" data-ja="専門辞書">专业词库</a></li>
-          <li><a href="#privacy" data-zh="隐私与架构" data-en="Privacy" data-ja="プライバシー">隐私与架构</a></li>
+          <li><a href="#playground" data-zh="在线体验" data-en="Interactive" data-ja="体験">在线体验</a></li>
+          <li><a href="#capabilities" data-zh="核心特性" data-en="Features" data-ja="特徴">核心特性</a></li>
+          <li><a href="#studio" data-zh="设置中心" data-en="Studio" data-ja="設定画面">设置中心</a></li>
+          <li><a href="#privacy" data-zh="隐私" data-en="Privacy" data-ja="プライバシー">隐私</a></li>
+          <li><a href="#download" data-zh="下载" data-en="Download" data-ja="ダウンロード">下载</a></li>
           <li><a href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">GitHub</a></li>
           <li>
             <button type="button" id="language" class="lang-btn" aria-label="Switch language">中 / EN / 日</button>
@@ -56,81 +56,87 @@
   </header>
 
   <main id="content">
-    <!-- Section 1: Asymmetric Editorial Split Hero -->
-    <section class="hero shell" id="top">
-      <div class="hero-grid">
-        <div class="hero-copy">
-          <p class="hero-kicker" data-zh="Apache-2.0 免费开源 · 中 / 英 / 日三语五端统一 Rust 内核" data-en="Free &amp; Open Source (Apache-2.0) · Unified Rust Core for CN / EN / JP" data-ja="Apache-2.0 無料オープンソース · 日中英3言語・5プラットフォーム統一 Rust コア">Apache-2.0 免费开源 · 中 / 英 / 日三语五端统一 Rust 内核</p>
+    <!-- Section 1: Flagship Hero -->
+    <section class="hero-band" id="top">
+      <div class="shell hero-inner">
+        <div class="hero-header">
+          <p class="hero-eyebrow" data-zh="Apache-2.0 开源免费 · 中 / 英 / 日三语统一内核" data-en="Open Source (Apache-2.0) · Unified CN / EN / JP Engine" data-ja="Apache-2.0 オープンソース · 日中英3言語統一エンジン">Apache-2.0 开源免费 · 中 / 英 / 日三语统一内核</p>
           <h1>
-            <span data-zh="一行蓝白静候，" data-en="Quiet precision," data-ja="静謐な青白の美、">一行蓝白静候，</span><br>
-            <span data-zh="中英日三语丝滑直达。" data-en="effortless CN · EN · JP typing." data-ja="日中英3言語を軽快に。">中英日三语丝滑直达。</span>
+            <span data-zh="静谧蓝白，" data-en="Quiet precision," data-ja="静謐な青白、">静谧蓝白，</span><br>
+            <span class="hero-accent" data-zh="三语流畅直达。" data-en="effortless across three languages." data-ja="日中英を自在に打つ。">三语流畅直达。</span>
           </h1>
-          <p class="lead" data-zh="星语输入法以商业级打字体验为标准重新构建，彻底去除广告、弹窗与遥测。一套 Rust 内核贯通 Windows、macOS、Android、iPhone 与 iPad：默认全拼超级简拼，一键切换小鹤等 8 大双拼方案，原生整合纯日语小假名、台湾繁体、万象 7 大可选专业词库与本地/自托管 AI 混输。" data-en="Built to commercial-grade typing standards with zero ads, zero popups, and zero telemetry. One Rust core powers Windows, macOS, Android, iPhone, and iPad: Quanpin with super-shorthand, 8 Shuangpin schemes, full Japanese kana/kanji, Taiwan Traditional conversion, 7 optional Wanxiang specialty dictionaries, and private self-hosted AI transliteration." data-ja="広告・ポップアップ・テレメトリを一切排除し、商用レベルの打鍵体験を目指して再設計。単一の Rust コアで Windows / macOS / Android / iPhone / iPad を貫通。全拼・8種の双拼、小仮名対応の本格日本語入力、台湾繁体変換、7種の専門辞書、ローカル AI 混在変換に対応します。">星语输入法以商业级打字体验为标准重新构建，彻底去除广告、弹窗与遥测。一套 Rust 内核贯通 Windows、macOS、Android、iPhone 与 iPad：默认全拼超级简拼，一键切换小鹤等 8 大双拼方案，原生整合纯日语小假名、台湾繁体、万象 7 大可选专业词库与本地/自托管 AI 混输。</p>
+          <p class="hero-lead" data-zh="为中英日三语创作者与工程师打造的原生跨平台输入法。一套 Rust 引擎贯通 Windows、macOS、Android、iPhone 与 iPad，零广告、零弹窗、零遥测。" data-en="A native cross-platform input method crafted for Chinese, English, and Japanese professionals. One Rust core across Windows, macOS, Android, iPhone, and iPad — zero ads, zero popups, zero telemetry." data-ja="日中英3言語のクリエイターとエンジニアのためのネイティブ入力メソッド。単一の Rust コアで5つのプラットフォームを貫通し、広告もテレメトリも一切排除しました。">为中英日三语创作者与工程师打造的原生跨平台输入法。一套 Rust 引擎贯通 Windows、macOS、Android、iPhone 与 iPad，零广告、零弹窗、零遥测。</p>
 
           <div class="hero-actions">
             <a class="button button-primary" id="hero-win-cta" href="#download-windows">
-              <span data-zh="下载 Windows 安装包" data-en="Download Windows Setup" data-ja="Windows インストーラー">下载 Windows 安装包</span>
-              <span aria-hidden="true">↓</span>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.25v8m0 0L4.75 7M8 10.25 11.25 7M2.75 12.75h10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span data-zh="下载 Windows 安装包" data-en="Download for Windows" data-ja="Windows 版をダウンロード">下载 Windows 安装包</span>
             </a>
             <a class="button button-secondary" href="#download">
-              <span data-zh="macOS / Android / iOS" data-en="macOS / Android / iOS" data-ja="macOS / Android / iOS">macOS / Android / iOS</span>
+              <span data-zh="全部五端下载" data-en="All 5 Platforms" data-ja="全プラットフォーム">全部五端下载</span>
+            </a>
+            <a class="hero-text-link" href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">
+              <span data-zh="浏览 GitHub 源码" data-en="Browse GitHub" data-ja="GitHub を見る">浏览 GitHub 源码</span>
               <span aria-hidden="true">→</span>
             </a>
-            <a class="button button-ghost" href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">
-              <span data-zh="查看开源代码" data-en="View Source" data-ja="ソースコード">查看开源代码</span>
-            </a>
           </div>
-
-          <p class="release-line" id="hero-release-line">当前版本 v1.0.0 · 含 Windows 正式安装向导（x64 + x86）、macOS Universal2、Android 16KB APK 与 Xcode 26 iOS/iPadOS 工程</p>
         </div>
 
-        <figure class="studio-frame hero-frame">
+        <figure class="showcase-frame hero-showcase">
+          <div class="showcase-chrome" aria-hidden="true">
+            <span class="chrome-dots"><i></i><i></i><i></i></span>
+            <span class="chrome-title" data-zh="星语设置中心 · 外观与候选窗实时预览" data-en="XingYu Studio — Appearance &amp; Live Candidate Bar" data-ja="XingYu Studio — 外観と候補ウィンドウ">星语设置中心 · 外观与候选窗实时预览</span>
+          </div>
           <a href="assets/studio-appearance.webp" target="_blank" rel="noopener">
             <picture>
-              <source type="image/webp" srcset="assets/studio-appearance-800w.webp 800w, assets/studio-appearance.webp 1440w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1080px) calc(100vw - 48px), 680px">
-              <img src="assets/studio-appearance.webp" width="1440" height="920" fetchpriority="high" decoding="async" alt="星语输入法 XingYu Studio 实机界面与 13 套主题皮肤实时候选窗预览" data-alt-zh="星语输入法 XingYu Studio 实机界面与 13 套主题皮肤实时候选窗预览" data-alt-en="Real XingYu Studio interface with live candidate bar and 13 built-in themes" data-alt-ja="XingYu Studio の実機画面と13種のテーマによる候補ウィンドウプレビュー">
+              <source type="image/webp" srcset="assets/studio-appearance-800w.webp 800w, assets/studio-appearance.webp 1440w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1080px">
+              <img src="assets/studio-appearance.webp" width="1440" height="920" fetchpriority="high" decoding="async" alt="星语输入法设置中心实机界面与候选窗实时预览" data-alt-zh="星语输入法设置中心实机界面与候选窗实时预览" data-alt-en="XingYu Studio interface paired with the live candidate bar" data-alt-ja="XingYu Studio の設定画面と候補ウィンドウ">
             </picture>
           </a>
-          <figcaption data-zh="Windows 实机界面 · 星语设置中心（XingYu Studio）与 Direct2D 候选窗 1:1 实时同步预览。" data-en="Real Windows UI · XingYu Studio paired 1:1 with the hardware-accelerated Direct2D candidate window." data-ja="Windows 実機画面 · XingYu Studio と Direct2D 候補ウィンドウの 1:1 リアルタイム同期。">Windows 实机界面 · 星语设置中心（XingYu Studio）与 Direct2D 候选窗 1:1 实时同步预览。</figcaption>
         </figure>
-      </div>
 
-      <div class="hero-strip" aria-label="核心特性一览">
-        <div class="strip-item">
-          <span class="strip-label" data-zh="开源协议" data-en="License" data-ja="ライセンス">开源协议</span>
-          <strong data-zh="Apache-2.0 永久免费" data-en="Apache-2.0 · Free Forever" data-ja="Apache-2.0 永久無料">Apache-2.0 永久免费</strong>
-          <span class="strip-note" data-zh="零广告、零遥测、零后台捆绑" data-en="Zero ads, zero telemetry, zero bloat" data-ja="広告・テレメトリ・常駐不要">零广告、零遥测、零后台捆绑</span>
-        </div>
-        <div class="strip-item">
-          <span class="strip-label" data-zh="五端覆盖" data-en="5 Platforms" data-ja="5プラットフォーム">五端覆盖</span>
-          <strong>Win · macOS · Android · iOS · iPadOS</strong>
-          <span class="strip-note" data-zh="一套 Rust 内核 + 各端系统原生体验" data-en="Unified Rust engine + native platform shells" data-ja="共通 Rust コア＋各OSネイティブ UI">一套 Rust 内核 + 各端系统原生体验</span>
-        </div>
-        <div class="strip-item">
-          <span class="strip-label" data-zh="隐私边界" data-en="Privacy Boundary" data-ja="プライバシー保護">隐私边界</span>
-          <strong data-zh="个人词库严格隔离" data-en="Strictly Isolated Personal Dicts" data-ja="個人辞書を完全分離">个人词库严格隔离</strong>
-          <span class="strip-note" data-zh="未登录仅存本机，登录后按账号私有同步" data-en="Local-only by default; per-account private sync" data-ja="未ログインはローカル完結、同期はアカウント単位">未登录仅存本机，登录后按账号私有同步</span>
-        </div>
+        <dl class="metric-bar" aria-label="核心规格">
+          <div>
+            <dt data-zh="开源许可" data-en="License" data-ja="ライセンス">开源许可</dt>
+            <dd data-zh="Apache-2.0 永久免费" data-en="Apache-2.0 · Free" data-ja="Apache-2.0 永久無料">Apache-2.0 永久免费</dd>
+          </div>
+          <div>
+            <dt data-zh="多端统一" data-en="Platforms" data-ja="対応OS">多端统一</dt>
+            <dd>Win · macOS · Android · iOS · iPadOS</dd>
+          </div>
+          <div>
+            <dt data-zh="默认隐私" data-en="Privacy" data-ja="プライバシー">默认隐私</dt>
+            <dd data-zh="零遥测 · 词库本地隔离" data-en="Zero Telemetry · Isolated Dicts" data-ja="テレメトリ皆無・辞書分離">零遥测 · 词库本地隔离</dd>
+          </div>
+          <div>
+            <dt data-zh="在线维护" data-en="Updates" data-ja="アップデート">在线维护</dt>
+            <dd id="hero-release-line" data-zh="v1.0.0 · 校验自更新 / App Store" data-en="v1.0.0 · Verified Auto-Update" data-ja="v1.0.0 · 検証済アップデート">v1.0.0 · 校验自更新 / App Store</dd>
+          </div>
+        </dl>
       </div>
     </section>
 
-    <!-- Section 2: Interactive Live Candidate Bar & 13-Skin Playground -->
+    <!-- Section 2: Interactive Live Typing & 13-Skin Stage -->
     <section class="shell section-block reveal" id="playground" aria-labelledby="playground-heading">
-      <div class="section-header">
-        <h2 id="playground-heading" data-zh="所见即所得：13 套商业皮肤与三语候选实时预览。" data-en="See before you install: 13 skins &amp; trilingual candidate preview." data-ja="導入前に体験：13種のテーマと3言語候補のリアルタイムプレビュー。">所见即所得：13 套商业皮肤与三语候选实时预览。</h2>
-        <p data-zh="切换下方真实输入场景与 13 套内置皮肤参数，直接体验星语候选窗在全拼超级简拼、小鹤双拼、中英日 AI 混输、搜狗同款符号与纯日语模式下的呈现细节。" data-en="Switch realistic typing scenarios and all 13 built-in skin presets below to inspect preedit, full-pinyin expansion, AI badges, and candidate highlighting." data-ja="下の入力シナリオと13種の内蔵テーマを切り替えて、全拼・小鶴双拼・AI混在変換・記号ショートカット・日本語入力の表示をそのまま確認できます。">切换下方真实输入场景与 13 套内置皮肤参数，直接体验星语候选窗在全拼超级简拼、小鹤双拼、中英日 AI 混输、搜狗同款符号与纯日语模式下的呈现细节。</p>
+      <div class="section-header centered">
+        <h2 id="playground-heading" data-zh="13 套主题，即刻在线预览。" data-en="Crisp typography, 13 curated skins." data-ja="13種のテーマを即座に体験。">13 套主题，即刻在线预览。</h2>
+        <p data-zh="在页面上直接切换真实输入场景与全部 13 套内置皮肤，检视双拼展开、以词定字、中英日混排与高对比护眼效果。" data-en="Preview realistic typing scenes and all 13 built-in skins directly on this page — from porcelain blue to WCAG AAA high contrast." data-ja="5つの入力シーンと内蔵13テーマを切り替えて、双拼展開・語中単字確定・日中英混在変換・高コントラスト表示をそのまま確認できます。">在页面上直接切换真实输入场景与全部 13 套内置皮肤，检视双拼展开、以词定字、中英日混排与高对比护眼效果。</p>
       </div>
 
-      <div class="playground-box surface-card">
+      <div class="playground-shell">
         <div class="scenario-bar" role="tablist" aria-label="输入场景预览" id="scenario-tabs">
-          <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼超级简拼" data-en="Quanpin Shorthand" data-ja="全拼スーパー略語">全拼超级简拼</button>
-          <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="小鹤双拼 · 以词定字" data-en="Xiaohe Shuangpin" data-ja="小鶴双拼・語中単字">小鹤双拼 · 以词定字</button>
-          <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="中英日 AI 混输" data-en="CN/EN/JP AI Mix" data-ja="日中英 AI 混在変換">中英日 AI 混输</button>
-          <button type="button" role="tab" id="scenario-tab-symbol" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="symbol" data-zh="搜狗同款符号与品牌" data-en="Symbols &amp; Brands" data-ja="記号・ブランド補正">搜狗同款符号与品牌</button>
-          <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="纯日语与台湾繁体" data-en="Japanese &amp; TW Trad" data-ja="日本語小仮名・台湾繁体">纯日语与台湾繁体</button>
+          <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼简拼" data-en="Quanpin" data-ja="全拼略語">全拼简拼</button>
+          <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="双拼与以词定字" data-en="Shuangpin" data-ja="双拼・単字確定">双拼与以词定字</button>
+          <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="中英日 AI 混输" data-en="AI Mixed Input" data-ja="AI 混在変換">中英日 AI 混输</button>
+          <button type="button" role="tab" id="scenario-tab-symbol" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="symbol" data-zh="符号与品牌纠错" data-en="Symbols &amp; Brands" data-ja="記号・ブランド">符号与品牌纠错</button>
+          <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语与正体" data-en="Japanese &amp; Trad" data-ja="日本語・繁体">日语与正体</button>
         </div>
 
         <div class="stage-canvas" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-quanpin">
+          <div class="mock-editor" aria-hidden="true">
+            <span class="mock-editor-text" id="mock-editor-text">今晚把设计稿发给你，</span><span class="mock-caret"></span>
+          </div>
+
           <div class="ime-window" id="ime-preview" aria-live="polite">
             <div class="ime-top">
               <div class="ime-preedit-wrap">
@@ -142,251 +148,185 @@
             <div class="ime-divider" id="ime-divider"></div>
             <div class="ime-cands" id="ime-cands"></div>
           </div>
+
           <p class="stage-hint" id="stage-hint"></p>
         </div>
 
-        <div class="skin-strip-head">
-          <span data-zh="实时切换全部 13 套内置皮肤" data-en="Try all 13 built-in skins" data-ja="内蔵13テーマを即時切替">实时切换全部 13 套内置皮肤</span>
-          <span class="skin-current-meta" id="skin-current-meta">青瓷浅蓝 · 品牌蓝白 · 侧边强调条</span>
+        <div class="skin-bar-wrap">
+          <div class="skin-strip-head">
+            <span data-zh="内置主题" data-en="Built-in Themes" data-ja="内蔵テーマ">内置主题</span>
+            <span class="skin-current-meta" id="skin-current-meta">青瓷浅蓝 · 品牌蓝白 · 侧边强调条</span>
+          </div>
+          <div class="skin-grid" id="skin-grid" role="group" aria-label="13 套内置皮肤选择"></div>
         </div>
-        <div class="skin-grid" id="skin-grid" role="group" aria-label="13 套内置皮肤选择"></div>
       </div>
     </section>
 
-    <!-- Section 3: Real Studio Workflows (Aurora & Graceful Melody Grammar) -->
-    <section class="shell section-block reveal" id="workflows" aria-labelledby="workflows-heading">
+    <!-- Section 3: Core Language Capabilities (Editorial Bento) -->
+    <section class="shell section-block reveal" id="capabilities" aria-labelledby="capabilities-heading">
       <div class="section-header">
-        <h2 id="workflows-heading" data-zh="像商业输入法一样顺手，却把控制权完全还给你。" data-en="Commercial polish, complete user ownership." data-ja="商用級の使いやすさと、完全なユーザー主権。">像商业输入法一样顺手，却把控制权完全还给你。</h2>
-        <p data-zh="无需折腾晦涩的 YAML 配置文件。星语设置中心（XingYu Studio）用现代化界面覆盖全部方案、外观、词库、快捷键、游戏防吞键与云同步开关，改动毫秒级热生效。" data-en="No cryptic YAML editing required. XingYu Studio puts input schemes, 13 skins, 7 specialty dictionaries, game compatibility, AI triggers, and sync controls into one responsive desktop app." data-ja="難解な YAML 設定は不要。XingYu Studio で入力方式、13種のテーマ、専門辞書、ゲーム誤動作防止、AI 変換、クラウド同期を直感的にリアルタイム設定できます。">无需折腾晦涩的 YAML 配置文件。星语设置中心（XingYu Studio）用现代化界面覆盖全部方案、外观、词库、快捷键、游戏防吞键与云同步开关，改动毫秒级热生效。</p>
+        <h2 id="capabilities-heading" data-zh="为高频深度打字而打磨。" data-en="Crafted for every keystroke of deep work." data-ja="毎日の高密度なタイピングのために。">为高频深度打字而打磨。</h2>
+        <p data-zh="不需要背诵冷僻规则，也不用在多种输入法之间反复切换。星语把日常中文、技术英文与地道日语收纳在同一套自然直觉里。" data-en="No arcane configs and no juggling separate keyboards. Daily Chinese, technical English, and full Japanese live in one cohesive flow." data-ja="難解な設定も入力メソッドの頻繁な切替も不要。中国語・技術英語・日本語を一つの自然な操作感へ統合しました。">不需要背诵冷僻规则，也不用在多种输入法之间反复切换。星语把日常中文、技术英文与地道日语收纳在同一套自然直觉里。</p>
       </div>
 
-      <div class="workflow-tabs-shell">
-        <div class="workflow-tabs" role="tablist" aria-label="星语设置中心功能界面">
-          <button type="button" role="tab" id="tab-common" aria-selected="true" data-feature="common" data-zh="常用与双拼方案" data-en="Input &amp; Schemes" data-ja="入力方式・双拼">常用与双拼方案</button>
-          <button type="button" role="tab" id="tab-appearance" aria-selected="false" tabindex="-1" data-feature="appearance" data-zh="皮肤与悬浮栏" data-en="Skins &amp; Bar" data-ja="テーマ・バー">皮肤与悬浮栏</button>
-          <button type="button" role="tab" id="tab-dict" aria-selected="false" tabindex="-1" data-feature="dict" data-zh="专业词库与短语" data-en="Dicts &amp; Phrases" data-ja="専門辞書・定型文">专业词库与短语</button>
-          <button type="button" role="tab" id="tab-ai" aria-selected="false" tabindex="-1" data-feature="ai" data-zh="AI 三语混输" data-en="AI Transliteration" data-ja="AI 混在変換">AI 三语混输</button>
-          <button type="button" role="tab" id="tab-account" aria-selected="false" tabindex="-1" data-feature="account" data-zh="账号与多端同步" data-en="Private Sync" data-ja="アカウント同期">账号与多端同步</button>
-        </div>
+      <div class="bento-grid">
+        <article class="bento-card bento-wide">
+          <div class="bento-body">
+            <h3 data-zh="全拼开箱即用，8 套双拼细节拉满" data-en="Quanpin out of the box, 8 Shuangpin schemes refined" data-ja="全拼はそのまま快適、8種の双拼も細部まで洗練">全拼开箱即用，8 套双拼细节拉满</h3>
+            <p data-zh="默认全拼支持超级简拼与模糊音；切换小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套双拼方案后，在不占用对应声母键的方案（如小鹤、自然码、微软等）中单键 a / e / o 可直接打出「啊 / 呃 / 哦」，同时支持 [ / ] 以词定字、末字声母补全与 Shift+大写字母精准形码筛选。" data-en="Quanpin works immediately with super-shorthand and 11 fuzzy pairs. Switch across 8 Shuangpin schemes (Xiaohe, Ziranma, Microsoft, ABC, Ziguang, Jiajia, GuoBiao, etc.) with single-key a/e/o vowels wherever those keys are not consonant initials, plus bracket partial commit and explicit Shift+Letter auxiliary filtering." data-ja="全拼はスーパー略語とあいまい音に即対応。小鶴・自然碼・MS など8種の双拼では子音に割り当てられていない単キー a/e/o で「啊/呃/哦」を直接入力でき、[ / ] 単字確定や Shift 補助碼も完備。">默认全拼支持超级简拼与模糊音；切换小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套双拼方案后，在不占用对应声母键的方案（如小鹤、自然码、微软等）中单键 a / e / o 可直接打出「啊 / 呃 / 哦」，同时支持 [ / ] 以词定字、末字声母补全与 Shift+大写字母精准形码筛选。</p>
+          </div>
+          <div class="keycap-examples" aria-hidden="true">
+            <div class="ex-row"><kbd>a</kbd><span class="ex-arrow">→</span><strong>啊</strong><span class="ex-note" data-zh="双拼单键直出" data-en="Single-key vowel" data-ja="単キー母音">双拼单键直出</span></div>
+            <div class="ex-row"><kbd>bw'jk</kbd><kbd>[</kbd><span class="ex-arrow">→</span><strong>北</strong><span class="ex-note" data-zh="以词定字" data-en="Partial commit" data-ja="語中単字">以词定字</span></div>
+            <div class="ex-row"><kbd>bir</kbd><span class="ex-arrow">→</span><strong>比如</strong><span class="ex-note" data-zh="末字声母" data-en="Last initial" data-ja="末尾子音">末字声母</span></div>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <h3 data-zh="纯正日语与台湾正体" data-en="Native Japanese &amp; Taiwan Traditional" data-ja="本格日本語と台湾正体">纯正日语与台湾正体</h3>
+          <p data-zh="Ctrl+Shift+J 秒切纯日语罗马音输入，完整支持 lla / xtsu 小假名与常用汉字转换；Ctrl+Shift+F 无感切换台湾正体字形与地道词汇，Ctrl+Shift+' 随时呼出戴帽拉丁变音符号。" data-en="Press Ctrl+Shift+J for full Japanese kana/kanji input including lla/xtsu small kana, Ctrl+Shift+F for idiomatic Taiwan Traditional conversion, and Ctrl+Shift+' for accented Latin characters." data-ja="Ctrl+Shift+J で小仮名 (lla/xtsu) 対応の日本語入力へ、Ctrl+Shift+F で台湾正体へ、Ctrl+Shift+' でアクセント付きラテン文字へ瞬時に切替。">Ctrl+Shift+J 秒切纯日语罗马音输入，完整支持 lla / xtsu 小假名与常用汉字转换；Ctrl+Shift+F 无感切换台湾正体字形与地道词汇，Ctrl+Shift+' 随时呼出戴帽拉丁变音符号。</p>
+          <div class="inline-chips" aria-hidden="true">
+            <span>lla → ぁ / ァ</span>
+            <span>Ctrl+Shift+F → 繁體</span>
+            <span>é · ñ · ü</span>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <h3 data-zh="全屏游戏与终端零打扰" data-en="Zero interference in games &amp; terminals" data-ja="ゲームとターミナルで干渉ゼロ">全屏游戏与终端零打扰</h3>
+          <p data-zh="全屏或无边框游戏自动隐藏悬浮栏并启用非内嵌候选模式，既不遮挡视野，也不会吞键、闪框或丢失文字；命令行与开发终端默认切换英文状态，切回聊天软件自动记忆中文。" data-en="Fullscreen and borderless games automatically hide the floating bar and switch to non-inline composition to prevent flicker or swallowed keys. Terminals default to English automatically." data-ja="全画面ゲームではフローティングバーを自動非表示にし、非インライン描画で点滅やキー落ちを防止。ターミナルでは自動的に英語入力へ切り替わります。">全屏或无边框游戏自动隐藏悬浮栏并启用非内嵌候选模式，既不遮挡视野，也不会吞键、闪框或丢失文字；命令行与开发终端默认切换英文状态，切回聊天软件自动记忆中文。</p>
+          <div class="inline-chips" aria-hidden="true">
+            <span>LoL · CS2 · FF14 · WoW</span>
+            <span>Windows Terminal</span>
+          </div>
+        </article>
+
+        <article class="bento-card bento-wide">
+          <div class="bento-body">
+            <h3 data-zh="私有 AI 整句混输，离在线无缝衔接" data-en="Private AI mixed-language sentences, offline-first" data-ja="プライベート AI 長文混在変換、オフライン優先">私有 AI 整句混输，离在线无缝衔接</h3>
+            <p data-zh="支持接入运行在本机或家庭 NAS 的 UnimeType 3.0 2B 模型（仅约 1.9 GB 内存占用），一键解码含专有名词、技术术语与中英日混排的长句，自动规范大小写与盘古空格。未启用或断网时毫秒回退本地引擎，绝不卡顿。" data-en="Optionally connect a self-hosted UnimeType 3.0 2B server (~1.9 GB RAM) to convert long mixed CN/EN/JP sentences with accurate casing and spacing. Falls back instantaneously to the local offline engine whenever disabled or offline." data-ja="ローカル PC や自宅 NAS の UnimeType 3.0 2B（約 1.9GB RAM）に接続可能。専門用語や日中英混在の長文を的確に変換し、オフライン時は遅延なくローカルエンジンへ戻ります。">支持接入运行在本机或家庭 NAS 的 UnimeType 3.0 2B 模型（仅约 1.9 GB 内存占用），一键解码含专有名词、技术术语与中英日混排的长句，自动规范大小写与盘古空格。未启用或断网时毫秒回退本地引擎，绝不卡顿。</p>
+          </div>
+          <div class="ai-example-card" aria-hidden="true">
+            <div class="ai-in">wobacomfyuijpjbleantigravity</div>
+            <div class="ai-out"><span>我把 ComfyUI 接进了 Antigravity</span><em>✨ AI</em></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Section 4: XingYu Studio Real Interface Showcase -->
+    <section class="shell section-block reveal" id="studio" aria-labelledby="studio-heading">
+      <div class="section-header">
+        <h2 id="studio-heading" data-zh="一切设置可视化，改动毫秒生效。" data-en="Visual settings, instant hot-reload." data-ja="すべてを視覚的に設定、ミリ秒で即時反映。">一切设置可视化，改动毫秒生效。</h2>
+        <p data-zh="告别繁琐的配置文件。星语设置中心（XingYu Studio）将方案切换、外观微调、专业词库、AI 混输与多端同步整合在清晰流畅的原生界面中。" data-en="No manual config editing. XingYu Studio brings schemes, skin tuning, specialty dictionaries, AI settings, and private sync into one responsive interface." data-ja="設定ファイルの手編集は不要。入力方式、テーマ調整、専門辞書、AI、同期管理を洗練されたデスクトップ設定画面に集約しました。">告别繁琐的配置文件。星语设置中心（XingYu Studio）将方案切换、外观微调、专业词库、AI 混输与多端同步整合在清晰流畅的原生界面中。</p>
+      </div>
+
+      <div class="workflow-tabs" role="tablist" aria-label="星语设置中心界面">
+        <button type="button" role="tab" id="tab-common" aria-selected="true" data-feature="common" data-zh="输入方案" data-en="Schemes" data-ja="入力方式">输入方案</button>
+        <button type="button" role="tab" id="tab-appearance" aria-selected="false" tabindex="-1" data-feature="appearance" data-zh="外观与悬浮栏" data-en="Appearance" data-ja="外観">外观与悬浮栏</button>
+        <button type="button" role="tab" id="tab-dict" aria-selected="false" tabindex="-1" data-feature="dict" data-zh="专业词库" data-en="Dictionaries" data-ja="専門辞書">专业词库</button>
+        <button type="button" role="tab" id="tab-ai" aria-selected="false" tabindex="-1" data-feature="ai" data-zh="AI 混输" data-en="AI Engine" data-ja="AI 変換">AI 混输</button>
+        <button type="button" role="tab" id="tab-account" aria-selected="false" tabindex="-1" data-feature="account" data-zh="私有同步" data-en="Private Sync" data-ja="同期">私有同步</button>
       </div>
 
       <div id="workflow-panel" role="tabpanel" aria-labelledby="tab-common" class="workflow-panel">
-        <div class="workflow-copy surface-card">
-          <h3 id="workflow-title">全拼与 8 大双拼方案一键热切</h3>
-          <p id="workflow-description">默认开箱即用全拼与超级简拼，也内置小鹤、自然码、微软、搜狗、智能 ABC、紫光、拼音加加、国标共 8 套双拼方案；完整支持末字声母补全、[ ] 以词定字、Shift+字母形码筛选与游戏防吞键。</p>
+        <div class="workflow-copy">
+          <h3 id="workflow-title">全拼与八大双拼一键热切</h3>
+          <p id="workflow-description">默认全拼开箱即用，也可一键切换八套主流双拼方案，完整涵盖模糊音、双拼单键韵母直出、品牌大小写纠错与全屏游戏兼容。</p>
           <dl class="spec-ledger">
             <div>
-              <dt data-zh="核心能力" data-en="Capabilities" data-ja="主な機能">核心能力</dt>
-              <dd id="workflow-spec1">全拼超级简拼 · 8 大双拼 · 模糊音 · 中英日无缝切换</dd>
+              <dt data-zh="输入体验" data-en="Typing" data-ja="入力体験">输入体验</dt>
+              <dd id="workflow-spec1">全拼简拼 · 8 套双拼 · 单键 a/e/o · 11 组模糊音</dd>
             </div>
             <div>
-              <dt data-zh="兼容保障" data-en="Compatibility" data-ja="互換性">兼容保障</dt>
-              <dd id="workflow-spec2">LoL / CS2 / FF14 / WoW 等全屏游戏自动切换非内嵌模式</dd>
+              <dt data-zh="场景兼容" data-en="Compatibility" data-ja="互換性">场景兼容</dt>
+              <dd id="workflow-spec2">全屏与无边框游戏自动防吞键，终端自动默认英文</dd>
             </div>
             <div>
-              <dt data-zh="智能效率" data-en="Productivity" data-ja="効率機能">智能效率</dt>
+              <dt data-zh="效率增强" data-en="Efficiency" data-ja="効率化">效率增强</dt>
               <dd id="workflow-spec3">品牌大小写纠错（macbookpro → MacBook Pro）与邮箱网址补全</dd>
             </div>
           </dl>
         </div>
 
-        <figure class="studio-frame">
+        <figure class="showcase-frame">
+          <div class="showcase-chrome" aria-hidden="true">
+            <span class="chrome-dots"><i></i><i></i><i></i></span>
+            <span class="chrome-title" id="workflow-chrome-title">XingYu Studio</span>
+          </div>
           <a id="workflow-image-link" href="assets/studio-common.webp" target="_blank" rel="noopener">
             <picture>
               <source id="workflow-source-webp" type="image/webp" srcset="assets/studio-common-800w.webp 800w, assets/studio-common.webp 1440w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1080px) calc(100vw - 48px), 820px">
-              <img id="workflow-image" src="assets/studio-common.webp" width="1440" height="920" loading="lazy" decoding="async" alt="星语设置中心常用与输入方案界面">
+              <img id="workflow-image" src="assets/studio-common.webp" width="1440" height="920" loading="lazy" decoding="async" alt="星语设置中心界面预览">
             </picture>
           </a>
-          <figcaption id="workflow-caption" data-zh="Windows 实机界面 · 点击查看高清原图，实际安装包版本以页面下方五端下载区为准。" data-en="Real Windows Studio UI · Click for full resolution; see Downloads below for exact release packages." data-ja="Windows 実機画面 · クリックで原寸表示。パッケージ版は下のダウンロードセクションをご確認ください。">Windows 实机界面 · 点击查看高清原图，实际安装包版本以页面下方五端下载区为准。</figcaption>
         </figure>
       </div>
     </section>
 
-    <!-- Section 4: Five-Platform Architecture Matrix -->
-    <section class="shell section-block reveal" id="platforms" aria-labelledby="platforms-heading">
-      <div class="section-header">
-        <h2 id="platforms-heading" data-zh="五端一致的输入肌肉记忆，各自遵循系统原生规范。" data-en="One typing muscle memory across five native platforms." data-ja="5つのプラットフォームで共通の打鍵体験、それぞれのネイティブ品質。">五端一致的输入肌肉记忆，各自遵循系统原生规范。</h2>
-        <p data-zh="所有平台共享同一个 Rust 编译的词库、双拼、日语、繁简、短语与 CRDT 偏好引擎，外层则全部使用各平台最纯正的原生输入法框架实现。" data-en="Every platform shares the exact same Rust engine for lexicon, Shuangpin, Japanese, Traditional conversion, custom phrases, and CRDT preference sync — wrapped in genuine native OS IME APIs." data-ja="辞書・双拼・日本語・繁体変換・定型文・CRDT 同期をすべて単一の Rust エンジンで統一し、各 OS の純正入力メソッドフレームワークで実装しています。">所有平台共享同一个 Rust 编译的词库、双拼、日语、繁简、短语与 CRDT 偏好引擎，外层则全部使用各平台最纯正的原生输入法框架实现。</p>
-      </div>
-
-      <div class="platform-matrix">
-        <article class="matrix-card surface-card">
-          <h3>Windows 10 / 11</h3>
-          <p class="matrix-sub">x64 + x86 WoW64 TSF · Direct2D · Tauri 2</p>
-          <ul>
-            <li data-zh="64 位与 32 位双架构 COM TSF 组件，完整兼容 64 位应用与 LoL/微信等 32 位程序" data-en="Dual x64 + x86 WoW64 TSF COM DLLs for modern 64-bit apps and 32-bit games" data-ja="64bit/32bit 両対応の TSF コンポーネントで32bitゲームにも完全対応">64 位与 32 位双架构 COM TSF 组件，完整兼容 64 位应用与 LoL/微信等 32 位程序</li>
-            <li data-zh="独立 Direct2D 硬件渲染候选窗与精简悬浮栏，移除冗余托盘图标，全屏游戏自动隐藏" data-en="Hardware Direct2D candidate window, sleek floating bar, auto-hide in fullscreen games" data-ja="Direct2D ハードウェア描画候補窓とフルスクリーン自動非表示">独立 Direct2D 硬件渲染候选窗与精简悬浮栏，移除冗余托盘图标，全屏游戏自动隐藏</li>
-            <li data-zh="专业 Inno Setup 单文件中文安装向导，支持热替换升级与干净卸载" data-en="Single-file Inno Setup installer with live upgrades and clean uninstall" data-ja="Inno Setup 単一インストーラーで自動登録・クリーンアンインストール対応">专业 Inno Setup 单文件中文安装向导，支持热替换升级与干净卸载</li>
-          </ul>
-        </article>
-
-        <article class="matrix-card surface-card">
-          <h3>macOS 13+</h3>
-          <p class="matrix-sub">Universal2 (Apple Silicon + Intel) · InputMethodKit</p>
-          <ul>
-            <li data-zh="单包同时包含 arm64 与 x86_64 双架构（CI 逐次 lipo -verify_arch 实机验真）" data-en="True Universal2 fat binary (arm64 + x86_64 verified via lipo in CI)" data-ja="Apple Silicon (arm64) + Intel (x86_64) 完全 Universal2 バイナリ">单包同时包含 arm64 与 x86_64 双架构（CI 逐次 lipo -verify_arch 实机验真）</li>
-            <li data-zh="原生 InputMethodKit 接入 + 无焦点抢占 NSPanel 候选窗 + SwiftUI 偏好设置" data-en="Native InputMethodKit, non-activating NSPanel candidate bar, SwiftUI Preferences" data-ja="純正 InputMethodKit・非アクティブ NSPanel・SwiftUI 設定画面">原生 InputMethodKit 接入 + 无焦点抢占 NSPanel 候选窗 + SwiftUI 偏好设置</li>
-            <li data-zh="解压拷贝至 ~/Library/Input Methods/ 即可启用，支持 Developer ID 签名与公证流程" data-en="Drop into ~/Library/Input Methods/ with automated Developer ID notarization pipeline" data-ja="~/Library/Input Methods/ へ配置するだけで利用可能、公証パイプライン対応">解压拷贝至 ~/Library/Input Methods/ 即可启用，支持 Developer ID 签名与公证流程</li>
-          </ul>
-        </article>
-
-        <article class="matrix-card surface-card">
-          <h3>Android 9 – 16</h3>
-          <p class="matrix-sub">arm64-v8a · 16KB ELF Page Aligned · InputMethodService</p>
-          <ul>
-            <li data-zh="完整通过 Android 15/16 强制 16KB 内存页对齐（ELF LOAD 0x4000 与 zipalign -P 16 双验）" data-en="Android 15/16 16KB page-size compliant (ELF LOAD 0x4000 + zipalign -P 16)" data-ja="Android 15/16 必須の 16KB ページサイズ完全準拠">完整通过 Android 15/16 强制 16KB 内存页对齐（ELF LOAD 0x4000 与 zipalign -P 16 双验）</li>
-            <li data-zh="原生 Kotlin InputMethodService + 完整设置 App（7 大专业词库、皮肤、三类同步开关）" data-en="Native Kotlin IME &amp; companion settings app with 7 specialty dicts and sync toggles" data-ja="ネイティブ Kotlin IME と専門辞書・同期管理コンパニオンアプリ">原生 Kotlin InputMethodService + 完整设置 App（7 大专业词库、皮肤、三类同步开关）</li>
-            <li data-zh="支持 / 键触发小鹤辅码、密码框硬件零留存、收起键盘自动落盘词频" data-en="Xiaohe aux via /, password field bypass, automatic frequency flush on hide" data-ja="/ キーでの小鶴補助碼・パスワード欄の完全バイパス">支持 / 键触发小鹤辅码、密码框硬件零留存、收起键盘自动落盘词频</li>
-          </ul>
-        </article>
-
-        <article class="matrix-card surface-card">
-          <h3>iPhone &amp; iPad</h3>
-          <p class="matrix-sub">iOS / iPadOS 16+ · Xcode 26 SDK Archive Verified</p>
-          <ul>
-            <li data-zh="默认完全离线可用，无需开启「允许完全访问」即可完成中英日全功能打字" data-en="100% offline-first: full CN/EN/JP typing works without Allow Full Access" data-ja="「フルアクセスを許可」不要で100%オフライン日中英入力が可能">默认完全离线可用，无需开启「允许完全访问」即可完成中英日全功能打字</li>
-            <li data-zh="iPad 专属宽屏专业键盘（独立数字行、Tab ✨AI、[ ] 以词定字、收起键）" data-en="Dedicated iPad wide layout with number row, Tab AI trigger, and bracket partial commit" data-ja="iPad 専用ワイド配列（独立数字行・Tab AI・語中単字キー）">iPad 专属宽屏专业键盘（独立数字行、Tab ✨AI、[ ] 以词定字、收起键）</li>
-            <li data-zh="内置 PrivacyInfo.xcprivacy、App Group 原子事务隔离与应用内永久注销账号" data-en="PrivacyInfo.xcprivacy, journaled App Group account isolation, in-app account deletion" data-ja="PrivacyInfo.xcprivacy・トランザクション分離・アプリ内アカウント完全削除対応">内置 PrivacyInfo.xcprivacy、App Group 原子事务隔离与应用内永久注销账号</li>
-          </ul>
-        </article>
-      </div>
-    </section>
-
-    <!-- Section 5: 5-Platform Download Hub (Dynamic GitHub Releases) -->
-    <section class="shell section-block reveal" id="download" aria-labelledby="download-heading">
-      <div class="section-header">
-        <h2 id="download-heading" data-zh="下载星语输入法" data-en="Download XingYu IME" data-ja="星語入力をダウンロード">下载星语输入法</h2>
-        <p id="download-subtitle" data-zh="所有安装包均由 GitHub Actions 公开透明构建，提供完整 SHA-256 校验值与 Apache-2.0 源码。" data-en="Every package is built transparently in public GitHub Actions with SHA-256 checksums and Apache-2.0 source code." data-ja="すべてのパッケージは公開 GitHub Actions で透明にビルドされ、SHA-256 チェックサムと Apache-2.0 ソースが付属します。">所有安装包均由 GitHub Actions 公开透明构建，提供完整 SHA-256 校验值与 Apache-2.0 源码。</p>
-      </div>
-
-      <div class="download-grid">
-        <article class="download-card surface-card featured" id="download-windows">
-          <div class="download-head">
-            <h3>Windows 10 / 11</h3>
-            <span class="badge-accent" data-zh="推荐正式安装包" data-en="Recommended Setup" data-ja="推奨インストーラー">推荐正式安装包</span>
-          </div>
-          <p class="download-meta" id="win-version">v1.0.0 · x64 + x86 WoW64 TSF · Direct2D · XingYu Studio</p>
-          <p class="download-desc" data-zh="单文件 Inno Setup 中文/英/日安装向导：自动停止旧服务、注册 64 位与 32 位系统输入法、可选开机高权限守护（支持管理员窗口与全屏游戏），卸载自动保留个人词库。" data-en="Single-file Inno Setup wizard (ZH/EN/JP): safely upgrades running services, registers both 64-bit &amp; 32-bit TSF IMEs, optional elevated game/admin compatibility task, clean uninstaller preserving personal dictionaries." data-ja="Inno Setup 単一インストーラー（中/英/日対応）：64bit/32bit TSF 自動登録、管理者ウィンドウ・全画面ゲーム対応タスク、個人辞書を保護するクリーンアンインストール。">单文件 Inno Setup 中文/英/日安装向导：自动停止旧服务、注册 64 位与 32 位系统输入法、可选开机高权限守护（支持管理员窗口与全屏游戏），卸载自动保留个人词库。</p>
-          <div class="download-actions">
-            <a class="button button-primary" id="dl-win-setup" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
-              <span data-zh="下载 Windows 安装程序 (.exe)" data-en="Download Windows Setup (.exe)" data-ja="Windows インストーラー (.exe)">下载 Windows 安装程序 (.exe)</span>
-            </a>
-            <a class="inline-link" id="dl-win-portable" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener" data-zh="绿色便携包 (.zip)" data-en="Portable Zip" data-ja="ポータブル版 (.zip)">绿色便携包 (.zip)</a>
-            <a class="inline-link" id="dl-win-sha" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">SHA-256</a>
-          </div>
-        </article>
-
-        <article class="download-card surface-card" id="download-macos">
-          <div class="download-head">
-            <h3>macOS 13+</h3>
-            <span class="badge-muted">Universal2</span>
-          </div>
-          <p class="download-meta" id="mac-version">v1.0.0 · Apple Silicon (arm64) + Intel (x86_64)</p>
-          <p class="download-desc" data-zh="单包同时原生支持 M 系列与 Intel Mac。解压后将 XingYuIME.app 放入 ~/Library/Input Methods/，注销重新登录即可在系统「键盘 → 输入法」中添加。" data-en="Native Universal2 app for both Apple Silicon and Intel Macs. Copy XingYuIME.app into ~/Library/Input Methods/, log out &amp; back in, then add XingYu in System Settings → Keyboard → Input Sources." data-ja="Apple Silicon / Intel 両対応の Universal2。解凍して ~/Library/Input Methods/ へ配置し、再ログイン後にシステム設定のキーボード入力ソースから追加できます。">单包同时原生支持 M 系列与 Intel Mac。解压后将 XingYuIME.app 放入 ~/Library/Input Methods/，注销重新登录即可在系统「键盘 → 输入法」中添加。</p>
-          <div class="download-actions">
-            <a class="button button-secondary" id="dl-mac" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
-              <span data-zh="下载 macOS Universal2 (.zip)" data-en="Download macOS Universal2 (.zip)" data-ja="macOS Universal2 (.zip)">下载 macOS Universal2 (.zip)</span>
-            </a>
-          </div>
-        </article>
-
-        <article class="download-card surface-card" id="download-android">
-          <div class="download-head">
-            <h3>Android 9 – 16</h3>
-            <span class="badge-muted">16KB Aligned</span>
-          </div>
-          <p class="download-meta" id="android-version">v1.0.0 · arm64-v8a · ELF 16KB + zipalign -P 16</p>
-          <p class="download-desc" data-zh="原生 Kotlin 输入法服务与完整设置界面，完全符合 Android 15/16 16KB 内存页规范。安装后打开星语 App 按引导在系统输入法列表中启用即可。" data-en="Native Kotlin IME and full companion settings app, verified for Android 15/16 16KB page-size alignment. Install and enable XingYu IME in Android System Languages &amp; Input." data-ja="Android 15/16 の 16KB ページサイズ準拠のネイティブ Kotlin IME。インストール後、設定アプリからシステムキーボードを有効化してください。">原生 Kotlin 输入法服务与完整设置界面，完全符合 Android 15/16 16KB 内存页规范。安装后打开星语 App 按引导在系统输入法列表中启用即可。</p>
-          <div class="download-actions">
-            <a class="button button-secondary" id="dl-android" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
-              <span data-zh="下载 Android APK" data-en="Download Android APK" data-ja="Android APK をダウンロード">下载 Android APK</span>
-            </a>
-          </div>
-        </article>
-
-        <article class="download-card surface-card" id="download-ios">
-          <div class="download-head">
-            <h3>iPhone &amp; iPad</h3>
-            <span class="badge-muted">App Store</span>
-          </div>
-          <p class="download-meta" data-zh="iOS / iPadOS 16+ · 已通过 Xcode 26 / iOS 26 SDK 真机 Archive 校验" data-en="iOS / iPadOS 16+ · Verified with Xcode 26 / iOS 26 SDK Archive CI" data-ja="iOS / iPadOS 16+ · Xcode 26 / iOS 26 SDK アーカイブ検証済">iOS / iPadOS 16+ · 已通过 Xcode 26 / iOS 26 SDK 真机 Archive 校验</p>
-          <p class="download-desc" data-zh="Universal 通用包同时适配 iPhone 与 iPad，默认完全离线无需「允许完全访问」。App Store 免费上架审核准备就绪，也可使用 Xcode 26 从源码一键归档安装。" data-en="Universal app for iPhone and iPad, offline-first without requiring Allow Full Access. Ready for free App Store distribution, or archive directly from source with Xcode 26." data-ja="iPhone / iPad 共用ユニバーサルアプリ。フルアクセス不要でオフライン動作。App Store 無料配信準備中、Xcode 26 によるソースからのビルドも可能です。">Universal 通用包同时适配 iPhone 与 iPad，默认完全离线无需「允许完全访问」。App Store 免费上架审核准备就绪，也可使用 Xcode 26 从源码一键归档安装。</p>
-          <div class="download-actions">
-            <a class="button button-secondary" href="https://github.com/swy2018/XingYuIME/blob/main/platforms/apple/APP_STORE_CHECKLIST.md" target="_blank" rel="noopener">
-              <span data-zh="查看 App Store 上架与构建指南" data-en="App Store &amp; Xcode 26 Guide" data-ja="App Store・ビルドガイド">查看 App Store 上架与构建指南</span>
-            </a>
-          </div>
-        </article>
-      </div>
-
-      <p class="checksum-bar">
-        <a id="dl-checksums" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener" data-zh="查看完整发布说明与 SHA256SUMS.txt 校验清单 →" data-en="View full release notes &amp; SHA256SUMS.txt checksums →" data-ja="リリースノートと SHA256SUMS.txt を確認 →">查看完整发布说明与 SHA256SUMS.txt 校验清单 →</a>
-      </p>
-    </section>
-
-    <!-- Section 6: 7 Official Wanxiang Optional Specialty Dictionaries -->
+    <!-- Section 5: 7 Official Wanxiang Optional Dictionaries -->
     <section class="shell section-block reveal" id="dicts" aria-labelledby="dicts-heading">
       <div class="section-header">
-        <h2 id="dicts-heading" data-zh="万象官方 7 大专业扩展词库，按需一键安装。" data-en="7 official Wanxiang specialty dictionaries, installed on demand." data-ja="万象公式 7 種の専門拡張辞書をワンクリック導入。">万象官方 7 大专业扩展词库，按需一键安装。</h2>
-        <p data-zh="基础安装包保持极致轻巧；遇到化学化合物、临床医学、药品通用名、动植物学名或古诗词时，可在 Windows / macOS / Android / iOS 设置中按需一键拉取官方开源词库（CC-BY-4.0），安装后全平台离线毫秒出词。" data-en="Keep the base install lean and fast. Pull any of the 7 official open-source Wanxiang dictionaries (CC-BY-4.0) straight inside Settings on any platform for instant offline specialty terminology." data-ja="基本パッケージを軽量に保ちつつ、化学・医学・医薬品・動植物・漢詩など必要な専門辞書だけを各プラットフォームの設定画面からワンクリックで追加でき、以降は完全オフラインで高速変換します。">基础安装包保持极致轻巧；遇到化学化合物、临床医学、药品通用名、动植物学名或古诗词时，可在 Windows / macOS / Android / iOS 设置中按需一键拉取官方开源词库（CC-BY-4.0），安装后全平台离线毫秒出词。</p>
+        <h2 id="dicts-heading" data-zh="轻量起步，按需装入七大专业词库。" data-en="Start light. Add 7 specialty dictionaries on demand." data-ja="軽量に始め、7種の専門辞書を必要に応じて追加。">轻量起步，按需装入七大专业词库。</h2>
+        <p data-zh="基础安装包始终保持克制轻巧；处理化学、医学、药学、博物或古诗词内容时，可在各端设置内一键拉取官方开源扩展词库（CC-BY-4.0），安装后全平台离线毫秒出词。" data-en="Keep the base installation lean. Pull any of the 7 open-source Wanxiang specialty dictionaries (CC-BY-4.0) straight inside Settings on any device for instant offline lookup." data-ja="基本インストールを軽量に保ち、化学・医学・薬品・動植物・漢詩など必要な専門辞書だけを各端末の設定画面からワンクリックで追加できます。">基础安装包始终保持克制轻巧；处理化学、医学、药学、博物或古诗词内容时，可在各端设置内一键拉取官方开源扩展词库（CC-BY-4.0），安装后全平台离线毫秒出词。</p>
       </div>
 
-      <div class="table-wrap surface-card">
+      <div class="table-wrap">
         <table class="dict-table">
           <thead>
             <tr>
               <th data-zh="专业词库" data-en="Dictionary" data-ja="専門辞書">专业词库</th>
-              <th data-zh="标识 ID" data-en="ID" data-ja="ID">标识 ID</th>
-              <th data-zh="约占体积" data-en="Size" data-ja="サイズ">约占体积</th>
-              <th data-zh="收录范围" data-en="Coverage" data-ja="収録範囲">收录范围</th>
-              <th data-zh="授权" data-en="License" data-ja="ライセンス">授权</th>
+              <th data-zh="模块名" data-en="ID" data-ja="ID">模块名</th>
+              <th data-zh="体积" data-en="Size" data-ja="サイズ">体积</th>
+              <th data-zh="覆盖领域" data-en="Coverage" data-ja="収録範囲">覆盖领域</th>
+              <th data-zh="协议" data-en="License" data-ja="ライセンス">协议</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong data-zh="化学词库" data-en="Chemistry" data-ja="化学辞書">化学词库</strong></td>
+              <td><strong data-zh="化学词库" data-en="Chemistry" data-ja="化学">化学词库</strong></td>
               <td><code>huaxue</code></td>
               <td class="num">1.4 MB</td>
-              <td data-zh="有机/无机化合物、试剂、元素与化工术语（如亚甲二氧基苯丙胺等）" data-en="Organic/inorganic compounds, reagents, elements, and chemical terminology" data-ja="有機・無機化合物、試薬、元素、化学専門用語">有机/无机化合物、试剂、元素与化工术语（如亚甲二氧基苯丙胺等）</td>
+              <td data-zh="有机与无机化合物、元素、化学试剂及化工术语" data-en="Organic &amp; inorganic compounds, reagents, elements, and chemical terms" data-ja="有機・無機化合物、試薬、元素、化学専門用語">有机与无机化合物、元素、化学试剂及化工术语</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="医学词库" data-en="Medicine" data-ja="医学辞書">医学词库</strong></td>
+              <td><strong data-zh="医学词库" data-en="Medicine" data-ja="医学">医学词库</strong></td>
               <td><code>yixue</code></td>
               <td class="num">1.1 MB</td>
-              <td data-zh="临床医学、解剖学、疾病诊断与医疗专业词汇" data-en="Clinical medicine, anatomy, diagnostics, and healthcare terminology" data-ja="臨床医学、解剖学、疾患診断、医療専門用語">临床医学、解剖学、疾病诊断与医疗专业词汇</td>
+              <td data-zh="临床医学、解剖学、疾病诊断与医疗词汇" data-en="Clinical medicine, anatomy, diagnostics, and medical terminology" data-ja="臨床医学、解剖学、疾患診断、医療専門用語">临床医学、解剖学、疾病诊断与医疗词汇</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="药品词库" data-en="Pharmaceuticals" data-ja="医薬品辞書">药品词库</strong></td>
+              <td><strong data-zh="药品词库" data-en="Pharmaceuticals" data-ja="医薬品">药品词库</strong></td>
               <td><code>yaopin</code></td>
               <td class="num">0.9 MB</td>
-              <td data-zh="通用名药物、制剂、中药材与药理学名词" data-en="Generic drug names, formulations, TCM herbs, and pharmacology" data-ja="一般名医薬品、製剤、漢方生薬、薬理学用語">通用名药物、制剂、中药材与药理学名词</td>
+              <td data-zh="药物通用名、制剂、中药材与药理学名词" data-en="Generic drug names, formulations, herbal medicine, and pharmacology" data-ja="一般名医薬品、製剤、生薬、薬理学用語">药物通用名、制剂、中药材与药理学名词</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="动植物物种词库" data-en="Flora &amp; Fauna" data-ja="動植物種辞書">动植物物种词库</strong></td>
+              <td><strong data-zh="动植物物种词库" data-en="Flora &amp; Fauna" data-ja="動植物種">动植物物种词库</strong></td>
               <td><code>wuzhong</code></td>
               <td class="num">2.3 MB</td>
-              <td data-zh="动物、植物、昆虫、微生物与自然博物学名俗名" data-en="Animals, plants, insects, microbes, and natural history taxonomy" data-ja="動物・植物・昆虫・微生物の学名および和漢俗名">动物、植物、昆虫、微生物与自然博物学名俗名</td>
+              <td data-zh="动物、植物、昆虫、微生物与博物分类名录" data-en="Animals, plants, insects, microbes, and natural history taxonomy" data-ja="動物・植物・昆虫・微生物の分類名と俗名">动物、植物、昆虫、微生物与博物分类名录</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="诗词大全词库" data-en="Classical Poetry" data-ja="漢詩・古典辞書">诗词大全词库</strong></td>
+              <td><strong data-zh="诗词大全词库" data-en="Classical Poetry" data-ja="漢詩・古典">诗词大全词库</strong></td>
               <td><code>shici</code></td>
               <td class="num">15.7 MB</td>
-              <td data-zh="唐诗宋词元曲名句、典故与古汉语常用表达" data-en="Tang/Song/Yuan classical poetry lines, allusions, and literary phrases" data-ja="唐詩・宋詞・元曲の名句、故事成語、古典表現">唐诗宋词元曲名句、典故与古汉语常用表达</td>
+              <td data-zh="唐诗宋词元曲名句、典故与古典文学表达" data-en="Tang, Song, and Yuan classical poetry lines and literary allusions" data-ja="唐詩・宋詞・元曲の名句および古典表現">唐诗宋词元曲名句、典故与古典文学表达</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="国内方言词库" data-en="Chinese Dialects" data-ja="中国方言辞書">国内方言词库</strong></td>
+              <td><strong data-zh="国内方言词库" data-en="Regional Dialects" data-ja="中国方言">国内方言词库</strong></td>
               <td><code>fangyan</code></td>
               <td class="num">9 KB</td>
               <td data-zh="粤语、吴语、川渝、东北等常见地方特色表达" data-en="Cantonese, Wu, Sichuan, and Northeastern regional expressions" data-ja="広東語・呉語・四川語・東北方言などの地域表現">粤语、吴语、川渝、东北等常见地方特色表达</td>
               <td>CC-BY-4.0</td>
             </tr>
             <tr>
-              <td><strong data-zh="台风命名词库" data-en="Typhoon Names" data-ja="台風名称辞書">台风命名词库</strong></td>
+              <td><strong data-zh="台风命名词库" data-en="Typhoon Names" data-ja="台風名称">台风命名词库</strong></td>
               <td><code>taifeng</code></td>
               <td class="num">8 KB</td>
               <td data-zh="西北太平洋气象台风官方命名与气象常用词" data-en="Official Western North Pacific typhoon names and meteorology terms" data-ja="北西太平洋の公式台風名および気象用語">西北太平洋气象台风官方命名与气象常用词</td>
@@ -397,56 +337,144 @@
       </div>
     </section>
 
-    <!-- Section 7: Privacy, Isolation & Optional Self-Hosted AI/Sync -->
-    <section class="shell section-block reveal" id="privacy" aria-labelledby="privacy-heading">
+    <!-- Section 6: Deep Midnight Privacy & Ownership Contrast Band -->
+    <section class="privacy-band reveal" id="privacy" aria-labelledby="privacy-heading">
+      <div class="shell">
+        <div class="section-header">
+          <p class="band-kicker" data-zh="隐私架构" data-en="PRIVACY ARCHITECTURE" data-ja="プライバシー設計">隐私架构</p>
+          <h2 id="privacy-heading" data-zh="你敲下的每一个字，只属于你。" data-en="Every keystroke belongs strictly to you." data-ja="あなたの打鍵は、あなただけのもの。">你敲下的每一个字，只属于你。</h2>
+          <p data-zh="没有广告弹窗，没有后台上报，也不强制登录。开源源码与公开安装包不包含任何个人词库，所有联网能力默认关闭，完全由你按需开启。" data-en="No ad popups, no background analytics, and no forced accounts. Public releases contain zero personal dictionaries, and every network feature stays strictly opt-in." data-ja="広告もバックグラウンド送信も強制ログインも一切ありません。公開バイナリには個人辞書を含まず、すべてのネットワーク機能は明示的なオプトイン方式です。">没有广告弹窗，没有后台上报，也不强制登录。开源源码与公开安装包不包含任何个人词库，所有联网能力默认关闭，完全由你按需开启。</p>
+        </div>
+
+        <div class="privacy-columns">
+          <article class="privacy-col">
+            <h3 data-zh="个人词库严格隔离" data-en="Isolated Personal Lexicon" data-ja="個人辞書の厳格な分離">个人词库严格隔离</h3>
+            <p data-zh="未登录时，词频记忆、置顶/删词与自定义短语 100% 仅存于本机。开启私有云同步后，每个账号拥有独立隔离的存储空间，切换或退出账号绝不串写，也绝不向其他用户共享。" data-en="When signed out, learned frequencies, pins, and custom phrases remain 100% local. With private sync enabled, every account stays isolated — never bleeding across accounts or shared with others." data-ja="未ログイン時は学習頻度・ピン留め・定型文を100%ローカル保存。同期利用時もアカウント単位で厳格に隔離され、他ユーザーと共有されることはありません。">未登录时，词频记忆、置顶/删词与自定义短语 100% 仅存于本机。开启私有云同步后，每个账号拥有独立隔离的存储空间，切换或退出账号绝不串写，也绝不向其他用户共享。</p>
+          </article>
+
+          <article class="privacy-col">
+            <h3 data-zh="密码框默认硬件直通" data-en="Strict Password Bypass" data-ja="パスワード欄の完全バイパス">密码框默认硬件直通</h3>
+            <p data-zh="全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用。云同步默认强制 HTTPS 加密传输，且随时支持在应用内一键永久注销云端账号数据。" data-en="Password and secure inputs automatically bypass composition, frequency learning, and AI across every OS. Sync enforces HTTPS by default and supports one-tap permanent cloud account deletion." data-ja="全 OS のパスワード入力欄では変換・学習・AI 送信を自動停止。同期は HTTPS を標準強制し、アプリ内からいつでもクラウドデータを完全削除できます。">全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用。云同步默认强制 HTTPS 加密传输，且随时支持在应用内一键永久注销云端账号数据。</p>
+          </article>
+
+          <article class="privacy-col">
+            <h3 data-zh="公开透明构建与校验" data-en="Transparent Builds &amp; Checksums" data-ja="透明なビルドとハッシュ検証">公开透明构建与校验</h3>
+            <p data-zh="每一份桌面与移动安装包均由 GitHub Actions 公开流程构建，并附带完整 SHA-256 校验清单。Windows 与 Android 内置更新器在安装前均强制验证官方哈希，杜绝篡改。" data-en="Every release binary is compiled in public GitHub Actions with published SHA-256 checksums. Built-in Windows and Android updaters strictly verify cryptographic hashes before installing." data-ja="すべての配布パッケージは公開 GitHub Actions でビルドされ、SHA-256 を公開。Windows / Android の内蔵アップデータは導入前に必ずハッシュ検証を行います。">每一份桌面与移动安装包均由 GitHub Actions 公开流程构建，并附带完整 SHA-256 校验清单。Windows 与 Android 内置更新器在安装前均强制验证官方哈希，杜绝篡改。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 7: Native 5-Platform Download Hub -->
+    <section class="shell section-block reveal" id="download" aria-labelledby="download-heading">
       <div class="section-header">
-        <h2 id="privacy-heading" data-zh="你敲下的每一个字，只属于你。" data-en="Every keystroke belongs strictly to you." data-ja="あなたが打つすべての文字は、あなただけのもの。">你敲下的每一个字，只属于你。</h2>
-        <p data-zh="无遥测、无广告、无强制登录。开源仓库与公开安装包不包含任何个人词库，所有联网能力（AI 混输、词库下载、自托管同步）均为显式按需开关。" data-en="No telemetry, no ads, no forced accounts. Public builds ship zero personal dictionaries, and every network capability (AI, specialty dict downloads, self-hosted sync) is strictly opt-in." data-ja="テレメトリ・広告・強制ログインは一切ありません。公開バイナリには個人辞書を含まず、すべてのネットワーク機能は明示的なオプトイン方式です。">无遥测、无广告、无强制登录。开源仓库与公开安装包不包含任何个人词库，所有联网能力（AI 混输、词库下载、自托管同步）均为显式按需开关。</p>
+        <h2 id="download-heading" data-zh="全平台获取星语输入法" data-en="Get XingYu IME" data-ja="星語入力を入手">全平台获取星语输入法</h2>
+        <p data-zh="Windows 与 Android 内置 SHA-256 安全自更新；iPhone 与 iPad 筹备上架 App Store，届时将随系统自动更新。" data-en="Windows and Android include SHA-256 verified self-updates; iPhone and iPad are preparing for free App Store release with automatic updates." data-ja="Windows と Android は SHA-256 検証済みの自動更新を内蔵。iPhone・iPad は App Store 無料配信と自動更新に向けて準備中です。">Windows 与 Android 内置 SHA-256 安全自更新；iPhone 与 iPad 筹备上架 App Store，届时将随系统自动更新。</p>
       </div>
 
-      <div class="privacy-grid">
-        <article class="privacy-card surface-card">
-          <h3 data-zh="个人词库按账号物理隔离" data-en="Per-Account Isolated Personal Lexicon" data-ja="個人辞書のアカウント別完全分離">个人词库按账号物理隔离</h3>
-          <p data-zh="未登录时，你的个人词频、置顶/删词记忆与自定义短语 100% 仅保存在本机。登录自托管同步服务后，数据隔离存放在独立账号哈希目录（profiles/acct_&lt;sha256&gt;/），退出或切换账号时绝不串写、绝不共享给其他用户。" data-en="When signed out, your personal frequency, pin/delete memory, and custom phrases stay 100% local. When signed into your self-hosted sync server, data is partitioned under per-account SHA-256 profile directories and never shared with other users." data-ja="未ログイン時は学習頻度・ピン留め・削除記憶・定型文を100%ローカル保存。自ホスト同期へログイン時もアカウント毎の SHA-256 分離ディレクトリで隔離され、他ユーザーと共有されることはありません。">未登录时，你的个人词频、置顶/删词记忆与自定义短语 100% 仅保存在本机。登录自托管同步服务后，数据隔离存放在独立账号哈希目录（profiles/acct_&lt;sha256&gt;/），退出或切换账号时绝不串写、绝不共享给其他用户。</p>
+      <div class="download-grid">
+        <article class="download-card featured" id="download-windows">
+          <div class="download-head">
+            <div class="plat-title">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M2.5 3.6 9.3 2.7v6.6H2.5V3.6Zm7.7-1L17.5 1.5v7.8h-7.3V2.6ZM2.5 10.2h6.8v6.6l-6.8-.9v-5.7Zm7.7 0h7.3v7.8l-7.3-1.1v-6.7Z"/></svg>
+              <h3>Windows 10 / 11</h3>
+            </div>
+            <span class="pill-primary" data-zh="推荐安装包" data-en="Recommended" data-ja="推奨">推荐安装包</span>
+          </div>
+          <p class="download-meta" id="win-version">v1.0.0 · 64 位与 32 位完整支持 · 内置校验自更新</p>
+          <p class="download-desc" data-zh="单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、XingYu Studio 设置中心与管理员/全屏游戏兼容，升级与卸载自动保留个人词库。" data-en="Single-file wizard with 64-bit &amp; 32-bit registration, hardware Direct2D candidate bar, XingYu Studio, fullscreen game compatibility, and built-in SHA-256 self-updater." data-ja="単一インストーラーで64bit/32bit自動登録、Direct2D候補窓、XingYu Studio、ゲーム互換、SHA-256検証付き自動更新をすべて備えます。">单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、XingYu Studio 设置中心与管理员/全屏游戏兼容，升级与卸载自动保留个人词库。</p>
+          <div class="download-actions">
+            <a class="button button-primary" id="dl-win-setup" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
+              <span data-zh="下载安装程序 (.exe)" data-en="Download Setup (.exe)" data-ja="インストーラー (.exe)">下载安装程序 (.exe)</span>
+            </a>
+            <a class="inline-link" id="dl-win-portable" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener" data-zh="便携版 (.zip)" data-en="Portable (.zip)" data-ja="ポータブル (.zip)">便携版 (.zip)</a>
+            <a class="inline-link" id="dl-win-sha" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">SHA-256</a>
+          </div>
         </article>
 
-        <article class="privacy-card surface-card">
-          <h3 data-zh="密码框零介入与默认 HTTPS" data-en="Password-Field Bypass &amp; HTTPS Default" data-ja="パスワード欄バイパスと HTTPS 標準">密码框零介入与默认 HTTPS</h3>
-          <p data-zh="全平台在密码框、隐私输入框与受保护控件中自动硬件直通，绝不记录词频、绝不触发 AI 请求。云同步默认强制 HTTPS/TLS 加密，仅当用户显式开启局域网开关后才允许内网 NAS HTTP 直连。" data-en="Password and secure text fields bypass the engine completely on every OS — never learning frequency and never calling AI. Cloud sync enforces HTTPS/TLS by default, requiring explicit opt-in for private LAN HTTP." data-ja="全 OS でパスワード・機密入力欄を自動バイパスし、学習も AI 送信も行いません。同期はデフォルトで HTTPS/TLS を強制し、LAN 内 NAS への HTTP 接続は明示的オプトインが必要です。">全平台在密码框、隐私输入框与受保护控件中自动硬件直通，绝不记录词频、绝不触发 AI 请求。云同步默认强制 HTTPS/TLS 加密，仅当用户显式开启局域网开关后才允许内网 NAS HTTP 直连。</p>
+        <article class="download-card" id="download-android">
+          <div class="download-head">
+            <div class="plat-title">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M13.7 4.4 15 2.3a.5.5 0 1 0-.86-.5l-1.35 2.2a7.2 7.2 0 0 0-5.58 0L5.86 1.8a.5.5 0 1 0-.86.5l1.3 2.1A6.5 6.5 0 0 0 3 10v.5h14V10a6.5 6.5 0 0 0-3.3-5.6ZM7.25 8a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7Zm5.5 0a.85.85 0 1 1 0-1.7.85.85 0 0 1 0 1.7ZM3 11.7h14V15a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 3 15v-3.3Z"/></svg>
+              <h3>Android 9 – 16</h3>
+            </div>
+            <span class="pill-subtle" id="android-badge">GitHub Releases</span>
+          </div>
+          <p class="download-meta" id="android-version">v1.0.0 · arm64-v8a · 内置校验自更新</p>
+          <p class="download-desc" id="android-desc" data-zh="原生 Kotlin 输入法与完整设置应用，全面适配 Android 15/16 新内存页规范。官方正式签名包支持应用内 SHA-256 校验一键覆盖升级，词库与偏好无缝延续。" data-en="Native Kotlin IME and settings app fully ready for Android 15/16. Official signed releases support built-in SHA-256 verified in-place upgrades preserving your dictionaries." data-ja="Android 15/16 完全対応のネイティブ Kotlin IME。公式署名版は SHA-256 検証付きの上書き自動更新に対応し、個人辞書をそのまま保持します。">原生 Kotlin 输入法与完整设置应用，全面适配 Android 15/16 新内存页规范。官方正式签名包支持应用内 SHA-256 校验一键覆盖升级，词库与偏好无缝延续。</p>
+          <div class="download-actions">
+            <a class="button button-secondary" id="dl-android" href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener">
+              <span data-zh="前往 Releases 获取 APK" data-en="Get APK on Releases" data-ja="Releases で APK を確認">前往 Releases 获取 APK</span>
+            </a>
+            <a class="inline-link" id="dl-android-sha" href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener" hidden>SHA-256</a>
+          </div>
         </article>
 
-        <article class="privacy-card surface-card">
-          <h3 data-zh="本地 / NAS 2B AI 混输与自托管同步" data-en="Self-Hosted 2B AI &amp; Docker Sync Server" data-ja="ローカル / NAS 2B AI と自ホスト同期">本地 / NAS 2B AI 混输与自托管同步</h3>
-          <p data-zh="支持接入本地或家庭 NAS 运行的 UnimeType 3.0 2B 模型（仅约 1.9 GB 内存占用），一键解码超长中英日混输句子；配套 Rust 编写的轻量 xingyu-sync-server Docker 镜像，提供 CRDT 无冲突同步与应用内一键永久注销账号。" data-en="Connect your own local or home-NAS UnimeType 3.0 2B server (~1.9 GB RAM) for long CN/EN/JP mixed sentences, paired with the lightweight Rust xingyu-sync-server Docker container featuring conflict-free CRDT sync and in-app permanent account deletion." data-ja="ローカル PC や NAS で動く UnimeType 3.0 2B モデル（約 1.9GB RAM）に接続して長文の日中英混在変換が可能。軽量 Rust 製 xingyu-sync-server の Docker 構成も同梱し、CRDT 同期とアプリ内アカウント完全削除に対応します。">支持接入本地或家庭 NAS 运行的 UnimeType 3.0 2B 模型（仅约 1.9 GB 内存占用），一键解码超长中英日混输句子；配套 Rust 编写的轻量 xingyu-sync-server Docker 镜像，提供 CRDT 无冲突同步与应用内一键永久注销账号。</p>
+        <article class="download-card" id="download-ios">
+          <div class="download-head">
+            <div class="plat-title">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M13.5 10.6c0-1.9 1.55-2.85 1.62-2.9-.88-1.3-2.26-1.47-2.74-1.5-1.15-.12-2.27.69-2.86.69-.6 0-1.5-.67-2.48-.65-1.26.02-2.44.75-3.09 1.88-1.33 2.3-.34 5.7.94 7.56.63.92 1.38 1.94 2.36 1.9.95-.04 1.31-.61 2.46-.61 1.14 0 1.47.61 2.47.59 1.02-.02 1.67-.92 2.29-1.84.73-1.06 1.03-2.1 1.04-2.15-.02-.01-2.01-.77-2.01-2.97ZM11.65 4.9c.52-.64.88-1.52.78-2.4-.76.03-1.69.51-2.23 1.14-.48.56-.91 1.46-.8 2.32.85.07 1.72-.43 2.25-1.06Z"/></svg>
+              <h3>iPhone &amp; iPad</h3>
+            </div>
+            <span class="pill-subtle">App Store</span>
+          </div>
+          <p class="download-meta" data-zh="iOS / iPadOS 16+ · 随 App Store 自动更新" data-en="iOS / iPadOS 16+ · Automatic App Store Updates" data-ja="iOS / iPadOS 16+ · App Store 自動更新">iOS / iPadOS 16+ · 随 App Store 自动更新</p>
+          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏专业布局。不开启「允许完全访问」即可 100% 离线完成中英日全功能打字；计划通过 Apple App Store 免费分发并随系统自动更新，不提供第三方独立安装包。" data-en="Universal iPhone &amp; iPad keyboard with dedicated wide iPad layout. Full CN/EN/JP typing works 100% offline without Allow Full Access. Preparing for free App Store distribution with automatic system updates (no standalone packages)." data-ja="iPhone・iPad 共用のネイティブキーボード。「フルアクセスを許可」不要で100%オフライン入力可能。App Store での無料配信・自動更新に向けて準備中です（単体パッケージの配布なし）。">原生通用键盘与 iPad 宽屏专业布局。不开启「允许完全访问」即可 100% 离线完成中英日全功能打字；计划通过 Apple App Store 免费分发并随系统自动更新，不提供第三方独立安装包。</p>
+          <div class="download-actions">
+            <a class="button button-secondary" href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">
+              <span data-zh="App Store 筹备上架中 · 查看项目" data-en="Coming Soon to App Store · View Repo" data-ja="App Store 配信準備中 · プロジェクト">App Store 筹备上架中 · 查看项目</span>
+            </a>
+          </div>
+        </article>
+
+        <article class="download-card" id="download-macos">
+          <div class="download-head">
+            <div class="plat-title">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="10.5" rx="1.8"/><path d="M1.5 16.2h17" stroke-linecap="round"/></svg>
+              <h3>macOS 13+</h3>
+            </div>
+            <span class="pill-subtle">Universal2</span>
+          </div>
+          <p class="download-meta" id="mac-version">v1.0.0 · Apple Silicon &amp; Intel 原生通用</p>
+          <p class="download-desc" data-zh="原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备无焦点抢占悬浮候选窗与 SwiftUI 原生偏好设置，解压置入系统输入法目录即可启用。" data-en="Native InputMethodKit app for both Apple Silicon and Intel Macs, featuring a non-activating candidate bar and SwiftUI Preferences." data-ja="Apple Silicon と Intel Mac 両対応の純正 InputMethodKit 入力メソッド。非アクティブ候補窓と SwiftUI 設定を備えます。">原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备无焦点抢占悬浮候选窗与 SwiftUI 原生偏好设置，解压置入系统输入法目录即可启用。</p>
+          <div class="download-actions">
+            <a class="button button-secondary" id="dl-mac" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
+              <span data-zh="下载 macOS Universal2 (.zip)" data-en="Download macOS Universal2 (.zip)" data-ja="macOS Universal2 (.zip)">下载 macOS Universal2 (.zip)</span>
+            </a>
+          </div>
         </article>
       </div>
+
+      <p class="checksum-bar">
+        <a id="dl-checksums" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener" data-zh="查看全部版本发布说明与 SHA256SUMS.txt 校验清单 →" data-en="View full release notes &amp; SHA256SUMS.txt →" data-ja="リリースノートと SHA256SUMS.txt を見る →">查看全部版本发布说明与 SHA256SUMS.txt 校验清单 →</a>
+      </p>
     </section>
 
     <!-- Section 8: FAQ -->
     <section class="shell section-block reveal" id="faq" aria-labelledby="faq-heading">
       <div class="section-header">
-        <h2 id="faq-heading" data-zh="常见问题与使用说明" data-en="Frequently Asked Questions" data-ja="よくある質問">常见问题与使用说明</h2>
+        <h2 id="faq-heading" data-zh="常见问题" data-en="Frequently Asked Questions" data-ja="よくある質問">常见问题</h2>
       </div>
 
       <div class="faq-list">
-        <details class="faq-item surface-card">
-          <summary data-zh="Windows 安装完成后如何切换和使用？为什么需要管理员权限？" data-en="How do I activate XingYu IME on Windows, and why does setup request admin?" data-ja="Windows での有効化手順と管理者権限が必要な理由は？">Windows 安装完成后如何切换和使用？为什么需要管理员权限？</summary>
-          <p data-zh="双击 XingYuIME-1.0.0-Setup-x64.exe 完成安装后，按 Win + 空格 即可切换至「星语输入法」。Windows 要求在 HKLM 注册 64 位与 32 位系统 COM TSF 组件（让系统软件与 32 位游戏均能识别），并可选创建开机高权限任务以便在任务管理器等管理员窗口中正常弹出候选框。" data-en="Run XingYuIME-1.0.0-Setup-x64.exe and press Win + Space to switch to XingYu IME. Administrator privileges are required by Windows TSF to register both 64-bit and 32-bit COM DLLs in HKLM and optionally configure the elevated logon task so candidates appear inside elevated admin windows and fullscreen games." data-ja="XingYuIME-1.0.0-Setup-x64.exe を実行後、Win + Space で「星語入力」へ切り替えられます。64bit/32bit のシステム TSF コンポーネントを HKLM に登録し、管理者ウィンドウや全画面ゲーム内でも候補を表示するため管理者権限が必要です。">双击 XingYuIME-1.0.0-Setup-x64.exe 完成安装后，按 Win + 空格 即可切换至「星语输入法」。Windows 要求在 HKLM 注册 64 位与 32 位系统 COM TSF 组件（让系统软件与 32 位游戏均能识别），并可选创建开机高权限任务以便在任务管理器等管理员窗口中正常弹出候选框。</p>
+        <details class="faq-item">
+          <summary data-zh="Windows 安装完成后如何启用？为什么安装时需要管理员权限？" data-en="How do I enable XingYu on Windows, and why does setup ask for admin?" data-ja="Windows での有効化手順と管理者権限が必要な理由は？">Windows 安装完成后如何启用？为什么安装时需要管理员权限？</summary>
+          <p data-zh="运行安装程序后，按 Win + 空格 即可切换至「星语输入法」。Windows 需要在系统级注册 64 位与 32 位输入法组件，并可选配置开机守护任务以支持在管理员窗口及全屏游戏中正常显示候选框。" data-en="After installation, press Win + Space to switch to XingYu IME. Windows requires administrator privileges during setup to register both 64-bit and 32-bit system input components and enable candidate display inside elevated windows and games." data-ja="インストール後、Win + Space で「星語入力」に切り替えられます。64bit/32bit のシステム入力コンポーネントを登録し、管理者ウィンドウやゲーム内でも候補を表示するためセットアップ時に管理者権限が必要です。">运行安装程序后，按 Win + 空格 即可切换至「星语输入法」。Windows 需要在系统级注册 64 位与 32 位输入法组件，并可选配置开机守护任务以支持在管理员窗口及全屏游戏中正常显示候选框。</p>
         </details>
 
-        <details class="faq-item surface-card">
-          <summary data-zh="为什么在英雄联盟、CS2、FF14 等全屏游戏中不会吞键或丢框？" data-en="How does XingYu prevent swallowed keys in League of Legends, CS2, or FF14?" data-ja="LoL・CS2・FF14 などのフルスクリーンゲームでキー消失を防ぐ仕組みは？">为什么在英雄联盟、CS2、FF14 等全屏游戏中不会吞键或丢框？</summary>
-          <p data-zh="星语 Windows 端完整实现了 TSF UILess / ITfUIElementMgr 与非内嵌模式：检测到全屏或无边框游戏进程时，自动隐藏悬浮状态栏并切换至非内嵌渲染，既保留游戏内中文打字，又避免候选窗闪烁或拦截游戏快捷键。" data-en="XingYu implements Windows TSF UILess / ITfUIElementMgr alongside a non-inline game compatibility list. Fullscreen and borderless games automatically hide the floating bar and avoid inline preedit conflicts while keeping Chinese/Japanese typing smooth." data-ja="TSF UILess / ITfUIElementMgr と非インライン互換リストを実装しており、フルスクリーンやボーダーレスゲーム検出時にフローティングバーを自動非表示にし、キーの取りこぼしや点滅を防ぎます。">星语 Windows 端完整实现了 TSF UILess / ITfUIElementMgr 与非内嵌模式：检测到全屏或无边框游戏进程时，自动隐藏悬浮状态栏并切换至非内嵌渲染，既保留游戏内中文打字，又避免候选窗闪烁或拦截游戏快捷键。</p>
+        <details class="faq-item">
+          <summary data-zh="如何更新到最新版本？更新会丢失个人词库吗？" data-en="How do updates work, and will my personal dictionary stay safe?" data-ja="アップデート方法と個人辞書の保護について">如何更新到最新版本？更新会丢失个人词库吗？</summary>
+          <p data-zh="Windows 端可在 XingYu Studio「五端与关于」页一键检查更新，Android 端可在应用「更新关于」页检查更新；两者均会先完成 SHA-256 哈希校验再引导覆盖安装。iPhone 与 iPad 上架 App Store 后将随系统自动更新。所有更新流程均完整保留你的个人词库、置顶记录与外观设置。" data-en="Windows (XingYu Studio → About) and Android (Settings → Updates) check official GitHub Releases and verify SHA-256 hashes before installing. iPhone and iPad will update automatically via the App Store once published. Your personal dictionary and preferences are always preserved." data-ja="Windows と Android は設定画面から SHA-256 検証付きで直接アップデートでき、iPhone・iPad は App Store 配信後に自動更新されます。個人辞書や設定は常に保持されます。">Windows 端可在 XingYu Studio「五端与关于」页一键检查更新，Android 端可在应用「更新关于」页检查更新；两者均会先完成 SHA-256 哈希校验再引导覆盖安装。iPhone 与 iPad 上架 App Store 后将随系统自动更新。所有更新流程均完整保留你的个人词库、置顶记录与外观设置。</p>
         </details>
 
-        <details class="faq-item surface-card">
-          <summary data-zh="iPhone / iPad 上不开启「允许完全访问」能正常使用吗？" data-en="Does iPhone / iPad work without turning on Allow Full Access?" data-ja="iPhone / iPad で「フルアクセスを許可」をオフのまま使えますか？">iPhone / iPad 上不开启「允许完全访问」能正常使用吗？</summary>
-          <p data-zh="完全可以！星语 iOS/iPadOS 键盘扩展将完整 Rust 离线引擎打包在本地，不开启「允许完全访问」即可 100% 离线使用全拼、8 大双拼、纯日语小假名、台湾繁体与个人本地词频。「允许完全访问」仅在你需要调用自托管 AI 混输或与宿主 App 同步配置/词库时才需开启。" data-en="Yes! The iOS/iPadOS keyboard extension embeds the complete offline Rust engine — Quanpin, 8 Shuangpin schemes, Japanese kana/kanji, Taiwan Traditional, and local learning all work 100% offline. Allow Full Access is strictly optional for self-hosted AI or App Group sync." data-ja="はい、問題なく使えます。キーボード拡張内にオフライン Rust エンジンを完結させているため、フルアクセスを許可しなくても日中英入力とローカル学習がすべて利用可能です。">完全可以！星语 iOS/iPadOS 键盘扩展将完整 Rust 离线引擎打包在本地，不开启「允许完全访问」即可 100% 离线使用全拼、8 大双拼、纯日语小假名、台湾繁体与个人本地词频。「允许完全访问」仅在你需要调用自托管 AI 混输或与宿主 App 同步配置/词库时才需开启。</p>
+        <details class="faq-item">
+          <summary data-zh="iPhone / iPad 不开启「允许完全访问」能否正常打字？" data-en="Does iPhone / iPad work without turning on Allow Full Access?" data-ja="iPhone / iPad で「フルアクセスを許可」なしでも使えますか？">iPhone / iPad 不开启「允许完全访问」能否正常打字？</summary>
+          <p data-zh="完全可以。星语将完整的离线 Rust 引擎打包在键盘扩展本地，不开启「允许完全访问」即可流畅使用全拼、8 套双拼、日语小假名、台湾正体与本地词频记忆。仅在你需要接入私有 AI 混输或与宿主 App 同步配置时才需开启。" data-en="Yes. The entire offline Rust engine runs inside the keyboard extension, so Quanpin, 8 Shuangpin schemes, Japanese kana/kanji, Taiwan Traditional, and local frequency learning work 100% offline. Allow Full Access is strictly optional for self-hosted AI or sync." data-ja="はい、問題なく利用できます。オフライン Rust エンジンをキーボード拡張内に完結させているため、フルアクセス不要で日中英入力とローカル学習がすべて機能します。">完全可以。星语将完整的离线 Rust 引擎打包在键盘扩展本地，不开启「允许完全访问」即可流畅使用全拼、8 套双拼、日语小假名、台湾正体与本地词频记忆。仅在你需要接入私有 AI 混输或与宿主 App 同步配置时才需开启。</p>
         </details>
 
-        <details class="faq-item surface-card">
-          <summary data-zh="常用专业快捷键有哪些？" data-en="What are the built-in power shortcuts?" data-ja="主なショートカットキーは？">常用专业快捷键有哪些？</summary>
-          <p data-zh="Shift 切换中英文 · [ / ] 以词定字（如打 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切台湾繁体 · Ctrl+Shift+J 切纯日语模式（支持 lla 打小假名 ぁ/ァ）· Ctrl+Shift+' 戴帽拉丁变音符号选择器 · Shift+大写字母触发小鹤形码筛选 · Tab 主动触发 AI 整句混输 · F2 或悬停候选词一键置顶/删词。" data-en="Shift toggles CN/EN · [ / ] partial word commit · Ctrl+Shift+F Taiwan Traditional · Ctrl+Shift+J pure Japanese mode (supports lla → ぁ/ァ) · Ctrl+Shift+' accented Latin picker · Shift+Letter Xiaohe shape filter · Tab triggers AI mixed-sentence conversion · F2 or hover to pin/hide candidates." data-ja="Shift で中英切替 · [ / ] で語中単字確定 · Ctrl+Shift+F 台湾繁体 · Ctrl+Shift+J 日本語モード（lla→ぁ/ァ対応）· Ctrl+Shift+' アクセント記号ピッカー · Tab で AI 混在変換 · F2 またはホバーで候補の固定・非表示。">Shift 切换中英文 · [ / ] 以词定字（如打 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切台湾繁体 · Ctrl+Shift+J 切纯日语模式（支持 lla 打小假名 ぁ/ァ）· Ctrl+Shift+' 戴帽拉丁变音符号选择器 · Shift+大写字母触发小鹤形码筛选 · Tab 主动触发 AI 整句混输 · F2 或悬停候选词一键置顶/删词。</p>
+        <details class="faq-item">
+          <summary data-zh="有哪些值得记住的高效快捷键？" data-en="What power shortcuts are built in?" data-ja="覚えておくと便利なショートカットは？">有哪些值得记住的高效快捷键？</summary>
+          <p data-zh="Shift 切换中英文 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换纯日语输入（支持 lla 打 ぁ/ァ）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。" data-en="Shift toggles CN/EN · [ / ] partial word commit · Ctrl+Shift+F Taiwan Traditional · Ctrl+Shift+J pure Japanese mode · Ctrl+Shift+' accented Latin picker · Shift+Letter Xiaohe shape filter · Tab triggers AI mixed conversion · Hover any candidate to pin or hide." data-ja="Shift で中英切替 · [ / ] で語中単字確定 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 日本語モード · Ctrl+Shift+' アクセント記号 · Tab で AI 変換 · 候補ホバーで固定・非表示。">Shift 切换中英文 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换纯日语输入（支持 lla 打 ぁ/ァ）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。</p>
         </details>
       </div>
     </section>
@@ -455,15 +483,21 @@
   <footer class="site-footer">
     <div class="shell footer-inner">
       <div class="footer-brand">
-        <strong data-zh="星语输入法 · XingYu IME" data-en="XingYu IME" data-ja="星語入力 · XingYu IME">星语输入法 · XingYu IME</strong>
-        <p data-zh="Apache-2.0 开源免费 · 面向中英日三语专业人士的五端输入法。零遥测、零广告、完全自主可控。" data-en="Free and open source under Apache-2.0 · Trilingual (CN/EN/JP) 5-platform IME with zero telemetry and zero ads." data-ja="Apache-2.0 無料オープンソース · 日中英3言語対応5プラットフォーム入力メソッド。">Apache-2.0 开源免费 · 面向中英日三语专业人士的五端输入法。零遥测、零广告、完全自主可控。</p>
+        <div class="footer-title-row">
+          <picture>
+            <source type="image/webp" srcset="assets/xingyu-icon.webp">
+            <img src="assets/xingyu-icon.png" width="24" height="24" alt="">
+          </picture>
+          <strong data-zh="星语输入法 · XingYu IME" data-en="XingYu IME" data-ja="星語入力 · XingYu IME">星语输入法 · XingYu IME</strong>
+        </div>
+        <p data-zh="Apache-2.0 开源免费 · 面向中英日三语创作者的原生跨平台输入法。" data-en="Free and open source under Apache-2.0 · Native trilingual (CN/EN/JP) input method." data-ja="Apache-2.0 無料オープンソース · 日中英3言語対応ネイティブ入力メソッド。">Apache-2.0 开源免费 · 面向中英日三语创作者的原生跨平台输入法。</p>
       </div>
       <div class="footer-links">
         <a href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener" data-zh="全部版本" data-en="Releases" data-ja="リリース一覧">全部版本</a>
-        <a href="https://github.com/swy2018/XingYuIME/blob/main/PRIVACY.md" target="_blank" rel="noopener" data-zh="隐私政策" data-en="Privacy Policy" data-ja="プライバシーポリシー">隐私政策</a>
+        <a href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener" data-zh="版本发布" data-en="Releases" data-ja="リリース">版本发布</a>
+        <a href="https://github.com/swy2018/XingYuIME/blob/main/PRIVACY.md" target="_blank" rel="noopener" data-zh="隐私政策" data-en="Privacy" data-ja="プライバシー">隐私政策</a>
         <a href="https://github.com/swy2018/XingYuIME/blob/main/SECURITY.md" target="_blank" rel="noopener" data-zh="安全策略" data-en="Security" data-ja="セキュリティ">安全策略</a>
-        <a href="https://github.com/swy2018/XingYuIME/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener" data-zh="第三方许可声明" data-en="Third-Party Notices" data-ja="サードパーティライセンス">第三方许可声明</a>
+        <a href="https://github.com/swy2018/XingYuIME/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener" data-zh="第三方许可" data-en="Notices" data-ja="ライセンス">第三方许可</a>
         <a href="https://github.com/swy2018/XingYuIME/blob/main/LICENSE" target="_blank" rel="noopener">Apache-2.0</a>
       </div>
     </div>

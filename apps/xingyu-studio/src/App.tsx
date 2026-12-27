@@ -25,6 +25,7 @@ import type {
   AdvancedSettings,
   AiSettings,
   AppCompatSettings,
+  AppUpdateInfo,
   AppearanceSettings,
   BootstrapState,
   DictSettings,
@@ -88,6 +89,10 @@ export default function App() {
   const switchingAccountRef = useRef<boolean>(false);
   const bootstrapStaleRef = useRef<boolean>(false);
   const [bootstrapStale, setBootstrapStale] = useState<boolean>(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>("");
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, isError = false, durationMs = 3200) => {
@@ -624,6 +629,47 @@ export default function App() {
     }
   }, []);
 
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      setCheckingUpdate(true);
+      try {
+        const info = await api.checkAppUpdate();
+        setUpdateInfo(info);
+        if (!silent) {
+          showToast(
+            info.has_update
+              ? `发现新版本 v${info.latest_version}（已获取官方 SHA-256 摘要，安装前自动校验）`
+              : `当前已是最新版本 v${info.current_version}`
+          );
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(`检查更新失败: ${err}`, true);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (installingUpdate || checkingUpdate || !updateInfo?.has_update) return;
+    const targetVer = updateInfo.latest_version;
+    setInstallingUpdate(true);
+    showToast(`正在从 GitHub Releases 下载 v${targetVer} 并在安装前校验 SHA-256，请稍候...`, false, 30000);
+    try {
+      const msg = await api.downloadAndLaunchUpdate(targetVer);
+      showToast(msg, false, 6000);
+    } catch (err) {
+      showToast(`更新失败: ${err}`, true, 6000);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [checkingUpdate, installingUpdate, showToast, updateInfo]);
+
+  // WEB01: Strictly honor zero unsolicited network calls on startup — update checks run ONLY when user clicks.
+
   if (!boot) {
     return (
       <div
@@ -715,12 +761,74 @@ export default function App() {
                   : "未登录同步账号"}
               </span>
             </div>
-            <span style={{ fontSize: 11, opacity: 0.7 }}>{boot.platform}</span>
+            {boot.platform === "windows" ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={checkingUpdate || installingUpdate}
+                onClick={() => handleCheckUpdate(false)}
+                style={{ padding: "2px 8px", fontSize: 11 }}
+              >
+                {checkingUpdate ? "检查中" : `v${boot.app_version} · 检查更新`}
+              </button>
+            ) : (
+              <span style={{ fontSize: 11, opacity: 0.7 }}>v{boot.app_version} · {boot.platform}</span>
+            )}
           </div>
         </div>
       </aside>
 
       <main className="main-pane">
+        {updateInfo?.has_update &&
+          boot.platform === "windows" &&
+          dismissedUpdateVer !== updateInfo.latest_version && (
+            <div
+              className="card"
+              role="status"
+              style={{
+                marginBlockEnd: 14,
+                padding: "12px 16px",
+                borderColor: "color-mix(in srgb, var(--accent) 45%, transparent)",
+                background: "color-mix(in srgb, var(--accent) 7%, var(--bg-surface))",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 13.5 }}>
+                <strong>发现星语输入法 v{updateInfo.latest_version}</strong>
+                <span style={{ color: "var(--text-secondary)", marginInlineStart: 8 }}>
+                  当前 v{updateInfo.current_version} · 安装前自动校验官方 SHA-256 哈希
+                </span>
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={handleInstallUpdate}
+                >
+                  {installingUpdate ? "校验下载中..." : `立即更新 v${updateInfo.latest_version}`}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setSection("ecosystem")}
+                >
+                  详情
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setDismissedUpdateVer(updateInfo.latest_version)}
+                >
+                  暂不
+                </button>
+              </div>
+            </div>
+          )}
         {bootstrapStale && (
           <div
             className="card"
@@ -818,9 +926,15 @@ export default function App() {
         {section === "ecosystem" && (
           <EcosystemPage
             platform={boot.platform}
+            appVersion={boot.app_version}
             dataDir={boot.data_dir}
             deviceId={boot.device_id}
             serverRunning={boot.server_running}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            installingUpdate={installingUpdate}
+            onCheckUpdate={() => handleCheckUpdate(false)}
+            onInstallUpdate={handleInstallUpdate}
           />
         )}
       </main>

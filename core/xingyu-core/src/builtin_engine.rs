@@ -563,7 +563,9 @@ fn decode_shuangpin(
         if i < chars.len() {
             let last = chars[i];
             let is_last_seg = pidx + 1 == parts.len();
-            if !is_last_seg || last_initial_enabled {
+            let is_standalone_vowel =
+                matches!(last, 'a' | 'e' | 'o') && shuangpin_initial(scheme, last).is_none();
+            if !is_last_seg || last_initial_enabled || is_standalone_vowel {
                 raw_pairs.push(last.to_string());
                 let init = shuangpin_initial(scheme, last)
                     .map(|s| s.to_string())
@@ -2821,5 +2823,22 @@ mod tests {
         let (chem_snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
         assert_eq!(chem_snap.candidates.first().map(|c| c.text.as_str()), Some("亚甲二氧基"));
         let _ = std::fs::remove_dir_all(&extra_dir);
+
+        // Zero-initial single-key `a`/`e`/`o` in Xiaohe Shuangpin works even with last_initial_enabled=false
+        s.input.input_mode = "shuangpin".into();
+        s.input.shuangpin_scheme = "xiaohe".into();
+        s.input.last_initial_enabled = false;
+        for (code, expected) in [("a", "啊"), ("o", "哦"), ("e", "呃"), ("aa", "啊"), ("oo", "哦"), ("ai", "爱")] {
+            eng.clear();
+            for ch in code.chars() {
+                eng.process_key(ch as i32, 0, &s);
+            }
+            let (snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+            assert!(
+                snap.candidates.iter().any(|c| c.text == expected),
+                "xiaohe `{code}` missing `{expected}`: {:?}",
+                snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
     }
 }

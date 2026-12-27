@@ -132,9 +132,31 @@ pub fn render_wanxiang_custom_yaml(settings: &XingYuSettings) -> String {
     if !is_shuangpin {
         append_fuzzy_rules(&mut extra_algebra, &inp.fuzzy);
         if inp.super_jianpin {
-            // Standard commercial Quanpin super-jianpin (e.g. rwkk -> 让我看看, zg -> 中国, bir -> 比如)
+            // Standard Quanpin super-jianpin (e.g. rwkk -> 让我看看, zg -> 中国, bir -> 比如)
             extra_algebra.push_str("          - abbrev/^([zcs]h).+$/$1/\n");
             extra_algebra.push_str("          - abbrev/^([a-z]).+$/$1/\n");
+        }
+    } else {
+        // Allow direct single-key zero-initial vowels (`a` -> 啊, `e` -> 呃/额, `o` -> 哦)
+        // in Shuangpin without forcing double taps (`aa`/`ee`/`oo`), while keeping double taps valid
+        // and never colliding with schemes that assign `a`/`e` as consonant initials.
+        match inp.shuangpin_scheme.as_str() {
+            "ms" | "sogou" => {
+                extra_algebra.push_str("          - derive/^o([aeo])$/$1/\n");
+                extra_algebra.push_str("          - derive/^o([aeo])(\\d)$/$1$2/\n");
+            }
+            "ziguang" => {
+                extra_algebra.push_str("          - derive/^o([eo])$/$1/\n");
+                extra_algebra.push_str("          - derive/^o([eo])(\\d)$/$1$2/\n");
+            }
+            "abc" => {
+                extra_algebra.push_str("          - derive/^oo$/o/\n");
+                extra_algebra.push_str("          - derive/^oo(\\d)$/o$1/\n");
+            }
+            _ => {
+                extra_algebra.push_str("          - derive/^([aeo])\\1$/$1/\n");
+                extra_algebra.push_str("          - derive/^([aeo])\\1(\\d)$/$1$2/\n");
+            }
         }
     }
     if !extra_algebra.is_empty() {
@@ -209,40 +231,48 @@ pub struct PreparedSchemaConfig {
     pub hash: String,
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest for cache integrity verification (W24).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+/// Pure-Rust streaming FIPS 180-4 SHA-256 hasher for O(1)-RAM integrity checks (W24 / updater).
+pub(crate) struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+
+    fn compress_block(h: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -268,11 +298,59 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
-    let mut out = String::with_capacity(64);
-    for v in h {
-        out.push_str(&format!("{v:08x}"));
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress_block(&mut self.h, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress_block(&mut self.h, blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
-    out
+
+    pub(crate) fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            Self::compress_block(&mut self.h, &blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.buf;
+        Self::compress_block(&mut self.h, &blk);
+
+        let mut out = String::with_capacity(64);
+        for v in self.h {
+            out.push_str(&format!("{v:08x}"));
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest for cache integrity verification (W24).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 const XINGYU_MANAGED_DICT_HEADER: &str = "# XINGYU_MANAGED_EXTRA_DICTS\n";
@@ -748,6 +826,18 @@ mod tests {
             assert!(yaml_no_aux.contains("xform/◯/;/"), "aux off must keep semicolon restoration for {id}");
             assert!(!yaml_no_aux.contains("wanxiang_algebra:/pro/直接辅助"), "must not allow lowercase aux hijack for {id}");
             assert!(!yaml_no_aux.contains("abbrev/^([a-z]).+$/$1/"), "shuangpin {id} must not inject full super-jianpin");
+            match id {
+                "ms" | "sogou" => assert!(yaml_no_aux.contains("derive/^o([aeo])$/$1/"), "{id} must derive single a/e/o"),
+                "ziguang" => {
+                    assert!(yaml_no_aux.contains("derive/^o([eo])$/$1/"), "ziguang must derive single e/o");
+                    assert!(!yaml_no_aux.contains("derive/^o([aeo])$/$1/"), "ziguang must not collide with a=ch");
+                }
+                "abc" => {
+                    assert!(yaml_no_aux.contains("derive/^oo$/o/"), "abc must derive single o");
+                    assert!(!yaml_no_aux.contains("derive/^([aeo])\\1$/$1/"), "abc must not collide with a=zh,e=ch");
+                }
+                _ => assert!(yaml_no_aux.contains("derive/^([aeo])\\1$/$1/"), "{id} must derive single a/e/o"),
+            }
             if matches!(id, "ms" | "sogou" | "ziguang") {
                 assert!(!yaml_no_aux.contains("accept: semicolon"), "{id} must protect semicolon key");
             }

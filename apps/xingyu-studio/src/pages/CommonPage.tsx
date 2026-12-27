@@ -198,7 +198,7 @@ export const CommonPage: React.FC<CommonPageProps> = ({
           <div>
             <h2 className="card-title">拼音模式与双拼方案</h2>
             <p className="card-subtitle">
-              开箱默认标准全拼；进阶用户可一键开启小鹤、自然码、搜狗、微软等全部主流双拼方案。
+              开箱默认标准全拼；进阶用户可一键开启小鹤、自然码、微软、智能 ABC 等 8 套主流双拼方案。
             </p>
           </div>
           <div className="segmented">

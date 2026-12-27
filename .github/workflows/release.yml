@@ -51,6 +51,25 @@ jobs:
             throw "Invalid release tag '$($env:RELEASE_TAG)'. Expected semantic tag like v1.0.0 or v1.0.0-rc.1."
           }
           $ver = $Matches[1]
+          # WIN02: Verify ALL Windows version sources (tauri.conf.json, Studio Cargo.toml, root workspace Cargo.toml) match the release tag!
+          $studioConfVer = (Get-Content apps/xingyu-studio/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($studioConfVer -ne $ver) {
+            throw "Version mismatch: release tag is '$ver' but apps/xingyu-studio/src-tauri/tauri.conf.json has '$studioConfVer'."
+          }
+          $studioCargoRaw = Get-Content apps/xingyu-studio/src-tauri/Cargo.toml -Raw
+          if ($studioCargoRaw -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version in apps/xingyu-studio/src-tauri/Cargo.toml"
+          }
+          if ($Matches[1] -ne $ver) {
+            throw "Version mismatch: release tag is '$ver' but apps/xingyu-studio/src-tauri/Cargo.toml has '$($Matches[1])'."
+          }
+          $rootCargoRaw = Get-Content Cargo.toml -Raw
+          if ($rootCargoRaw -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse workspace version in Cargo.toml"
+          }
+          if ($Matches[1] -ne $ver) {
+            throw "Version mismatch: release tag is '$ver' but workspace Cargo.toml has '$($Matches[1])'."
+          }
           cmake -S platforms/windows -B platforms/windows/build -A x64
           cmake --build platforms/windows/build --config Release
           cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
@@ -87,8 +106,43 @@ jobs:
           gradle-version: "9.9.4"
       - name: Compile 16KB-aligned arm64 .so & unsigned release APK
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # CI01/CI02/CI03: Validate canonical SemVer digit widths (no leading zeros, no 64-bit overflow) BEFORE arithmetic
+          if [[ ! "${RELEASE_TAG}" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-(alpha|beta|rc)\.([1-9][0-9]?))?$ ]]; then
+            echo "ERROR: Invalid or out-of-bounds release tag '${RELEASE_TAG}'. Expected canonical vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N] with major<=2000, minor<100, patch<100."
+            exit 1
+          fi
+          VER_MAJOR="${BASH_REMATCH[1]}"
+          VER_MINOR="${BASH_REMATCH[2]}"
+          VER_PATCH="${BASH_REMATCH[3]}"
+          VER_PRE="${BASH_REMATCH[4]}"
+          PRE_KIND="${BASH_REMATCH[5]}"
+          PRE_NUM="${BASH_REMATCH[6]}"
+          VER="${VER_MAJOR}.${VER_MINOR}.${VER_PATCH}${VER_PRE}"
+          if (( VER_MAJOR > 2000 )); then
+            echo "ERROR: Major version exceeds 2000: ${VER}"
+            exit 1
+          fi
+          if [[ -z "${VER_PRE}" ]]; then
+            PRE_OFFSET=99
+          elif [[ "${PRE_KIND}" == "alpha" ]] && (( PRE_NUM >= 1 && PRE_NUM <= 19 )); then
+            PRE_OFFSET=$(( PRE_NUM ))
+          elif [[ "${PRE_KIND}" == "beta" ]] && (( PRE_NUM >= 1 && PRE_NUM <= 29 )); then
+            PRE_OFFSET=$(( 20 + PRE_NUM ))
+          elif [[ "${PRE_KIND}" == "rc" ]] && (( PRE_NUM >= 1 && PRE_NUM <= 48 )); then
+            PRE_OFFSET=$(( 50 + PRE_NUM ))
+          else
+            echo "ERROR: Prerelease number out of range in '${VER_PRE}' (use -alpha.1..19, -beta.1..29, or -rc.1..48)."
+            exit 1
+          fi
+          VER_CODE=$(( VER_MAJOR * 1000000 + VER_MINOR * 10000 + VER_PATCH * 100 + PRE_OFFSET ))
+          if (( VER_CODE < 1 || VER_CODE > 2100000000 )); then
+            echo "ERROR: Computed Android versionCode out of bounds: ${VER_CODE}"
+            exit 1
+          fi
           rustup target add aarch64-linux-android
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}"
           TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -108,7 +162,7 @@ jobs:
             END {
               if (count == 0) { print "FAIL: no ELF LOAD segments"; exit 1 }
             }'
-          (cd platforms/android && gradle assembleRelease --no-daemon)
+          (cd platforms/android && gradle assembleRelease --no-daemon -PxingyuVersionName="${VER}" -PxingyuVersionCode="${VER_CODE}")
           RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ZIP_LIST="$(unzip -l "${RAW_APK}")"
           grep -Fq "lib/arm64-v8a/libxingyu_ffi.so" <<< "${ZIP_LIST}"
@@ -171,6 +225,7 @@ jobs:
             echo "${KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
             APK_NAME="XingYuIME-${VER}-Android-arm64.apk"
             "${APKSIGNER}" sign \
+              --v4-signing-enabled false \
               --ks "${KS_PATH}" \
               --ks-pass env:KEYSTORE_PASS \
               --ks-key-alias "${KEY_ALIAS}" \
@@ -184,6 +239,7 @@ jobs:
               -alias "xingyu-community" -keypass "xingyu-community" -keyalg RSA -keysize 2048 -validity 3650 \
               -dname "CN=XingYu IME Community, OU=OpenSource, O=XingYu IME, C=CN"
             "${APKSIGNER}" sign \
+              --v4-signing-enabled false \
               --ks "${KS_PATH}" \
               --ks-pass "pass:xingyu-community" \
               --ks-key-alias "xingyu-community" \
@@ -191,6 +247,7 @@ jobs:
               --out "dist-android/${APK_NAME}" \
               android-staging/app-release-aligned-unsigned.apk
           fi
+          rm -f "dist-android/${APK_NAME}.idsig"
           "${APKSIGNER}" verify --verbose "dist-android/${APK_NAME}"
           SIGN_ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 "dist-android/${APK_NAME}")"
           grep -Fq "Verification successful" <<< "${SIGN_ALIGN_OUT}"

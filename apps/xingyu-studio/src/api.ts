@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountSummary,
   AiHealthReport,
+  AppUpdateInfo,
   BootstrapState,
   ExtraDictStatus,
   PrefRecord,
@@ -66,4 +67,7 @@ export const api = {
   removeExtraDict: (dictId: string) =>
     invoke<[ExtraDictStatus[], XingYuSettings]>("remove_extra_dict", { dictId }),
   notifyImeReload: () => invoke<boolean>("notify_ime_reload"),
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  downloadAndLaunchUpdate: (expectedVersion: string) =>
+    invoke<string>("download_and_launch_update", { expectedVersion }),
 };

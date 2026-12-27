@@ -302,6 +302,18 @@ export interface AiHealthReport {
   detail: string;
 }
 
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  installer_name: string;
+  installer_url: string;
+  installer_size: number;
+  expected_sha256: string;
+  release_notes: string;
+}
+
 export interface BootstrapState {
   settings: XingYuSettings;
   prefs: PrefRecord[];
@@ -313,6 +325,7 @@ export interface BootstrapState {
   data_dir: string;
   has_windows_server: boolean;
   server_running: boolean;
+  app_version: string;
   builtin_skins: SkinPreset[];
 }
 

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -22,9 +23,19 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.URI
+import java.net.URL
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * Commercial-grade Material Settings & Account Center for 星语输入法 (Android).
@@ -42,6 +53,34 @@ class MainActivity : AppCompatActivity() {
     private var builtinSkins: List<SkinPresetItem> = emptyList()
     private var activeTab: Int = 0
     private val io = Executors.newSingleThreadExecutor()
+
+    private data class AndroidUpdateInfo(
+        val currentVersion: String,
+        val latestVersion: String,
+        val hasUpdate: Boolean,
+        val apkName: String,
+        val apkUrl: String,
+        val apkSize: Long,
+        val expectedSha256: String,
+    )
+
+    companion object {
+        // AND03: Process-wide lock prevents concurrent APK downloads across Activity recreation
+        private val updateDownloadLock = Any()
+        // Public SHA-256 fingerprint of the official persistent Android release signing certificate
+        private const val OFFICIAL_RELEASE_CERT_SHA256 =
+            "6cc1079e4c45ebd68aeca20f211674e59cb802d797a297e3e7ffdfa6e39624bc"
+    }
+
+    @Volatile private var cachedUpdate: AndroidUpdateInfo? = null
+    @Volatile private var updateBusy: Boolean = false
+    private var updateStatusMessage: String = ""
+
+    private val allowedDownloadHosts = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
 
     private lateinit var contentContainer: LinearLayout
     private lateinit var tabRow: LinearLayout
@@ -167,7 +206,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderTabs() {
         tabRow.removeAllViews()
-        val titles = listOf("输入方案", "13套皮肤", "AI 混输", "云同步", "隐私关于")
+        val titles = listOf("输入方案", "13套皮肤", "AI 混输", "云同步", "更新关于")
         titles.forEachIndexed { idx, title ->
             val selected = idx == activeTab
             val tv = TextView(this).apply {
@@ -746,12 +785,437 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(card)
     }
 
+    private fun currentAppVersion(): String {
+        return runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.0.0"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isOfficialReleaseSigned(): Boolean {
+        return runCatching {
+            val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = packageManager.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                )
+                val si = info.signingInfo ?: return@runCatching false
+                // AND04: Require exact single current APK signer match (never accept rotated historical or multi-signer partial match)
+                if (si.hasMultipleSigners()) return@runCatching false
+                si.apkContentsSigners
+            } else {
+                packageManager.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.GET_SIGNATURES
+                ).signatures
+            } ?: return@runCatching false
+            if (certs.size != 1) return@runCatching false
+            val md = MessageDigest.getInstance("SHA-256")
+            val hex = md.digest(certs[0].toByteArray()).joinToString("") { "%02x".format(it) }
+            hex == OFFICIAL_RELEASE_CERT_SHA256
+        }.getOrDefault(false)
+    }
+
+    private data class SemVer(val major: Int, val minor: Int, val patch: Int, val pre: String?) : Comparable<SemVer> {
+        override fun compareTo(other: SemVer): Int {
+            if (major != other.major) return major.compareTo(other.major)
+            if (minor != other.minor) return minor.compareTo(other.minor)
+            if (patch != other.patch) return patch.compareTo(other.patch)
+            if (pre == null && other.pre == null) return 0
+            if (pre == null) return 1
+            if (other.pre == null) return -1
+            val a = pre.split('.')
+            val b = other.pre.split('.')
+            val len = maxOf(a.size, b.size)
+            for (i in 0 until len) {
+                if (i >= a.size) return -1
+                if (i >= b.size) return 1
+                val aNum = a[i].isNotEmpty() && a[i].all { it.isDigit() }
+                val bNum = b[i].isNotEmpty() && b[i].all { it.isDigit() }
+                val cmp = when {
+                    aNum && bNum -> if (a[i].length != b[i].length) a[i].length.compareTo(b[i].length) else a[i].compareTo(b[i])
+                    aNum -> -1
+                    bNum -> 1
+                    else -> a[i].compareTo(b[i])
+                }
+                if (cmp != 0) return cmp
+            }
+            return 0
+        }
+    }
+
+    private fun parseSemVer(raw: String): SemVer? {
+        val trimmed = raw.trim().trimStart('v', 'V')
+        val dash = trimmed.indexOf('-')
+        val core: String
+        val pre: String?
+        if (dash >= 0) {
+            core = trimmed.substring(0, dash)
+            pre = trimmed.substring(dash + 1)
+            val segs = pre.split('.')
+            if (pre.isEmpty() || segs.any { s ->
+                    s.isEmpty() || !s.all { it.isLetterOrDigit() || it == '-' } ||
+                        (s.length > 1 && s[0] == '0' && s.all { it.isDigit() })
+                }
+            ) return null
+        } else {
+            core = trimmed
+            pre = null
+        }
+        val parts = core.split('.')
+        if (parts.size != 3) return null
+        val major = parts[0].toIntOrNull() ?: return null
+        val minor = parts[1].toIntOrNull() ?: return null
+        val patch = parts[2].toIntOrNull() ?: return null
+        return SemVer(major, minor, patch, pre)
+    }
+
+    private fun isNewerSemVer(current: String, latest: String): Boolean {
+        val c = parseSemVer(current) ?: return false
+        val l = parseSemVer(latest) ?: return false
+        return l > c
+    }
+
+    private fun validateReleaseDownloadUrl(raw: String) {
+        val u = URI(raw)
+        require(u.scheme == "https") { "仅允许 HTTPS 下载地址" }
+        require(u.host == "github.com" && (u.port == -1 || u.port == 443)) { "下载地址域名不在官方白名单内" }
+        require(u.userInfo == null) { "下载地址不允许包含凭据" }
+        val p = u.path ?: ""
+        require(p.startsWith("/swy2018/XingYuIME/releases/download/") && !p.contains("..")) {
+            "下载地址不在官方发布目录内"
+        }
+    }
+
+    private fun openVerifiedHttps(rawUrl: String, allowReleaseRedirects: Boolean, readTimeoutMs: Int): HttpsURLConnection {
+        var cur = URI(rawUrl)
+        for (hop in 0..5) {
+            require(cur.scheme == "https") { "拒绝非 HTTPS 连接" }
+            require(cur.port == -1 || cur.port == 443) { "拒绝非标准端口" }
+            require(cur.userInfo == null) { "拒绝携带凭据的跳转" }
+            val host = cur.host ?: throw IllegalArgumentException("无效主机名")
+            if (hop == 0 && !allowReleaseRedirects) {
+                require(host == "api.github.com") { "API 主机不在白名单内" }
+            } else {
+                require(host in allowedDownloadHosts) { "拒绝跳转至未授权域名: $host" }
+            }
+            val conn = (URL(cur.toString()).openConnection() as HttpsURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 12_000
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", "XingYuIME-Android/${currentAppVersion()}")
+                if (!allowReleaseRedirects) {
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+            }
+            val code = conn.responseCode
+            if (code in 301..303 || code == 307 || code == 308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                require(allowReleaseRedirects && !loc.isNullOrBlank()) { "拒绝未授权重定向" }
+                cur = cur.resolve(loc)
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("下载重定向次数过多")
+    }
+
+    private fun readBoundedUtf8(conn: HttpsURLConnection, maxBytes: Int): String {
+        val code = conn.responseCode
+        require(code in 200..299) { "服务器返回 HTTP $code" }
+        conn.inputStream.use { ins ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                total += n
+                require(total <= maxBytes) { "响应内容超出安全上限" }
+                out.write(buf, 0, n)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    private fun parseSha256ForAsset(text: String, filename: String): String? {
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith('#')) continue
+            val wsIdx = trimmed.indexOfFirst { it.isWhitespace() }
+            if (wsIdx <= 0) continue
+            val hash = trimmed.substring(0, wsIdx).trim().lowercase()
+            val file = trimmed.substring(wsIdx).trim().removePrefix("*")
+            if (file == filename && hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return hash
+            }
+        }
+        return null
+    }
+
+    private fun sha256File(file: File, maxBytes: Long): String {
+        require(file.isFile && file.length() <= maxBytes) { "安装包体积异常" }
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        FileInputStream(file).use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                total += n
+                require(total <= maxBytes) { "安装包体积超出安全上限" }
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun fetchAndroidUpdate(): AndroidUpdateInfo {
+        val currentVer = currentAppVersion()
+        val apiConn = openVerifiedHttps(
+            "https://api.github.com/repos/swy2018/XingYuIME/releases/latest",
+            allowReleaseRedirects = false,
+            readTimeoutMs = 12_000,
+        )
+        val body = try {
+            readBoundedUtf8(apiConn, 256 * 1024)
+        } finally {
+            apiConn.disconnect()
+        }
+        val rel = JSONObject(body)
+        val latestVer = rel.optString("tag_name").trim().trimStart('v', 'V')
+        require(parseSemVer(latestVer) != null) { "无效的发布版本号: $latestVer" }
+        val hasNewer = isNewerSemVer(currentVer, latestVer)
+        val expectedApk = "XingYuIME-$latestVer-Android-arm64.apk"
+        val assets = rel.optJSONArray("assets") ?: JSONArray()
+
+        var apkUrl = ""
+        var apkSize = 0L
+        var sidecarUrl = ""
+        var sumsUrl = ""
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            when (a.optString("name")) {
+                expectedApk -> {
+                    apkUrl = a.optString("browser_download_url")
+                    apkSize = a.optLong("size", 0L)
+                }
+                "$expectedApk.sha256" -> sidecarUrl = a.optString("browser_download_url")
+                "SHA256SUMS.txt" -> sumsUrl = a.optString("browser_download_url")
+            }
+        }
+
+        if (!hasNewer) {
+            return AndroidUpdateInfo(currentVer, latestVer, false, expectedApk, "", 0L, "")
+        }
+        // AND01: Never silently claim up-to-date when a newer release exists without an official signed APK!
+        require(apkUrl.isNotEmpty()) {
+            "发现新版本 v$latestVer，但该版本尚未包含官方签名 Android 安装包 ($expectedApk)，请稍后重试或前往 Releases 查看"
+        }
+
+        validateReleaseDownloadUrl(apkUrl)
+        var expectedSha = ""
+        for (sumUrl in listOf(sidecarUrl, sumsUrl)) {
+            if (sumUrl.isEmpty() || expectedSha.isNotEmpty()) continue
+            runCatching {
+                validateReleaseDownloadUrl(sumUrl)
+                val c = openVerifiedHttps(sumUrl, allowReleaseRedirects = true, readTimeoutMs = 15_000)
+                val txt = try { readBoundedUtf8(c, 64 * 1024) } finally { c.disconnect() }
+                parseSha256ForAsset(txt, expectedApk)?.let { expectedSha = it }
+            }
+        }
+        require(expectedSha.length == 64) { "新版本缺少可验证的 SHA-256 校验值，已拒绝自动更新" }
+
+        return AndroidUpdateInfo(currentVer, latestVer, true, expectedApk, apkUrl, apkSize, expectedSha)
+    }
+
+    private fun downloadVerifiedApk(info: AndroidUpdateInfo): File = synchronized(updateDownloadLock) {
+        val maxApkBytes = 100L * 1024L * 1024L
+        validateReleaseDownloadUrl(info.apkUrl)
+        require(info.apkName == "XingYuIME-${info.latestVersion}-Android-arm64.apk") { "APK 文件名校验失败" }
+        require(info.expectedSha256.length == 64) { "缺少有效的 SHA-256 校验值" }
+
+        val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+        val finalFile = File(updatesDir, info.apkName)
+        if (finalFile.isFile) {
+            val existingHash = runCatching { sha256File(finalFile, maxApkBytes) }.getOrNull()
+            if (existingHash == info.expectedSha256) {
+                return@synchronized finalFile
+            }
+            finalFile.delete()
+        }
+
+        val partFile = File(updatesDir, "${info.apkName}.${UUID.randomUUID()}.part")
+        val conn = openVerifiedHttps(info.apkUrl, allowReleaseRedirects = true, readTimeoutMs = 120_000)
+        try {
+            val code = conn.responseCode
+            require(code in 200..299) { "下载 APK 返回 HTTP $code" }
+            val cl = conn.contentLengthLong
+            if (cl > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (100 MB)")
+            val md = MessageDigest.getInstance("SHA-256")
+            var written = 0L
+            conn.inputStream.use { ins ->
+                FileOutputStream(partFile).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        written += n
+                        if (written > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (100 MB)")
+                        md.update(buf, 0, n)
+                        fos.write(buf, 0, n)
+                    }
+                    fos.fd.sync()
+                }
+            }
+            val actual = md.digest().joinToString("") { "%02x".format(it) }
+            if (actual != info.expectedSha256) {
+                partFile.delete()
+                throw SecurityException("SHA-256 校验不匹配，已删除异常文件")
+            }
+            if (finalFile.exists()) finalFile.delete()
+            if (!partFile.renameTo(finalFile)) {
+                partFile.delete()
+                throw IllegalStateException("保存已校验安装包失败")
+            }
+            // Under process-wide updateDownloadLock, safe to remove obsolete cached APKs & orphaned temp parts
+            updatesDir.listFiles()?.forEach { f ->
+                if (f.name != finalFile.name && (f.name.endsWith(".part") || f.name.endsWith(".apk"))) {
+                    f.delete()
+                }
+            }
+            return@synchronized finalFile
+        } catch (t: Throwable) {
+            partFile.delete()
+            throw t
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun launchVerifiedApkInstall(apkFile: File) {
+        // AND02: Guard installer & settings intent launches so ActivityNotFoundException/SecurityException never crashes UI
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                updateStatusMessage = "⚠️ SHA-256 已校验通过。请在系统设置中开启「允许安装星语更新」，返回后再次点击即可直接安装。"
+                renderActiveTab()
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                )
+                return
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        }.onFailure { err ->
+            updateStatusMessage = "❌ 无法调起系统安装器：${err.message ?: "设备不支持应用内安装"}"
+            renderActiveTab()
+        }
+    }
+
     private fun renderPrivacyTab() {
+        val ver = currentAppVersion()
+        val info = cachedUpdate
+        val officialSigned = isOfficialReleaseSigned()
+
+        // 1. Built-in SHA-256 Verified Self-Updater Card (AND04: accurately reflect actual APK signing identity)
+        val signTag = if (officialSigned) "官方持久签名" else "调试/社区签名"
+        val updateCard = makeCard("版本更新 · 当前 v$ver（$signTag）")
+        val summary = when {
+            info?.hasUpdate == true -> {
+                val mb = if (info.apkSize > 0) String.format("%.1f MB", info.apkSize / (1024.0 * 1024.0)) else ""
+                if (officialSigned) {
+                    "发现新版本 v${info.latestVersion} $mb\n安装前自动校验官方 SHA-256 哈希，更新后保留全部个人词库与设置。"
+                } else {
+                    "发现官方正式版 v${info.latestVersion} $mb\n注意：当前安装的是非官方/社区签名构建，升级到官方正式签名版前请先备份词库并卸载当前版本。"
+                }
+            }
+            info != null -> "✅ 当前已是最新版本 v${info.currentVersion}。"
+            officialSigned -> "点击下方从 GitHub Releases 检查官方正式签名更新（强制 HTTPS + 流式 SHA-256 校验，无缝覆盖升级并保留词库）。"
+            else -> "当前构建为调试或社区临时签名，无法直接覆盖升级至官方正式签名版；正式发布包支持应用内无缝覆盖更新。"
+        }
+        updateCard.addView(makeSubtitle(summary))
+        if (updateStatusMessage.isNotEmpty()) {
+            updateCard.addView(makeSubtitle(updateStatusMessage))
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        btnRow.addView(makeActionButton(if (updateBusy) "处理中..." else "检查更新", primary = info?.hasUpdate != true) {
+            if (updateBusy) return@makeActionButton
+            updateBusy = true
+            updateStatusMessage = "正在连接 GitHub Releases 检查最新版本..."
+            renderActiveTab()
+            io.execute {
+                val result = runCatching { fetchAndroidUpdate() }
+                runOnUiThread {
+                    updateBusy = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    result.onSuccess { fetched ->
+                        cachedUpdate = fetched
+                        updateStatusMessage = if (fetched.hasUpdate) {
+                            "✨ 发现新版本 v${fetched.latestVersion}（SHA-256: ${fetched.expectedSha256.take(12)}…）"
+                        } else {
+                            "✅ 当前已是最新版本 v${fetched.currentVersion}"
+                        }
+                    }.onFailure { err ->
+                        updateStatusMessage = "❌ 检查更新失败：${err.message ?: "网络异常"}"
+                    }
+                    renderActiveTab()
+                }
+            }
+        })
+        if (info?.hasUpdate == true && officialSigned) {
+            btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+            btnRow.addView(makeActionButton(if (updateBusy) "校验下载中..." else "校验并更新 v${info.latestVersion}", primary = true) {
+                if (updateBusy) return@makeActionButton
+                updateBusy = true
+                updateStatusMessage = "正在下载 v${info.latestVersion} 并执行流式 SHA-256 校验..."
+                renderActiveTab()
+                io.execute {
+                    val result = runCatching { downloadVerifiedApk(info) }
+                    runOnUiThread {
+                        updateBusy = false
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        result.onSuccess { apkFile ->
+                            updateStatusMessage = "✅ SHA-256 校验通过，正在调起系统安装器..."
+                            renderActiveTab()
+                            launchVerifiedApkInstall(apkFile)
+                        }.onFailure { err ->
+                            updateStatusMessage = "❌ 更新失败：${err.message ?: "下载或校验异常"}"
+                            renderActiveTab()
+                        }
+                    }
+                }
+            })
+        } else if (info?.hasUpdate == true) {
+            btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+            btnRow.addView(makeActionButton("前往官方 Releases 迁移", primary = true) {
+                runCatching {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/swy2018/XingYuIME/releases/latest"))
+                    )
+                }.onFailure {
+                    updateStatusMessage = "❌ 无法打开浏览器，请手动访问 https://github.com/swy2018/XingYuIME/releases"
+                    renderActiveTab()
+                }
+            })
+        }
+        updateCard.addView(btnRow)
+        contentContainer.addView(updateCard)
+
+        // 2. Privacy & Open-Source Statement Card
         val card = makeCard("隐私保护与开源声明")
         card.addView(makeSubtitle(
             "• 零遥测 / 零广告 / 零云端上报：星语输入法所有打字、全拼/双拼解码、日语假名转换、台湾繁体转换及个人词频记忆均在本地离线完成。\n\n" +
                 "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输。\n\n" +
-                "• 按需联网：仅当您主动配置并开启「AI 混输」或登录自托管「云同步」时，才会向您指定的服务器发起请求；您的私密 AI Token 绝不会上传至同步服务器。\n\n" +
+                "• 按需联网：仅当您主动配置并开启「AI 混输」、登录自托管「云同步」、下载专业扩展词库或手动「检查更新」时，才会发起加密网络请求；您的私密 AI Token 绝不会上传至同步服务器。\n\n" +
                 "• 账号注销权：登录云同步后，您可随时在「云同步」页一键永久删除服务器上的全部个人数据。\n\n" +
                 "• 开源协议：Apache-2.0（内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md）。"
         ))

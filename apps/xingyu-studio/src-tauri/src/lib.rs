@@ -7,6 +7,7 @@ use xingyu_core::prefs::PrefRecord;
 use xingyu_core::settings::XingYuSettings;
 use xingyu_core::skins::{builtin_skins, SkinPreset};
 use xingyu_core::sync_client::{AccountSummary, AuthSession, SyncClient, SyncOutcome, UserProfile};
+use xingyu_core::updater::AppUpdateInfo;
 use xingyu_core::XingYuCore;
 
 pub struct AppState {
@@ -14,6 +15,7 @@ pub struct AppState {
     pub ai: Arc<AiClient>,
     pub sync: Arc<SyncClient>,
     pub data_dir: PathBuf,
+    pub cached_update: Mutex<Option<AppUpdateInfo>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,7 @@ pub struct BootstrapState {
     pub data_dir: String,
     pub has_windows_server: bool,
     pub server_running: bool,
+    pub app_version: String,
     pub builtin_skins: Vec<SkinPreset>,
 }
 
@@ -320,6 +323,7 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
             data_dir: data_dir.to_string_lossy().to_string(),
             has_windows_server: find_windows_server_exe().is_some(),
             server_running,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             builtin_skins: builtin_skins().to_vec(),
         })
     })
@@ -968,6 +972,150 @@ async fn notify_ime_reload() -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn launch_elevated_installer(installer_path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let verb: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = installer_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dir: Vec<u16> = installer_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            dir.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        return Err(format!(
+            "无法启动更新安装向导（ShellExecuteW={rc}，可能是 UAC 已被取消）；已校验的安装包保存在 {}",
+            installer_path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_app_update(state: State<'_, AppState>) -> Result<AppUpdateInfo, String> {
+    let cur = env!("CARGO_PKG_VERSION");
+    #[cfg(target_os = "windows")]
+    {
+        let info = xingyu_core::updater::check_windows_update(cur).await?;
+        if let Ok(mut guard) = state.cached_update.lock() {
+            *guard = Some(info.clone());
+        }
+        Ok(info)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        Ok(AppUpdateInfo {
+            current_version: cur.to_string(),
+            latest_version: cur.to_string(),
+            has_update: false,
+            release_url: format!("https://github.com/{}/releases", xingyu_core::updater::GITHUB_REPO),
+            installer_name: String::new(),
+            installer_url: String::new(),
+            installer_size: 0,
+            expected_sha256: String::new(),
+            release_notes: String::new(),
+        })
+    }
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    state: State<'_, AppState>,
+    expected_version: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let cur = env!("CARGO_PKG_VERSION");
+        let want_ver = expected_version.trim().trim_start_matches(['v', 'V']).to_string();
+        if want_ver.is_empty() || xingyu_core::updater::parse_semver(&want_ver).is_none() {
+            return Err("请先检查更新并确认有效的目标版本".to_string());
+        }
+        let cached = state
+            .cached_update
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let info = match cached {
+            Some(c) if c.has_update && !c.expected_sha256.is_empty() && c.latest_version == want_ver => c,
+            _ => {
+                let fresh = xingyu_core::updater::check_windows_update(cur).await?;
+                if let Ok(mut g) = state.cached_update.lock() {
+                    *g = Some(fresh.clone());
+                }
+                fresh
+            }
+        };
+        if !info.has_update || !xingyu_core::updater::is_newer_version(cur, &info.latest_version) {
+            return Err("当前已是最新版本，无需更新".to_string());
+        }
+        if info.latest_version != want_ver {
+            return Err(format!(
+                "检测到最新版本已变更为 v{}（原确认版本 v{}），请重新确认后再更新",
+                info.latest_version, want_ver
+            ));
+        }
+        let updates_dir = state.data_dir.join("updates");
+        let verified_path = xingyu_core::updater::download_verified_windows_installer(
+            cur,
+            &info.installer_url,
+            &info.installer_name,
+            &info.expected_sha256,
+            &updates_dir,
+        )
+        .await?;
+        let launch_path = verified_path.clone();
+        let expected_sha = info.expected_sha256.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // WIN01: Hold a FILE_SHARE_READ-only handle verified directly by SHA-256 across ShellExecuteW
+            // so no concurrent process can overwrite, rename, or delete the binary before launch.
+            let _locked_guard =
+                xingyu_core::updater::open_locked_verified_file(&launch_path, &expected_sha)?;
+            launch_elevated_installer(&launch_path)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(format!(
+            "SHA-256 校验通过，已启动星语输入法 v{} 安装向导",
+            info.latest_version
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        Err("当前平台请通过对应应用商店更新".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -981,6 +1129,7 @@ pub fn run() {
                 ai,
                 sync: Arc::new(SyncClient::new()),
                 data_dir,
+                cached_update: Mutex::new(None),
             });
             Ok(())
         })
@@ -1006,6 +1155,8 @@ pub fn run() {
             install_extra_dict,
             remove_extra_dict,
             notify_ime_reload,
+            check_app_update,
+            download_and_launch_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running XingYu Studio");

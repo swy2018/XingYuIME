@@ -1,69 +1,146 @@
 import React from "react";
-import { Cpu, Globe, ShieldCheck, Smartphone, Terminal } from "lucide-react";
+import { Download, Globe, RefreshCw, ShieldCheck, Smartphone, Terminal } from "lucide-react";
+import type { AppUpdateInfo } from "../types";
 
 interface EcosystemPageProps {
   platform: string;
+  appVersion: string;
   dataDir: string;
   deviceId: string;
   serverRunning: boolean;
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
 }
 
 const PLATFORMS = [
   {
-    name: "Windows 11 / 10",
-    stack: "C++20 COM TSF (28 KB) + Direct2D 候选窗 (98 KB) + Tauri 2 Studio",
-    status: "Phase 1 已编通",
+    name: "Windows 10 / 11",
+    stack: "x64 + x86 双架构 TSF · Direct2D 候选窗 · XingYu Studio · 内置 SHA-256 自动更新",
+    status: "正式支持",
     ready: true,
   },
   {
-    name: "云端与私有同步服务",
-    stack: "Rust Axum + SQLite WAL + Argon2id + JWT（支持官方云端 SaaS 与 Docker 私有部署）",
-    status: "协议就绪",
+    name: "Android 9 – 16",
+    stack: "arm64-v8a (16KB 页对齐) · Kotlin InputMethodService · 内置 SHA-256 在线更新",
+    status: "正式支持",
     ready: true,
   },
   {
-    name: "Android",
-    stack: "libxingyu_ffi.so (arm64) + Kotlin InputMethodService + Tauri 2 Mobile",
-    status: "Phase 2 架构就绪",
-    ready: false,
+    name: "iPhone & iPad",
+    stack: "iOS / iPadOS 16+ · 原生键盘扩展 · 随 App Store 自动更新",
+    status: "App Store",
+    ready: true,
   },
   {
-    name: "macOS",
-    stack: "XingYuCore.xcframework + Swift IMKInputController + Tauri 2 macOS",
-    status: "Phase 3 架构就绪",
-    ready: false,
+    name: "macOS 13+",
+    stack: "Universal2 (Apple Silicon + Intel) · InputMethodKit · SwiftUI 偏好设置",
+    status: "正式支持",
+    ready: true,
   },
   {
-    name: "iOS / iPadOS",
-    stack: "XingYuCore.xcframework + UIInputViewController + Tauri 2 iOS",
-    status: "Phase 3 架构就绪",
-    ready: false,
+    name: "自托管私有同步服务",
+    stack: "Rust Axum + SQLite WAL + Argon2id + CRDT 无冲突合并（支持 Docker 一键部署）",
+    status: "开源可自建",
+    ready: true,
   },
 ];
 
 export const EcosystemPage: React.FC<EcosystemPageProps> = ({
   platform,
+  appVersion,
   dataDir,
   deviceId,
   serverRunning,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
+  onCheckUpdate,
+  onInstallUpdate,
 }) => {
+  const sizeMb =
+    updateInfo && updateInfo.installer_size > 0
+      ? `${(updateInfo.installer_size / (1024 * 1024)).toFixed(1)} MB`
+      : "";
+
   return (
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">五端架构与闭源合规</h1>
+          <h1 className="page-title">五端生态与版本更新</h1>
           <p className="page-desc">
-            一套 Rust 核心驱动全平台，一套 Tauri 2 高质感设置与用户中心覆盖桌面与移动端。
+            一套 Rust 核心贯通桌面与移动五端，开源免费、零广告、零遥测，个人词库严格隔离。
           </p>
         </div>
       </div>
+
+      {/* Built-in SHA-256 Verified Self-Updater */}
+      <section className="card">
+        <div className="card-head">
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <RefreshCw size={17} style={{ color: "var(--accent)" }} />
+            <h2 className="card-title">软件版本与在线自更新</h2>
+          </div>
+          <span className="badge badge-accent">v{appVersion}</span>
+        </div>
+
+        <div className="item-row" style={{ alignItems: "flex-start" }}>
+          <div>
+            <div style={{ fontWeight: 650 }}>
+              {updateInfo?.has_update
+                ? `发现新版本 v${updateInfo.latest_version}${sizeMb ? ` · ${sizeMb}` : ""}`
+                : updateInfo
+                  ? `当前已是最新版本 v${updateInfo.current_version}`
+                  : `当前已安装星语输入法 v${appVersion}`}
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
+              {platform === "windows"
+                ? "Windows 端从官方 GitHub Releases 拉取安装包，并在启动安装向导前强制执行流式 SHA-256 哈希校验；更新全程自动保留你的个人词库与设置。"
+                : "Apple 平台随 App Store 自动推送更新；Windows 与 Android 端内置 SHA-256 校验自更新。"}
+            </div>
+            {updateInfo?.has_update && updateInfo.expected_sha256 && (
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 6, fontFamily: "monospace" }}>
+                SHA-256: {updateInfo.expected_sha256.slice(0, 16)}…{updateInfo.expected_sha256.slice(-16)}
+              </div>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+            {platform === "windows" && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={onCheckUpdate}
+                >
+                  <RefreshCw size={14} />
+                  {checkingUpdate ? "检查中..." : "检查更新"}
+                </button>
+                {updateInfo?.has_update && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={checkingUpdate || installingUpdate}
+                    onClick={onInstallUpdate}
+                  >
+                    <Download size={14} />
+                    {installingUpdate ? "下载校验中..." : `更新至 v${updateInfo.latest_version}`}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Platform Matrix */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Globe size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">全平台矩阵</h2>
+            <h2 className="card-title">五端统一架构</h2>
           </div>
           <span className="badge badge-accent">共享 xingyu-core</span>
         </div>
@@ -85,14 +162,14 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
         </div>
       </section>
 
-      {/* Clean-Room License Compliance */}
+      {/* Open-Source & Privacy Pledge */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <ShieldCheck size={17} style={{ color: "var(--ok)" }} />
-            <h2 className="card-title">100% 净室闭源路线 A 合规声明</h2>
+            <h2 className="card-title">开源协议与隐私边界</h2>
           </div>
-          <span className="badge badge-ok">零 GPL 传染</span>
+          <span className="badge badge-ok">Apache-2.0</span>
         </div>
 
         <div className="grid-2">
@@ -105,11 +182,11 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650 }}>
-              <Cpu size={15} style={{ color: "var(--accent)" }} />
-              完全原创自研部分（闭源专有）
+              <ShieldCheck size={15} style={{ color: "var(--accent)" }} />
+              零遥测与个人词库隔离
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              XingYuTSF.dll、XingYuServer.exe（Direct2D/DirectWrite）、xingyu-core（CRDT / AI / 同步引擎）、xingyu-sync-server 与本跨端 XingYu Studio 均为零拷贝原创代码。
+              所有打字解码、词频学习与置顶记忆均在本地离线完成。未登录仅存本机，登录后仅同步至本人私有账号空间，密码框自动零留存。
             </p>
           </div>
           <div
@@ -122,10 +199,10 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
           >
             <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650 }}>
               <Smartphone size={15} style={{ color: "var(--accent)" }} />
-              宽松许可第三方组件（保留署名）
+              开源免费与第三方署名
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              严格遵循各宽松许可第三方组件协议（BSD-3-Clause / CC-BY-4.0 / MIT / Apache-2.0），未包含任何 GPL / AGPL 传染性源码。
+              星语输入法以 Apache-2.0 协议永久免费开源，严格保留万象词库（CC-BY-4.0）及所有第三方依赖许可声明（详见 THIRD_PARTY_NOTICES.md）。
             </p>
           </div>
         </div>
@@ -140,8 +217,8 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
           </div>
         </div>
         <div className="item-row">
-          <span style={{ color: "var(--text-secondary)" }}>当前运行平台</span>
-          <span className="code-chip">{platform}</span>
+          <span style={{ color: "var(--text-secondary)" }}>当前版本与平台</span>
+          <span className="code-chip">v{appVersion} · {platform}</span>
         </div>
         <div className="item-row">
           <span style={{ color: "var(--text-secondary)" }}>Windows 悬浮窗服务 (Named Pipe)</span>

@@ -2,9 +2,9 @@
 
 [package]
 name = "xingyu-studio"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-license = "LicenseRef-Proprietary"
+license = "Apache-2.0"
 
 [lib]
 name = "xingyu_studio_lib"

@@ -8,6 +8,7 @@ pub mod schema_compiler;
 pub mod settings;
 pub mod skins;
 pub mod sync_client;
+pub mod updater;
 
 use crate::ai_client::{AiClient, AiHealthReport, AiRequest, AiResult};
 use crate::builtin_engine::BuiltinEngine;

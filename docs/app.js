@@ -22,6 +22,7 @@ const SKINS = [
 
 const SCENARIOS = {
   quanpin: {
+    editor: ['今晚把设计稿发给你，', 'Sending the draft tonight, ', '今夜デザイン案を送ります、'],
     preedit: "rw'kk",
     fullpy: "[rang'wo'kan'kan]",
     badge: '中',
@@ -33,12 +34,13 @@ const SCENARIOS = {
       { text: '让我', comment: '' },
     ],
     hint: [
-      '默认全拼模式支持超级简拼与末字声母（如输入 bir 即可候选「比如」）。',
+      '默认全拼支持超级简拼与末字声母补全（如输入 bir 即可候选「比如」）。',
       'Default Quanpin supports super-shorthand and trailing initial completion (e.g. bir → 比如).',
       'デフォルト全拼はスーパー略語と末尾子音補完に対応しています。',
     ],
   },
   shuangpin: {
+    editor: ['下周二飞往', 'Flying next Tuesday to ', '来週火曜日に出発：'],
     preedit: "bw'jk",
     fullpy: "[bei'jing]",
     badge: '双',
@@ -50,12 +52,13 @@ const SCENARIOS = {
       { text: '悲剧', comment: '' },
     ],
     hint: [
-      '小鹤双拼模式：保留末字声母且关闭全局超级简拼防串词；按 [ 上屏「北」，按 ] 上屏「京」；按 Shift+大写字母触发形码筛选。',
-      'Xiaohe Shuangpin: bracket partial commit ([ → 北, ] → 京) and explicit Shift+Letter auxiliary shape filtering.',
-      '小鶴双拼モード：[ / ] で先頭・末尾文字を単字確定、Shift+大文字で補助碼フィルタリング。',
+      '小鹤双拼模式下单键 a/e/o 直接出「啊/呃/哦」，[ / ] 以词定字，Shift+大写字母精准形码筛选。',
+      'Xiaohe Shuangpin supports single-key a/e/o vowels, [ / ] partial word commit, and Shift+Letter shape filtering.',
+      '小鶴双拼モードでは単キー a/e/o 直接入力、[ / ] 単字確定、Shift 補助碼フィルタに対応します。',
     ],
   },
   ai: {
+    editor: ['更新日志：', 'Release note: ', '更新メモ：'],
     preedit: 'wobacomfyuijpjbleantigravity',
     fullpy: '[UnimeType 3.0 2B]',
     badge: '✨AI',
@@ -65,12 +68,13 @@ const SCENARIOS = {
       { text: '握把', comment: '' },
     ],
     hint: [
-      '接入本地 / NAS 的 UnimeType 3.0 2B 模型，自动处理中英日超长混输、专有名词大小写与中英文盘古空格。',
-      'Optional self-hosted UnimeType 3.0 2B handles long CN/EN/JP sentences with smart casing and spacing.',
+      '接入本地或家庭 NAS 的 UnimeType 3.0 2B 模型，自动识别专有名词大小写与中英盘古空格。',
+      'Optional self-hosted UnimeType 3.0 2B converts long CN/EN/JP sentences with smart casing and spacing.',
       '自ホストの UnimeType 3.0 2B 連携で日中英混在の長文と大小文字・スペースを自動整形します。',
     ],
   },
   symbol: {
+    editor: ['新设备参数：', 'Hardware specs: ', '新しい機材：'],
     preedit: 'macbookpro / aaerfa / sjjnxk',
     fullpy: '[智能纠错 & 符号]',
     badge: '中',
@@ -82,12 +86,13 @@ const SCENARIOS = {
       { text: '✅', comment: 'dv' },
     ],
     hint: [
-      '完整覆盖搜狗同款快捷符号、数学希腊字母、品牌大小写自动纠正以及邮箱/网址后缀补全。',
-      'Full Sogou-compatible math/Greek symbol shortcuts, brand casing auto-correction, and URL/email completion.',
+      '内置数学与希腊字母快捷符号、品牌专有名词大小写自动纠错以及邮箱网址补全。',
+      'Built-in math & Greek symbol shortcuts, brand casing auto-correction, and URL/email completion.',
       '数学・ギリシャ記号ショートカット、ブランド名自動補正、メール/URL 補完を標準搭載。',
     ],
   },
   japanese: {
+    editor: ['メッセージ：', 'Message: ', 'メッセージ：'],
     preedit: 'yasashii / lla',
     fullpy: '[やさしい / ぁ]',
     badge: 'あ',
@@ -99,9 +104,9 @@ const SCENARIOS = {
       { text: '繁體轉換', comment: 'Ctrl+Shift+F' },
     ],
     hint: [
-      'Ctrl+Shift+J 一键切换纯日语输入（完整支持 lla/xtsu 小假名与汉字假名转换）；Ctrl+Shift+F 秒切台湾繁体。',
+      'Ctrl+Shift+J 秒切纯日语模式（支持 lla / xtsu 小假名与汉字转换），Ctrl+Shift+F 切换台湾正体。',
       'Ctrl+Shift+J switches to full Japanese mode (with lla/xtsu small kana); Ctrl+Shift+F toggles Taiwan Traditional.',
-      'Ctrl+Shift+J で小仮名 (lla/xtsu) 完全対応の日本語モードへ、Ctrl+Shift+F で台湾繁体へ即時切替。',
+      'Ctrl+Shift+J で小仮名対応の日本語モードへ、Ctrl+Shift+F で台湾正体へ即時切替。',
     ],
   },
 };
@@ -109,63 +114,68 @@ const SCENARIOS = {
 const WORKFLOWS = {
   common: {
     img: 'studio-common',
-    title: ['全拼与 8 大双拼方案一键热切', 'Quanpin & 8 Shuangpin schemes with instant hot-swap', '全拼と8種の双拼をワンクリック切替'],
+    chrome: ['星语设置中心 · 输入方案与双拼', 'XingYu Studio — Input Schemes', 'XingYu Studio — 入力方式'],
+    title: ['全拼与八大双拼一键热切', 'Quanpin & 8 Shuangpin schemes with instant hot-swap', '全拼と8種の双拼をワンクリック切替'],
     desc: [
-      '默认开箱即用全拼与超级简拼，也内置小鹤、自然码、微软、搜狗、智能 ABC、紫光、拼音加加、国标共 8 套双拼方案；完整支持末字声母补全、[ ] 以词定字、Shift+大写字母形码筛选与游戏防吞键。',
-      'Out-of-the-box Quanpin plus 8 built-in Shuangpin schemes (Xiaohe, Ziranma, MS, Sogou, ABC, Ziguang, Jiajia, GB). Includes bracket partial commit, explicit Shift-uppercase shape filter, and fullscreen game compatibility.',
-      '初期状態で全拼がすぐ使え、小鶴・自然碼・MS・Sogou など8種の双拼を内蔵。[ ] 単字確定、Shift 補助碼、ゲーム誤動作防止も備えます。',
+      '默认全拼开箱即用，也内置小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套主流双拼方案，小鹤/自然码/微软等方案支持单键 a/e/o 直出，并具备 [ / ] 以词定字与全屏游戏兼容。',
+      'Out-of-the-box Quanpin plus 8 built-in Shuangpin schemes with single-key a/e/o vowels on non-conflicting layouts (Xiaohe, Ziranma, Microsoft, etc.), bracket partial commit, explicit Shift-uppercase shape filter, and fullscreen game compatibility.',
+      '初期状態で全拼がすぐ使え、小鶴・自然碼・MS など8種の双拼を内蔵。非衝突配列での単キー a/e/o、[ / ] 単字確定、ゲーム互換も備えます。',
     ],
-    spec1: ['全拼超级简拼 · 8 大双拼 · 模糊音 · 中英日无缝切换', 'Quanpin shorthand · 8 Shuangpin · Fuzzy Pinyin · CN/EN/JP', '全拼・8種双拼・あいまい音・日中英シームレス切替'],
-    spec2: ['LoL / CS2 / FF14 / WoW 等全屏游戏自动切换非内嵌模式', 'Auto non-inline mode for LoL, CS2, FF14, WoW & terminals', 'LoL / CS2 / FF14 / WoW など全画面ゲーム自動非インライン'],
+    spec1: ['全拼简拼 · 8 套双拼 · 零声母单键优化 · 11 组模糊音', 'Quanpin shorthand · 8 Shuangpin · Single-key vowels · Fuzzy Pinyin', '全拼・8種双拼・単キー母音・11組あいまい音'],
+    spec2: ['全屏与无边框游戏自动防吞键，终端自动默认英文', 'Auto non-inline mode in fullscreen games; English default in terminals', '全画面ゲーム自動非インライン、ターミナル自動英語'],
     spec3: ['品牌大小写纠错（macbookpro → MacBook Pro）与邮箱网址补全', 'Brand casing correction (macbookpro → MacBook Pro) & URL completion', 'ブランド名自動補正とメール/URL 補完'],
   },
   appearance: {
     img: 'studio-appearance',
-    title: ['13 套商业级皮肤与 1:1 Direct2D 实时预览', '13 built-in themes with 1:1 Direct2D live preview', '13種の内蔵テーマと 1:1 リアルタイムプレビュー'],
+    chrome: ['星语设置中心 · 外观与悬浮栏', 'XingYu Studio — Appearance & Floating Bar', 'XingYu Studio — 外観設定'],
+    title: ['13 套内置皮肤与 1:1 实时预览', '13 built-in themes with 1:1 live preview', '13種の内蔵テーマと 1:1 リアルタイムプレビュー'],
     desc: [
-      '涵盖浅色经典、深色暗夜、宣纸、樱花、极光、赛博、高对比等 13 套内置皮肤，支持自由微调圆角、渐变角度、高亮样式（竖条/胶囊/下划线/描边/整块）、字体字重与悬浮状态栏开关。',
+      '涵盖浅色蓝白、深色暗夜、宣纸、樱花、极光、赛博、高对比等 13 套内置皮肤，支持自由微调圆角、渐变、高亮样式、字重与悬浮状态栏按钮，悬停候选词即可一键置顶或删词。',
       'Includes 13 curated light, dark, creative, and WCAG AAA high-contrast skins. Customize gradients, highlight styles, typography weight, opacity, and floating bar buttons with instant hot-reload.',
       'ライト・ダーク・和紙・桜・ハイコントラストまで13種を標準収録。角丸・ハイライト様式・フォント太さ・フローティングバーをリアルタイム調整。',
     ],
     spec1: ['跟随系统深浅色自动切换 · 支持保存个人自定义皮肤', 'System Light/Dark auto-switching · Save custom skin presets', 'OS 外観モード連動・カスタムテーマ保存対応'],
-    spec2: ['Windows 端已移除冗余托盘图标，仅保留清爽输入法指示与悬浮栏', 'Clean Windows experience with redundant tray icon removed', '冗長なトレイアイコンを廃止しすっきりした表示'],
+    spec2: ['极简任务栏与无冗余托盘设计，全屏自动隐藏状态栏', 'Clean desktop presence with auto-hide floating bar in fullscreen', '冗長なトレイ常駐を廃し、全画面時は自動非表示'],
     spec3: ['鼠标悬停候选词一键置顶首位、删词或还原默认排序', 'Hover any candidate to pin to #1, hide, or reset order', '候補ホバーで1位固定・非表示・初期化を実行'],
   },
   dict: {
     img: 'studio-dict',
-    title: ['万象 7 大可选专业词库与个人词库严格隔离', '7 optional Wanxiang dicts & isolated personal lexicon', '万象7種の専門辞書と個人辞書の厳格分離'],
+    chrome: ['星语设置中心 · 专业词库与短语', 'XingYu Studio — Dictionaries & Phrases', 'XingYu Studio — 専門辞書'],
+    title: ['七大可选专业词库与自定义短语', '7 optional specialty dicts & dynamic phrases', '7種の専門辞書とカスタム定型文'],
     desc: [
-      '内置 8 小时自动增量词库更新与搜狗同款自定义短语（支持 $year/$month/$day 动态日期宏），并支持一键勾选下载化学、医学、药品、动植物、诗词、方言、台风 7 大官方扩展词库。',
-      'Automatic 8-hour dictionary refresh, Sogou-style dynamic custom phrases ($year/$month/$day), plus one-click install for all 7 official Wanxiang specialty dictionaries.',
-      '8時間ごとの自動更新、動的日付マクロ対応の定型文、そして化学・医学・医薬品・動植物・漢詩・方言・台風の7種専門辞書をワンクリック導入。',
+      '内置 8 小时自动增量词库更新与自定义短语（支持 $year/$month/$day 动态日期宏），并支持一键按需安装化学、医学、药品、动植物、诗词、方言、台风七大专业扩展词库。',
+      'Automatic 8-hour dictionary refresh, dynamic custom phrases ($year/$month/$day), plus one-click install for all 7 official Wanxiang specialty dictionaries.',
+      '8時間ごとの自動更新、動的日付マクロ対応の定型文、7種の専門拡張辞書をワンクリックで導入できます。',
     ],
     spec1: ['未登录时个人词频与置顶记忆 100% 仅保存在本机', 'Personal frequency & pins stay 100% local when signed out', '未ログイン時は個人辞書・学習頻度を100%ローカル保存'],
-    spec2: ['公开仓库与公开安装包绝不包含任何开发者个人词库', 'Public repo & installers ship zero personal dictionaries', '公開リポジトリ・インストーラーに個人辞書は一切不含'],
-    spec3: ['支持导入已有外部置顶/删词记忆，无缝迁移多年打字习惯', 'Import legacy pin/delete memories seamlessly', '既存のピン留め・削除記憶のインポートに対応'],
+    spec2: ['公开仓库与安装包零个人词库残留，彻底隔离', 'Public repo & installers ship zero personal dictionaries', '公開リポジトリ・インストーラーに個人辞書は一切不含'],
+    spec3: ['支持导入已有外部置顶与删词记忆，无缝延续习惯', 'Import existing pin/delete memories seamlessly', '既存のピン留め・削除記憶のインポートに対応'],
   },
   ai: {
     img: 'studio-ai',
-    title: ['私有本地 / NAS AI 混输，长句中英日一次成文', 'Private local/NAS AI for long CN/EN/JP mixed sentences', 'プライベート AI による日中英長文一括変換'],
+    chrome: ['星语设置中心 · 私有 AI 混输', 'XingYu Studio — Private AI Transliteration', 'XingYu Studio — AI 変換'],
+    title: ['私有本地 / NAS AI 混输，长句一次成文', 'Private local/NAS AI for long mixed sentences', 'プライベート AI による日中英長文一括変換'],
     desc: [
-      '可接入运行在本机或家庭 NAS 的 UnimeType 3.0 2B 模型，支持自动 / 混合 / Tab 主动触发三种策略。AI 不可用或未开启时 100% 无感回退本地离线引擎，绝不卡顿。',
+      '可接入本机或家庭 NAS 运行的 UnimeType 3.0 2B 模型，支持自动、混合与 Tab 主动触发三种策略。AI 不可用或关闭时 100% 无感回退本地离线引擎。',
       'Optionally connect a local or home-NAS UnimeType 3.0 2B endpoint with Auto, Hybrid, or Tab-only trigger modes. Falls back seamlessly to local offline decoding with zero stutter.',
-      'ローカル PC や自宅 NAS の UnimeType 3.0 2B に接続可能。自動・ハイブリッド・Tab 手動の3モードを備え、オフライン時は遅延なくローカル変換へフォールバック。',
+      'ローカル PC や自宅 NAS の UnimeType 3.0 2B に接続可能。自動・ハイブリッド・Tab 手動の3モードを備え、オフライン時は遅延なくローカル変換へ戻ります。',
     ],
-    spec1: ['UnimeType 3.0 2B 实测仅占 ~1.9 GB 内存，延迟 ~700–900 ms', 'UnimeType 3.0 2B uses ~1.9 GB RAM at ~700–900 ms latency', 'UnimeType 3.0 2B は約 1.9GB RAM・約 700–900ms で動作'],
-    spec2: ['密码框自动零发送，支持自定义 Bearer Token 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
-    spec3: ['可基于个人常用语料在消费级显卡上用 QLoRA 15 分钟个性化增训', 'Fine-tune with QLoRA on a single consumer GPU in ~15–30 min', 'コンシューマー GPU で QLoRA 個別追加学習が可能'],
+    spec1: ['UnimeType 3.0 2B 仅占约 1.9 GB 内存，响应敏捷', 'UnimeType 3.0 2B runs in ~1.9 GB RAM with fast response', 'UnimeType 3.0 2B は約 1.9GB RAM で軽快動作'],
+    spec2: ['密码框自动阻断一切 AI 发送，支持私有 Bearer 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
+    spec3: ['支持使用个人语料进行本地轻量 LoRA 个性化微调', 'Supports local QLoRA personalization on consumer GPUs', 'ローカル GPU での軽量 LoRA 個別調整にも対応'],
   },
   account: {
     img: 'studio-account',
-    title: ['自托管多端 CRDT 私有同步，随时一键永久注销', 'Self-hosted CRDT sync with one-click account deletion', '自ホスト CRDT 同期とワンクリック完全アカウント削除'],
+    chrome: ['星语设置中心 · 多端私有同步', 'XingYu Studio — Private Multi-Device Sync', 'XingYu Studio — 多端末同期'],
+    title: ['自托管多端私有同步，随时一键注销', 'Self-hosted private sync with one-click deletion', '自ホスト多端末同期とワンクリック完全削除'],
     desc: [
-      '配套开源 Rust 同步服务端（Docker 一键部署），支持分项控制「外观与常规设置」「置顶/删词与自定义短语」「个人词频统计」三类同步开关；退出或切换账号时事务级防串写。',
-      'Pair with the open-source Rust sync server (Docker ready) with granular toggles for Settings, Pins/Phrases, and User Frequency. Account switches are strictly isolated to prevent cross-account bleed.',
-      'オープンソースの Rust 同期サーバー（Docker 対応）で設定・固定/定型文・学習頻度を個別に同期。アカウント切替時の混在を完全に防ぎます。',
+      '配套开源 Rust 轻量同步服务（支持 Docker 一键部署），可分项控制「外观与设置」「置顶与短语」「个人词频」三类同步开关，切换账号事务隔离防串写。',
+      'Pair with the open-source Rust sync server (Docker ready) with granular toggles for Settings, Pins/Phrases, and User Frequency. Account switches are strictly isolated.',
+      'オープンソースの Rust 同期サーバー（Docker 対応）で設定・固定/定型文・学習頻度を個別に同期。アカウント切替時の混在を防ぎます。',
     ],
-    spec1: ['默认强制 HTTPS/TLS 校验，内网 NAS HTTP 须显式手动开启', 'HTTPS/TLS enforced by default; LAN HTTP requires explicit opt-in', 'HTTPS/TLS を標準強制、LAN HTTP は明示オプトイン'],
-    spec2: ['多设备并发改词基于时间戳墓碑 CRDT 自动无冲突收敛', 'Conflict-free CRDT timestamp & tombstone convergence across 5 OSes', 'CRDT タイムスタンプ＆トゥームストーンで5端末無衝突収束'],
-    spec3: ['内置永久注销并删除云端全部账号数据，符合 App Store 5.1.1(v)', 'Built-in permanent account & cloud data erasure (App Store 5.1.1(v))', 'クラウドデータ含むアカウント完全削除をアプリ内に実装'],
+    spec1: ['默认强制 HTTPS 加密传输，内网直连须手动显式开启', 'HTTPS/TLS enforced by default; LAN HTTP requires explicit opt-in', 'HTTPS/TLS を標準強制、LAN HTTP は明示オプトイン'],
+    spec2: ['多设备并发改词基于时间戳自动无冲突合并', 'Conflict-free timestamp merge across all five platforms', 'タイムスタンプベースで5端末間を無衝突マージ'],
+    spec3: ['应用内支持随时永久注销账号并清空云端数据', 'Built-in permanent account & cloud data erasure', 'クラウドデータ含むアカウント完全削除をアプリ内に実装'],
   },
 };
 
@@ -177,9 +187,11 @@ let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
 let hydratedTag = 'v1.0.0';
+let hydratedSizes = { win: '', android: '', mac: '' };
+// 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
+let androidReleaseState = 'unknown';
 const skinButtons = new Map();
 
-// WEB01: Strictly validate any GitHub Release URL before writing to DOM `href` sinks!
 function safeGitHubReleaseUrl(raw) {
   if (typeof raw !== 'string') return null;
   try {
@@ -194,14 +206,72 @@ function safeGitHubReleaseUrl(raw) {
 }
 
 function renderReleaseLine() {
-  const el = $('#hero-release-line');
-  if (!el) return;
   const tag = hydratedTag;
-  el.textContent = lang === 'en'
-    ? `Current release ${tag} · Windows Setup (x64 + x86), macOS Universal2, Android 16KB APK & Xcode 26 iOS/iPadOS`
-    : lang === 'ja'
-      ? `最新バージョン ${tag} · Windows インストーラー (x64/x86)・macOS Universal2・Android 16KB APK・Xcode 26 iOS/iPadOS`
-      : `当前版本 ${tag} · 含 Windows 正式安装向导（x64 + x86）、macOS Universal2、Android 16KB APK 与 Xcode 26 iOS/iPadOS 工程`;
+  const el = $('#hero-release-line');
+  if (el) {
+    el.textContent = lang === 'en'
+      ? `${tag} · Verified Auto-Update / App Store`
+      : lang === 'ja'
+        ? `${tag} · 検証済アップデート / App Store`
+        : `${tag} · 校验自更新 / App Store`;
+  }
+  const winMeta = $('#win-version');
+  if (winMeta) {
+    const sz = hydratedSizes.win ? ` · ${hydratedSizes.win}` : '';
+    winMeta.textContent = lang === 'en'
+      ? `${tag}${sz} · x64 & x86 · Built-in Verified Auto-Update`
+      : lang === 'ja'
+        ? `${tag}${sz} · 64bit/32bit 対応 · 検証済自動更新内蔵`
+        : `${tag}${sz} · 64 位与 32 位完整支持 · 内置校验自更新`;
+  }
+  const androidMeta = $('#android-version');
+  const androidBadge = $('#android-badge');
+  const androidBtnLabel = $('#dl-android span');
+  if (androidMeta) {
+    if (androidReleaseState === 'missing') {
+      androidMeta.textContent = lang === 'en'
+        ? `${tag} · Official signed APK pending in this release`
+        : lang === 'ja'
+          ? `${tag} · 公式署名版 APK はこのリリースに含まれていません`
+          : `${tag} · 当前版本暂未包含官方持久签名 APK`;
+    } else if (androidReleaseState === 'official') {
+      const sz = hydratedSizes.android ? ` · ${hydratedSizes.android}` : '';
+      androidMeta.textContent = lang === 'en'
+        ? `${tag}${sz} · arm64-v8a · Built-in Verified Auto-Update`
+        : lang === 'ja'
+          ? `${tag}${sz} · arm64-v8a · 検証済自動更新内蔵`
+          : `${tag}${sz} · arm64-v8a · 内置校验自更新`;
+    } else {
+      androidMeta.textContent = lang === 'en'
+        ? `${tag} · arm64-v8a · Check GitHub Releases for latest signed APK`
+        : lang === 'ja'
+          ? `${tag} · arm64-v8a · GitHub Releases で最新署名版を確認`
+          : `${tag} · arm64-v8a · 请前往 GitHub Releases 获取最新官方签名包`;
+    }
+  }
+  if (androidBadge) {
+    androidBadge.textContent = androidReleaseState === 'official'
+      ? (lang === 'en' ? 'Official Signed' : lang === 'ja' ? '公式署名済' : '官方持久签名')
+      : androidReleaseState === 'missing'
+        ? (lang === 'en' ? 'Pending Official APK' : lang === 'ja' ? '公式版準備中' : '官方包暂未就绪')
+        : 'GitHub Releases';
+  }
+  if (androidBtnLabel) {
+    androidBtnLabel.textContent = androidReleaseState === 'official'
+      ? (lang === 'en' ? 'Download Android APK' : lang === 'ja' ? 'Android APK を入手' : '下载 Android APK')
+      : androidReleaseState === 'missing'
+        ? (lang === 'en' ? 'Official APK Unavailable' : lang === 'ja' ? '公式 APK 未公開' : '官方签名包暂不可用')
+        : (lang === 'en' ? 'Get APK on Releases' : lang === 'ja' ? 'Releases で APK を確認' : '前往 Releases 获取 APK');
+  }
+  const macMeta = $('#mac-version');
+  if (macMeta) {
+    const sz = hydratedSizes.mac ? ` · ${hydratedSizes.mac}` : '';
+    macMeta.textContent = lang === 'en'
+      ? `${tag}${sz} · Apple Silicon & Intel Universal2`
+      : lang === 'ja'
+        ? `${tag}${sz} · Apple Silicon & Intel Universal2`
+        : `${tag}${sz} · Apple Silicon & Intel 原生通用`;
+  }
 }
 
 try {
@@ -214,10 +284,10 @@ const langIdx = () => (lang === 'en' ? 1 : lang === 'ja' ? 2 : 0);
 function applyLanguage() {
   document.documentElement.lang = lang === 'en' ? 'en' : lang === 'ja' ? 'ja' : 'zh-CN';
   document.title = lang === 'en'
-    ? 'XingYu IME — Free Open-Source Trilingual (CN/EN/JP) 5-Platform IME'
+    ? 'XingYu IME — Open-Source Trilingual (CN/EN/JP) Input Method'
     : lang === 'ja'
-      ? '星語入力 · XingYu IME — 日中英3言語・5プラットフォーム対応オープンソース IME'
-      : '星语输入法 · XingYu IME — 开源商业级中英日三语五端输入法';
+      ? '星語入力 · XingYu IME — 日中英3言語対応オープンソース入力メソッド'
+      : '星语输入法 · XingYu IME — 开源中英日三语五端输入法';
 
   const btn = $('#language');
   if (btn) btn.textContent = LANG_LABEL[lang];
@@ -237,7 +307,6 @@ function applyLanguage() {
   renderWorkflow();
 }
 
-// WEB02: Build skin chips once and update aria-pressed & localized labels in place so keyboard focus is preserved!
 function renderSkinGrid() {
   const grid = $('#skin-grid');
   if (!grid) return;
@@ -273,12 +342,15 @@ function renderPlayground() {
   const sc = SCENARIOS[activeScenario] || SCENARIOS.quanpin;
   const sk = SKINS.find((x) => x.id === activeSkinId) || SKINS[0];
 
+  const editor = $('#mock-editor-text');
+  if (editor) editor.textContent = sc.editor[idx];
+
   const box = $('#ime-preview');
   box.style.background = sk.fill === 'linear' ? `linear-gradient(${sk.angle}deg, ${sk.bg}, ${sk.bg2})` : sk.bg;
   box.style.border = `${sk.bw}px solid ${sk.border}`;
   box.style.borderRadius = `${sk.radius}px`;
   box.style.padding = `${sk.py}px ${sk.px}px`;
-  box.style.boxShadow = `0 16px 36px -14px rgb(15 23 42 / ${sk.id === 'high_contrast' ? 0 : 0.25})`;
+  box.style.boxShadow = `0 18px 40px -16px rgb(13 23 41 / ${sk.id === 'high_contrast' ? 0 : 0.24})`;
 
   const pre = $('#ime-preedit');
   const full = $('#ime-fullpy');
@@ -307,7 +379,7 @@ function renderPlayground() {
 
     if (i === 0) {
       item.style.background = sk.hStyle === 'underline' ? 'transparent' : sk.hBg;
-      item.style.borderColor = sk.hStyle === 'outline' ? sk.hBorder : (sk.hStyle === 'underline' ? 'transparent' : sk.hBorder);
+      item.style.borderColor = sk.hStyle === 'underline' ? 'transparent' : sk.hBorder;
       item.style.color = sk.hText;
     } else {
       item.style.color = sk.text;
@@ -351,6 +423,8 @@ function renderWorkflow() {
   $('#workflow-spec1').textContent = wf.spec1[idx];
   $('#workflow-spec2').textContent = wf.spec2[idx];
   $('#workflow-spec3').textContent = wf.spec3[idx];
+  const chrome = $('#workflow-chrome-title');
+  if (chrome) chrome.textContent = wf.chrome[idx];
 
   const src = `assets/${wf.img}.webp`;
   const srcset = `assets/${wf.img}-800w.webp 800w, assets/${wf.img}.webp 1440w`;
@@ -403,41 +477,75 @@ async function hydrateLatestRelease() {
 
     const headerVer = $('#header-version');
     if (headerVer) {
-      headerVer.textContent = ver;
+      headerVer.textContent = `v${ver}`;
       headerVer.setAttribute('aria-label', `Version ${ver}`);
     }
 
+    const findExact = (name) => assets.find((a) => typeof a?.name === 'string' && a.name === name);
     const findAsset = (re) => assets.find((a) => typeof a?.name === 'string' && re.test(a.name));
-    const winSetup = findAsset(/Setup-x64\.exe$/i);
-    const winSha = findAsset(/Setup-x64\.exe\.sha256$/i);
-    const winZip = findAsset(/Windows-Portable.*\.zip$/i);
-    const macZip = findAsset(/macOS-Universal2.*\.zip$/i);
-    const androidApk = findAsset(/Android-arm64.*\.apk$/i);
-    const checksums = findAsset(/^SHA256SUMS\.txt$/i);
+    const winSetupName = `XingYuIME-${ver}-Setup-x64.exe`;
+    const androidApkName = `XingYuIME-${ver}-Android-arm64.apk`;
+    const winSetup = findExact(winSetupName);
+    const winSha = findExact(`${winSetupName}.sha256`);
+    const winZip = findExact(`XingYuIME-${ver}-Windows-Portable-x64-x86.zip`);
+    const macZip = findAsset(/^XingYuIME-macOS-Universal2-.*\.zip$/i);
+    // WEB07: Strictly match the official persistent-signed Android APK (never match ephemeral -community.apk)
+    const androidApk = findExact(androidApkName);
+    const androidSha = findExact(`${androidApkName}.sha256`);
+    const checksums = findExact('SHA256SUMS.txt');
 
     const winSetupUrl = safeGitHubReleaseUrl(winSetup?.browser_download_url);
     if (winSetup && winSetupUrl) {
-      const mb = (winSetup.size / (1024 * 1024)).toFixed(1);
+      hydratedSizes.win = `${(winSetup.size / (1024 * 1024)).toFixed(1)} MB`;
       $('#dl-win-setup').href = winSetupUrl;
       $('#hero-win-cta').href = winSetupUrl;
-      $('#win-version').textContent = `${tag} · ${winSetup.name} (${mb} MB) · x64 + x86 WoW64`;
     }
     const winZipUrl = safeGitHubReleaseUrl(winZip?.browser_download_url);
     if (winZipUrl) $('#dl-win-portable').href = winZipUrl;
     const winShaUrl = safeGitHubReleaseUrl(winSha?.browser_download_url);
     if (winShaUrl) $('#dl-win-sha').href = winShaUrl;
+
+    const androidUrl = safeGitHubReleaseUrl(androidApk?.browser_download_url);
+    const androidBtn = $('#dl-android');
+    const androidShaEl = $('#dl-android-sha');
+    if (androidApk && androidUrl) {
+      androidReleaseState = 'official';
+      hydratedSizes.android = `${(androidApk.size / (1024 * 1024)).toFixed(1)} MB`;
+      if (androidBtn) {
+        androidBtn.href = androidUrl;
+        androidBtn.removeAttribute('aria-disabled');
+        androidBtn.style.pointerEvents = '';
+        androidBtn.style.opacity = '';
+      }
+      const androidShaUrl = safeGitHubReleaseUrl(androidSha?.browser_download_url);
+      if (androidShaEl) {
+        if (androidShaUrl) {
+          androidShaEl.href = androidShaUrl;
+          androidShaEl.hidden = false;
+        } else {
+          androidShaEl.hidden = true;
+        }
+      }
+    } else {
+      // WEB07: Never pretend a community-only release has the official signed APK; disable direct links honestly
+      androidReleaseState = 'missing';
+      hydratedSizes.android = '';
+      if (androidBtn) {
+        androidBtn.removeAttribute('href');
+        androidBtn.setAttribute('aria-disabled', 'true');
+        androidBtn.style.pointerEvents = 'none';
+        androidBtn.style.opacity = '0.5';
+      }
+      if (androidShaEl) androidShaEl.hidden = true;
+    }
+
     const macUrl = safeGitHubReleaseUrl(macZip?.browser_download_url);
     if (macZip && macUrl) {
-      const mb = (macZip.size / (1024 * 1024)).toFixed(1);
+      hydratedSizes.mac = `${(macZip.size / (1024 * 1024)).toFixed(1)} MB`;
       $('#dl-mac').href = macUrl;
-      $('#mac-version').textContent = `${tag} · ${macZip.name} (${mb} MB)`;
     }
-    const androidUrl = safeGitHubReleaseUrl(androidApk?.browser_download_url);
-    if (androidApk && androidUrl) {
-      const mb = (androidApk.size / (1024 * 1024)).toFixed(1);
-      $('#dl-android').href = androidUrl;
-      $('#android-version').textContent = `${tag} · ${androidApk.name} (${mb} MB) · 16KB Aligned`;
-    }
+    renderReleaseLine();
+
     const checksumsUrl = safeGitHubReleaseUrl(checksums?.browser_download_url);
     const releasePageUrl = safeGitHubReleaseUrl(rel.html_url);
     if (checksumsUrl) {
@@ -446,7 +554,6 @@ async function hydrateLatestRelease() {
       $('#dl-checksums').href = releasePageUrl;
     }
   } catch {
-    // Graceful static fallback to GitHub Releases page
     $('#dl-checksums').href = RELEASES_PAGE;
   }
 }
@@ -457,7 +564,6 @@ $('#language')?.addEventListener('click', () => {
   applyLanguage();
 });
 
-// Close mobile popover menu on link navigation
 document.querySelectorAll('#site-menu a').forEach((a) => {
   a.addEventListener('click', () => {
     const menu = $('#site-menu');
