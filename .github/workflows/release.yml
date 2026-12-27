@@ -109,13 +109,15 @@ jobs:
             }'
           (cd platforms/android && gradle assembleRelease --no-daemon)
           RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          unzip -l "${RAW_APK}" | grep -q "lib/arm64-v8a/libxingyu_ffi.so"
-          unzip -l "${RAW_APK}" | grep -q "assets/THIRD_PARTY_NOTICES.md"
-          unzip -l "${RAW_APK}" | grep -q "assets/LICENSE"
+          ZIP_LIST="$(unzip -l "${RAW_APK}")"
+          grep -Fq "lib/arm64-v8a/libxingyu_ffi.so" <<< "${ZIP_LIST}"
+          grep -Fq "assets/THIRD_PARTY_NOTICES.md" <<< "${ZIP_LIST}"
+          grep -Fq "assets/LICENSE" <<< "${ZIP_LIST}"
           mkdir -p android-staging
           ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -name zipalign | sort -V | tail -n 1)"
           "${ZIPALIGN}" -f -P 16 4 "${RAW_APK}" android-staging/app-release-aligned-unsigned.apk
-          "${ZIPALIGN}" -c -P 16 -v 4 android-staging/app-release-aligned-unsigned.apk | grep -q "Verification successful"
+          ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 android-staging/app-release-aligned-unsigned.apk)"
+          grep -Fq "Verification successful" <<< "${ALIGN_OUT}"
           cp LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md android-staging/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -162,7 +164,8 @@ jobs:
             --out dist-android/XingYuIME-Android-arm64-signed.apk \
             android-staging/app-release-aligned-unsigned.apk
           "${APKSIGNER}" verify --verbose dist-android/XingYuIME-Android-arm64-signed.apk
-          "${ZIPALIGN}" -c -P 16 -v 4 dist-android/XingYuIME-Android-arm64-signed.apk | grep -q "Verification successful"
+          SIGN_ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 dist-android/XingYuIME-Android-arm64-signed.apk)"
+          grep -Fq "Verification successful" <<< "${SIGN_ALIGN_OUT}"
           cp android-staging/LICENSE android-staging/THIRD_PARTY_NOTICES.md android-staging/PRIVACY.md dist-android/
           (cd dist-android && zip -r "${GITHUB_WORKSPACE}/XingYuIME-Android-arm64-signed.zip" .)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -193,7 +196,10 @@ jobs:
             -project platforms/apple/XingYuIME.xcodeproj \
             -scheme XingYuIME_macOS \
             -configuration Release \
+            -destination 'generic/platform=macOS' \
             -derivedDataPath platforms/apple/build/macos \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
           PROD_DIR="platforms/apple/build/macos/Build/Products/Release"

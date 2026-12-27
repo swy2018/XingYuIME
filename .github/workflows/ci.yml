@@ -142,14 +142,15 @@ jobs:
           set -euo pipefail
           gradle assembleDebug --no-daemon
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          unzip -l "${APK}" | grep -q "lib/arm64-v8a/libxingyu_ffi.so"
-          unzip -l "${APK}" | grep -q "assets/THIRD_PARTY_NOTICES.md"
-          unzip -l "${APK}" | grep -q "assets/LICENSE"
+          ZIP_LIST="$(unzip -l "${APK}")"
+          grep -Fq "lib/arm64-v8a/libxingyu_ffi.so" <<< "${ZIP_LIST}"
+          grep -Fq "assets/THIRD_PARTY_NOTICES.md" <<< "${ZIP_LIST}"
+          grep -Fq "assets/LICENSE" <<< "${ZIP_LIST}"
           ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -name zipalign | sort -V | tail -n 1)"
           OUT="$("${ZIPALIGN}" -c -P 16 -v 4 "${APK}")"
-          echo "${OUT}" | grep -E "libxingyu_ffi.so|Verification"
-          echo "${OUT}" | grep -q "lib/arm64-v8a/libxingyu_ffi.so (OK"
-          echo "${OUT}" | grep -q "Verification successful"
+          grep -E "libxingyu_ffi.so|Verification" <<< "${OUT}"
+          grep -Fq "lib/arm64-v8a/libxingyu_ffi.so (OK" <<< "${OUT}"
+          grep -Fq "Verification successful" <<< "${OUT}"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -183,7 +184,10 @@ jobs:
             -project platforms/apple/XingYuIME.xcodeproj \
             -scheme XingYuIME_macOS \
             -configuration Release \
+            -destination 'generic/platform=macOS' \
             -derivedDataPath platforms/apple/build/macos \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
           APP="platforms/apple/build/macos/Build/Products/Release/XingYuIME.app"
