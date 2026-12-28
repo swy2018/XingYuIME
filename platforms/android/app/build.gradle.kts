@@ -10,8 +10,8 @@ android {
         applicationId = "com.xingyuime.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1000299
-        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.2"
+        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1010099
+        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

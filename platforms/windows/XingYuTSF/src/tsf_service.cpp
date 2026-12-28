@@ -43,6 +43,119 @@ struct LaunchServerTask {
     std::wstring dll_path;
 };
 
+bool IsInstallLockActive(const std::wstring& app_dir) {
+    std::wstring lock_path = app_dir + L"\\.xingyu_install.lock";
+    HANDLE hf = CreateFileW(lock_path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fsize{};
+    bool got_size = (GetFileSizeEx(hf, &fsize) != FALSE);
+    char buf[256] = {};
+    DWORD rd = 0;
+    bool full_read_ok = got_size && fsize.QuadPart > 0 && fsize.QuadPart <= static_cast<LONGLONG>(sizeof(buf) - 1) &&
+        (ReadFile(hf, buf, static_cast<DWORD>(fsize.QuadPart), &rd, nullptr) != FALSE) &&
+        (rd == static_cast<DWORD>(fsize.QuadPart));
+    FILETIME ft_write{};
+    bool got_time = (GetFileTime(hf, nullptr, nullptr, &ft_write) != FALSE);
+    CloseHandle(hf);
+
+    // WIN01-B / WIN01-C: Prefer exact installer process-liveness verification (pid + creation time) so long
+    // installs or error dialogs NEVER expire the lock while Setup is alive, yet crashed installs clear immediately!
+    // Strictly validate numeric format, bounds, overflow, and exact field delimiters; distinguish confirmed exit
+    // from query failure or access denied (falling through to bounded 5-minute TTL whenever unverifiable!).
+    auto parse_strict_u32 = [](const std::string& s, size_t start, uint32_t& out, size_t& end_pos) -> bool {
+        if (start >= s.size()) return false;
+        uint64_t val = 0;
+        size_t i = start;
+        while (i < s.size()) {
+            unsigned char ch = static_cast<unsigned char>(s[i]);
+            if (ch < '0' || ch > '9') break;
+            val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+            if (val > 0xFFFFFFFFULL) return false;
+            ++i;
+        }
+        if (i == start) return false;
+        out = static_cast<uint32_t>(val);
+        end_pos = i;
+        return true;
+    };
+    auto is_field_delim = [](const std::string& s, size_t pos) -> bool {
+        return pos == s.size() || s[pos] == ';' || s[pos] == '\r' || s[pos] == '\n';
+    };
+
+    if (full_read_ok && rd > 0) {
+        std::string payload(buf, rd);
+        auto ppos = payload.find("pid=");
+        if (ppos != std::string::npos && (ppos == 0 || payload[ppos - 1] == ';' || payload[ppos - 1] == '\n')) {
+            uint32_t parsed_pid = 0;
+            size_t pid_end = 0;
+            if (parse_strict_u32(payload, ppos + 4, parsed_pid, pid_end) &&
+                parsed_pid > 0 && is_field_delim(payload, pid_end)) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(parsed_pid));
+                if (hp) {
+                    DWORD ec = 0;
+                    bool got_ec = (GetExitCodeProcess(hp, &ec) != FALSE);
+                    if (got_ec && ec != STILL_ACTIVE) {
+                        // Confirmed exited!
+                        CloseHandle(hp);
+                        return false;
+                    }
+                    bool ct_verified = false;
+                    bool ct_match = false;
+                    if (got_ec && ec == STILL_ACTIVE) {
+                        auto cpos = payload.find("ct=");
+                        if (cpos != std::string::npos && (cpos == 0 || payload[cpos - 1] == ';' || payload[cpos - 1] == '\n')) {
+                            uint32_t hi = 0, lo = 0;
+                            size_t hi_end = 0, lo_end = 0;
+                            if (parse_strict_u32(payload, cpos + 3, hi, hi_end) &&
+                                hi_end < payload.size() && payload[hi_end] == ':' &&
+                                parse_strict_u32(payload, hi_end + 1, lo, lo_end) &&
+                                is_field_delim(payload, lo_end)) {
+                                FILETIME ct{}, ex{}, kr{}, us{};
+                                if (GetProcessTimes(hp, &ct, &ex, &kr, &us)) {
+                                    ct_verified = true;
+                                    ct_match = (ct.dwHighDateTime == hi && ct.dwLowDateTime == lo);
+                                }
+                            }
+                        }
+                    }
+                    CloseHandle(hp);
+                    if (ct_verified) return ct_match;
+                    // Query failed or ct missing/malformed -> fall through to bounded 5-minute TTL below!
+                } else {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_INVALID_PARAMETER) {
+                        // Installer PID no longer exists.
+                        return false;
+                    }
+                    // ERROR_ACCESS_DENIED or other error: cannot verify ct against PID reuse -> fall through to 5m TTL!
+                }
+            }
+        }
+    }
+
+    // Fallback safety net if lock file had no/oversized/unverifiable PID payload:
+    // valid ONLY for [now - 5m, now] (rejects ANY future timestamp so TTL can NEVER exceed 300s!).
+    if (!got_time) return false;
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER now_u{}, mod_u{};
+    now_u.LowPart = now_ft.dwLowDateTime;
+    now_u.HighPart = now_ft.dwHighDateTime;
+    mod_u.LowPart = ft_write.dwLowDateTime;
+    mod_u.HighPart = ft_write.dwHighDateTime;
+    if (mod_u.QuadPart > now_u.QuadPart) {
+        return false;
+    }
+    if ((now_u.QuadPart - mod_u.QuadPart) > 300ULL * 10000000ULL) {
+        return false;
+    }
+    return true;
+}
+
 DWORD WINAPI LaunchServerThreadProc(LPVOID param) {
     std::unique_ptr<LaunchServerTask> task(static_cast<LaunchServerTask*>(param));
     HMODULE mod = task ? task->pinned_mod : nullptr;
@@ -51,14 +164,18 @@ DWORD WINAPI LaunchServerThreadProc(LPVOID param) {
         auto slash = dir.find_last_of(L"\\/");
         if (slash != std::wstring::npos) {
             dir.resize(slash);
+            std::wstring app_dir = dir;
             std::wstring exe = dir + L"\\XingYuServer.exe";
             if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 auto parent_slash = dir.find_last_of(L"\\/");
                 if (parent_slash != std::wstring::npos) {
-                    exe = dir.substr(0, parent_slash) + L"\\XingYuServer.exe";
+                    app_dir = dir.substr(0, parent_slash);
+                    exe = app_dir + L"\\XingYuServer.exe";
                 }
             }
-            if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            // WIN01 / WIN03: NEVER auto-spawn XingYuServer.exe while installer or rollback holds .xingyu_install.lock!
+            if (!IsInstallLockActive(dir) && !IsInstallLockActive(app_dir) &&
+                GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 STARTUPINFOW si{ sizeof(si) };
                 PROCESS_INFORMATION pi{};
                 if (CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
@@ -1515,6 +1632,11 @@ STDMETHODIMP XingYuTextService::Deactivate() {
 void XingYuTextService::ArmMouseTapGuard() {
     g_tls_mouse_activity = false;
     mod_tap_ui_seq_ = ReadServerUiInteractSeq();
+    mod_tap_fg_hwnd_ = GetForegroundWindow();
+    // TSF03: Reset async key-press LSB for all mouse buttons so cross-thread quick clicks are detected on KeyUp
+    for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+        (void)GetAsyncKeyState(mvk);
+    }
     if (!g_tls_mouse_hook) {
         g_tls_mouse_hook = SetWindowsHookExW(WH_MOUSE, ModTapMouseHookProc, nullptr, GetCurrentThreadId());
     }
@@ -2004,6 +2126,10 @@ bool XingYuTextService::ShouldEatKeyDown(
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
         case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END: case VK_DELETE:
         case VK_F2:
+            return finish(true);
+        case VK_F6: case VK_F7: case VK_F8: case VK_F9: case VK_F10:
+            // TSF01: Eat Japanese script conversion keys ONLY in active Japanese composition with no modifiers!
+            return finish(cached_ja_mode_ && !shift && !ctrl);
         case VK_OEM_1: case VK_OEM_2: case VK_OEM_3: case VK_OEM_4: case VK_OEM_5:
         case VK_OEM_6: case VK_OEM_7: case VK_OEM_COMMA: case VK_OEM_PERIOD:
         case VK_OEM_MINUS: case VK_OEM_PLUS:
@@ -2023,6 +2149,17 @@ bool XingYuTextService::ShouldEatKeyDown(
     }
     if (!shift && vk >= 'A' && vk <= 'Z') return finish(true);
     if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return finish(true);
+    if (cached_full_shape_) {
+        // TSF02: Route ALL printable ASCII/OEM keys (including Shift+[ / Shift+] / Shift+\) to full-width converter
+        if ((vk >= '0' && vk <= '9') || vk == VK_SPACE ||
+            vk == VK_OEM_1 || vk == VK_OEM_2 || vk == VK_OEM_3 || vk == VK_OEM_4 ||
+            vk == VK_OEM_5 || vk == VK_OEM_6 || vk == VK_OEM_7 || vk == VK_OEM_8 ||
+            vk == VK_OEM_102 || vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD ||
+            vk == VK_OEM_MINUS || vk == VK_OEM_PLUS ||
+            IsChinesePunctVk(vk, shift) || (shift && vk >= 'A' && vk <= 'Z')) {
+            return finish(true);
+        }
+    }
     return false;
 }
 
@@ -2030,6 +2167,8 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
     cached_composing_ = composing;
     cached_ascii_mode_ = (flags & xingyu::ipc::kRespFlagAsciiMode) != 0;
     cached_ascii_punct_ = (flags & xingyu::ipc::kRespFlagAsciiPunct) != 0;
+    cached_full_shape_ = (flags & xingyu::ipc::kRespFlagFullShape) != 0;
+    cached_ja_mode_ = (flags & xingyu::ipc::kRespFlagModeJa) != 0;
     cached_shift_switch_ = (flags & xingyu::ipc::kRespFlagShiftSwitch) != 0;
     bool has_side_bits = (flags & (xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight)) != 0;
     cached_lshift_switch_ = has_side_bits
@@ -2957,7 +3096,23 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
     return S_OK;
 }
 
-// ---------- ITfKeyEventSink (Pure TestKey vs Single-Execution KeyDown/KeyUp) ----------
+// ---------- ITfKeyEventSink (Pure Passive Modifier Tap Observation + Single-Execution KeyDown) ----------
+
+namespace {
+bool AnyNonModKeyHeld(const BYTE ks[256]) {
+    for (UINT k = 0x08; k <= 0xFE; ++k) {
+        if (k == VK_SHIFT || k == VK_LSHIFT || k == VK_RSHIFT ||
+            k == VK_CONTROL || k == VK_LCONTROL || k == VK_RCONTROL ||
+            k == VK_MENU || k == VK_LMENU || k == VK_RMENU ||
+            k == VK_LWIN || k == VK_RWIN ||
+            k == VK_CAPITAL || k == VK_NUMLOCK || k == VK_SCROLL) {
+            continue;
+        }
+        if ((ks[k] & 0x80) != 0) return true;
+    }
+    return false;
+}
+} // namespace
 
 STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
@@ -2966,59 +3121,12 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
     BYTE ks[256]{};
     GetKeyboardState(ks);
 
-    // KEY02 / SHIFT03: Track Shift/Ctrl press cleanly; ANY cancel branch must disarm the thread-local mouse hook!
+    // KEY02 / SHIFT-FIX: NEVER return *pfEaten = TRUE for Shift or Ctrl in OnTestKeyDown!
+    // Returning TRUE in OnTestKeyDown causes Windows CtfImmProcessKey to rewrite WM_KEYDOWN(VK_SHIFT/VK_CONTROL)
+    // into VK_PROCESSKEY (0xE5) BEFORE the host app sees it — breaking Shift+Delete on Desktop, Shift+Click,
+    // accelerators, and games even if OnKeyDown returns FALSE! Observe passively and always pass through.
     UINT sh = NormalizeShiftVk(vk, lParam);
     if (sh != 0) {
-        if (ctrl_tap_vk_ != 0 && !ctrl_cancelled_) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-        }
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-    UINT ct = NormalizeCtrlVk(vk, lParam);
-    if (ct != 0) {
-        if (shift_tap_vk_ != 0 && !shift_cancelled_) {
-            CancelPendingModifierTaps();
-            shift_cancelled_ = true;
-        }
-        SyncSharedState();
-        *pfEaten = cached_ctrl_switch_ ? TRUE : FALSE;
-        return S_OK;
-    }
-    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0) {
-        CancelPendingModifierTaps();
-        shift_cancelled_ = true;
-        ctrl_cancelled_ = true;
-    }
-    *pfEaten = ShouldEatKeyDown(pic, wParam, lParam, ks, true) ? TRUE : FALSE;
-    return S_OK;
-}
-
-STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-    if (!pfEaten) return E_INVALIDARG;
-    UINT vk = static_cast<UINT>(wParam);
-    BYTE ks[256]{};
-    GetKeyboardState(ks);
-
-    auto any_non_mod_held = [&]() -> bool {
-        for (UINT k = 0x08; k <= 0xFE; ++k) {
-            if (k == VK_SHIFT || k == VK_LSHIFT || k == VK_RSHIFT ||
-                k == VK_CONTROL || k == VK_LCONTROL || k == VK_RCONTROL ||
-                k == VK_MENU || k == VK_LMENU || k == VK_RMENU ||
-                k == VK_LWIN || k == VK_RWIN ||
-                k == VK_CAPITAL || k == VK_NUMLOCK || k == VK_SCROLL) {
-                continue;
-            }
-            if ((ks[k] & 0x80) != 0) return true;
-        }
-        return false;
-    };
-
-    // KEY02: Independent Left/Right Shift press tracking; ALWAYS return FALSE so host/games stay balanced!
-    UINT sh = NormalizeShiftVk(vk, lParam);
-    if (sh != 0) {
-        InvalidateSensCache();
         *pfEaten = FALSE;
         if (ctrl_tap_vk_ != 0) {
             CancelPendingModifierTaps();
@@ -3032,26 +3140,28 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         bool other_shift = (sh == VK_LSHIFT && (ks[VK_RSHIFT] & 0x80)) ||
                            (sh == VK_RSHIFT && (ks[VK_LSHIFT] & 0x80));
         bool mouse_down = IsAnyMouseButtonDown();
-        bool non_mod_held = any_non_mod_held();
+        bool non_mod_held = AnyNonModKeyHeld(ks);
         SyncSharedState();
         bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
-        // SHIFT01 / SHIFT03: Never arm the disabled Shift side; cancel & disarm hook if another side was armed!
-        if (!shift_side_allowed) {
-            if (shift_tap_vk_ != 0) {
-                CancelPendingModifierTaps();
-                shift_cancelled_ = true;
-            }
-            return S_OK;
-        }
-        if (is_repeat || other_mod || other_shift || mouse_down || non_mod_held ||
-            QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+        if (!shift_side_allowed || is_repeat || other_mod || other_shift || mouse_down || non_mod_held) {
             CancelPendingModifierTaps();
             shift_cancelled_ = true;
-        } else if (shift_tap_vk_ == 0) {
+            return S_OK;
+        }
+        // TSF03: Arm mouse/foreground baseline BEFORE synchronous QueryContextSensitivity so quick clicks
+        // arriving during the edit-session query are NEVER wiped by GetAsyncKeyState LSB resets!
+        if (shift_tap_vk_ == 0) {
+            ArmMouseTapGuard();
+        }
+        if (QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+            CancelPendingModifierTaps();
+            shift_cancelled_ = true;
+            return S_OK;
+        }
+        if (shift_tap_vk_ == 0) {
             shift_tap_vk_ = sh;
             shift_press_tick_ = GetTickCount64();
             shift_cancelled_ = false;
-            ArmMouseTapGuard();
         } else if (shift_tap_vk_ != sh) {
             CancelPendingModifierTaps();
             shift_cancelled_ = true;
@@ -3059,10 +3169,8 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         return S_OK;
     }
 
-    // SHIFT01: Independent standalone Ctrl tap tracking when cn_en_switch == "ctrl"; ALWAYS return FALSE!
     UINT ct = NormalizeCtrlVk(vk, lParam);
     if (ct != 0) {
-        InvalidateSensCache();
         *pfEaten = FALSE;
         if (shift_tap_vk_ != 0) {
             CancelPendingModifierTaps();
@@ -3082,16 +3190,25 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         bool other_ctrl = (ct == VK_LCONTROL && (ks[VK_RCONTROL] & 0x80)) ||
                           (ct == VK_RCONTROL && (ks[VK_LCONTROL] & 0x80));
         bool mouse_down = IsAnyMouseButtonDown();
-        bool non_mod_held = any_non_mod_held();
-        if (is_repeat || other_mod || other_ctrl || mouse_down || non_mod_held ||
-            QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+        bool non_mod_held = AnyNonModKeyHeld(ks);
+        if (is_repeat || other_mod || other_ctrl || mouse_down || non_mod_held) {
             CancelPendingModifierTaps();
             ctrl_cancelled_ = true;
-        } else if (ctrl_tap_vk_ == 0) {
+            return S_OK;
+        }
+        // TSF03: Establish mouse/foreground baseline BEFORE synchronous QueryContextSensitivity
+        if (ctrl_tap_vk_ == 0) {
+            ArmMouseTapGuard();
+        }
+        if (QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+            return S_OK;
+        }
+        if (ctrl_tap_vk_ == 0) {
             ctrl_tap_vk_ = ct;
             ctrl_press_tick_ = GetTickCount64();
             ctrl_cancelled_ = false;
-            ArmMouseTapGuard();
         } else if (ctrl_tap_vk_ != ct) {
             CancelPendingModifierTaps();
             ctrl_cancelled_ = true;
@@ -3099,10 +3216,32 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         return S_OK;
     }
 
+    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0 || (ks[VK_SHIFT] & 0x80) != 0 || (ks[VK_CONTROL] & 0x80) != 0) {
+        CancelPendingModifierTaps();
+        if ((ks[VK_SHIFT] & 0x80) != 0) shift_cancelled_ = true;
+        if ((ks[VK_CONTROL] & 0x80) != 0) ctrl_cancelled_ = true;
+    }
+    *pfEaten = ShouldEatKeyDown(pic, wParam, lParam, ks, true) ? TRUE : FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+    if (!pfEaten) return E_INVALIDARG;
+    UINT vk = static_cast<UINT>(wParam);
+    BYTE ks[256]{};
+    GetKeyboardState(ks);
+
+    // Defensive pass-through: Shift/Ctrl are observed passively in OnTestKeyDown/OnTestKeyUp and never eaten.
+    if (NormalizeShiftVk(vk, lParam) != 0 || NormalizeCtrlVk(vk, lParam) != 0) {
+        InvalidateSensCache();
+        *pfEaten = FALSE;
+        return S_OK;
+    }
+
     // Any other key pressed cancels Shift & Ctrl taps and disarms mouse hook
     CancelPendingModifierTaps();
-    shift_cancelled_ = true;
-    ctrl_cancelled_ = true;
+    if ((ks[VK_SHIFT] & 0x80) != 0) shift_cancelled_ = true;
+    if ((ks[VK_CONTROL] & 0x80) != 0) ctrl_cancelled_ = true;
 
     ContextSensitivity sens = ContextSensitivity::Normal;
     if (!ShouldEatKeyDown(pic, wParam, lParam, ks, false, &sens)) {
@@ -3184,50 +3323,27 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
 STDMETHODIMP XingYuTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     InvalidateSensCache();
-    SyncSharedState();
-    UINT sh = NormalizeShiftVk(static_cast<UINT>(wParam), lParam);
-    bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
-    if (sh != 0 && sh == shift_tap_vk_ && !shift_cancelled_ && shift_side_allowed &&
-        QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
-        // Request OnKeyUp notification; OnKeyUp returns FALSE so games/apps ALWAYS get balanced Shift KeyUp!
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-    // SHIFT01: Clear armed state if Shift side was disabled mid-press so next enabled-side tap is not cancelled!
-    if (sh != 0 && sh == shift_tap_vk_) {
-        shift_tap_vk_ = 0;
-        shift_cancelled_ = false;
-        DisarmMouseTapGuard();
-    }
-    UINT ct = NormalizeCtrlVk(static_cast<UINT>(wParam), lParam);
-    if (ct != 0 && ct == ctrl_tap_vk_ && !ctrl_cancelled_ && cached_ctrl_switch_ &&
-        QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
-        *pfEaten = TRUE;
-        return S_OK;
-    }
-    if (ct != 0 && ct == ctrl_tap_vk_) {
-        ctrl_tap_vk_ = 0;
-        ctrl_cancelled_ = false;
-        DisarmMouseTapGuard();
-    }
-    *pfEaten = FALSE;
-    return S_OK;
-}
-
-STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
-    if (!pfEaten) return E_INVALIDARG;
-    InvalidateSensCache();
-    // KEY02: NEVER swallow Shift/Ctrl KeyUp from host apps/games!
+    // KEY02 / SHIFT-FIX: ALWAYS pass Shift/Ctrl KeyUp through untouched (*pfEaten = FALSE) so apps, Explorer,
+    // and games ALWAYS see balanced Shift/Ctrl keyups with zero VK_PROCESSKEY conversion!
     *pfEaten = FALSE;
 
     UINT sh = NormalizeShiftVk(static_cast<UINT>(wParam), lParam);
     if (sh != 0) {
         UINT armed = shift_tap_vk_;
         bool cancelled = shift_cancelled_;
-        bool mouse_used = g_tls_mouse_activity || (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
+        bool async_mouse_clicked = false;
+        for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+            if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
+                async_mouse_clicked = true;
+            }
+        }
+        bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
+        bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
+                          (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
         ULONGLONG elapsed = GetTickCount64() - shift_press_tick_;
         shift_tap_vk_ = 0;
         shift_cancelled_ = false;
+        mod_tap_fg_hwnd_ = nullptr;
         DisarmMouseTapGuard();
 
         BYTE ks[256]{};
@@ -3252,10 +3368,19 @@ STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM l
     if (ct != 0) {
         UINT armed = ctrl_tap_vk_;
         bool cancelled = ctrl_cancelled_;
-        bool mouse_used = g_tls_mouse_activity || (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
+        bool async_mouse_clicked = false;
+        for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+            if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
+                async_mouse_clicked = true;
+            }
+        }
+        bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
+        bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
+                          (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
         ULONGLONG elapsed = GetTickCount64() - ctrl_press_tick_;
         ctrl_tap_vk_ = 0;
         ctrl_cancelled_ = false;
+        mod_tap_fg_hwnd_ = nullptr;
         DisarmMouseTapGuard();
 
         BYTE ks[256]{};
@@ -3273,7 +3398,15 @@ STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM l
             auto reply = RoundTrip(xingyu::ipc::MsgType::ToggleMode, &mode_cmd, sizeof(mode_cmd), ct_flags);
             HandleServerReply(pic, reply);
         }
+        return S_OK;
     }
+    return S_OK;
+}
+
+STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
+    if (!pfEaten) return E_INVALIDARG;
+    InvalidateSensCache();
+    *pfEaten = FALSE;
     return S_OK;
 }
 

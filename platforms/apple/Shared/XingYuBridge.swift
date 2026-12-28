@@ -44,6 +44,8 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let candidateNativeRanks: [Int]
     public let candidatePrevWords: [String?]
     public let candidateNextWords: [String?]
+    public let t9Syllables: [String]
+    public let nextWordPredictions: [String]
     public let aiLoading: Bool
     public let aiStatus: String
 
@@ -66,6 +68,8 @@ public struct CompositionSnapshot: Codable, Equatable {
         case candidateNativeRanks = "candidate_native_ranks"
         case candidatePrevWords = "candidate_prev_words"
         case candidateNextWords = "candidate_next_words"
+        case t9Syllables = "t9_syllables"
+        case nextWordPredictions = "next_word_predictions"
         case aiLoading = "ai_loading"
         case aiStatus = "ai_status"
     }
@@ -90,22 +94,32 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.candidateNativeRanks = (try? c.decode([Int].self, forKey: .candidateNativeRanks)) ?? []
         self.candidatePrevWords = (try? c.decode([String?].self, forKey: .candidatePrevWords)) ?? []
         self.candidateNextWords = (try? c.decode([String?].self, forKey: .candidateNextWords)) ?? []
+        self.t9Syllables = (try? c.decode([String].self, forKey: .t9Syllables)) ?? []
+        self.nextWordPredictions = (try? c.decode([String].self, forKey: .nextWordPredictions)) ?? []
         self.aiLoading = (try? c.decode(Bool.self, forKey: .aiLoading)) ?? false
         self.aiStatus = (try? c.decode(String.self, forKey: .aiStatus)) ?? ""
     }
 }
 
 public struct KeyResult: Codable {
+    public let ok: Bool?
     public let handled: Bool
     public let commit: String?
     public let revision: UInt64
     public let snapshot: CompositionSnapshot?
 
     enum CodingKeys: String, CodingKey {
-        case handled, commit, revision, snapshot
+        case ok, handled, commit, revision, snapshot
     }
 
-    public init(handled: Bool = false, commit: String? = nil, revision: UInt64 = 0, snapshot: CompositionSnapshot? = nil) {
+    public init(
+        ok: Bool? = nil,
+        handled: Bool = false,
+        commit: String? = nil,
+        revision: UInt64 = 0,
+        snapshot: CompositionSnapshot? = nil
+    ) {
+        self.ok = ok
         self.handled = handled
         self.commit = commit
         self.revision = revision
@@ -114,6 +128,7 @@ public struct KeyResult: Codable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
         self.handled = (try? c.decode(Bool.self, forKey: .handled)) ?? false
         self.commit = try? c.decodeIfPresent(String.self, forKey: .commit)
         self.revision = (try? c.decode(UInt64.self, forKey: .revision)) ?? 0
@@ -551,6 +566,41 @@ public final class XingYuEngine {
         return decodeKeyResult(ptr)
     }
 
+    public func pickT9Syllable(_ syllable: String, schemaId: String = "wanxiang_pro") -> KeyResult {
+        candidateAction(action: "t9_pick", schemaId: schemaId, code: syllable, word: "", fromPos: 1, neighbor: "")
+    }
+
+    public func commitPredictedWord(
+        _ word: String,
+        schemaId: String = "wanxiang_pro",
+        expectedRevision: UInt64 = 0
+    ) -> KeyResult {
+        let revCode = expectedRevision > 0 ? "rev:\(expectedRevision)" : ""
+        return candidateAction(action: "predict_commit", schemaId: schemaId, code: revCode, word: word, fromPos: 1, neighbor: "")
+    }
+
+    public func markLiteralDigitCommit() -> KeyResult {
+        candidateAction(action: "literal_digit", schemaId: "", code: "", word: "", fromPos: 1, neighbor: "")
+    }
+
+    public func clearPredictions() -> KeyResult {
+        candidateAction(action: "clear_predictions", schemaId: "", code: "", word: "", fromPos: 1, neighbor: "")
+    }
+
+    /// IC07D: Force strict replacement of in-memory user_freq & user_bigrams from disk (no max-merge)
+    /// while cancelling queued async writes, returning true ONLY when disk reload succeeded cleanly!
+    @discardableResult
+    public func replaceUserFreqFromDisk() -> Bool {
+        guard let h = handle else { return false }
+        let ptr: UnsafeMutablePointer<CChar>? = "replace_user_freq_from_disk".withCString { a in
+            "".withCString { empty in
+                xingyu_candidate_action(h, a, empty, empty, empty, 1, empty)
+            }
+        }
+        let dict = decodeJsonDict(ptr)
+        return (dict["ok"] as? Bool) == true
+    }
+
     public func resolvedSkin(systemIsDark: Bool? = nil) -> ResolvedSkin {
         guard let h = handle else { return .fallback }
         let ptr: UnsafeMutablePointer<CChar>? = if let isDark = systemIsDark {
@@ -590,6 +640,30 @@ public final class XingYuEngine {
         return str.withCString { cstr in
             xingyu_update_settings_json(h, cstr) == 1
         }
+    }
+
+    /// IC07C: Validate candidate settings dictionary against exact Rust `XingYuSettings` schema & field constraints.
+    public static func validateSettingsJson(_ dict: [String: Any]) -> Bool {
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        return str.withCString { cstr in
+            xingyu_validate_settings_json(cstr) == 1
+        }
+    }
+
+    /// IC08: Query Rust core's authoritative UTF-8 session status and active personal profile directory.
+    public func activeProfileInfo() -> (hasSession: Bool, valid: Bool, profileDir: String)? {
+        guard let h = handle else { return nil }
+        let dict = decodeJsonDict(xingyu_active_profile_info_json(h))
+        guard let hasSession = dict["has_session"] as? Bool,
+              let valid = dict["valid"] as? Bool,
+              let profileDir = dict["profile_dir"] as? String else {
+            return nil
+        }
+        return (hasSession, valid, profileDir)
     }
 
     public func triggerAi(context: String = "") -> [String: Any] {
@@ -676,6 +750,14 @@ public final class XingYuEngine {
         guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
         let ptr = id.withCString { cstr in
             xingyu_install_extra_dict(h, cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func downloadExtraDictFile(_ id: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = id.withCString { cstr in
+            xingyu_download_extra_dict_file(h, cstr)
         }
         return decodeJsonDict(ptr)
     }

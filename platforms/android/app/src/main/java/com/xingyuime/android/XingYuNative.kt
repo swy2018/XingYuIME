@@ -94,6 +94,8 @@ data class CompositionSnapshot(
     val candidateNativeRanks: List<Int> = emptyList(),
     val candidatePrevWords: List<String?> = emptyList(),
     val candidateNextWords: List<String?> = emptyList(),
+    val t9Syllables: List<String> = emptyList(),
+    val nextWordPredictions: List<String> = emptyList(),
 )
 
 data class KeyResult(
@@ -145,9 +147,27 @@ object XingYuCoreHolder {
     val coreIo: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newSingleThreadExecutor()
     // AND17 + AND20: Track failed consent persistence per-field so an unrelated save never clears another failed consent toggle!
     val failedConsentFields: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
-    // AND32: Immediately block IME AI triggers when user toggles ai.enabled OFF even before queued coreIo writes finish.
+    // AND32 + AND13b: Immediately block IME AI triggers & queued health probes when user toggles ai.enabled OFF;
+    // monotonic revoke generation prevents an older queued enable write from clearing a newer revocation!
+    private val aiRevokeLock = Any()
+    @Volatile
+    private var aiRevokeGen: Long = 0L
     @Volatile
     var aiRevokedPending: Boolean = false
+
+    fun currentAiRevokeGen(): Long = synchronized(aiRevokeLock) { aiRevokeGen }
+
+    fun markAiRevoked(): Long = synchronized(aiRevokeLock) {
+        aiRevokedPending = true
+        aiRevokeGen += 1L
+        aiRevokeGen
+    }
+
+    fun clearAiRevokedIfGenMatches(expectedGen: Long) = synchronized(aiRevokeLock) {
+        if (aiRevokeGen == expectedGen) {
+            aiRevokedPending = false
+        }
+    }
 
     fun hasFailedSyncConsent(): Boolean = synchronized(failedConsentFields) {
         failedConsentFields.any { it.startsWith("sync.") }
@@ -169,18 +189,31 @@ object XingYuCoreHolder {
     var nativeLoadError: String? = null
         private set
 
-    fun accountSessionKey(handle: Long): String {
-        if (handle == 0L || !nativeAvailable) return "local"
+    fun accountSessionKey(handle: Long): String? {
+        if (handle == 0L || !nativeAvailable) return null
         return runCatching {
-            val sess = JSONObject(XingYuNative.getSessionJson(handle))
-            if (sess.optBoolean("logged_in", false)) {
-                val srv = sess.optString("server_url", "").trim()
-                val uid = sess.optJSONObject("user")?.optString("user_id", "")?.trim() ?: ""
-                if (srv.isNotEmpty() && uid.isNotEmpty()) "acct|$srv|$uid" else "local"
+            val raw = XingYuNative.getSessionJson(handle)
+            val sess = JSONObject(raw)
+            // AND13b: Strictly require native JSON Boolean for logged_in and non-empty Strings for server_url/user_id!
+            val loggedInVal = sess.opt("logged_in")
+            if (loggedInVal !is Boolean) return@runCatching null
+            if (loggedInVal) {
+                val srvVal = sess.opt("server_url")
+                val userObj = sess.opt("user") as? JSONObject ?: return@runCatching null
+                val uidVal = userObj.opt("user_id")
+                if (srvVal !is String || uidVal !is String) return@runCatching null
+                val srv = srvVal.trim()
+                val uid = uidVal.trim()
+                // AND13b-3: Reject embedded NUL bytes so JNI CString conversion can never truncate/empty acct scope!
+                if (srv.isNotEmpty() && uid.isNotEmpty() && !srv.contains('\u0000') && !uid.contains('\u0000')) {
+                    "acct|$srv|$uid"
+                } else {
+                    null
+                }
             } else {
                 "local"
             }
-        }.getOrDefault("local")
+        }.getOrNull()
     }
 
     fun ensureLibraryLoaded(): Boolean {
@@ -365,6 +398,20 @@ object XingYuCoreHolder {
                 nextWords.add(if (nextArr.isNull(i)) null else nextArr.optString(i).takeIf { it.isNotEmpty() })
             }
         }
+        val t9Arr = s.optJSONArray("t9_syllables")
+        val t9Syls = ArrayList<String>(t9Arr?.length() ?: 0)
+        if (t9Arr != null) {
+            for (i in 0 until t9Arr.length()) {
+                t9Arr.optString(i).takeIf { it.isNotEmpty() }?.let { t9Syls.add(it) }
+            }
+        }
+        val predArr = s.optJSONArray("next_word_predictions")
+        val preds = ArrayList<String>(predArr?.length() ?: 0)
+        if (predArr != null) {
+            for (i in 0 until predArr.length()) {
+                predArr.optString(i).takeIf { it.isNotEmpty() }?.let { preds.add(it) }
+            }
+        }
         return CompositionSnapshot(
             schemaId = s.optString("schema_id", "wanxiang_pro"),
             modeBadge = s.optString("mode_badge", "中"),
@@ -385,6 +432,8 @@ object XingYuCoreHolder {
             candidateNativeRanks = ranks,
             candidatePrevWords = prevWords,
             candidateNextWords = nextWords,
+            t9Syllables = t9Syls,
+            nextWordPredictions = preds,
         )
     }
 }

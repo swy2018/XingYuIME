@@ -57,7 +57,7 @@ export const AiPage: React.FC<AiPageProps> = ({
             <div>
               <h2 className="card-title">中英日 AI 混输网关</h2>
               <p className="card-subtitle">
-                支持连接星语官方云端 AI 服务、本机推理或私有部署网关，全异步非阻塞请求，打字绝不卡顿。
+                支持连接兼容星语转换协议（POST /v1/convert）的本机或私有 NAS 推理网关（如本地 Ollama / UnimeType 3.0 2B 网关），全异步非阻塞请求，打字绝不卡顿。
               </p>
             </div>
           </div>
@@ -86,10 +86,10 @@ export const AiPage: React.FC<AiPageProps> = ({
 
         <div className="grid-2">
           <label className="field">
-            <span className="field-label">推理网关地址</span>
+            <span className="field-label">星语转换网关地址（POST JSON raw_code → text）</span>
             <input
               className="input"
-              placeholder="https://ai.xingyu-ime.com/v1/convert"
+              placeholder="http://127.0.0.1:18790/v1/convert"
               value={ai.endpoint_url}
               onChange={(e) => onPatchAi({ endpoint_url: e.target.value })}
             />
@@ -100,7 +100,7 @@ export const AiPage: React.FC<AiPageProps> = ({
             <input
               type="password"
               className="input"
-              placeholder="留空则不发送鉴权头"
+              placeholder="留空则不发送鉴权头（公网地址携带令牌强制 HTTPS）"
               value={ai.api_token}
               onChange={(e) => onPatchAi({ api_token: e.target.value })}
             />
@@ -110,11 +110,10 @@ export const AiPage: React.FC<AiPageProps> = ({
             <span className="field-label">触发策略</span>
             <select
               className="select"
-              value={ai.trigger_mode}
+              value="on_demand_tab"
               onChange={(e) => onPatchAi({ trigger_mode: e.target.value })}
             >
-              <option value="on_demand_tab">按需 Tab 触发（推荐 · 零打扰）</option>
-              <option value="hybrid">混合模式（Tab + 长混写句自动提示）</option>
+              <option value="on_demand_tab">按需 Tab / ✨AI 显式触发（零后台打扰）</option>
             </select>
           </label>
 

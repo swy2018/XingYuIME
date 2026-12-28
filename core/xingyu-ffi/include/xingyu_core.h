@@ -28,6 +28,7 @@ int xingyu_set_ephemeral_mode(XingYuHandle* handle, int enabled);
 int xingyu_flush_user_freq(XingYuHandle* handle);
 char* xingyu_list_extra_dicts_json(XingYuHandle* handle);
 char* xingyu_install_extra_dict(XingYuHandle* handle, const char* dict_id);
+char* xingyu_download_extra_dict_file(XingYuHandle* handle, const char* dict_id);
 char* xingyu_remove_extra_dict(XingYuHandle* handle, const char* dict_id);
 uint64_t xingyu_get_state_revision(XingYuHandle* handle);
 char* xingyu_focus_app(XingYuHandle* handle, const char* process_name_utf8);
@@ -54,6 +55,8 @@ char* xingyu_get_resolved_skin_for_mode_json(XingYuHandle* handle, int system_is
 int xingyu_drop_extra_dicts(XingYuHandle* handle);
 char* xingyu_get_builtin_skins_json(void);
 int xingyu_update_settings_json(XingYuHandle* handle, const char* json_utf8);
+int xingyu_validate_settings_json(const char* json_utf8);
+char* xingyu_active_profile_info_json(XingYuHandle* handle);
 char* xingyu_get_active_prefs_json(XingYuHandle* handle);
 int xingyu_import_legacy_rime_prefs(XingYuHandle* handle, const char* rime_dir);
 

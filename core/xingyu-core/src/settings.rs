@@ -69,6 +69,22 @@ pub struct InputSettings {
     pub smart_punct_after_number: bool,
     pub url_email_completion: bool,
     pub brand_case_autocorrect: bool,
+    /// Mobile Chinese keyboard layout: "qwerty" (26-key, default) | "t9" (9-key)
+    pub mobile_layout: String,
+    /// Mobile keyboard height scale: "compact" | "normal" (default) | "tall"
+    pub keyboard_height: String,
+    /// Mobile one-handed mode: "off" (default) | "left" | "right"
+    pub one_handed_mode: String,
+    /// Mobile key press haptic feedback
+    pub haptic_feedback: bool,
+    /// Mobile key press enlarged popup preview bubble
+    pub key_popup_preview: bool,
+    /// Mobile English sentence-start auto capitalization (iOS / Gboard standard)
+    pub auto_capitalize: bool,
+    /// Mobile English double-space period shortcut (iOS / Gboard standard)
+    pub double_space_period: bool,
+    /// Contextual next-word prediction bar after committing a word
+    pub next_word_prediction: bool,
     pub fuzzy: FuzzyPinyinSettings,
 }
 
@@ -97,6 +113,14 @@ impl Default for InputSettings {
             smart_punct_after_number: false,
             url_email_completion: true,
             brand_case_autocorrect: true,
+            mobile_layout: "qwerty".to_string(),
+            keyboard_height: "normal".to_string(),
+            one_handed_mode: "off".to_string(),
+            haptic_feedback: true,
+            key_popup_preview: true,
+            auto_capitalize: true,
+            double_space_period: true,
+            next_word_prediction: true,
             fuzzy: FuzzyPinyinSettings::default(),
         }
     }
@@ -111,6 +135,7 @@ pub struct FloatingBarSettings {
     pub show_cn_en_btn: bool,
     pub show_trad_ja_btn: bool,
     pub show_punct_btn: bool,
+    pub show_shape_btn: bool,
     pub show_ai_badge_btn: bool,
     pub show_symbol_btn: bool,
     pub show_settings_btn: bool,
@@ -125,6 +150,7 @@ impl Default for FloatingBarSettings {
             show_cn_en_btn: true,
             show_trad_ja_btn: true,
             show_punct_btn: true,
+            show_shape_btn: true,
             show_ai_badge_btn: true,
             show_symbol_btn: true,
             show_settings_btn: true,
@@ -312,9 +338,9 @@ impl Default for DictSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppCompatSettings {
-    /// Automatically enable DirectX / fullscreen game UI-Less + non-inline compatibility for all games (like Sogou)
+    /// Automatically enable DirectX / fullscreen game UI-Less + non-inline compatibility for all games
     pub auto_game_compat: bool,
-    /// Remember independent CN/EN state per foreground app window (Sogou style)
+    /// Remember independent CN/EN state per foreground app window
     pub per_app_state_memory: bool,
     pub non_inline_apps: Vec<String>,
     pub english_default_apps: Vec<String>,
@@ -507,6 +533,57 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
+}
+
+/// BAR02 / BAR03-E / MIG01: Kernel-enforced cross-process advisory file lock (`LockFileEx` on Windows,
+/// `flock` on Unix) via `std::fs::File::try_lock()`. Never stolen by wall-clock timeouts, never unlinked
+/// while another holder owns it, and automatically released by the OS on drop or crash!
+pub fn with_file_lock<T, F>(data_dir: &Path, lock_filename: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let lock_path = data_dir.join(lock_filename);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+        .map_err(|e| format!("打开跨进程锁文件 {} 失败: {e}", lock_path.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("等待跨进程写锁 {lock_filename} 超时"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("获取跨进程写锁 {lock_filename} 失败: {e}"));
+            }
+        }
+    }
+    let _guard = file;
+    f()
+}
+
+/// BAR02 / BAR03-E: Cross-process OS file lock guarding read-modify-write updates to `settings.json`
+/// across XingYuServer, XingYuStudio, FFI updates, sync, and extra-dict operations.
+pub fn with_settings_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    with_file_lock(data_dir, ".xingyu_settings.lock", f)
+}
+
+/// MIG01: Cross-process OS file lock serializing session migration, login, logout, and sync-rev resets.
+pub fn with_migrate_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    with_file_lock(data_dir, ".xingyu_migrate.lock", f)
 }
 
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {

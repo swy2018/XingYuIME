@@ -247,6 +247,8 @@ private:
     bool cached_composing_ = false;
     bool cached_ascii_mode_ = false;
     bool cached_ascii_punct_ = false;
+    bool cached_full_shape_ = false;
+    bool cached_ja_mode_ = false;
     bool cached_shift_switch_ = true;
     bool cached_lshift_switch_ = true;
     bool cached_rshift_switch_ = true;
@@ -262,6 +264,7 @@ private:
     ULONGLONG ctrl_press_tick_ = 0;
     bool ctrl_cancelled_ = false;
     LONG mod_tap_ui_seq_ = 0;
+    HWND mod_tap_fg_hwnd_ = nullptr;
 
     // SEC01: Single-use intra-keystroke sensitivity handoff strictly from OnTestKeyDown -> OnKeyDown
     // for the exact (ITfContext*, doc_epoch_, wParam, lParam) tuple; NEVER cached across keystrokes!

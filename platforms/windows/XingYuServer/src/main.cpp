@@ -29,9 +29,12 @@ constexpr UINT WM_XINGYU_UPDATE_BAR = WM_APP + 6;
 constexpr UINT WM_XINGYU_ARM_GRACE = WM_APP + 7;
 constexpr UINT WM_XINGYU_DISARM_GRACE = WM_APP + 8;
 constexpr UINT WM_XINGYU_OPEN_SETTINGS = WM_APP + 9;
+constexpr UINT WM_XINGYU_BAR_MAYBE_HIDE = WM_APP + 10;
 constexpr UINT_PTR kDisconnectGraceTimerId = 502;
 constexpr UINT_PTR kUiRetryTimerId = 503;
+constexpr UINT_PTR kBarInactiveTimerId = 504;
 constexpr ULONGLONG kReconnectGraceMs = 1500;
+constexpr UINT kBarInactiveHideDelayMs = 300;
 const UINT g_wm_drain_commit = RegisterWindowMessageW(L"XingYuIME_DrainPendingCommit_v1");
 
 // Dynamic FFI loader so XingYuServer works cleanly when xingyu_ffi.dll sits beside the exe
@@ -42,6 +45,7 @@ struct FfiApi {
     decltype(&xingyu_close) close = nullptr;
     decltype(&xingyu_attach_rime) attach_rime = nullptr;
     decltype(&xingyu_reload_settings) reload_settings = nullptr;
+    decltype(&xingyu_flush_user_freq) flush_user_freq = nullptr;
     decltype(&xingyu_clear_composition) clear_composition = nullptr;
     decltype(&xingyu_set_wake_callback) set_wake_callback = nullptr;
     decltype(&xingyu_get_state_revision) get_state_revision = nullptr;
@@ -56,6 +60,7 @@ struct FfiApi {
     decltype(&xingyu_trigger_ai) trigger_ai = nullptr;
     decltype(&xingyu_candidate_action) candidate_action = nullptr;
     decltype(&xingyu_get_settings_json) get_settings_json = nullptr;
+    decltype(&xingyu_update_settings_json) update_settings_json = nullptr;
     decltype(&xingyu_get_resolved_skin_json) get_resolved_skin_json = nullptr;
     decltype(&xingyu_get_resolved_skin_for_mode_json) get_resolved_skin_for_mode_json = nullptr;
     decltype(&xingyu_sync_now) sync_now = nullptr;
@@ -68,6 +73,7 @@ struct FfiApi {
         close = reinterpret_cast<decltype(close)>(GetProcAddress(mod, "xingyu_close"));
         attach_rime = reinterpret_cast<decltype(attach_rime)>(GetProcAddress(mod, "xingyu_attach_rime"));
         reload_settings = reinterpret_cast<decltype(reload_settings)>(GetProcAddress(mod, "xingyu_reload_settings"));
+        flush_user_freq = reinterpret_cast<decltype(flush_user_freq)>(GetProcAddress(mod, "xingyu_flush_user_freq"));
         clear_composition = reinterpret_cast<decltype(clear_composition)>(GetProcAddress(mod, "xingyu_clear_composition"));
         set_wake_callback = reinterpret_cast<decltype(set_wake_callback)>(GetProcAddress(mod, "xingyu_set_wake_callback"));
         get_state_revision = reinterpret_cast<decltype(get_state_revision)>(GetProcAddress(mod, "xingyu_get_state_revision"));
@@ -82,6 +88,7 @@ struct FfiApi {
         trigger_ai = reinterpret_cast<decltype(trigger_ai)>(GetProcAddress(mod, "xingyu_trigger_ai"));
         candidate_action = reinterpret_cast<decltype(candidate_action)>(GetProcAddress(mod, "xingyu_candidate_action"));
         get_settings_json = reinterpret_cast<decltype(get_settings_json)>(GetProcAddress(mod, "xingyu_get_settings_json"));
+        update_settings_json = reinterpret_cast<decltype(update_settings_json)>(GetProcAddress(mod, "xingyu_update_settings_json"));
         get_resolved_skin_json = reinterpret_cast<decltype(get_resolved_skin_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_json"));
         get_resolved_skin_for_mode_json = reinterpret_cast<decltype(get_resolved_skin_for_mode_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_for_mode_json"));
         sync_now = reinterpret_cast<decltype(sync_now)>(GetProcAddress(mod, "xingyu_sync_now"));
@@ -785,12 +792,14 @@ struct AppContext {
     RECT pending_rect{ 360, 360, 362, 386 };
     bool has_pending_rect = false;
     bool demo_mode = false;
+    bool ime_active_for_bar = false;
     HWND last_suppress_fg_hwnd = nullptr;
     bool cached_fullscreen_fg = false;
     bool cached_fullscreen_valid = false;
     std::vector<std::string> game_whitelist;
     std::atomic<bool> wake_pending{ false };
     std::atomic<bool> open_settings_pending{ false };
+    std::atomic<bool> shutting_down{ false };
     ULONGLONG last_studio_launch_tick = 0;
 
     static std::string ToLowerAscii(std::string s) {
@@ -1033,8 +1042,9 @@ struct AppContext {
         return false;
     }
 
-    bool ShouldSuppressFloatingBar(xingyu::ipc::UiPolicy pol, bool is_demo, bool force_recheck = false) {
+    bool ShouldSuppressFloatingBar(xingyu::ipc::UiPolicy pol, bool is_demo, bool ime_active, bool force_recheck = false) {
         if (is_demo) return false;
+        if (!ime_active) return true;
         if (pol == xingyu::ipc::UiPolicy::HostDraw) return true;
         HWND fg = GetForegroundWindow();
         if (force_recheck || !cached_fullscreen_valid || fg != last_suppress_fg_hwnd) {
@@ -1049,12 +1059,14 @@ struct AppContext {
         if (!float_bar_ready) return;
         xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
         bool is_demo = false;
+        bool ime_active = false;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             pol = active_ui_policy;
             is_demo = demo_mode;
+            ime_active = ime_active_for_bar;
         }
-        float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo, force_recheck));
+        float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo, ime_active, force_recheck));
     }
 
     static uint32_t ComputeStateFlags(const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}) {
@@ -1078,6 +1090,7 @@ struct AppContext {
         if (auto* v = snap->Get("is_traditional"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagModeTw;
         if (auto* v = snap->Get("is_ja_mode"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagModeJa;
         if (auto* v = snap->Get("is_ascii_punct"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagAsciiPunct;
+        if (auto* v = snap->Get("is_full_shape"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagFullShape;
         return flags;
     }
 
@@ -1088,6 +1101,7 @@ struct AppContext {
         if (auto* v = snap->Get("is_traditional")) st.is_traditional = v->AsBool(false);
         if (auto* v = snap->Get("is_ja_mode")) st.is_ja = v->AsBool(false);
         if (auto* v = snap->Get("is_ascii_punct")) st.is_ascii_punct = v->AsBool(false);
+        if (auto* v = snap->Get("is_full_shape")) st.is_full_shape = v->AsBool(false);
         if (auto* v = snap->Get("ai_loading")) st.ai_loading = v->AsBool(false);
         return st;
     }
@@ -1100,11 +1114,12 @@ struct AppContext {
         if (!ap || !ap->IsObject()) return cfg;
         const JsonValue* fb = ap->Get("floating_bar");
         if (!fb || !fb->IsObject()) return cfg;
-        if (auto* v = fb->Get("show_floating_bar")) cfg.show_floating_bar = v->AsBool(true);
+        if (auto* v = fb->Get("show_floating_bar")) cfg.show_floating_bar = v->AsBool(false);
         if (auto* v = fb->Get("auto_hide_edge")) cfg.auto_hide_edge = v->AsBool(false);
         if (auto* v = fb->Get("show_cn_en_btn")) cfg.show_cn_en_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_trad_ja_btn")) cfg.show_trad_ja_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_punct_btn")) cfg.show_punct_btn = v->AsBool(true);
+        if (auto* v = fb->Get("show_shape_btn")) cfg.show_shape_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_ai_badge_btn")) cfg.show_ai_badge_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_symbol_btn")) cfg.show_symbol_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_settings_btn")) cfg.show_settings_btn = v->AsBool(true);
@@ -1139,8 +1154,9 @@ struct AppContext {
                 game_whitelist = ParseGameWhitelist(settings_str);
                 cached_fullscreen_valid = false;
                 if (float_bar_ready) {
-                    float_bar.ApplyStyle(fb_cfg, rs.theme, rs.panel_opacity);
+                    // BAR01: Compute active-IME suppression BEFORE ApplyStyle so enabled floating bar never flashes at startup!
                     RefreshFloatingBarSuppressionOnUiThread(true);
+                    float_bar.ApplyStyle(fb_cfg, rs.theme, rs.panel_opacity);
                 }
             }
         }
@@ -1189,6 +1205,7 @@ struct AppContext {
         xingyu::ui::FloatingBarStatus bar;
         xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
         bool is_demo = false;
+        bool ime_active = false;
         bool applied = false;
         {
             std::lock_guard<std::mutex> tx(tx_mu);
@@ -1209,11 +1226,16 @@ struct AppContext {
                         if (rev > 0) last_published_rev = rev;
                         shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id, active_owner_pid);
                         std::lock_guard<std::mutex> lk(state_mu);
-                        pending_state = snap;
-                        pending_state_rev = rev;
+                        is_demo = demo_mode;
                         pending_bar_status = bar;
                         pol = active_ui_policy;
-                        is_demo = demo_mode;
+                        ime_active = ime_active_for_bar;
+                        // BAR01: While interactive Demo mode is active, keep the demo candidate snapshot
+                        // visible (never overwrite with idle core snapshot while leaving demo_mode=true!).
+                        if (!is_demo) {
+                            pending_state = snap;
+                            pending_state_rev = rev;
+                        }
                         applied = true;
                     }
                 }
@@ -1221,6 +1243,13 @@ struct AppContext {
             }
         }
         if (!applied) return;
+        if (is_demo) {
+            if (float_bar_ready) {
+                float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, true, ime_active));
+                float_bar.UpdateStatus(bar);
+            }
+            return;
+        }
         // W14: Render candidate window FIRST (lowest latency to screen), then update floating bar
         if (!is_demo && (pol == xingyu::ipc::UiPolicy::HostDraw ||
             (pol == xingyu::ipc::UiPolicy::Unknown && snap.is_composing))) {
@@ -1246,7 +1275,7 @@ struct AppContext {
             }
         }
         if (float_bar_ready) {
-            float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo));
+            float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo, ime_active));
             float_bar.UpdateStatus(bar);
         }
     }
@@ -1294,13 +1323,24 @@ struct AppContext {
             { L"我事", L"", "我事", false, false },
             { L"星语✨", L"", "星语✨", false, false },
         };
+        xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
+        bool ime_active = false;
+        xingyu::ui::FloatingBarStatus bar;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             demo_mode = true;
             pending_state = st;
+            pol = active_ui_policy;
+            ime_active = ime_active_for_bar;
+            bar = pending_bar_status;
         }
         cand_win.MoveNearCaret({ 360, 320, 362, 344 });
         cand_win.UpdateState(st);
+        // BAR01-A: Immediately recompute floating bar suppression when entering Demo mode!
+        if (float_bar_ready) {
+            float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, true, ime_active));
+            float_bar.UpdateStatus(bar);
+        }
     }
 };
 
@@ -1321,6 +1361,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc{};
         bool move = false;
         bool is_demo = false;
+        bool ime_active = false;
         {
             std::lock_guard<std::mutex> lk(app->state_mu);
             st = app->pending_state;
@@ -1329,12 +1370,16 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             rc = app->pending_rect;
             move = app->has_pending_rect;
             is_demo = app->demo_mode;
+            ime_active = app->ime_active_for_bar;
             // W14: Only consume has_pending_rect when we are actually going to show/position the candidate window!
             bool will_hide = !is_demo && (pol == xingyu::ipc::UiPolicy::HostDraw ||
                 (pol == xingyu::ipc::UiPolicy::Unknown && st.is_composing));
             if (!will_hide && move) {
                 app->has_pending_rect = false;
             }
+        }
+        if (ime_active) {
+            KillTimer(hwnd, kBarInactiveTimerId);
         }
         // P0-02 / W14: Render candidate window FIRST (lowest latency to pixels), then diff-update floating bar!
         if (!is_demo && (pol == xingyu::ipc::UiPolicy::HostDraw ||
@@ -1371,7 +1416,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         if (app->float_bar_ready) {
-            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo));
+            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
@@ -1384,18 +1429,26 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         xingyu::ui::FloatingBarStatus bar;
         xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
         bool is_demo = false;
+        bool ime_active = false;
         {
             std::lock_guard<std::mutex> lk(app->state_mu);
             bar = app->pending_bar_status;
             pol = app->active_ui_policy;
             is_demo = app->demo_mode;
+            ime_active = app->ime_active_for_bar;
+        }
+        if (ime_active) {
+            KillTimer(hwnd, kBarInactiveTimerId);
         }
         if (app->float_bar_ready) {
-            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo));
+            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
     }
+    case WM_XINGYU_BAR_MAYBE_HIDE:
+        SetTimer(hwnd, kBarInactiveTimerId, kBarInactiveHideDelayMs, nullptr);
+        return 0;
     case WM_XINGYU_ARM_GRACE: {
         // W02: Only UI thread manages Win32 timers, bound strictly to monotonic disconnect generation!
         uint64_t req_gen = static_cast<uint64_t>(wp);
@@ -1403,6 +1456,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UINT delay_ms = static_cast<UINT>(kReconnectGraceMs);
         {
             std::lock_guard<std::mutex> tx(app->tx_mu);
+            if (app->shutting_down.load(std::memory_order_acquire)) return 0;
             if (app->active_owner_conn_id == 0 && app->grace_session_id != 0 && app->grace_gen == req_gen) {
                 ULONGLONG now = GetTickCount64();
                 delay_ms = (now >= app->grace_deadline_tick)
@@ -1424,6 +1478,23 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kDisconnectGraceTimerId);
         return 0;
     case WM_TIMER:
+        if (wp == kBarInactiveTimerId) {
+            KillTimer(hwnd, kBarInactiveTimerId);
+            bool still_inactive = false;
+            {
+                std::lock_guard<std::mutex> tx(app->tx_mu);
+                if (app->shutting_down.load(std::memory_order_acquire)) return 0;
+                still_inactive = (app->active_owner_conn_id == 0 && app->grace_session_id == 0);
+                if (still_inactive) {
+                    std::lock_guard<std::mutex> lk(app->state_mu);
+                    app->ime_active_for_bar = false;
+                }
+            }
+            if (still_inactive) {
+                app->RefreshFloatingBarSuppressionOnUiThread(true);
+            }
+            return 0;
+        }
         if (wp == kUiRetryTimerId) {
             KillTimer(hwnd, kUiRetryTimerId);
             app->ui_render_retry_armed = false;
@@ -1435,6 +1506,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool need_refresh = false;
             {
                 std::lock_guard<std::mutex> tx(app->tx_mu);
+                if (app->shutting_down.load(std::memory_order_acquire)) return 0;
                 // W02 / W03: Verify exact disconnect generation & deadline before expiring; clear ALL owner identity!
                 if (app->active_owner_conn_id == 0 &&
                     app->grace_session_id != 0 &&
@@ -1468,6 +1540,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         std::lock_guard<std::mutex> lk(app->state_mu);
                         app->active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
                         app->last_policy_rev = 0;
+                        app->ime_active_for_bar = false;
                     }
                     need_refresh = true;
                 }
@@ -1512,6 +1585,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(hwnd, kDisconnectGraceTimerId);
         KillTimer(hwnd, kUiRetryTimerId);
+        KillTimer(hwnd, kBarInactiveTimerId);
         app->host_hwnd.store(nullptr, std::memory_order_release);
         PostQuitMessage(0);
         return 0;
@@ -1587,16 +1661,23 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         L"xingyu_ffi.dll",
         L"target\\release\\xingyu_ffi.dll",
     });
-    if (!ffi_path.empty()) {
-        app.ffi.Load(ffi_path);
-    }
-
+    bool ffi_ok = !ffi_path.empty() && app.ffi.Load(ffi_path);
     std::wstring local_data = GetLocalDataDirW();
-    if (app.ffi.open) {
+    if (ffi_ok && app.ffi.open) {
         std::string data_dir = WideToUtf8(local_data);
         app.core = app.ffi.open(data_dir.c_str());
-        // Attach bundled BSD-3-Clause librime.dll from XingYu runtime dir if present (zero coupling to GPL Weasel)
-        if (app.core && app.ffi.attach_rime) {
+    }
+    // Fail-closed: NEVER stay alive holding the single-instance mutex or named pipe without a live Rust core!
+    // Prevents an upgrade-race spawn (while xingyu_ffi.dll is temporarily moved aside) from wedging the IME.
+    if (!ffi_ok || !app.core) {
+        if (app.ffi.mod) {
+            FreeLibrary(app.ffi.mod);
+            app.ffi.mod = nullptr;
+        }
+        exit_code = 2;
+    } else {
+    // Attach bundled BSD-3-Clause librime.dll from XingYu runtime dir if present (zero coupling to GPL Weasel)
+    if (app.core && app.ffi.attach_rime) {
             std::wstring rime_dll = ResolveBundledFile(app.exe_dir, {
                 L"runtime\\rime.dll",
                 L"rime.dll",
@@ -1617,7 +1698,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     WideToUtf8(shared_dir).c_str(),
                     WideToUtf8(user_dir).c_str());
             }
-        }
     }
 
     // Hidden top-level host window (receives WM_DISPLAYCHANGE / WM_SETTINGCHANGE / WM_ENDSESSION cleanly, zero tray/taskbar UI)
@@ -1668,11 +1748,33 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.OpenStudioSettings();
             return;
         }
+        if (action == "hide_bar") {
+            // BAR02: Use serialized cross-process read-modify-write via Rust core ("set_floating_bar")
+            // so right-click Hide NEVER overwrites concurrent Studio edits or custom phrases!
+            bool saved = false;
+            if (app.core && app.ffi.candidate_action) {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) return;
+                if (char* js = app.ffi.candidate_action(app.core, "set_floating_bar", "", "false", "", 0, "")) {
+                    JsonValue root;
+                    if (JsonParser(js).Parse(root) && root.IsObject()) {
+                        if (auto* okv = root.Get("ok")) saved = okv->AsBool(false);
+                    }
+                    app.ffi.free_string(js);
+                }
+            }
+            if (saved) {
+                app.RefreshFromCoreOnUiThread();
+            }
+            app.ApplyRenderSettingsOnUiThread();
+            return;
+        }
         if (!app.core) return;
         if (action == "ai") {
             bool triggered = false;
             {
                 std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) return;
                 // W06: Enforce the EXACT same per-(owner, epoch) AI permission as Tab so unverified/password boxes cannot leak via FloatingBar!
                 if (app.active_owner_conn_id != 0 && app.owner_ai_allowed && app.ffi.trigger_ai) {
                     if (char* js = app.ffi.trigger_ai(app.core, "")) {
@@ -1694,6 +1796,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (!app.ffi.toggle_mode) return;
         {
             std::lock_guard<std::mutex> tx(app.tx_mu);
+            if (app.shutting_down.load(std::memory_order_acquire)) return;
             unsigned int cmd = 0;
             if (action == "toggle_cn_en") cmd = 0;
             else if (action == "cycle_lang") {
@@ -1722,6 +1825,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     goto done_float_action;
                 }
             } else if (action == "toggle_punct") cmd = 3;
+            else if (action == "toggle_shape") cmd = 5;
             else if (action == "accent") {
                 cmd = 4;
                 // UI01: Promote Unknown -> ServerDraw so idle floating-bar accent picker renders immediately!
@@ -1789,6 +1893,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (ev.word_utf8.empty()) return;
         {
             std::lock_guard<std::mutex> tx(app.tx_mu);
+            if (app.shutting_down.load(std::memory_order_acquire)) return;
             // W12: Block hover-toolbar preference mutation during disconnect grace period (no active owner connection)
             if (app.active_owner_conn_id == 0 || app.active_owner_session_id == 0) return;
             // RUST01: Use exact rendered candidate identity captured from CandidateWindow frame
@@ -1830,9 +1935,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             is_demo = app.demo_mode;
         }
         if (is_demo) {
+            // BAR01: Clear demo_mode on exit and immediately recompute floating bar visibility!
+            {
+                std::lock_guard<std::mutex> lk(app.state_mu);
+                app.demo_mode = false;
+            }
             app.cand_win.Hide();
             app.last_rendered_rev = 0;
             app.last_rendered_visible = false;
+            app.RefreshFloatingBarSuppressionOnUiThread(true);
             return;
         }
         if (!app.core || (!app.ffi.select_candidate_rev && !app.ffi.select_candidate)) return;
@@ -1842,6 +1953,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         uint32_t owner_epoch = 0;
         {
             std::lock_guard<std::mutex> tx(app.tx_mu);
+            if (app.shutting_down.load(std::memory_order_acquire)) return;
             // W12: Disable mouse clicks when disconnected or missing verified owner TSF notify window (zero unsafe SendInput fallback!)
             if (app.active_owner_conn_id == 0 || app.active_owner_session_id == 0 ||
                 app.active_owner_pid == 0 || !app.active_owner_notify_hwnd || !IsWindow(app.active_owner_notify_hwnd)) {
@@ -1982,6 +2094,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
             clear_grace_locked();
+            {
+                std::lock_guard<std::mutex> lk(app.state_mu);
+                app.ime_active_for_bar = true;
+            }
             return true;
         }
         return false;
@@ -2006,6 +2122,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 app.active_owner_session_id = hdr.session_id;
                 app.active_owner_epoch = hdr.context_epoch;
                 clear_grace_locked();
+                {
+                    std::lock_guard<std::mutex> lk(app.state_mu);
+                    app.ime_active_for_bar = true;
+                }
                 return true;
             }
             // W01: Require verified foreground for any non-grace ownership claim (blocks background process hijack!)
@@ -2024,6 +2144,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            {
+                std::lock_guard<std::mutex> lk(app.state_mu);
+                app.ime_active_for_bar = true;
+            }
             if (client_pid != app.last_focused_pid) {
                 std::string proc_name = AppContext::GetPidProcessBasenameLower(client_pid);
                 if (app.core && app.ffi.focus_app && !proc_name.empty()) {
@@ -2068,10 +2192,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
-            if (switching_session) {
+            {
                 std::lock_guard<std::mutex> lk(app.state_mu);
-                app.last_policy_rev = 0;
-                app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                app.ime_active_for_bar = true;
+                if (switching_session) {
+                    app.last_policy_rev = 0;
+                    app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                }
             }
             if (switching_app || client_pid != app.last_focused_pid) {
                 std::string proc_name = AppContext::GetPidProcessBasenameLower(client_pid);
@@ -2155,6 +2282,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (type == xingyu::ipc::MsgType::Ping) {
             std::lock_guard<std::mutex> tx(app.tx_mu);
             out.handled = true;
+            out.state_flags |= xingyu::ipc::kRespFlagCapGracefulFlush;
             if (app.core && app.ffi.get_state_revision) {
                 out.state_revision = static_cast<uint32_t>(app.ffi.get_state_revision(app.core));
             }
@@ -2167,10 +2295,47 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             out.handled = true;
             return out;
         }
-        if (type == xingyu::ipc::MsgType::ReloadSettings) {
-            bool ok = true;
+        if (type == xingyu::ipc::MsgType::FlushUserFreq || type == xingyu::ipc::MsgType::GracefulShutdown) {
+            // APP01-B / WIN02-E: Hold tx_mu across shutdown freeze, synchronous flush, and WM_CLOSE delivery!
+            // Once GracefulShutdown succeeds, shutting_down stays permanently true (idempotent on duplicate calls,
+            // never re-running flush or clearing shutting_down so NO new writes can sneak in before process exit!).
+            bool ok = false;
             {
                 std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) {
+                    out.handled = (type == xingyu::ipc::MsgType::GracefulShutdown);
+                    return out;
+                }
+                if (type == xingyu::ipc::MsgType::GracefulShutdown) {
+                    app.shutting_down.store(true, std::memory_order_release);
+                }
+                if (app.core && app.ffi.flush_user_freq) {
+                    ok = (app.ffi.flush_user_freq(app.core) != 0);
+                }
+                if (type == xingyu::ipc::MsgType::GracefulShutdown) {
+                    if (ok) {
+                        HWND h = app.host_hwnd.load(std::memory_order_acquire);
+                        if (!h || PostMessageW(h, WM_CLOSE, 0, 0) == FALSE) {
+                            ok = false;
+                            app.shutting_down.store(false, std::memory_order_release);
+                        }
+                    } else {
+                        app.shutting_down.store(false, std::memory_order_release);
+                    }
+                }
+            }
+            out.handled = ok;
+            return out;
+        }
+
+        if (type == xingyu::ipc::MsgType::ReloadSettings) {
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) {
+                    out.handled = false;
+                    return out;
+                }
                 if (app.core && app.ffi.reload_settings) {
                     ok = (app.ffi.reload_settings(app.core) != 0);
                 }
@@ -2186,6 +2351,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
 
         std::lock_guard<std::mutex> tx(app.tx_mu);
+        if (app.shutting_down.load(std::memory_order_acquire)) {
+            out.handled = false;
+            return out;
+        }
 
         if (type == xingyu::ipc::MsgType::OpenSettings) {
             // SEC02: Require active IME owner, verified foreground PID, or canonical Windows system LangBar host
@@ -2364,6 +2533,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            {
+                std::lock_guard<std::mutex> lk(app.state_mu);
+                app.ime_active_for_bar = true;
+            }
             if (!is_reconnect) {
                 app.last_focused_pid = client_pid;
                 std::string proc_name(reinterpret_cast<const char*>(payload.data()), payload.size());
@@ -2434,6 +2607,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 }
                 if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
                     PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                    if (type == xingyu::ipc::MsgType::FocusOut) {
+                        PostMessageW(h, WM_XINGYU_BAR_MAYBE_HIDE, 0, 0);
+                    }
                 }
                 out.handled = true;
             } else {
@@ -2713,6 +2889,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     if (HWND h = app.host_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
         DestroyWindow(h);
     }
+    } // end else (ffi_ok && app.core)
     } // AppContext & all COM D2D/D3D/DComp resources destroyed BEFORE CoUninitialize!
     CoUninitialize();
     if (single_mutex) CloseHandle(single_mutex);

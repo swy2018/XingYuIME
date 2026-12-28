@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.0.2"
+  #define MyAppNumericVersion "1.1.0"
 #endif
 
 #ifndef StagingDir
@@ -20,6 +20,12 @@
 
 #ifndef OutputDir
   #define OutputDir "..\..\..\dist-installer"
+#endif
+
+#if FileExists(StagingDir + "\assets\fonts\Twemoji.Mozilla.ttf")
+  #define HasOptionalTwemoji "1"
+#else
+  #define HasOptionalTwemoji "0"
 #endif
 
 #define MyAppName "星语输入法 (XingYu IME)"
@@ -126,25 +132,178 @@ Name: "{autodesktop}\星语设置中心"; Filename: "{app}\{#MyAppStudioExe}"; I
 Filename: "{app}\{#MyAppStudioExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchStudio}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchPostInstall
 
 [UninstallDelete]
-; WIN07: Clean up ONLY exact product backup filenames left from live hot-swap upgrades; NEVER touch %APPDATA%\XingYuIME!
+; WIN07 + WIN03-G: Clean up ONLY exact product backup filenames left from live hot-swap upgrades; NEVER touch %APPDATA%\XingYuIME!
 Type: files; Name: "{app}\XingYuTSF.dll.xingyu_bak.*"
 Type: files; Name: "{app}\x86\XingYuTSF.dll.xingyu_bak.*"
 Type: files; Name: "{app}\xingyu_ffi.dll.xingyu_bak.*"
 Type: files; Name: "{app}\XingYuServer.exe.xingyu_bak.*"
+Type: files; Name: "{app}\xingyu-studio.exe.xingyu_bak.*"
+Type: files; Name: "{app}\xingyu_setup_helper.ps1.xingyu_bak.*"
+Type: files; Name: "{app}\xingyu.ico.xingyu_bak.*"
+Type: files; Name: "{app}\LICENSE.xingyu_bak.*"
+Type: files; Name: "{app}\PRIVACY.md.xingyu_bak.*"
+Type: files; Name: "{app}\THIRD_PARTY_NOTICES.md.xingyu_bak.*"
+Type: files; Name: "{app}\assets\fonts\Twemoji.Mozilla.ttf.xingyu_bak.*"
+Type: files; Name: "{app}\.xingyu_install.lock"
 
 [Code]
 const
   MOVEFILE_DELAY_UNTIL_REBOOT = 4;
+  CREATE_NO_WINDOW = $08000000;
+  STARTF_USESHOWWINDOW = $00000001;
+  WAIT_OBJECT_0 = $00000000;
+  WAIT_TIMEOUT = $00000102;
+
+type
+  TXingYuFileTime = record
+    dwLowDateTime: DWORD;
+    dwHighDateTime: DWORD;
+  end;
+
+  TXingYuStartupInfoW = record
+    cb: DWORD;
+    lpReserved: DWORD;
+    lpDesktop: DWORD;
+    lpTitle: DWORD;
+    dwX: DWORD;
+    dwY: DWORD;
+    dwXSize: DWORD;
+    dwYSize: DWORD;
+    dwXCountChars: DWORD;
+    dwYCountChars: DWORD;
+    dwFillAttribute: DWORD;
+    dwFlags: DWORD;
+    wShowWindow: Word;
+    cbReserved2: Word;
+    lpReserved2: DWORD;
+    hStdInput: THandle;
+    hStdOutput: THandle;
+    hStdError: THandle;
+  end;
+
+  TXingYuProcessInformation = record
+    hProcess: THandle;
+    hThread: THandle;
+    dwProcessId: DWORD;
+    dwThreadId: DWORD;
+  end;
 
 function MoveFileExW(lpExistingFileName, lpNewFileName: String; dwFlags: DWORD): BOOL;
   external 'MoveFileExW@kernel32.dll stdcall';
+function GetCurrentProcess: THandle;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function GetCurrentProcessId: DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function GetProcessTimes(
+  hProcess: THandle;
+  var lpCreationTime, lpExitTime, lpKernelTime, lpUserTime: TXingYuFileTime
+): BOOL;
+  external 'GetProcessTimes@kernel32.dll stdcall';
+function CreateProcessW(
+  lpApplicationName: String;
+  lpCommandLine: String;
+  lpProcessAttributes: DWORD;
+  lpThreadAttributes: DWORD;
+  bInheritHandles: BOOL;
+  dwCreationFlags: DWORD;
+  lpEnvironment: DWORD;
+  lpCurrentDirectory: DWORD;
+  var lpStartupInfo: TXingYuStartupInfoW;
+  var lpProcessInformation: TXingYuProcessInformation
+): BOOL;
+  external 'CreateProcessW@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function TerminateProcess(hProcess: THandle; uExitCode: UINT): BOOL;
+  external 'TerminateProcess@kernel32.dll stdcall';
+function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): BOOL;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
 
 var
-  TrackedTargets: array[0..3] of String;
-  TrackedBackups: array[0..3] of String;
+  TrackedTargets: array[0..10] of String;
+  TrackedBackups: array[0..10] of String;
+  TrackedHashes: array[0..10] of String;
+  TrackedExisted: array[0..10] of Boolean;
+  TrackedRestorePendingVerify: array[0..10] of Boolean;
   TrackedCount: Integer;
+  OldDll64Hash: String;
+  OldDll32Hash: String;
+  HadOldDll64: Boolean;
+  HadOldDll32: Boolean;
+  OldDll64Verified: Boolean;
+  OldDll32Verified: Boolean;
   InstallCommitted: Boolean;
   InstallFailureCode: Integer;
+  InstallLockPath: String;
+  TrackedAppDir: String;
+  TrackedHelperTmp: String;
+  TaskBackupFile: String;
+  TaskBackedUp: Boolean;
+  TaskModified: Boolean;
+  PrevServerNeedsRestart: Boolean;
+  // WIN02-B / WIN03-D/E/F/G/H: Independent transaction state covering ALL files, partial registrations,
+  // task definitions, and server launches across BOTH fresh installs AND upgrades!
+  AttemptedRegX64: Boolean;
+  AttemptedRegX86: Boolean;
+  RegisteredNewX64: Boolean;
+  RegisteredNewX86: Boolean;
+  UnregisteredOldX64: Boolean;
+  UnregisteredOldX86: Boolean;
+  StartedNewServer: Boolean;
+  WasUpgradeInstall: Boolean;
+
+function TryComputeFileSha256(const FilePath: String; var OutSha: String): Boolean;
+begin
+  Result := False;
+  OutSha := '';
+  if not FileExists(FilePath) then
+    Exit;
+  try
+    OutSha := GetSHA256OfFile(FilePath);
+    Result := (Length(OutSha) = 64);
+  except
+    Result := False;
+    OutSha := '';
+  end;
+end;
+
+// WIN01-A / WIN01-B: Write installer PID + CreationTime into .xingyu_install.lock so TSF honors the lock
+// for the entire lifetime of Setup (including long copies or error dialogs) and clears instantly on exit!
+function AcquireOrRenewInstallLock(const AppDir: String): Boolean;
+var
+  LockPath, Payload: String;
+  Pid: DWORD;
+  Ct, Ex, Kr, Us: TXingYuFileTime;
+begin
+  Result := True;
+  if (AppDir = '') or (not DirExists(AppDir)) then
+    Exit;
+  LockPath := AddBackslash(AppDir) + '.xingyu_install.lock';
+  Pid := GetCurrentProcessId();
+  Payload := 'pid=' + IntToStr(Pid);
+  if GetProcessTimes(GetCurrentProcess(), Ct, Ex, Kr, Us) then
+    Payload := Payload + ';ct=' + Format('%u:%u', [Ct.dwHighDateTime, Ct.dwLowDateTime]);
+  Payload := Payload + ';ts=' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  if SaveStringToFile(LockPath, Payload, False) then
+  begin
+    InstallLockPath := LockPath;
+    Result := True;
+  end
+  else
+  begin
+    Log('ERROR: Failed to write install lock file: ' + LockPath);
+    Result := False;
+  end;
+end;
+
+procedure ReleaseInstallLock();
+begin
+  if (InstallLockPath <> '') and FileExists(InstallLockPath) then
+    DeleteFile(InstallLockPath);
+  InstallLockPath := '';
+end;
 
 function GetCustomSetupExitCode: Integer;
 begin
@@ -156,19 +315,115 @@ begin
   Result := (InstallFailureCode = 0) and InstallCommitted;
 end;
 
-function RunHelperScript(const ScriptPath, ActionName, AppDir: String): Integer;
+// WIN03-C1/C2/C3 + WIN03-E: Direct Win32 CreateProcessW + 25s hard WaitForSingleObject timeout covering the ENTIRE
+// lifecycle (startup + execution), with exact Win32 path quoting (no nested PowerShell Start-Process wrapper!).
+function RunHelperScriptEx(const ScriptPath, ActionName, AppDir, TaskBackupPath: String): Integer;
 var
-  PsExe, Params: String;
-  ResultCode: Integer;
+  PsExe, CleanScript, CleanApp, CleanTaskBak, CmdLine: String;
+  SI: TXingYuStartupInfoW;
+  PI: TXingYuProcessInformation;
+  WaitRc, ExitCode: DWORD;
 begin
+  Result := -1;
+  if (ScriptPath = '') or (not FileExists(ScriptPath)) then
+  begin
+    Result := -2;
+    Exit;
+  end;
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -Action ' + ActionName;
+  CleanScript := RemoveBackslashUnlessRoot(ScriptPath);
+  CmdLine := '"' + PsExe + '" -NoProfile -ExecutionPolicy Bypass -File "' + CleanScript + '" -Action ' + ActionName;
   if AppDir <> '' then
-    Params := Params + ' -AppDir "' + AppDir + '"';
-  if not Exec(PsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Result := -1
-  else
-    Result := ResultCode;
+  begin
+    CleanApp := RemoveBackslashUnlessRoot(AppDir);
+    CmdLine := CmdLine + ' -AppDir "' + CleanApp + '"';
+  end;
+  if TaskBackupPath <> '' then
+  begin
+    CleanTaskBak := RemoveBackslashUnlessRoot(TaskBackupPath);
+    CmdLine := CmdLine + ' -TaskBackupPath "' + CleanTaskBak + '"';
+  end;
+
+  SI.cb := SizeOf(SI);
+  SI.lpReserved := 0;
+  SI.lpDesktop := 0;
+  SI.lpTitle := 0;
+  SI.dwX := 0;
+  SI.dwY := 0;
+  SI.dwXSize := 0;
+  SI.dwYSize := 0;
+  SI.dwXCountChars := 0;
+  SI.dwYCountChars := 0;
+  SI.dwFillAttribute := 0;
+  SI.dwFlags := STARTF_USESHOWWINDOW;
+  SI.wShowWindow := SW_HIDE;
+  SI.cbReserved2 := 0;
+  SI.lpReserved2 := 0;
+  SI.hStdInput := 0;
+  SI.hStdOutput := 0;
+  SI.hStdError := 0;
+  PI.hProcess := 0;
+  PI.hThread := 0;
+  PI.dwProcessId := 0;
+  PI.dwThreadId := 0;
+
+  if not CreateProcessW(PsExe, CmdLine, 0, 0, False, CREATE_NO_WINDOW, 0, 0, SI, PI) then
+  begin
+    Log('ERROR: CreateProcessW failed for helper action ' + ActionName);
+    Result := -3;
+    Exit;
+  end;
+
+  try
+    WaitRc := WaitForSingleObject(PI.hProcess, 25000);
+    if WaitRc = WAIT_OBJECT_0 then
+    begin
+      ExitCode := 1;
+      if GetExitCodeProcess(PI.hProcess, ExitCode) then
+        Result := Integer(ExitCode)
+      else
+        Result := -4;
+    end
+    else if WaitRc = WAIT_TIMEOUT then
+    begin
+      Log('ERROR: Helper action timed out after 25s: ' + ActionName);
+      TerminateProcess(PI.hProcess, 124);
+      WaitForSingleObject(PI.hProcess, 2000);
+      Result := 124;
+    end
+    else
+    begin
+      TerminateProcess(PI.hProcess, 125);
+      Result := -5;
+    end;
+  finally
+    CloseHandle(PI.hThread);
+    CloseHandle(PI.hProcess);
+  end;
+end;
+
+function RunHelperScript(const ScriptPath, ActionName, AppDir: String): Integer;
+begin
+  Result := RunHelperScriptEx(ScriptPath, ActionName, AppDir, '');
+end;
+
+// WIN01-A / WIN02-B: Renew install lock (aborting if lock write fails!) and verify zero running app processes!
+function EnsureProcessesStopped(const HelperScript, AppDir: String; var OutCode: Integer): Boolean;
+begin
+  if not AcquireOrRenewInstallLock(AppDir) then
+  begin
+    OutCode := -6;
+    Result := False;
+    Exit;
+  end;
+  if (HelperScript = '') or (not FileExists(HelperScript)) or (AppDir = '') then
+  begin
+    OutCode := -2;
+    Result := False;
+    Exit;
+  end;
+  OutCode := RunHelperScript(HelperScript, 'StopProcesses', AppDir);
+  Result := (OutCode = 0);
 end;
 
 function RunRegSvr32(const SysDir, DllPath: String; const Unregister: Boolean): Integer;
@@ -187,39 +442,86 @@ begin
     Result := ResultCode;
 end;
 
-function RollbackTrackedBackups(const Dll64, Dll32: String; var Restored64, Restored32: Boolean): Boolean;
+function RollbackTrackedBackups(const Dll64, Dll32: String; const AllowRestore64, AllowRestore32: Boolean; var Restored64, Restored32: Boolean): Boolean;
 var
   I, Remaining: Integer;
-  Ok, DelOk: Boolean;
-  RemTargets: array[0..3] of String;
-  RemBackups: array[0..3] of String;
+  Ok, DelOk, SkipForReg, RenamedBack: Boolean;
+  VerifySha: String;
+  RemTargets: array[0..10] of String;
+  RemBackups: array[0..10] of String;
+  RemHashes: array[0..10] of String;
+  RemExisted: array[0..10] of Boolean;
+  RemPendingVerify: array[0..10] of Boolean;
 begin
   Result := True;
   Restored64 := False;
   Restored32 := False;
   Remaining := 0;
+  // WIN03-F / WIN03-G: Roll back tracked files ONLY per-arch after new DLL unregistration succeeded,
+  // verifying readability + exact SHA-256 content integrity BEFORE and AFTER restore, and preserving
+  // pending-verify state if post-rename verification fails so retries can re-verify TargetPath directly!
   for I := TrackedCount - 1 downto 0 do
   begin
     Ok := False;
-    if (TrackedBackups[I] <> '') and FileExists(TrackedBackups[I]) then
+    RenamedBack := TrackedRestorePendingVerify[I];
+    SkipForReg := ((Dll64 <> '') and (CompareText(TrackedTargets[I], Dll64) = 0) and (not AllowRestore64)) or
+                  ((Dll32 <> '') and (CompareText(TrackedTargets[I], Dll32) = 0) and (not AllowRestore32));
+    if SkipForReg then
     begin
-      DelOk := True;
-      if FileExists(TrackedTargets[I]) then
-        DelOk := DeleteFile(TrackedTargets[I]);
-      Ok := DelOk and RenameFile(TrackedBackups[I], TrackedTargets[I]);
-    end;
-    if Ok then
+      Ok := False;
+    end
+    else if TrackedExisted[I] then
     begin
-      if (Dll64 <> '') and (CompareText(TrackedTargets[I], Dll64) = 0) then
-        Restored64 := True
-      else if (Dll32 <> '') and (CompareText(TrackedTargets[I], Dll32) = 0) then
-        Restored32 := True;
+      if RenamedBack then
+      begin
+        Ok := FileExists(TrackedTargets[I]) and
+              TryComputeFileSha256(TrackedTargets[I], VerifySha) and
+              (TrackedHashes[I] <> '') and (CompareText(VerifySha, TrackedHashes[I]) = 0);
+      end
+      else if (TrackedBackups[I] <> '') and FileExists(TrackedBackups[I]) and
+              TryComputeFileSha256(TrackedBackups[I], VerifySha) and
+              (TrackedHashes[I] <> '') and (CompareText(VerifySha, TrackedHashes[I]) = 0) then
+      begin
+        DelOk := True;
+        if FileExists(TrackedTargets[I]) then
+          DelOk := DeleteFile(TrackedTargets[I]);
+        if DelOk and RenameFile(TrackedBackups[I], TrackedTargets[I]) and (not FileExists(TrackedBackups[I])) then
+        begin
+          RenamedBack := True;
+          Ok := FileExists(TrackedTargets[I]) and
+                TryComputeFileSha256(TrackedTargets[I], VerifySha) and
+                (CompareText(VerifySha, TrackedHashes[I]) = 0);
+        end;
+      end;
+      if Ok then
+      begin
+        if (Dll64 <> '') and (CompareText(TrackedTargets[I], Dll64) = 0) then
+        begin
+          Restored64 := True;
+          OldDll64Verified := True;
+        end
+        else if (Dll32 <> '') and (CompareText(TrackedTargets[I], Dll32) = 0) then
+        begin
+          Restored32 := True;
+          OldDll32Verified := True;
+        end;
+      end;
     end
     else
+    begin
+      if FileExists(TrackedTargets[I]) then
+        Ok := DeleteFile(TrackedTargets[I]) and (not FileExists(TrackedTargets[I]))
+      else
+        Ok := True;
+    end;
+    if not Ok then
     begin
       Result := False;
       RemTargets[Remaining] := TrackedTargets[I];
       RemBackups[Remaining] := TrackedBackups[I];
+      RemHashes[Remaining] := TrackedHashes[I];
+      RemExisted[Remaining] := TrackedExisted[I];
+      RemPendingVerify[Remaining] := RenamedBack;
       Remaining := Remaining + 1;
     end;
   end;
@@ -227,8 +529,156 @@ begin
   begin
     TrackedTargets[I] := RemTargets[I];
     TrackedBackups[I] := RemBackups[I];
+    TrackedHashes[I] := RemHashes[I];
+    TrackedExisted[I] := RemExisted[I];
+    TrackedRestorePendingVerify[I] := RemPendingVerify[I];
   end;
   TrackedCount := Remaining;
+end;
+
+// WIN02-B / WIN03-D/E/F/G/H: Unified idempotent transactional rollback covering BOTH fresh installs AND upgrades!
+function RollbackInstallationState(const HelperScript, AppDir: String): Boolean;
+var
+  Dll64, Dll32, ActiveHelper, VerifySha: String;
+  RcStop: Integer;
+  StopOk, RbOk, Allow64, Allow32, Restored64, Restored32: Boolean;
+begin
+  Result := True;
+  if AppDir = '' then
+    Exit;
+  Dll64 := AddBackslash(AppDir) + 'XingYuTSF.dll';
+  Dll32 := AddBackslash(AppDir) + 'x86\XingYuTSF.dll';
+
+  // Prefer {tmp} helper so rolling back {app}\xingyu_setup_helper.ps1 never collides with running script!
+  ActiveHelper := TrackedHelperTmp;
+  if (ActiveHelper = '') or (not FileExists(ActiveHelper)) then
+    ActiveHelper := HelperScript;
+
+  StopOk := EnsureProcessesStopped(ActiveHelper, AppDir, RcStop);
+  if StopOk then
+    // WIN03-H: Clear StartedNewServer once confirmed exited so DeinitializeSetup never re-runs rollback redundantly!
+    StartedNewServer := False
+  else
+    Result := False;
+
+  // WIN03-E: Restore exact prior scheduled task XML (whether previously present or absent, and whether autostart was checked or unchecked!)
+  if TaskModified then
+  begin
+    if (ActiveHelper <> '') and FileExists(ActiveHelper) and TaskBackedUp and (TaskBackupFile <> '') and FileExists(TaskBackupFile) then
+    begin
+      if RunHelperScriptEx(ActiveHelper, 'RestoreTask', '', TaskBackupFile) = 0 then
+        TaskModified := False
+      else
+        Result := False;
+    end
+    else
+      Result := False;
+  end;
+
+  // WIN03-F: Clean up ANY attempted registration (including partial failed DllRegisterServer!) per-arch BEFORE
+  // allowing that arch's old DLL backup to overwrite the new DLL (so retries never unregister the restored old DLL!).
+  // Only mark UnregisteredOldX64/X86 when that arch ACTUALLY had a pre-upgrade DLL (HadOldDll64/32)!
+  if AttemptedRegX64 or RegisteredNewX64 then
+  begin
+    if FileExists(Dll64) and (RunRegSvr32(ExpandConstant('{sys}'), Dll64, True) = 0) then
+    begin
+      AttemptedRegX64 := False;
+      RegisteredNewX64 := False;
+      if WasUpgradeInstall and HadOldDll64 then
+        UnregisteredOldX64 := True;
+    end
+    else
+      Result := False;
+  end;
+  if IsWin64 and (AttemptedRegX86 or RegisteredNewX86) then
+  begin
+    if FileExists(Dll32) and (RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, True) = 0) then
+    begin
+      AttemptedRegX86 := False;
+      RegisteredNewX86 := False;
+      if WasUpgradeInstall and HadOldDll32 then
+        UnregisteredOldX86 := True;
+    end
+    else
+      Result := False;
+  end;
+
+  Allow64 := (not AttemptedRegX64) and (not RegisteredNewX64);
+  Allow32 := (not AttemptedRegX86) and (not RegisteredNewX86);
+  Restored64 := False;
+  Restored32 := False;
+  if StopOk and (TrackedCount > 0) then
+  begin
+    RbOk := RollbackTrackedBackups(Dll64, Dll32, Allow64, Allow32, Restored64, Restored32);
+    if not RbOk then
+      Result := False;
+  end
+  else if TrackedCount > 0 then
+  begin
+    Result := False;
+  end;
+
+  // WIN02-B / WIN03-F: Re-register ONLY verified-old DLLs whose SHA-256 strictly matches the pre-upgrade old DLL!
+  if StopOk then
+  begin
+    if Allow64 and (Restored64 or (UnregisteredOldX64 and OldDll64Verified)) and
+       (OldDll64Hash <> '') and TryComputeFileSha256(Dll64, VerifySha) and (CompareText(VerifySha, OldDll64Hash) = 0) then
+    begin
+      if RunRegSvr32(ExpandConstant('{sys}'), Dll64, False) = 0 then
+        UnregisteredOldX64 := False
+      else
+        Result := False;
+    end
+    else if UnregisteredOldX64 then
+      Result := False;
+
+    if IsWin64 and Allow32 and (Restored32 or (UnregisteredOldX86 and OldDll32Verified)) and
+       (OldDll32Hash <> '') and TryComputeFileSha256(Dll32, VerifySha) and (CompareText(VerifySha, OldDll32Hash) = 0) then
+    begin
+      if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, False) = 0 then
+        UnregisteredOldX86 := False
+      else
+        Result := False;
+    end
+    else if IsWin64 and UnregisteredOldX86 then
+      Result := False;
+
+    if TrackedCount = 0 then
+    begin
+      // On fresh install rollback, remove empty subdirs best-effort after all files are verified deleted
+      if not WasUpgradeInstall then
+      begin
+        RemoveDir(AddBackslash(AppDir) + 'x86');
+        RemoveDir(AddBackslash(AppDir) + 'assets\fonts');
+        RemoveDir(AddBackslash(AppDir) + 'assets');
+      end;
+      // WIN03-E: After ALL old files, old DLL registrations, and old task XML are cleanly restored,
+      // restart the prior running task/server if it was active before the failed upgrade!
+      if WasUpgradeInstall and TaskBackedUp and PrevServerNeedsRestart and
+         (not TaskModified) and (not UnregisteredOldX64) and (not UnregisteredOldX86) then
+      begin
+        if (ActiveHelper <> '') and FileExists(ActiveHelper) and (TaskBackupFile <> '') and FileExists(TaskBackupFile) then
+        begin
+          if RunHelperScriptEx(ActiveHelper, 'RestartRestoredServer', AppDir, TaskBackupFile) = 0 then
+          begin
+            PrevServerNeedsRestart := False;
+            TaskBackedUp := False;
+            WasUpgradeInstall := False;
+            HadOldDll64 := False;
+            HadOldDll32 := False;
+          end
+          else
+            Result := False;
+        end
+        else
+          Result := False;
+      end
+      else if (not WasUpgradeInstall) and (not TaskModified) then
+      begin
+        TaskBackedUp := False;
+      end;
+    end;
+  end;
 end;
 
 procedure CleanupTrackedBackups();
@@ -237,7 +687,7 @@ var
 begin
   for I := 0 to TrackedCount - 1 do
   begin
-    if (TrackedBackups[I] <> '') and FileExists(TrackedBackups[I]) then
+    if TrackedExisted[I] and (TrackedBackups[I] <> '') and FileExists(TrackedBackups[I]) then
     begin
       if not DeleteFile(TrackedBackups[I]) then
         MoveFileExW(TrackedBackups[I], '', MOVEFILE_DELAY_UNTIL_REBOOT);
@@ -248,57 +698,186 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  AppDir, HelperTmp, Stamp, TargetPath, BackupPath: String;
-  Candidates: array[0..3] of String;
-  I: Integer;
+  AppDir, HelperTmp, Stamp, TargetPath, BackupPath, OrigSha, BakSha: String;
+  Candidates: array[0..10] of String;
+  I, CandCount, RcStop, RcBak: Integer;
   Dummy64, Dummy32: Boolean;
 begin
   Result := '';
   InstallCommitted := False;
+  AttemptedRegX64 := False;
+  AttemptedRegX86 := False;
+  RegisteredNewX64 := False;
+  RegisteredNewX86 := False;
+  UnregisteredOldX64 := False;
+  UnregisteredOldX86 := False;
+  TaskModified := False;
+  StartedNewServer := False;
   AppDir := ExpandConstant('{app}');
+  TrackedAppDir := AppDir;
 
-  // WIN03: If a previous attempt left unresolved backups, retry rollback first and block install on failure!
+  // WIN01-A: Acquire install lock and abort upgrade if lock file cannot be created in an existing AppDir!
+  if not AcquireOrRenewInstallLock(AppDir) then
+  begin
+    Result := '无法在安装目录创建升级锁文件（.xingyu_install.lock），已中止覆盖安装以防组件损坏。请检查管理员权限后重试。';
+    Exit;
+  end;
+
+  ExtractTemporaryFile('xingyu_setup_helper.ps1');
+  HelperTmp := ExpandConstant('{tmp}\xingyu_setup_helper.ps1');
+  TrackedHelperTmp := HelperTmp;
+  if TaskBackupFile = '' then
+    TaskBackupFile := ExpandConstant('{tmp}\xingyu_task_backup.xml');
+
+  // WIN03-E: Capture initial WasUpgradeInstall, HadOldDll64/32, and pre-upgrade task/running snapshot ONCE!
+  // On retry after an earlier failure, NEVER overwrite WasUpgradeInstall or re-run BackupTask after old server
+  // was already stopped; abort immediately if the original snapshot file disappeared!
+  if TaskBackedUp then
+  begin
+    if (TaskBackupFile = '') or (not FileExists(TaskBackupFile)) then
+    begin
+      if TrackedCount = 0 then
+        ReleaseInstallLock();
+      Result := '安装前采集的计划任务与运行状态原始快照已丢失，为防止破坏回滚状态已中止重试。请重新启动安装程序。';
+      Exit;
+    end;
+  end
+  else
+  begin
+    WasUpgradeInstall := FileExists(AddBackslash(AppDir) + 'XingYuTSF.dll') or
+                         FileExists(AddBackslash(AppDir) + 'XingYuServer.exe');
+    HadOldDll64 := FileExists(AddBackslash(AppDir) + 'XingYuTSF.dll');
+    HadOldDll32 := FileExists(AddBackslash(AppDir) + 'x86\XingYuTSF.dll');
+    OldDll64Hash := '';
+    OldDll32Hash := '';
+    OldDll64Verified := False;
+    OldDll32Verified := False;
+    RcBak := RunHelperScriptEx(HelperTmp, 'BackupTask', AppDir, TaskBackupFile);
+    if RcBak <> 0 then
+    begin
+      ReleaseInstallLock();
+      Result := '安装前备份现有计划任务与运行状态失败（错误码 ' + IntToStr(RcBak) + '），已中止安装以保证可逆性。请检查任务计划程序状态后重试。';
+      Exit;
+    end;
+    TaskBackedUp := True;
+    PrevServerNeedsRestart := WasUpgradeInstall;
+  end;
+
+  // WIN02-B: Stop processes BEFORE retrying any prior interrupted rollback!
+  if not EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
+  begin
+    if TrackedCount = 0 then
+      ReleaseInstallLock();
+    Result := '未能停止旧版星语服务进程（错误码 ' + IntToStr(RcStop) +
+              '），为防止覆盖损坏已中止安装。请先关闭星语设置中心并切换至其他输入法后重试。';
+    Exit;
+  end;
+
   if TrackedCount > 0 then
   begin
-    if not RollbackTrackedBackups('', '', Dummy64, Dummy32) then
+    if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
     begin
+      // WIN01-B: Keep lock held while unresolved backups remain so DeinitializeSetup can safely retry!
       Result := '上一次中断留下的组件备份仍无法自动还原，已阻止覆盖安装。请重启后重试。';
       Exit;
     end;
   end;
   TrackedCount := 0;
 
-  // WIN08: Stop ONLY XingYuServer.exe / xingyu-studio.exe whose executable path is inside AppDir!
-  ExtractTemporaryFile('xingyu_setup_helper.ps1');
-  HelperTmp := ExpandConstant('{tmp}\xingyu_setup_helper.ps1');
-  RunHelperScript(HelperTmp, 'StopProcesses', AppDir);
-
-  Candidates[0] := AddBackslash(AppDir) + 'XingYuTSF.dll';
-  Candidates[1] := AddBackslash(AppDir) + 'x86\XingYuTSF.dll';
-  Candidates[2] := AddBackslash(AppDir) + 'xingyu_ffi.dll';
-  Candidates[3] := AddBackslash(AppDir) + 'XingYuServer.exe';
+  // WIN03-G: Track ONLY files actually deployed by this installer package!
+  Candidates[0] := AddBackslash(AppDir) + 'XingYuServer.exe';
+  Candidates[1] := AddBackslash(AppDir) + 'XingYuTSF.dll';
+  Candidates[2] := AddBackslash(AppDir) + 'x86\XingYuTSF.dll';
+  Candidates[3] := AddBackslash(AppDir) + 'xingyu_ffi.dll';
+  Candidates[4] := AddBackslash(AppDir) + 'xingyu-studio.exe';
+  Candidates[5] := AddBackslash(AppDir) + 'xingyu_setup_helper.ps1';
+  Candidates[6] := AddBackslash(AppDir) + 'xingyu.ico';
+  Candidates[7] := AddBackslash(AppDir) + 'LICENSE';
+  Candidates[8] := AddBackslash(AppDir) + 'PRIVACY.md';
+  Candidates[9] := AddBackslash(AppDir) + 'THIRD_PARTY_NOTICES.md';
+  CandCount := 10;
+  if '{#HasOptionalTwemoji}' = '1' then
+  begin
+    Candidates[10] := AddBackslash(AppDir) + 'assets\fonts\Twemoji.Mozilla.ttf';
+    CandCount := 11;
+  end;
   Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
 
-  // WIN03/WIN04: Move existing binaries to tracked backups; abort & restore cleanly if ANY move fails
-  // so we never register an old locked DLL!
-  for I := 0 to 3 do
+  for I := 0 to CandCount - 1 do
   begin
     TargetPath := Candidates[I];
     if FileExists(TargetPath) then
     begin
+      // WIN03-G: Verify readability & record exact SHA-256 BEFORE and AFTER backup rename!
+      if not TryComputeFileSha256(TargetPath, OrigSha) then
+      begin
+        if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+          Result := '安装前读取现有组件校验失败：' + TargetPath + '，且部分备份回滚未完全成功，请重启后重试。'
+        else
+          Result := '安装前无法读取现有组件：' + TargetPath + '，已安全回滚并中止安装。';
+        if TrackedCount = 0 then
+          ReleaseInstallLock();
+        Exit;
+      end;
       BackupPath := TargetPath + '.xingyu_bak.' + Stamp;
       if not RenameFile(TargetPath, BackupPath) then
       begin
-        if not RollbackTrackedBackups('', '', Dummy64, Dummy32) then
-          Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
-                    '且部分备份回滚失败，请手动检查安装目录中的 .xingyu_bak.* 文件。'
+        if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
+        begin
+          if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+            Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
+                      '且部分备份回滚失败，请手动检查安装目录中的 .xingyu_bak.* 文件。'
+          else
+            Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
+                      '请先切换至其他输入法并关闭占用程序后重试。';
+        end
         else
+        begin
           Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
-                    '请先切换至其他输入法并关闭占用程序后重试。';
+                    '且未能停止星语服务（错误码 ' + IntToStr(RcStop) + '），已保留备份文件，请重启后恢复。';
+        end;
+        if TrackedCount = 0 then
+          ReleaseInstallLock();
         Exit;
       end;
+      // WIN03-G: Register renamed backup IMMEDIATELY so post-rename hash check failures go through unified tracked rollback!
       TrackedTargets[TrackedCount] := TargetPath;
       TrackedBackups[TrackedCount] := BackupPath;
+      TrackedHashes[TrackedCount] := OrigSha;
+      TrackedExisted[TrackedCount] := True;
+      TrackedRestorePendingVerify[TrackedCount] := False;
+      TrackedCount := TrackedCount + 1;
+      if I = 1 then
+        OldDll64Hash := OrigSha
+      else if I = 2 then
+        OldDll32Hash := OrigSha;
+
+      if (not TryComputeFileSha256(BackupPath, BakSha)) or (CompareText(OrigSha, BakSha) <> 0) then
+      begin
+        if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) and RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+          Result := '备份组件完整性校验失败：' + TargetPath + '，已完整回滚并中止安装。'
+        else
+          Result := '备份组件完整性校验失败：' + TargetPath + '，且部分回滚未完全成功，已保留备份以便重试恢复。';
+        if TrackedCount = 0 then
+          ReleaseInstallLock();
+        Exit;
+      end;
+      if I = 0 then
+      begin
+        if not EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
+        begin
+          Result := '旧版星语服务进程未能彻底退出（错误码 ' + IntToStr(RcStop) + '），已中止覆盖安装并保留备份。请重启后重试。';
+          Exit;
+        end;
+      end;
+    end
+    else
+    begin
+      TrackedTargets[TrackedCount] := TargetPath;
+      TrackedBackups[TrackedCount] := '';
+      TrackedHashes[TrackedCount] := '';
+      TrackedExisted[TrackedCount] := False;
+      TrackedRestorePendingVerify[TrackedCount] := False;
       TrackedCount := TrackedCount + 1;
     end;
   end;
@@ -307,48 +886,49 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, HelperPath, Dll64, Dll32: String;
-  Rc64, Rc32, RcTask, RcRm: Integer;
-  RbOk, Restored64, Restored32, RecoveryClean: Boolean;
+  Rc64, Rc32, RcStop, RcTask, RcRm, RcDirect: Integer;
+  RecoveryClean: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
-    HelperPath := AddBackslash(AppDir) + 'xingyu_setup_helper.ps1';
+    TrackedAppDir := AppDir;
+    HelperPath := TrackedHelperTmp;
+    if (HelperPath = '') or (not FileExists(HelperPath)) then
+      HelperPath := AddBackslash(AppDir) + 'xingyu_setup_helper.ps1';
     Dll64 := AddBackslash(AppDir) + 'XingYuTSF.dll';
     Dll32 := AddBackslash(AppDir) + 'x86\XingYuTSF.dll';
 
-    // WIN02: Explicitly check exit codes of BOTH x64 and x86 TSF COM registration!
+    // WIN01-A: Acquire or renew install lock on PostInstall (covers fresh install & upgrades)
+    if not AcquireOrRenewInstallLock(AppDir) then
+    begin
+      RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      InstallFailureCode := 5;
+      MsgBox('无法写入升级锁文件（.xingyu_install.lock），已中止后续提交（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请以管理员权限重试。', mbCriticalError, MB_OK);
+      Exit;
+    end;
+
+    // WIN02 + WIN03-F: Record registration attempt BEFORE invoking regsvr32 so partial failed registration is cleaned on rollback!
+    AttemptedRegX64 := True;
     Rc64 := RunRegSvr32(ExpandConstant('{sys}'), Dll64, False);
+    RegisteredNewX64 := (Rc64 = 0);
     Rc32 := 0;
     if IsWin64 then
+    begin
+      AttemptedRegX86 := True;
       Rc32 := RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, False);
+      RegisteredNewX86 := (Rc32 = 0);
+    end;
 
     if (Rc64 <> 0) or (Rc32 <> 0) then
     begin
-      // WIN04: Undo newly registered architectures, restore prior backups, and re-register ONLY restored prior DLLs!
-      RecoveryClean := True;
-      if Rc64 = 0 then
-        if RunRegSvr32(ExpandConstant('{sys}'), Dll64, True) <> 0 then
-          RecoveryClean := False;
-      if IsWin64 and (Rc32 = 0) then
-        if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, True) <> 0 then
-          RecoveryClean := False;
-
-      RbOk := RollbackTrackedBackups(Dll64, Dll32, Restored64, Restored32);
-      if not RbOk then
-        RecoveryClean := False;
-
-      if Restored64 then
-        if RunRegSvr32(ExpandConstant('{sys}'), Dll64, False) <> 0 then
-          RecoveryClean := False;
-      if IsWin64 and Restored32 then
-        if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, False) <> 0 then
-          RecoveryClean := False;
-
+      RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      if RecoveryClean then
+        ReleaseInstallLock();
       if RecoveryClean then
         MsgBox(
           '注册 Windows TSF 输入法组件失败（x64=' + IntToStr(Rc64) + ', x86=' + IntToStr(Rc32) +
-          '），已完整回滚并恢复原版本注册。请确保以管理员权限运行安装程序。',
+          '），已完整回滚并恢复安装前状态。请确保以管理员权限运行安装程序。',
           mbCriticalError, MB_OK)
       else
         MsgBox(
@@ -359,58 +939,121 @@ begin
       Exit;
     end;
 
-    // WIN05/WIN06: Configure or cleanly remove elevated task based on selected task, checking exit code!
+    // WIN02-C: Confirm zero stale servers remain BEFORE starting the new elevated Server!
+    if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+    begin
+      RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      if RecoveryClean then ReleaseInstallLock();
+      MsgBox(
+        '启动新版候选服务前未能停止残留旧服务进程（错误码 ' + IntToStr(RcStop) +
+        '），已中止提交并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请重启后重试安装。',
+        mbCriticalError, MB_OK);
+      InstallFailureCode := 3;
+      Exit;
+    end;
+
+    // WIN03-E: Never re-snapshot AFTER old server was already stopped! If the original pre-upgrade snapshot
+    // is missing, abort commit and roll back cleanly rather than overwriting the prior running state!
+    if (not TaskBackedUp) or (TaskBackupFile = '') or (not FileExists(TaskBackupFile)) then
+    begin
+      RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      if RecoveryClean then ReleaseInstallLock();
+      MsgBox(
+        '安装前采集的计划任务与运行状态原始快照已丢失，为防止破坏可逆性已中止提交并执行回滚（完整回滚=' +
+        IntToStr(Ord(RecoveryClean)) + '）。请重新运行安装程序。',
+        mbCriticalError, MB_OK);
+      InstallFailureCode := 6;
+      Exit;
+    end;
+
+    // WIN03-D/E / WIN02-C: Configure or cleanly remove elevated task, and STRICTLY verify final server launch!
     if WizardIsTaskSelected('autostart') then
     begin
+      TaskModified := True;
+      StartedNewServer := True;
       RcTask := RunHelperScript(HelperPath, 'SetupTask', AppDir);
       if RcTask <> 0 then
       begin
+        // WIN02-C: Re-verify zero residual half-started processes BEFORE trying direct fallback launch!
+        if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+        begin
+          RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+          if RecoveryClean then ReleaseInstallLock();
+          MsgBox(
+            '计划任务启动验证失败（' + IntToStr(RcTask) + '），且清理残留服务失败（' + IntToStr(RcStop) +
+            '），已中止提交并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请重启后重试。',
+            mbCriticalError, MB_OK);
+          InstallFailureCode := 4;
+          Exit;
+        end;
+        RcDirect := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
+        if RcDirect <> 0 then
+        begin
+          RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+          if RecoveryClean then ReleaseInstallLock();
+          MsgBox(
+            '高权限候选服务启动及直接拉起验证均未通过（计划任务=' + IntToStr(RcTask) +
+            ', 直接启动=' + IntToStr(RcDirect) +
+            '），已中止提交并回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请检查安全软件拦截后重试。',
+            mbCriticalError, MB_OK);
+          InstallFailureCode := 4;
+          Exit;
+        end;
         MsgBox(
-          '输入法组件已注册，但配置开机高权限计划任务失败（错误码 ' + IntToStr(RcTask) +
-          '）。尝试以普通方式启动候选服务。',
-          mbError, MB_OK);
-        RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
+          '输入法组件已注册并成功启动高权限候选服务，但注册开机计划任务失败（错误码 ' + IntToStr(RcTask) +
+          '），下次开机可能需手动启动或重新运行安装程序。',
+          mbInformation, MB_OK);
       end;
     end
     else
     begin
+      TaskModified := True;
       RcRm := RunHelperScript(HelperPath, 'RemoveTask', '');
       if RcRm <> 0 then
       begin
-        // WIN01: ssPostInstall cannot abort via Abort(); rollback newly installed components and return non-zero exit code!
-        RecoveryClean := True;
-        if RunRegSvr32(ExpandConstant('{sys}'), Dll64, True) <> 0 then
-          RecoveryClean := False;
-        if IsWin64 then
-          if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, True) <> 0 then
-            RecoveryClean := False;
-        RbOk := RollbackTrackedBackups(Dll64, Dll32, Restored64, Restored32);
-        if not RbOk then
-          RecoveryClean := False;
-        if Restored64 then
-          if RunRegSvr32(ExpandConstant('{sys}'), Dll64, False) <> 0 then
-            RecoveryClean := False;
-        if IsWin64 and Restored32 then
-          if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, False) <> 0 then
-            RecoveryClean := False;
+        RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        if RecoveryClean then ReleaseInstallLock();
         if RecoveryClean then
           MsgBox(
             '已取消勾选开机高权限守护，但清理旧版计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
-            '），已完整回滚并恢复原版本。请先在任务计划程序中移除旧任务后重试。',
+            '），已完整回滚并恢复原版本与原计划任务。请先检查任务计划程序后重试。',
             mbCriticalError, MB_OK)
         else
           MsgBox(
             '已取消勾选开机高权限守护，清理旧版计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
-            '），且自动回滚或原组件重新注册未完全成功。请重启后手动清理任务并重装恢复。',
+            '），且自动回滚未完全成功。请重启后手动清理任务并重装恢复。',
             mbCriticalError, MB_OK);
         InstallFailureCode := 2;
         Exit;
       end;
-      RcTask := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
-      if RcTask <> 0 then
-        MsgBox('启动星语候选服务失败（错误码 ' + IntToStr(RcTask) + '），请稍后手动启动 XingYuServer.exe。', mbError, MB_OK);
+      // WIN02-C: Re-verify zero processes before direct launch!
+      if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+      begin
+        RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        if RecoveryClean then ReleaseInstallLock();
+        MsgBox(
+          '直接启动候选服务前未能确保旧进程退出（错误码 ' + IntToStr(RcStop) +
+          '），已中止提交并回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请重启后重试。',
+          mbCriticalError, MB_OK);
+        InstallFailureCode := 4;
+        Exit;
+      end;
+      StartedNewServer := True;
+      RcDirect := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
+      if RcDirect <> 0 then
+      begin
+        RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        if RecoveryClean then ReleaseInstallLock();
+        MsgBox(
+          '启动星语候选服务或会话管道就绪验证失败（错误码 ' + IntToStr(RcDirect) +
+          '），已中止提交并回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请检查安全软件拦截后重试。',
+          mbCriticalError, MB_OK);
+        InstallFailureCode := 4;
+        Exit;
+      end;
     end;
 
+    ReleaseInstallLock();
     InstallFailureCode := 0;
     InstallCommitted := True;
     CleanupTrackedBackups();
@@ -419,39 +1062,71 @@ end;
 
 procedure DeinitializeSetup();
 var
-  Dummy64, Dummy32: Boolean;
+  HelperToUse: String;
 begin
-  // WIN03: Automatically restore prior working installation if setup aborted or failed mid-way!
-  if (not InstallCommitted) and (TrackedCount > 0) then
+  // WIN01-B / WIN02-B / WIN03-D/E/F/G/H: Run unified idempotent rollback for ANY uncommitted install
+  // (fresh OR upgrade!) before releasing the install lock!
+  if (not InstallCommitted) and
+     ((TrackedCount > 0) or AttemptedRegX64 or AttemptedRegX86 or RegisteredNewX64 or RegisteredNewX86 or UnregisteredOldX64 or UnregisteredOldX86 or TaskModified or StartedNewServer or PrevServerNeedsRestart) then
   begin
-    if not RollbackTrackedBackups('', '', Dummy64, Dummy32) then
-      Log('Warning: One or more tracked backups could not be restored during rollback; retained as .xingyu_bak.*');
+    HelperToUse := TrackedHelperTmp;
+    if ((HelperToUse = '') or (not FileExists(HelperToUse))) and (TrackedAppDir <> '') then
+      HelperToUse := AddBackslash(TrackedAppDir) + 'xingyu_setup_helper.ps1';
+    if not RollbackInstallationState(HelperToUse, TrackedAppDir) then
+      Log('Warning: DeinitializeSetup rollback reported incomplete recovery; keeping remaining backups safely.');
   end;
+  ReleaseInstallLock();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   AppDir, HelperPath: String;
-  Rc64, Rc32, RcRm: Integer;
+  RcStop, Rc64, Rc32, RcRm: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     AppDir := ExpandConstant('{app}');
     HelperPath := AddBackslash(AppDir) + 'xingyu_setup_helper.ps1';
 
-    // Stop only matching product processes inside AppDir & strictly verify scheduled task removal (WIN06)
-    if FileExists(HelperPath) then
+    // WIN03-I: Hold .xingyu_install.lock during uninstall so TSF cannot respawn XingYuServer mid-uninstall,
+    // and check StopProcesses exit code (aborting if running processes cannot be cleanly stopped)!
+    if not AcquireOrRenewInstallLock(AppDir) then
     begin
-      RunHelperScript(HelperPath, 'StopProcesses', AppDir);
-      RcRm := RunHelperScript(HelperPath, 'RemoveTask', '');
-      if RcRm <> 0 then
-      begin
-        MsgBox(
-          '卸载过程中移除计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
-          '），已中止卸载以防残留高权限任务。请以管理员权限重试。',
-          mbCriticalError, MB_OK);
-        Abort();
-      end;
+      MsgBox(
+        '卸载阶段无法创建锁文件（.xingyu_install.lock），已中止卸载以防组件处于半卸载状态。请以管理员权限重试。',
+        mbCriticalError, MB_OK);
+      Abort();
+    end;
+
+    // WIN03-I: Abort uninstall if helper script is missing (never silently skip StopProcesses / RemoveTask)!
+    if not FileExists(HelperPath) then
+    begin
+      ReleaseInstallLock();
+      MsgBox(
+        '卸载所需的辅助脚本（xingyu_setup_helper.ps1）缺失，无法安全停止星语服务或移除计划任务，已中止卸载以防组件或高权限任务残留。请重新运行安装程序修复后再卸载。',
+        mbCriticalError, MB_OK);
+      Abort();
+    end;
+
+    RcStop := RunHelperScript(HelperPath, 'StopProcesses', AppDir);
+    if RcStop <> 0 then
+    begin
+      ReleaseInstallLock();
+      MsgBox(
+        '卸载过程中未能停止星语服务或设置中心进程（错误码 ' + IntToStr(RcStop) +
+        '），已中止卸载以防组件残留或损坏。请先关闭星语设置中心并切换至其他输入法后重试。',
+        mbCriticalError, MB_OK);
+      Abort();
+    end;
+    RcRm := RunHelperScript(HelperPath, 'RemoveTask', '');
+    if RcRm <> 0 then
+    begin
+      ReleaseInstallLock();
+      MsgBox(
+        '卸载过程中移除计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
+        '），已中止卸载以防残留高权限任务。请以管理员权限重试。',
+        mbCriticalError, MB_OK);
+      Abort();
     end;
 
     // WIN02: Explicitly check unregistration exit codes for BOTH x64 and x86 TSF COM DLLs
@@ -465,4 +1140,9 @@ begin
     if (Rc64 <> 0) or (Rc32 <> 0) then
       Log('Warning: TSF unregistration returned non-zero (x64=' + IntToStr(Rc64) + ', x86=' + IntToStr(Rc32) + ')');
   end;
+end;
+
+procedure DeinitializeUninstall();
+begin
+  ReleaseInstallLock();
 end;

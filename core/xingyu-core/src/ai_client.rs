@@ -1,6 +1,56 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// AND13: Unified transport policy across all platforms (Windows/macOS/Android/iOS):
+/// - Allows `https://` for any host.
+/// - Allows `http://` without an API token (e.g. local Ollama/llama.cpp without auth).
+/// - When `http://` carries a non-empty Bearer token, strictly parses the host and allows ONLY
+///   loopback (`127.0.0.0/8`, `::1`), RFC1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`),
+///   link-local (`169.254/16`, `fe80::/10`), ULA IPv6 (`fc00::/7`), `localhost`, or `*.local`.
+///   Never uses prefix string matching!
+pub fn validate_ai_endpoint_transport(endpoint_url: &str, api_token: &str) -> Result<String, String> {
+    let clean = endpoint_url.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return Err("未配置 AI 推理服务地址".into());
+    }
+    let parsed = reqwest::Url::parse(clean).map_err(|_| "AI 接口地址格式无效".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("AI 接口仅支持 http:// 或 https:// 协议".into());
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "AI 接口地址缺少主机名".to_string())?;
+    if scheme == "http" && !api_token.trim().is_empty() {
+        let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+        let is_local_or_private = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+                IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    v6.is_loopback()
+                        || is_ula
+                        || is_link_local
+                        || v6
+                            .to_ipv4_mapped()
+                            .map(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+                            .unwrap_or(false)
+                }
+            }
+        } else {
+            let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || (lower.len() > 6 && lower.ends_with(".local"))
+        };
+        if !is_local_or_private {
+            return Err("安全策略：公网地址携带 API Token 时必须使用 HTTPS，禁止通过明文 HTTP 发送密钥".into());
+        }
+    }
+    Ok(clean.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiRequest {
@@ -55,11 +105,19 @@ pub struct AiClient {
 
 impl AiClient {
     pub fn new() -> Self {
+        // AND13: Disable automatic HTTP redirects so an HTTPS endpoint can NEVER downgrade
+        // to plain HTTP (or cross-host redirect) while forwarding `Authorization: Bearer` tokens!
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(800))
             .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("reqwest client build")
+            });
         Self {
             http,
             generation: AtomicU64::new(0),
@@ -97,10 +155,11 @@ impl AiClient {
         req: AiRequest,
         my_gen: u64,
     ) -> Result<AiResult, AiError> {
-        let clean_url = endpoint_url.trim().trim_end_matches('/');
-        if clean_url.is_empty() {
-            return Err(AiError::NotConfigured);
-        }
+        let clean_url = match validate_ai_endpoint_transport(endpoint_url, api_token) {
+            Ok(u) => u,
+            Err(_e) if endpoint_url.trim().is_empty() => return Err(AiError::NotConfigured),
+            Err(e) => return Err(AiError::Http(e)),
+        };
         let now = chrono::Utc::now().timestamp();
         let last_fail = self.last_fail_epoch.load(Ordering::Relaxed);
         if last_fail > 0 && (now - last_fail) < self.cooldown_sec {
@@ -113,7 +172,7 @@ impl AiClient {
         let started = Instant::now();
         let mut builder = self
             .http
-            .post(clean_url)
+            .post(&clean_url)
             .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)))
             .json(&req);
         if !api_token.trim().is_empty() {
@@ -181,18 +240,20 @@ impl AiClient {
     }
 
     pub async fn health_check(&self, endpoint_url: &str, api_token: &str) -> AiHealthReport {
-        let clean = endpoint_url.trim().trim_end_matches('/');
-        if clean.is_empty() {
-            return AiHealthReport {
-                reachable: false,
-                latency_ms: 0,
-                detail: "未配置接口地址".into(),
-            };
-        }
+        let clean = match validate_ai_endpoint_transport(endpoint_url, api_token) {
+            Ok(u) => u,
+            Err(detail) => {
+                return AiHealthReport {
+                    reachable: false,
+                    latency_ms: 0,
+                    detail,
+                };
+            }
+        };
         let health_url = if let Some(base) = clean.strip_suffix("/v1/convert") {
             format!("{base}/health")
         } else {
-            clean.to_string()
+            clean
         };
         let started = Instant::now();
         let mut req = self.http.get(&health_url).timeout(Duration::from_secs(3));

@@ -25,10 +25,77 @@ public final class XingYuSharedStorage {
         case failed
     }
 
+    public enum MarkerBindResult {
+        case ok
+        case failedRolledBack
+        case failedRecoveryBroken
+    }
+
+    public enum PublishSnapshotResult: Equatable {
+        case ok
+        case revoked(rolledBack: Bool)
+        case failed(rolledBack: Bool)
+    }
+
+    /// IC02C + IC07B: Exact reverse-rollback handle for a committed Host -> App Group publish,
+    /// cleaning up temporary APFS clone backups automatically when discarded or rolled back.
+    public final class PublishRollbackHandle {
+        private let rollbackFn: () -> Bool
+        private let cleanupFn: () -> Void
+        private var consumed = false
+
+        init(rollback: @escaping () -> Bool, cleanup: @escaping () -> Void) {
+            self.rollbackFn = rollback
+            self.cleanupFn = cleanup
+        }
+
+        @discardableResult
+        public func rollback() -> Bool {
+            guard !consumed else { return true }
+            consumed = true
+            let ok = rollbackFn()
+            cleanupFn()
+            return ok
+        }
+
+        deinit {
+            if !consumed {
+                cleanupFn()
+            }
+        }
+    }
+
+    /// Cross-process App Group transaction lock file serialized via a single outer `NSFileCoordinator`
+    /// (preventing cross-file torn reads/writes and avoiding nested `NSFileCoordinator` deadlocks on iOS).
+    private static func ensureAppGroupTxLock(in groupDir: URL) -> URL? {
+        let url = groupDir.appendingPathComponent(".xy_appgroup_tx.lock")
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            do {
+                try Data().write(to: url, options: .atomic)
+            } catch {
+                if !fm.fileExists(atPath: url.path) {
+                    return nil
+                }
+            }
+        }
+        return url
+    }
+
     private enum BoundedReadResult {
         case missing
         case ok(Data)
         case failed
+
+        var isMissing: Bool {
+            if case .missing = self { return true }
+            return false
+        }
+
+        var isFailed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
     }
 
     public static let defaultAppGroupId: String = {
@@ -85,33 +152,249 @@ public final class XingYuSharedStorage {
     // while background coordinated App Group I/O is running!
     private static let metaCacheLock = NSLock()
     private static var cachedHostMetaByDir: [String: HostMeta] = [:]
+    private static var metaCacheGenByDir: [String: UInt64] = [:]
+    // AG01C-02: Tracks privateDirs currently writing `host_snapshot.json` before final authorization check & commit
+    // (including same-profile syncs that create no `profile_switch.journal`), blocking cold `readHostMeta` reads!
+    private static var pendingMetaPublishDirs: Set<String> = []
     // PRIV01-D2 + B16A: Single mutex serializing ALL extension-side profile switching, recovery,
     // snapshot syncing, throttle timestamp updates, and mirroring on `privateDir`.
     private static let extensionStorageLock = NSLock()
     // NEW-SYNC02: Serialize full Host publish transactions so background sync & foreground toggles never race!
     private static let publishLock = NSLock()
 
-    /// PRIV01-C: Matches Rust `profile_key_for_session` (`acct_` + first 16 lowercase hex chars of SHA-256(`"{server_url}|{user_id}"`)).
-    private static func safeProfileKey(forHostDir privateDir: URL) -> String {
-        let authUrl = privateDir.appendingPathComponent("auth_session.json")
-        guard case .ok(let data) = readBoundedFile(at: authUrl, maxBytes: 64 * 1024),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawSrv = obj["server_url"] as? String,
-              let user = obj["user"] as? [String: Any],
-              let rawUid = user["user_id"] as? String else {
-            return "local"
-        }
-        let srv = rawSrv.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-        let uid = rawUid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !srv.isEmpty, !uid.isEmpty else { return "local" }
-        let input = "\(srv)|\(uid)"
+    /// IC08: Explicit Host profile resolution distinguishing valid local/account profile from corrupt `auth_session.json`.
+    public enum HostProfileResolution {
+        case ok(profileKey: String, personalDir: URL, hasLegacySession: Bool)
+        case corruptSession
+    }
+
+    /// IC02A: Explicit marker read result distinguishing missing marker from corrupt/unreadable marker.
+    public enum MarkerReadState: Equatable {
+        case missing
+        case valid(String)
+        case corrupt
+    }
+
+    /// IC07B: Pure read-only staged merge output from App Group extension data into Host personal files.
+    public struct StagedExtensionHostData {
+        public let profileKey: String
+        public let personalDir: URL
+        public let hasLegacySession: Bool
+        public let prefsOrigBytes: Data?
+        public let prefsMergedBytes: Data?
+        public let prefsChanged: Bool
+        public let freqOrigBytes: Data?
+        public let freqMergedBytes: Data?
+        public let freqChanged: Bool
+    }
+
+    private static func compositeProfileKey(appleKey: String, legacyKey: String) -> String {
+        let input = "composite|\(appleKey)|\(legacyKey)"
         let digest = SHA256.hash(data: Data(input.utf8))
         let hexPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         return "acct_\(hexPrefix)"
     }
 
-    private static func isValidProfileKey(_ key: String) -> Bool {
+    public static func readMarkerState(at url: URL) -> MarkerReadState {
+        switch readBoundedFile(at: url, maxBytes: 256) {
+        case .missing:
+            return .missing
+        case .failed:
+            return .corrupt
+        case .ok(let data):
+            guard let raw = String(data: data, encoding: .utf8) else {
+                return .corrupt
+            }
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidProfileKey(key) else { return .corrupt }
+            return .valid(key)
+        }
+    }
+
+    /// IC02A: Detect specifically whether `icloud_profile_key.txt` is corrupt so Host UI can offer explicit re-isolation recovery.
+    public static func hasCorruptICloudProfileMarker(in privateDir: URL) -> Bool {
+        return readMarkerState(at: privateDir.appendingPathComponent("icloud_profile_key.txt")) == .corrupt
+    }
+
+    /// IC08 + IC02A: Resolve active Host profile using Rust core's authoritative UTF-8 session parser when provided
+    /// (and strict UTF-8 validation without BOM on fallback), combining any Apple ID scope marker (`icloud_profile_key.txt`)
+    /// with any legacy session key so switching Apple IDs ALWAYS isolates App Group & Extension caches!
+    public static func resolveHostProfile(privateDir: URL, engine: XingYuEngine? = nil) -> HostProfileResolution {
+        return resolveHostProfileInternal(privateDir: privateDir, engine: engine, allowCorruptICloudMarker: false)
+    }
+
+    /// IC02A: Recovery-only Host profile resolver used exclusively by explicit Apple ID isolation & re-bind:
+    /// still strictly validates `auth_session.json`, while allowing a corrupt `icloud_profile_key.txt` to be replaced safely!
+    public static func resolveHostProfileForRecovery(privateDir: URL, engine: XingYuEngine? = nil) -> HostProfileResolution {
+        return resolveHostProfileInternal(privateDir: privateDir, engine: engine, allowCorruptICloudMarker: true)
+    }
+
+    private static func resolveHostProfileInternal(
+        privateDir: URL,
+        engine: XingYuEngine?,
+        allowCorruptICloudMarker: Bool
+    ) -> HostProfileResolution {
+        let icloudKeyUrl = privateDir.appendingPathComponent("icloud_profile_key.txt")
+        let appleKey: String?
+        switch readMarkerState(at: icloudKeyUrl) {
+        case .corrupt:
+            if allowCorruptICloudMarker {
+                appleKey = nil
+            } else {
+                return .corruptSession
+            }
+        case .missing:
+            appleKey = nil
+        case .valid(let k):
+            appleKey = (k == "local") ? nil : k
+        }
+
+        if let eng = engine {
+            guard let info = eng.activeProfileInfo(), info.valid else {
+                return .corruptSession
+            }
+            if info.hasSession {
+                guard !info.profileDir.isEmpty else { return .corruptSession }
+                let pdir = URL(fileURLWithPath: info.profileDir, isDirectory: true)
+                let legacyKey = pdir.lastPathComponent
+                guard isValidProfileKey(legacyKey), legacyKey != "local" else {
+                    return .corruptSession
+                }
+                let finalKey = appleKey.map { compositeProfileKey(appleKey: $0, legacyKey: legacyKey) } ?? legacyKey
+                return .ok(profileKey: finalKey, personalDir: pdir, hasLegacySession: true)
+            } else {
+                return .ok(profileKey: appleKey ?? "local", personalDir: privateDir, hasLegacySession: false)
+            }
+        }
+
+        let authUrl = privateDir.appendingPathComponent("auth_session.json")
+        switch readBoundedFile(at: authUrl, maxBytes: 64 * 1024) {
+        case .failed:
+            return .corruptSession
+        case .ok(let data):
+            // IC08: Reject non-UTF-8 (e.g. UTF-16) and UTF-8 BOM so Swift strictly matches Rust `read_to_string` + `serde_json`!
+            if data.count >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+                return .corruptSession
+            }
+            guard let utf8Str = String(data: data, encoding: .utf8),
+                  let utf8Data = utf8Str.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: utf8Data)) as? [String: Any],
+                  let accessToken = obj["access_token"] as? String,
+                  let deviceId = obj["device_id"] as? String,
+                  let rawSrv = obj["server_url"] as? String,
+                  let user = obj["user"] as? [String: Any],
+                  let rawUid = user["user_id"] as? String,
+                  user["username"] is String,
+                  user["email"] is String,
+                  user["created_at"] is String,
+                  !accessToken.isEmpty,
+                  !deviceId.isEmpty else {
+                return .corruptSession
+            }
+            let srv = rawSrv.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+            let uid = rawUid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !srv.isEmpty, !uid.isEmpty else { return .corruptSession }
+            let input = "\(srv)|\(uid)"
+            let digest = SHA256.hash(data: Data(input.utf8))
+            let hexPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            let legacyKey = "acct_\(hexPrefix)"
+            let pdir = privateDir.appendingPathComponent("profiles", isDirectory: true)
+                .appendingPathComponent(legacyKey, isDirectory: true)
+            let finalKey = appleKey.map { compositeProfileKey(appleKey: $0, legacyKey: legacyKey) } ?? legacyKey
+            return .ok(profileKey: finalKey, personalDir: pdir, hasLegacySession: true)
+        case .missing:
+            return .ok(profileKey: appleKey ?? "local", personalDir: privateDir, hasLegacySession: false)
+        }
+    }
+
+    /// PRIV01-C + IC08: Legacy helper delegating strictly to `resolveHostProfile` (returns nil on corrupt session).
+    private static func safeProfileKey(forHostDir privateDir: URL, engine: XingYuEngine? = nil) -> String? {
+        guard case .ok(let key, _, _) = resolveHostProfile(privateDir: privateDir, engine: engine) else {
+            return nil
+        }
+        return key
+    }
+
+    /// IC02C: Generate a fresh stable random `acct_<16 hex>` scope key (never derived from volatile archived token bytes).
+    public static func generateStableAppleIdProfileKey() -> String {
+        let raw = "\(UUID().uuidString)|\(UUID().uuidString)|\(Date().timeIntervalSince1970)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        let hexPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "acct_\(hexPrefix)"
+    }
+
+    /// IC02A + IC02B + IC02D: Atomically persist Apple ID isolation key to BOTH `icloud_profile_key.txt` AND
+    /// `active_profile_key.txt`, re-verifying `isStillAuthorized()` before EVERY disk write and before returning `.ok`,
+    /// verifying read-back of BOTH, and performing verified reverse rollback on ANY error or mid-flight revocation!
+    public static func setHostAppleIdProfileKeyDetailed(
+        _ key: String,
+        in privateDir: URL,
+        isStillAuthorized: () -> Bool = { true }
+    ) -> MarkerBindResult {
+        guard isValidProfileKey(key), key != "local" else { return .failedRolledBack }
+        guard isStillAuthorized() else { return .failedRolledBack }
+        let icloudKeyUrl = privateDir.appendingPathComponent("icloud_profile_key.txt")
+        let rustMarkerUrl = privateDir.appendingPathComponent("active_profile_key.txt")
+        guard let bytes = key.data(using: .utf8) else { return .failedRolledBack }
+        let fm = FileManager.default
+        let prevIcloudExisted = fm.fileExists(atPath: icloudKeyUrl.path)
+        let prevIcloudBytes = prevIcloudExisted ? (try? Data(contentsOf: icloudKeyUrl)) : nil
+        if prevIcloudExisted && prevIcloudBytes == nil { return .failedRolledBack }
+        let prevActiveExisted = fm.fileExists(atPath: rustMarkerUrl.path)
+        let prevActiveBytes = prevActiveExisted ? (try? Data(contentsOf: rustMarkerUrl)) : nil
+        if prevActiveExisted && prevActiveBytes == nil { return .failedRolledBack }
+
+        func restoreOne(_ url: URL, existed: Bool, orig: Data?) -> Bool {
+            if existed, let data = orig {
+                do {
+                    try data.write(to: url, options: .atomic)
+                    return (try? Data(contentsOf: url)) == data
+                } catch {
+                    return false
+                }
+            } else {
+                if fm.fileExists(atPath: url.path) {
+                    do {
+                        try fm.removeItem(at: url)
+                    } catch {
+                        return false
+                    }
+                }
+                return !fm.fileExists(atPath: url.path)
+            }
+        }
+
+        func rollbackBothVerified() -> Bool {
+            let okActive = restoreOne(rustMarkerUrl, existed: prevActiveExisted, orig: prevActiveBytes)
+            let okIcloud = restoreOne(icloudKeyUrl, existed: prevIcloudExisted, orig: prevIcloudBytes)
+            return okActive && okIcloud
+        }
+
+        do {
+            guard isStillAuthorized() else { return .failedRolledBack }
+            try bytes.write(to: icloudKeyUrl, options: .atomic)
+            guard isStillAuthorized() else {
+                return rollbackBothVerified() ? .failedRolledBack : .failedRecoveryBroken
+            }
+            try bytes.write(to: rustMarkerUrl, options: .atomic)
+            // IC02B: Verify BOTH marker read-backs FIRST, then re-verify `isStillAuthorized()` AFTER read-backs!
+            guard readMarkerState(at: icloudKeyUrl) == .valid(key),
+                  readMarkerState(at: rustMarkerUrl) == .valid(key),
+                  isStillAuthorized() else {
+                return rollbackBothVerified() ? .failedRolledBack : .failedRecoveryBroken
+            }
+            return .ok
+        } catch {
+            return rollbackBothVerified() ? .failedRolledBack : .failedRecoveryBroken
+        }
+    }
+
+    public static func setHostAppleIdProfileKey(_ key: String, in privateDir: URL) -> Bool {
+        return setHostAppleIdProfileKeyDetailed(key, in: privateDir) == .ok
+    }
+
+    public static func isValidProfileKey(_ key: String) -> Bool {
         if key == "local" { return true }
         guard key.hasPrefix("acct_"), key.count == 21 else { return false }
         return key.dropFirst(5).allSatisfy { $0.isHexDigit }
@@ -126,182 +409,107 @@ public final class XingYuSharedStorage {
     }
 
     private static func maxBytesForPersonalFile(_ fname: String) -> Int {
-        return fname == "builtin_user_freq.json" ? maxUserFreqBytes : maxSnapshotBytes
+        return (fname == "builtin_user_freq.json" || fname == "builtin_user_bigrams.json")
+            ? maxUserFreqBytes
+            : maxSnapshotBytes
     }
 
-    /// PRIV01-D1/D2: Transactional, journaled per-profile switching for extension root personal files
-    /// (`candidate_prefs.json`, `builtin_user_freq.json`, `custom_phrases.json`).
-    /// - Distinguishes missing `active_profile_key.txt` (defaults to `"local"`) from unreadable/corrupt marker (aborts!).
-    /// - Recovers any previously interrupted Phase-2 switch from `profile_switch.journal` + `profile_cache/<fromKey>/`
-    ///   without ever overwriting `prevCache` with mixed root files.
-    /// - Rolls back root files if any Phase-2 write/remove/marker commit fails, keeping `profile_switch.journal`
-    ///   if rollback itself fails so subsequent retries recover deterministically.
-    private static func switchExtensionLocalProfileIfNeeded(in privateDir: URL, to newKey: String) -> Bool {
-        guard isValidProfileKey(newKey) else { return false }
-        let fm = FileManager.default
-        let marker = privateDir.appendingPathComponent("active_profile_key.txt")
-        let journal = privateDir.appendingPathComponent("profile_switch.journal")
-        let cacheRoot = privateDir.appendingPathComponent("profile_cache", isDirectory: true)
-        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "custom_phrases.json"]
+    /// IC08: Single authoritative resolver for Host App's active personal directory (`nil` if `auth_session.json` is corrupt).
+    public static func activeHostPersonalDirectory(privateDir: URL) -> URL? {
+        guard case .ok(_, let personalDir, _) = resolveHostProfile(privateDir: privateDir) else {
+            return nil
+        }
+        return personalDir
+    }
 
-        // PRIV01-D1: Strictly distinguish missing marker from unreadable or corrupt marker!
-        let prevKey: String
-        let markerExists: Bool
-        switch readBoundedFile(at: marker, maxBytes: 256) {
+    /// IC01: Reuse SharedStorage's exact Rust `PrefRecord` JSON array validator & 3-tuple CRDT merge for iCloud sync!
+    public static func mergePrefArrayData(local: Data?, remote: Data?, maxBytes: Int) -> Data? {
+        let localRes: BoundedReadResult = local.map { $0.count <= maxBytes ? .ok($0) : .failed } ?? .missing
+        let remoteRes: BoundedReadResult = remote.map { $0.count <= maxBytes ? .ok($0) : .failed } ?? .missing
+        if case .failed = localRes { return nil }
+        if case .failed = remoteRes { return nil }
+        guard let merged = mergePrefJsonData(base: localRes, incoming: remoteRes),
+              merged.count <= maxBytes else {
+            return nil
+        }
+        return merged
+    }
+
+    /// IC09: Strict `parseUserFreq`-backed max-merge preserving full local capacity (4000 entries);
+    /// returns `nil` if EITHER local or remote JSON is corrupt/non-integer/out-of-UInt32-range!
+    public static func mergeUserFreqDictStrict(local: Data?, remote: Data?, maxEntries: Int = 4000) -> [String: UInt32]? {
+        let localRes: BoundedReadResult = local.map { $0.count <= maxUserFreqBytes * 2 ? .ok($0) : .failed } ?? .missing
+        let remoteRes: BoundedReadResult = remote.map { $0.count <= maxUserFreqBytes * 2 ? .ok($0) : .failed } ?? .missing
+        guard let localMap = parseUserFreq(localRes),
+              let remoteMap = parseUserFreq(remoteRes) else {
+            return nil
+        }
+        var merged = localMap
+        for (k, v) in remoteMap {
+            merged[k] = max(merged[k] ?? 0, v)
+        }
+        if merged.count > maxEntries {
+            let sorted = merged.sorted { a, b in
+                if a.value != b.value { return a.value > b.value }
+                return a.key < b.key
+            }
+            merged = Dictionary(uniqueKeysWithValues: sorted.prefix(maxEntries).map { ($0.key, $0.value) })
+        }
+        return merged
+    }
+
+    /// AG01B: Record field-level extension quick toggles (`mobile_layout`, `one_handed_mode`, `input_mode`,
+    /// `shuangpin_scheme`) atomically; ONLY allow initializing an empty map when the file is missing —
+    /// abort and return `false` on read/parse error so existing saved overrides are NEVER clobbered!
+    @discardableResult
+    public static func recordExtensionQuickOverride(in privateDir: URL, fields: [String: String]) -> Bool {
+        extensionStorageLock.lock()
+        defer { extensionStorageLock.unlock() }
+        let url = privateDir.appendingPathComponent("mobile_quick_overrides.json")
+        var current: [String: [String: Any]] = [:]
+        switch readBoundedFile(at: url, maxBytes: 16 * 1024) {
         case .missing:
-            prevKey = "local"
-            markerExists = false
+            current = [:]
         case .failed:
             return false
         case .ok(let data):
-            guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  isValidProfileKey(s) else {
+            guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]] else {
                 return false
             }
-            prevKey = s
-            markerExists = true
+            current = parsed
         }
-
-        // PRIV01-D2: Recover any previously interrupted Phase-2 switch BEFORE trusting root files!
-        switch readBoundedFile(at: journal, maxBytes: 256) {
-        case .failed:
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for (k, v) in fields {
+            current[k] = ["value": v, "updated_at_ms": NSNumber(value: nowMs)]
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: current, options: [.sortedKeys]) else {
             return false
-        case .missing:
-            break
-        case .ok(let jData):
-            guard let raw = String(data: jData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                return false
-            }
-            let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count == 2, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]) else {
-                return false
-            }
-            let fromKey = parts[0]
-            let toKey = parts[1]
-            if markerExists && prevKey == toKey {
-                // Previous switch already committed marker; only journal cleanup remained.
-                do { try fm.removeItem(at: journal) } catch { return false }
-            } else if prevKey == fromKey {
-                // Previous switch failed/crashed before marker commit: restore intact backup from `fromCache`!
-                let fromCache = cacheRoot.appendingPathComponent(fromKey, isDirectory: true)
-                for fname in personalFiles {
-                    let src = fromCache.appendingPathComponent(fname)
-                    let dst = privateDir.appendingPathComponent(fname)
-                    switch readBoundedFile(at: src, maxBytes: maxBytesForPersonalFile(fname)) {
-                    case .ok(let bytes):
-                        do { try bytes.write(to: dst, options: .atomic) } catch { return false }
-                    case .missing:
-                        if fm.fileExists(atPath: dst.path) {
-                            do { try fm.removeItem(at: dst) } catch { return false }
-                        }
-                    case .failed:
-                        return false
-                    }
-                }
-                do { try fm.removeItem(at: journal) } catch { return false }
-            } else {
-                return false
-            }
         }
-
-        if prevKey == newKey {
-            if !markerExists {
-                do { try Data(newKey.utf8).write(to: marker, options: .atomic) } catch { return false }
-            }
+        do {
+            try out.write(to: url, options: .atomic)
             return true
-        }
-
-        let prevCache = cacheRoot.appendingPathComponent(prevKey, isDirectory: true)
-        let nextCache = cacheRoot.appendingPathComponent(newKey, isDirectory: true)
-        do {
-            try fm.createDirectory(at: prevCache, withIntermediateDirectories: true)
-            try fm.createDirectory(at: nextCache, withIntermediateDirectories: true)
         } catch {
             return false
         }
+    }
 
-        // Phase 1: Read complete snapshots of BOTH `prevKey` (root) and `newKey` (`nextCache`) BEFORE mutating root!
-        var prevSnapshot: [String: Data] = [:]
-        var nextSnapshot: [String: Data] = [:]
-        for fname in personalFiles {
-            let limit = maxBytesForPersonalFile(fname)
-            switch readBoundedFile(at: privateDir.appendingPathComponent(fname), maxBytes: limit) {
-            case .ok(let bytes): prevSnapshot[fname] = bytes
-            case .missing: break
-            case .failed: return false
-            }
-            switch readBoundedFile(at: nextCache.appendingPathComponent(fname), maxBytes: limit) {
-            case .ok(let bytes): nextSnapshot[fname] = bytes
-            case .missing: break
-            case .failed: return false
-            }
+    /// AG01C: Thread-safe read of extension's committed active profile marker (`nil` while a switch journal exists or corrupt).
+    public static func activeExtensionProfileKeySnapshot(in privateDir: URL) -> (hasMarker: Bool, key: String?) {
+        extensionStorageLock.lock()
+        defer { extensionStorageLock.unlock() }
+        let journal = privateDir.appendingPathComponent("profile_switch.journal")
+        if FileManager.default.fileExists(atPath: journal.path) {
+            return (true, nil)
         }
-
-        // Persist complete `prevKey` backup into `prevCache` before touching root or writing journal.
-        for fname in personalFiles {
-            let prevFile = prevCache.appendingPathComponent(fname)
-            if let bytes = prevSnapshot[fname] {
-                do { try bytes.write(to: prevFile, options: .atomic) } catch { return false }
-            } else if fm.fileExists(atPath: prevFile.path) {
-                do { try fm.removeItem(at: prevFile) } catch { return false }
-            }
+        let marker = privateDir.appendingPathComponent("active_profile_key.txt")
+        switch readMarkerState(at: marker) {
+        case .missing:
+            return (false, "local")
+        case .valid(let k):
+            return (true, k)
+        case .corrupt:
+            return (true, nil)
         }
-
-        // Write intent journal atomically before entering Phase 2 mutation.
-        do {
-            try Data("\(prevKey)|\(newKey)".utf8).write(to: journal, options: .atomic)
-        } catch {
-            return false
-        }
-
-        func rollbackToPrev() {
-            var restoredAll = true
-            for fname in personalFiles {
-                let rootFile = privateDir.appendingPathComponent(fname)
-                if let bytes = prevSnapshot[fname] {
-                    do { try bytes.write(to: rootFile, options: .atomic) } catch { restoredAll = false }
-                } else if fm.fileExists(atPath: rootFile.path) {
-                    do { try fm.removeItem(at: rootFile) } catch { restoredAll = false }
-                }
-            }
-            if restoredAll {
-                try? fm.removeItem(at: journal)
-            }
-        }
-
-        // Phase 2: Replace root files with `nextSnapshot` and commit `marker`; roll back on ANY failure!
-        for fname in personalFiles {
-            let rootFile = privateDir.appendingPathComponent(fname)
-            if let bytes = nextSnapshot[fname] {
-                do {
-                    try bytes.write(to: rootFile, options: .atomic)
-                } catch {
-                    rollbackToPrev()
-                    return false
-                }
-            } else if fm.fileExists(atPath: rootFile.path) {
-                do {
-                    try fm.removeItem(at: rootFile)
-                } catch {
-                    rollbackToPrev()
-                    return false
-                }
-            }
-        }
-        do {
-            try Data(newKey.utf8).write(to: marker, options: .atomic)
-        } catch {
-            rollbackToPrev()
-            return false
-        }
-        // PRIV01-D2: Do NOT swallow journal removal failure — fail sync so next retry cleanly deletes it
-        // (via step 4 `markerExists && prevKey == toKey`) before mirroring resumes.
-        do {
-            try fm.removeItem(at: journal)
-        } catch {
-            return false
-        }
-        return true
     }
 
     private static func currentExtensionProfileKey(in privateDir: URL) -> String? {
@@ -373,6 +581,11 @@ public final class XingYuSharedStorage {
         }
     }
 
+    /// IC01-01: Exact character filter matching Rust `prefs::sanitize_pref_token` (strips `\t`, `\r`, `\n`, `\0`).
+    private static func sanitizePrefToken(_ s: String) -> String {
+        String(s.unicodeScalars.filter { $0 != "\t" && $0 != "\r" && $0 != "\n" && $0 != "\0" })
+    }
+
     private static func parsePrefRecords(_ res: BoundedReadResult) -> [[String: Any]]? {
         switch res {
         case .missing:
@@ -383,17 +596,61 @@ public final class XingYuSharedStorage {
             guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 return nil
             }
+            var sanitized: [[String: Any]] = []
+            sanitized.reserveCapacity(arr.count)
             for rec in arr {
-                guard let sc = rec["schema_id"] as? String, !sc.isEmpty,
-                      let cd = rec["code"] as? String, !cd.isEmpty,
-                      let wd = rec["word"] as? String, !wd.isEmpty,
+                guard let rawSc = rec["schema_id"] as? String,
+                      let rawCd = rec["code"] as? String,
+                      let rawWd = rec["word"] as? String,
+                      let rawDev = rec["device_id"] as? String,
                       exactInt64(rec["updated_at_ms"]) != nil,
-                      rec["device_id"] is String,
                       isValidPrefOp(rec["op"]) else {
                     return nil
                 }
+                let sc = sanitizePrefToken(rawSc)
+                let cd = sanitizePrefToken(rawCd)
+                let wd = sanitizePrefToken(rawWd)
+                let dev = sanitizePrefToken(rawDev)
+                guard !sc.isEmpty, !cd.isEmpty, !wd.isEmpty else {
+                    return nil
+                }
+                var cleanRec = rec
+                cleanRec["schema_id"] = sc
+                cleanRec["code"] = cd
+                cleanRec["word"] = wd
+                cleanRec["device_id"] = dev
+                sanitized.append(cleanRec)
             }
-            return arr
+            return sanitized
+        }
+    }
+
+    /// IC01-01: Structured byte-exact UTF-8 key matching Rust `(schema_id, code, word)` without delimiter collisions.
+    private struct PrefTupleKey: Hashable, Comparable {
+        let schemaId: String
+        let code: String
+        let word: String
+
+        static func == (lhs: PrefTupleKey, rhs: PrefTupleKey) -> Bool {
+            lhs.schemaId.utf8.elementsEqual(rhs.schemaId.utf8)
+                && lhs.code.utf8.elementsEqual(rhs.code.utf8)
+                && lhs.word.utf8.elementsEqual(rhs.word.utf8)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(Array(schemaId.utf8))
+            hasher.combine(Array(code.utf8))
+            hasher.combine(Array(word.utf8))
+        }
+
+        static func < (lhs: PrefTupleKey, rhs: PrefTupleKey) -> Bool {
+            if !lhs.schemaId.utf8.elementsEqual(rhs.schemaId.utf8) {
+                return lhs.schemaId.utf8.lexicographicallyPrecedes(rhs.schemaId.utf8)
+            }
+            if !lhs.code.utf8.elementsEqual(rhs.code.utf8) {
+                return lhs.code.utf8.lexicographicallyPrecedes(rhs.code.utf8)
+            }
+            return lhs.word.utf8.lexicographicallyPrecedes(rhs.word.utf8)
         }
     }
 
@@ -402,21 +659,22 @@ public final class XingYuSharedStorage {
               let incomingRecords = parsePrefRecords(incoming) else {
             return nil
         }
+        // IC07F: Valid empty preference arrays are valid canonical `[]` (NOT a merge failure!).
         if baseRecords.isEmpty && incomingRecords.isEmpty {
-            return nil
+            return Data("[]".utf8)
         }
-        var byKey: [String: [String: Any]] = [:]
+        var byKey: [PrefTupleKey: [String: Any]] = [:]
         for rec in baseRecords + incomingRecords {
             let sc = rec["schema_id"] as! String
             let cd = rec["code"] as! String
             let wd = rec["word"] as! String
-            let key = "\(sc)\u{1F}\(cd)\u{1F}\(wd)"
+            let key = PrefTupleKey(schemaId: sc, code: cd, word: wd)
             let ts = (rec["updated_at_ms"] as! NSNumber).int64Value
             let dev = rec["device_id"] as! String
             if let existing = byKey[key] {
                 let ets = (existing["updated_at_ms"] as! NSNumber).int64Value
                 let edev = existing["device_id"] as! String
-                if ts > ets || (ts == ets && dev > edev) {
+                if ts > ets || (ts == ets && edev.utf8.lexicographicallyPrecedes(dev.utf8)) {
                     byKey[key] = rec
                 }
             } else {
@@ -424,7 +682,8 @@ public final class XingYuSharedStorage {
             }
         }
         let sorted = byKey.keys.sorted().compactMap { byKey[$0] }
-        guard let out = try? JSONSerialization.data(withJSONObject: sorted, options: [.prettyPrinted]),
+        // IC10B: Always serialize with `.sortedKeys` so byte equality comparisons are 100% deterministic!
+        guard let out = try? JSONSerialization.data(withJSONObject: sorted, options: [.sortedKeys]),
               out.count <= maxSnapshotBytes else {
             return nil
         }
@@ -459,8 +718,9 @@ public final class XingYuSharedStorage {
               let incomingMap = parseUserFreq(incoming) else {
             return nil
         }
+        // IC07F: Valid empty frequency dicts are canonical `{}` (NOT a merge failure!).
         if baseMap.isEmpty && incomingMap.isEmpty {
-            return nil
+            return Data("{}".utf8)
         }
         var merged = baseMap
         for (k, v) in incomingMap {
@@ -492,7 +752,7 @@ public final class XingYuSharedStorage {
         return nil
     }
 
-    private static func parseEnvelope(at url: URL) -> (settings: [String: Any], meta: HostMeta)? {
+    private static func parseEnvelope(at url: URL) -> (settings: [String: Any], quickFieldTs: [String: Int64], meta: HostMeta)? {
         guard case .ok(let data) = readBoundedFile(at: url),
               let env = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let settings = env["settings"] as? [String: Any],
@@ -502,57 +762,123 @@ public final class XingYuSharedStorage {
               isValidProfileKey(pkey) else {
             return nil
         }
-        return (settings, HostMeta(known: true, aiRequiresToken: aiReq, syncUserdb: syncUdb, profileKey: pkey))
+        var qts: [String: Int64] = [:]
+        if let rawQts = env["quick_field_ts"] as? [String: Any] {
+            for (k, v) in rawQts {
+                if let n = exactInt64(v), n >= 0 {
+                    qts[k] = n
+                }
+            }
+        }
+        return (settings, qts, HostMeta(known: true, aiRequiresToken: aiReq, syncUserdb: syncUdb, profileKey: pkey))
     }
 
     private static func updateCachedHostMeta(_ meta: HostMeta, forDirKey dirKey: String) {
         metaCacheLock.lock()
         cachedHostMetaByDir[dirKey] = meta
+        metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
         metaCacheLock.unlock()
     }
 
     public static func readHostMeta(in privateDir: URL) -> HostMeta {
+        let fallback = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        let journalPath = privateDir.appendingPathComponent("profile_switch.journal").path
         let dirKey = privateDir.standardizedFileURL.path
+        // AG01C-01 + AG01C-02: Check BOTH `pendingMetaPublishDirs` and `profile_switch.journal` INSIDE
+        // `metaCacheLock` on hot and cold paths so uncommitted envelopes (even on same-profile syncs) are NEVER cached!
         metaCacheLock.lock()
+        if pendingMetaPublishDirs.contains(dirKey) || FileManager.default.fileExists(atPath: journalPath) {
+            metaCacheLock.unlock()
+            return fallback
+        }
         if let cached = cachedHostMetaByDir[dirKey] {
             metaCacheLock.unlock()
             return cached
         }
+        let startGen = metaCacheGenByDir[dirKey] ?? 0
         metaCacheLock.unlock()
 
         // Cold path before first sync: read atomically-written local envelope without contending on extensionStorageLock.
         let url = privateDir.appendingPathComponent("host_snapshot.json")
-        let fallback = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
         let resolved = parseEnvelope(at: url)?.meta ?? fallback
         metaCacheLock.lock()
-        let out = cachedHostMetaByDir[dirKey] ?? resolved
-        if cachedHostMetaByDir[dirKey] == nil {
-            cachedHostMetaByDir[dirKey] = out
+        defer { metaCacheLock.unlock() }
+        if pendingMetaPublishDirs.contains(dirKey) || FileManager.default.fileExists(atPath: journalPath) {
+            return fallback
         }
-        metaCacheLock.unlock()
-        return out
+        if let cached = cachedHostMetaByDir[dirKey] {
+            return cached
+        }
+        if (metaCacheGenByDir[dirKey] ?? 0) != startGen {
+            return fallback
+        }
+        cachedHostMetaByDir[dirKey] = resolved
+        return resolved
     }
 
-    /// NEW-SYNC01/02 + PRIV01-C/E: Serialized under `publishLock`, publishes atomic `host_snapshot.json`,
-    /// and ONLY deletes shared `builtin_user_freq.json` when `sync_userdb` explicitly parses as boolean `false`!
-    public static func publishSanitizedSnapshotFromHost(privateDir: URL) {
+    /// NEW-SYNC01/02 + PRIV01-C/E + AG01A/AG01C + IC03A + IC07B:
+    /// Strictly read-only toward Host personal files (never mutates Host prefs/freq during publish!),
+    /// checks `isStillAuthorized()` inside EVERY NSFileCoordinator callback and right before final commit,
+    /// and rolls back all App Group writes + `host_quick_field_ts.json` with read-back verification on revocation or error!
+    @discardableResult
+    public static func publishSanitizedSnapshotFromHost(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        isRemoteApply: Bool = false,
+        isStillAuthorized: () -> Bool = { true }
+    ) -> Bool {
+        return publishSanitizedSnapshotFromHostDetailed(
+            privateDir: privateDir,
+            engine: engine,
+            isRemoteApply: isRemoteApply,
+            isStillAuthorized: isStillAuthorized
+        ) == .ok
+    }
+
+    public static func publishSanitizedSnapshotFromHostDetailed(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        isRemoteApply: Bool = false,
+        isStillAuthorized: () -> Bool = { true }
+    ) -> PublishSnapshotResult {
+        return publishSanitizedSnapshotFromHostWithRollback(
+            privateDir: privateDir,
+            engine: engine,
+            isRemoteApply: isRemoteApply,
+            isStillAuthorized: isStillAuthorized
+        ).result
+    }
+
+    /// IC02C + IC03A + IC07B: Coordinated single-lock Host -> App Group publish transaction.
+    /// Holds `.xy_appgroup_tx.lock` across ALL App Group files so Extension NEVER interleaves partial reads/writes,
+    /// snapshots EVERY mutated file (including `extra_dicts/*.dict.yaml` via APFS clone and `host_snapshot.json`),
+    /// checks `isStillAuthorized()` before EVERY disk mutation, and returns an exact `PublishRollbackHandle` on `.ok`.
+    public static func publishSanitizedSnapshotFromHostWithRollback(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        isRemoteApply: Bool = false,
+        isStillAuthorized: () -> Bool = { true }
+    ) -> (result: PublishSnapshotResult, rollbackHandle: PublishRollbackHandle?) {
         #if os(macOS)
-        return
+        return (.ok, nil)
         #else
         publishLock.lock()
         defer { publishLock.unlock() }
-        guard let groupDir = appGroupDataDirectory() else { return }
+        guard isStillAuthorized() else { return (.revoked(rolledBack: true), nil) }
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return (.failed(rolledBack: true), nil)
+        }
+        guard case .ok(let profileKey, let hostDataDir, _) = resolveHostProfile(privateDir: privateDir, engine: engine) else {
+            return (.failed(rolledBack: true), nil)
+        }
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        let profileKey = safeProfileKey(forHostDir: privateDir)
-        let hostDataDir: URL = (profileKey == "local")
-            ? privateDir
-            : privateDir.appendingPathComponent("profiles", isDirectory: true).appendingPathComponent(profileKey, isDirectory: true)
         let groupProfDir = groupProfileDir(in: groupDir, profileKey: profileKey)
 
         let srcSettings = privateDir.appendingPathComponent("settings.json")
         guard case .ok(let raw) = readBoundedFile(at: srcSettings),
               var dict = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else {
-            return
+            return (.failed(rolledBack: true), nil)
         }
         var hostHasToken = false
         if var ai = dict["ai"] as? [String: Any] {
@@ -561,6 +887,61 @@ public final class XingYuSharedStorage {
             ai["api_token"] = ""
             dict["ai"] = ai
         }
+
+        // AG01A + IC07B: Compute updated quick-field timestamps in memory first; capture original `host_quick_field_ts.json`
+        // so it can be written right before commit AND rolled back cleanly if publish aborts!
+        let quickFields = ["input_mode", "shuangpin_scheme", "mobile_layout", "one_handed_mode"]
+        let qtsUrl = privateDir.appendingPathComponent("host_quick_field_ts.json")
+        var storedQuickState: [String: [String: Any]] = [:]
+        var origQtsBytes: Data? = nil
+        switch readBoundedFile(at: qtsUrl, maxBytes: 16 * 1024) {
+        case .missing:
+            storedQuickState = [:]
+            origQtsBytes = nil
+        case .failed:
+            return (.failed(rolledBack: true), nil)
+        case .ok(let qData):
+            guard let parsedQ = (try? JSONSerialization.jsonObject(with: qData)) as? [String: [String: Any]] else {
+                return (.failed(rolledBack: true), nil)
+            }
+            storedQuickState = parsedQ
+            origQtsBytes = qData
+        }
+        let curInput = (dict["input"] as? [String: Any]) ?? [:]
+        let settingsTsMs = max(0, exactInt64(dict["updated_at_ms"]) ?? 0)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var quickFieldTsOut: [String: NSNumber] = [:]
+        var quickStateChanged = false
+        for field in quickFields {
+            guard let curVal = curInput[field] as? String else { continue }
+            if let prev = storedQuickState[field],
+               let prevVal = prev["value"] as? String,
+               let prevTs = exactInt64(prev["updated_at_ms"] as Any) {
+                if prevVal != curVal {
+                    let nextTs: Int64 = isRemoteApply
+                        ? settingsTsMs
+                        : (settingsTsMs > 0 ? settingsTsMs : nowMs)
+                    storedQuickState[field] = ["value": curVal, "updated_at_ms": NSNumber(value: nextTs)]
+                    quickFieldTsOut[field] = NSNumber(value: nextTs)
+                    quickStateChanged = true
+                } else {
+                    quickFieldTsOut[field] = NSNumber(value: prevTs)
+                }
+            } else {
+                let seedTs = settingsTsMs
+                storedQuickState[field] = ["value": curVal, "updated_at_ms": NSNumber(value: seedTs)]
+                quickFieldTsOut[field] = NSNumber(value: seedTs)
+                quickStateChanged = true
+            }
+        }
+        var nextQtsBytes: Data? = nil
+        if quickStateChanged {
+            guard let qOut = try? JSONSerialization.data(withJSONObject: storedQuickState, options: [.sortedKeys]) else {
+                return (.failed(rolledBack: true), nil)
+            }
+            nextQtsBytes = qOut
+        }
+
         // NEW-SYNC01: Strictly distinguish missing/invalid type from explicit boolean false!
         let syncDict = dict["sync"] as? [String: Any]
         let explicitSyncUserdb: Bool? = {
@@ -570,66 +951,349 @@ public final class XingYuSharedStorage {
         }()
         let syncUserdbForEnv = explicitSyncUserdb ?? false
 
+        // Build final envelope bytes BEFORE touching any shared file
         let envelope: [String: Any] = [
             "version": 1,
             "settings": dict,
+            "quick_field_ts": quickFieldTsOut,
             "ai_requires_token": hostHasToken,
             "sync_userdb": syncUserdbForEnv,
             "profile_key": profileKey,
         ]
-        if let envData = try? JSONSerialization.data(withJSONObject: envelope, options: [.prettyPrinted]),
-           envData.count <= maxSnapshotBytes {
-            let dstEnv = groupDir.appendingPathComponent("host_snapshot.json")
-            var err: NSError?
-            coordinator.coordinate(writingItemAt: dstEnv, options: .forReplacing, error: &err) { target in
-                try? envData.write(to: target, options: .atomic)
+        guard let envData = try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys]),
+              envData.count <= maxSnapshotBytes else {
+            return (.failed(rolledBack: true), nil)
+        }
+
+        let hostPhrasesUrl = hostDataDir.appendingPathComponent("custom_phrases.json")
+        let hostPhrasesRead = readBoundedFile(at: hostPhrasesUrl, maxBytes: maxSnapshotBytes)
+        if case .failed = hostPhrasesRead { return (.failed(rolledBack: true), nil) }
+        let hostPhrasesBytes: Data? = {
+            if case .ok(let pData) = hostPhrasesRead {
+                return pData
+            }
+            if let d = dict["dict"] as? [String: Any],
+               let arr = d["custom_phrases"] as? [[String: Any]],
+               let pData = try? JSONSerialization.data(withJSONObject: arr, options: [.sortedKeys]),
+               pData.count <= maxSnapshotBytes {
+                return pData
+            }
+            return nil
+        }()
+
+        // IC07B: Track every mutated App Group / extra_dict / quick-ts file snapshot for verified reverse rollback!
+        enum BackupPayload {
+            case absent
+            case bytes(Data)
+            case clonedFile(url: URL, mtime: TimeInterval, size: Int)
+        }
+        struct PublishBackup {
+            let url: URL
+            let original: BackupPayload
+        }
+
+        let fm = FileManager.default
+        let backupTempDir = groupDir.appendingPathComponent(".xy_pub_bak_\(UUID().uuidString)", isDirectory: true)
+        var createdBackupTempDir = false
+        var publishBackups: [PublishBackup] = []
+
+        func cleanupTempBackupDir() {
+            if fm.fileExists(atPath: backupTempDir.path) {
+                try? fm.removeItem(at: backupTempDir)
             }
         }
 
-        let hostPrefs = hostDataDir.appendingPathComponent("candidate_prefs.json")
-        let groupPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
-        var coordErr: NSError?
-        coordinator.coordinate(writingItemAt: groupPrefs, options: .forMerging, error: &coordErr) { target in
-            let hostRes = readBoundedFile(at: hostPrefs)
-            let groupRes = readBoundedFile(at: target)
-            if let merged = mergePrefJsonData(base: groupRes, incoming: hostRes) {
-                try? merged.write(to: target, options: .atomic)
-                if merged != dataOf(hostRes) {
-                    try? FileManager.default.createDirectory(at: hostDataDir, withIntermediateDirectories: true)
-                    try? merged.write(to: hostPrefs, options: .atomic)
-                }
-            }
-        }
-
-        let hostFreq = hostDataDir.appendingPathComponent("builtin_user_freq.json")
-        let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-        var freqErr: NSError?
-        if explicitSyncUserdb == true {
-            coordinator.coordinate(writingItemAt: groupFreq, options: .forMerging, error: &freqErr) { target in
-                let hostRes = readBoundedFile(at: hostFreq, maxBytes: maxUserFreqBytes)
-                let groupRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
-                if let merged = mergeUserFreqData(base: groupRes, incoming: hostRes) {
-                    try? merged.write(to: target, options: .atomic)
-                    if merged != dataOf(hostRes) {
-                        try? FileManager.default.createDirectory(at: hostDataDir, withIntermediateDirectories: true)
-                        try? merged.write(to: hostFreq, options: .atomic)
+        func applyBackupsInReverse(_ items: [PublishBackup]) -> Bool {
+            var allOk = true
+            for b in items.reversed() {
+                switch b.original {
+                case .absent:
+                    if fm.fileExists(atPath: b.url.path) {
+                        do {
+                            try fm.removeItem(at: b.url)
+                            if fm.fileExists(atPath: b.url.path) { allOk = false }
+                        } catch {
+                            allOk = false
+                        }
+                    }
+                case .bytes(let orig):
+                    do {
+                        try orig.write(to: b.url, options: .atomic)
+                        if (try? Data(contentsOf: b.url)) != orig { allOk = false }
+                    } catch {
+                        allOk = false
+                    }
+                case .clonedFile(let bakUrl, let origMtime, let origSize):
+                    if !atomicCloneFile(from: bakUrl, to: b.url, preserveMtime: origMtime) {
+                        allOk = false
+                    } else if let meta = fileSizeAndMtime(at: b.url), meta.size != origSize {
+                        allOk = false
                     }
                 }
             }
-        } else if explicitSyncUserdb == false {
-            // Only delete shared copy when sync_userdb is EXPLICITLY boolean false!
-            coordinator.coordinate(writingItemAt: groupFreq, options: .forDeleting, error: &freqErr) { target in
-                try? FileManager.default.removeItem(at: target)
-            }
+            return allOk
         }
 
-        _ = mirrorExtraDicts(
-            from: privateDir,
-            to: groupDir,
-            coordinator: coordinator,
-            maxBytesPerFile: maxExtraDictBytes,
-            coordinateSourceReads: false
+        guard isStillAuthorized() else { return (.revoked(rolledBack: true), nil) }
+
+        var txErr: NSError?
+        var txResult: PublishSnapshotResult = .failed(rolledBack: true)
+
+        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+            func abortInTx(revoked: Bool) {
+                let rbOk = applyBackupsInReverse(publishBackups)
+                cleanupTempBackupDir()
+                txResult = revoked ? .revoked(rolledBack: rbOk) : .failed(rolledBack: rbOk)
+            }
+
+            guard isStillAuthorized() else {
+                abortInTx(revoked: true)
+                return
+            }
+
+            // 1. custom_phrases.json
+            let groupPhrasesUrl = groupProfDir.appendingPathComponent("custom_phrases.json")
+            let existingPhrases = readBoundedFile(at: groupPhrasesUrl, maxBytes: maxSnapshotBytes)
+            if case .failed = existingPhrases {
+                abortInTx(revoked: false)
+                return
+            }
+            let prevPhrasesBytes = dataOf(existingPhrases)
+            if let pBytes = hostPhrasesBytes {
+                if pBytes != prevPhrasesBytes {
+                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                    do {
+                        try pBytes.write(to: groupPhrasesUrl, options: .atomic)
+                        publishBackups.append(PublishBackup(url: groupPhrasesUrl, original: prevPhrasesBytes.map { .bytes($0) } ?? .absent))
+                    } catch {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                }
+            } else if fm.fileExists(atPath: groupPhrasesUrl.path) {
+                guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                do {
+                    try fm.removeItem(at: groupPhrasesUrl)
+                    publishBackups.append(PublishBackup(url: groupPhrasesUrl, original: prevPhrasesBytes.map { .bytes($0) } ?? .absent))
+                } catch {
+                    abortInTx(revoked: false)
+                    return
+                }
+            }
+
+            // 2. candidate_prefs.json (read-only toward Host; updates only groupPrefs)
+            let hostPrefs = hostDataDir.appendingPathComponent("candidate_prefs.json")
+            let groupPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
+            let hostPrefsRes = readBoundedFile(at: hostPrefs)
+            let groupPrefsRes = readBoundedFile(at: groupPrefs)
+            if case .failed = hostPrefsRes { abortInTx(revoked: false); return }
+            if case .failed = groupPrefsRes { abortInTx(revoked: false); return }
+            let prevPrefsBytes = dataOf(groupPrefsRes)
+            if !(hostPrefsRes.isMissing && groupPrefsRes.isMissing) {
+                guard let mergedPrefs = mergePrefJsonData(base: groupPrefsRes, incoming: hostPrefsRes) else {
+                    abortInTx(revoked: false)
+                    return
+                }
+                if mergedPrefs != prevPrefsBytes {
+                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                    do {
+                        try mergedPrefs.write(to: groupPrefs, options: .atomic)
+                        publishBackups.append(PublishBackup(url: groupPrefs, original: prevPrefsBytes.map { .bytes($0) } ?? .absent))
+                    } catch {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                }
+            }
+
+            // 3. builtin_user_freq.json (read-only toward Host; updates or removes groupFreq)
+            let hostFreq = hostDataDir.appendingPathComponent("builtin_user_freq.json")
+            let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
+            if explicitSyncUserdb == true {
+                let hostFreqRes = readBoundedFile(at: hostFreq, maxBytes: maxUserFreqBytes)
+                let groupFreqRes = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
+                if case .failed = hostFreqRes { abortInTx(revoked: false); return }
+                if case .failed = groupFreqRes { abortInTx(revoked: false); return }
+                let prevFreqBytes = dataOf(groupFreqRes)
+                if !(hostFreqRes.isMissing && groupFreqRes.isMissing) {
+                    guard let mergedFreq = mergeUserFreqData(base: groupFreqRes, incoming: hostFreqRes) else {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                    if mergedFreq != prevFreqBytes {
+                        guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                        do {
+                            try mergedFreq.write(to: groupFreq, options: .atomic)
+                            publishBackups.append(PublishBackup(url: groupFreq, original: prevFreqBytes.map { .bytes($0) } ?? .absent))
+                        } catch {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                    }
+                }
+            } else if explicitSyncUserdb == false {
+                if fm.fileExists(atPath: groupFreq.path) {
+                    let existingFreq = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
+                    if case .failed = existingFreq { abortInTx(revoked: false); return }
+                    let prevFreqBytes = dataOf(existingFreq)
+                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                    do {
+                        try fm.removeItem(at: groupFreq)
+                        publishBackups.append(PublishBackup(url: groupFreq, original: prevFreqBytes.map { .bytes($0) } ?? .absent))
+                    } catch {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                }
+            }
+
+            // 4. extra_dicts/*.dict.yaml (IC03A + IC07B: live auth check BEFORE every mutation + APFS clone backup for rollback!)
+            let srcExtraDir = privateDir.appendingPathComponent("extra_dicts", isDirectory: true)
+            let dstExtraDir = groupDir.appendingPathComponent("extra_dicts", isDirectory: true)
+            do {
+                try fm.createDirectory(at: dstExtraDir, withIntermediateDirectories: true)
+            } catch {
+                abortInTx(revoked: false)
+                return
+            }
+            for id in allowedExtraDictIds.sorted() {
+                guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                let fname = "\(id).dict.yaml"
+                let srcFile = srcExtraDir.appendingPathComponent(fname)
+                let dstFile = dstExtraDir.appendingPathComponent(fname)
+                if fm.fileExists(atPath: srcFile.path) {
+                    guard let srcMeta = fileSizeAndMtime(at: srcFile),
+                          srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                    if let dstMeta = fileSizeAndMtime(at: dstFile),
+                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
+                        continue
+                    }
+                    let backupPayload: BackupPayload
+                    if fm.fileExists(atPath: dstFile.path) {
+                        guard let dstMeta = fileSizeAndMtime(at: dstFile) else {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                        if !createdBackupTempDir {
+                            do {
+                                try fm.createDirectory(at: backupTempDir, withIntermediateDirectories: true)
+                                createdBackupTempDir = true
+                            } catch {
+                                abortInTx(revoked: false)
+                                return
+                            }
+                        }
+                        let bakFile = backupTempDir.appendingPathComponent(fname)
+                        guard atomicCloneFile(from: dstFile, to: bakFile, preserveMtime: dstMeta.mtime) else {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                        backupPayload = .clonedFile(url: bakFile, mtime: dstMeta.mtime, size: dstMeta.size)
+                    } else {
+                        backupPayload = .absent
+                    }
+                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                    guard atomicCloneFile(from: srcFile, to: dstFile, preserveMtime: srcMeta.mtime, isStillAllowed: isStillAuthorized) else {
+                        abortInTx(revoked: !isStillAuthorized())
+                        return
+                    }
+                    publishBackups.append(PublishBackup(url: dstFile, original: backupPayload))
+                } else if fm.fileExists(atPath: dstFile.path) {
+                    guard let dstMeta = fileSizeAndMtime(at: dstFile) else {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                    if !createdBackupTempDir {
+                        do {
+                            try fm.createDirectory(at: backupTempDir, withIntermediateDirectories: true)
+                            createdBackupTempDir = true
+                        } catch {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                    }
+                    let bakFile = backupTempDir.appendingPathComponent(fname)
+                    guard atomicCloneFile(from: dstFile, to: bakFile, preserveMtime: dstMeta.mtime) else {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                    do {
+                        try fm.removeItem(at: dstFile)
+                        publishBackups.append(PublishBackup(url: dstFile, original: .clonedFile(url: bakFile, mtime: dstMeta.mtime, size: dstMeta.size)))
+                    } catch {
+                        abortInTx(revoked: false)
+                        return
+                    }
+                }
+            }
+
+            // 5. host_quick_field_ts.json (if changed) right before atomic commit barrier
+            if let qOut = nextQtsBytes {
+                guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                do {
+                    try qOut.write(to: qtsUrl, options: .atomic)
+                    publishBackups.append(PublishBackup(url: qtsUrl, original: origQtsBytes.map { .bytes($0) } ?? .absent))
+                } catch {
+                    abortInTx(revoked: false)
+                    return
+                }
+            }
+
+            // 6. Atomically publish `host_snapshot.json` as the commit barrier (IC07B: abort on `.failed` read!)
+            let dstEnv = groupDir.appendingPathComponent("host_snapshot.json")
+            guard isStillAuthorized() else { abortInTx(revoked: true); return }
+            let existingEnv = readBoundedFile(at: dstEnv, maxBytes: maxSnapshotBytes)
+            if case .failed = existingEnv {
+                abortInTx(revoked: false)
+                return
+            }
+            let prevEnvBytes = dataOf(existingEnv)
+            do {
+                try envData.write(to: dstEnv, options: .atomic)
+                publishBackups.append(PublishBackup(url: dstEnv, original: prevEnvBytes.map { .bytes($0) } ?? .absent))
+            } catch {
+                abortInTx(revoked: false)
+                return
+            }
+
+            guard isStillAuthorized() else {
+                abortInTx(revoked: true)
+                return
+            }
+            txResult = .ok
+        }
+
+        if txErr != nil {
+            cleanupTempBackupDir()
+            return (.failed(rolledBack: true), nil)
+        }
+        guard txResult == .ok else {
+            cleanupTempBackupDir()
+            return (txResult, nil)
+        }
+
+        let capturedBackups = publishBackups
+        let handle = PublishRollbackHandle(
+            rollback: {
+                publishLock.lock()
+                defer { publishLock.unlock() }
+                var rbErr: NSError?
+                var rbOk = false
+                let rbCoord = NSFileCoordinator(filePresenter: nil)
+                rbCoord.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &rbErr) { _ in
+                    rbOk = applyBackupsInReverse(capturedBackups)
+                }
+                return rbErr == nil && rbOk
+            },
+            cleanup: {
+                cleanupTempBackupDir()
+            }
         )
+        return (.ok, handle)
         #endif
     }
 
@@ -642,8 +1306,14 @@ public final class XingYuSharedStorage {
         return (size, mtime)
     }
 
-    /// AP-01 / AP-14: Zero-buffer APFS clone copy via FileManager.copyItem + atomic replaceItemAt.
-    private static func atomicCloneFile(from src: URL, to dst: URL, preserveMtime: TimeInterval) -> Bool {
+    /// AP-01 / AP-14 / IC03A: Zero-buffer APFS clone copy via FileManager.copyItem + atomic replaceItemAt,
+    /// re-verifying `isStillAllowed()` right BEFORE replacing/moving into `dst` so revocation during copy never commits!
+    private static func atomicCloneFile(
+        from src: URL,
+        to dst: URL,
+        preserveMtime: TimeInterval,
+        isStillAllowed: () -> Bool = { true }
+    ) -> Bool {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appendingPathComponent(".xy_tmp_\(UUID().uuidString)")
         defer {
@@ -652,10 +1322,12 @@ public final class XingYuSharedStorage {
             }
         }
         do {
+            guard isStillAllowed() else { return false }
             try fm.copyItem(at: src, to: tmp)
             if preserveMtime > 0 {
                 try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: preserveMtime)], ofItemAtPath: tmp.path)
             }
+            guard isStillAllowed() else { return false }
             if fm.fileExists(atPath: dst.path) {
                 _ = try fm.replaceItemAt(dst, withItemAt: tmp, backupItemName: nil, options: [.usingNewMetadataOnly])
             } else {
@@ -667,164 +1339,183 @@ public final class XingYuSharedStorage {
         }
     }
 
-    @discardableResult
-    private static func mirrorExtraDicts(
-        from srcBase: URL,
-        to dstBase: URL,
-        coordinator: NSFileCoordinator,
-        maxBytesPerFile: Int = maxExtraDictBytes,
-        coordinateSourceReads: Bool = false,
-        isStillAllowed: () -> Bool = { true }
-    ) -> Bool {
-        let fm = FileManager.default
-        let srcDir = srcBase.appendingPathComponent("extra_dicts", isDirectory: true)
-        let dstDir = dstBase.appendingPathComponent("extra_dicts", isDirectory: true)
-        do {
-            try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
-        } catch {
-            return false
-        }
-        var allOk = true
-        for id in allowedExtraDictIds {
-            if !isStillAllowed() { return false }
-            let fname = "\(id).dict.yaml"
-            let srcFile = srcDir.appendingPathComponent(fname)
-            let dstFile = dstDir.appendingPathComponent(fname)
-
-            if coordinateSourceReads {
-                // Group -> Extension: coordinate reading App Group source, then clone into private extension dir
-                var err: NSError?
-                var itemOk = false
-                coordinator.coordinate(readingItemAt: srcFile, options: [], error: &err) { coordinatedSrc in
-                    guard isStillAllowed() else { return }
-                    if !fm.fileExists(atPath: coordinatedSrc.path) {
-                        if fm.fileExists(atPath: dstFile.path) {
-                            do { try fm.removeItem(at: dstFile) } catch { return }
-                        }
-                        itemOk = true
-                        return
-                    }
-                    guard let srcMeta = fileSizeAndMtime(at: coordinatedSrc),
-                          srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
-                        return
-                    }
-                    // AP-01: Intentionally skip oversized dicts (>4 MB) in Keyboard Extension without failing sync!
-                    if srcMeta.size > maxBytesPerFile {
-                        if fm.fileExists(atPath: dstFile.path) {
-                            try? fm.removeItem(at: dstFile)
-                        }
-                        itemOk = true
-                        return
-                    }
-                    if let dstMeta = fileSizeAndMtime(at: dstFile),
-                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
-                        itemOk = true
-                        return
-                    }
-                    itemOk = atomicCloneFile(from: coordinatedSrc, to: dstFile, preserveMtime: srcMeta.mtime)
-                }
-                if err != nil || !itemOk {
-                    allOk = false
-                }
-            } else {
-                // Host -> Group: source is private Host dir under publishLock, coordinate writing App Group target
-                if fm.fileExists(atPath: srcFile.path) {
-                    guard let srcMeta = fileSizeAndMtime(at: srcFile),
-                          srcMeta.size > 0, srcMeta.size <= maxBytesPerFile else {
-                        allOk = false
-                        continue
-                    }
-                    if let dstMeta = fileSizeAndMtime(at: dstFile),
-                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
-                        continue
-                    }
-                    var err: NSError?
-                    var wrote = false
-                    coordinator.coordinate(writingItemAt: dstFile, options: .forReplacing, error: &err) { target in
-                        wrote = atomicCloneFile(from: srcFile, to: target, preserveMtime: srcMeta.mtime)
-                    }
-                    if err != nil || !wrote {
-                        allOk = false
-                    }
-                } else if fm.fileExists(atPath: dstFile.path) {
-                    var err: NSError?
-                    var removed = false
-                    coordinator.coordinate(writingItemAt: dstFile, options: .forDeleting, error: &err) { target in
-                        if !fm.fileExists(atPath: target.path) {
-                            removed = true
-                            return
-                        }
-                        do {
-                            try fm.removeItem(at: target)
-                            removed = true
-                        } catch {}
-                    }
-                    if err != nil || !removed {
-                        allOk = false
-                    }
-                }
-            }
-        }
-        return allOk
+    public enum ExtensionStageOutcome {
+        case ok(StagedExtensionHostData)
+        case failure(String)
     }
 
-    @discardableResult
-    public static func mergeExtensionDataIntoHost(privateDir: URL, includeUserFreq: Bool) -> Bool {
+    /// IC07B + IC03: Pure read-only harvest of App Group extension data into memory without touching Host files,
+    /// serialized under `.xy_appgroup_tx.lock` so Extension writes never race mid-read!
+    public static func stageExtensionDataForHost(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        includePrefs: Bool,
+        includeUserFreq: Bool
+    ) -> ExtensionStageOutcome {
         #if os(macOS)
-        return true
+        guard case .ok(let profileKey, let hostDataDir, let hasLegacy) = resolveHostProfile(privateDir: privateDir, engine: engine) else {
+            return .failure("检测到异常旧会话文件 (auth_session.json)")
+        }
+        return .ok(StagedExtensionHostData(
+            profileKey: profileKey,
+            personalDir: hostDataDir,
+            hasLegacySession: hasLegacy,
+            prefsOrigBytes: nil,
+            prefsMergedBytes: nil,
+            prefsChanged: false,
+            freqOrigBytes: nil,
+            freqMergedBytes: nil,
+            freqChanged: false
+        ))
         #else
         publishLock.lock()
         defer { publishLock.unlock() }
-        guard let groupDir = appGroupDataDirectory() else { return true }
-        let profileKey = safeProfileKey(forHostDir: privateDir)
-        let hostDataDir: URL = (profileKey == "local")
-            ? privateDir
-            : privateDir.appendingPathComponent("profiles", isDirectory: true).appendingPathComponent(profileKey, isDirectory: true)
-        try? FileManager.default.createDirectory(at: hostDataDir, withIntermediateDirectories: true)
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return .failure("App Group 共享容器不可用，已中止上传以防遗漏键盘扩展数据")
+        }
+        guard case .ok(let profileKey, let hostDataDir, let hasLegacy) = resolveHostProfile(privateDir: privateDir, engine: engine) else {
+            return .failure("检测到异常旧会话文件 (auth_session.json)，已中止合并")
+        }
         let groupProfDir = groupProfileDir(in: groupDir, profileKey: profileKey)
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        var ok = true
 
-        let hostPrefs = hostDataDir.appendingPathComponent("candidate_prefs.json")
-        let groupPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
-        var err1: NSError?
-        coordinator.coordinate(readingItemAt: groupPrefs, options: [], error: &err1) { target in
-            let groupRes = readBoundedFile(at: target)
-            let hostRes = readBoundedFile(at: hostPrefs)
-            if case .failed = groupRes { ok = false; return }
-            if case .failed = hostRes { ok = false; return }
-            if case .missing = groupRes { return }
-            guard let merged = mergePrefJsonData(base: hostRes, incoming: groupRes) else {
-                ok = false
-                return
+        var prefsOrig: Data? = nil
+        var prefsMerged: Data? = nil
+        var prefsChanged = false
+        var freqOrig: Data? = nil
+        var freqMerged: Data? = nil
+        var freqChanged = false
+        var stepErr: String? = nil
+
+        let hostPrefsRes: BoundedReadResult
+        if includePrefs {
+            hostPrefsRes = readBoundedFile(at: hostDataDir.appendingPathComponent("candidate_prefs.json"))
+            if case .failed = hostPrefsRes {
+                return .failure("读取本机候选偏好文件失败")
             }
-            if merged != dataOf(hostRes) {
-                do { try merged.write(to: hostPrefs, options: .atomic) } catch { ok = false }
-            }
+            prefsOrig = dataOf(hostPrefsRes)
+            prefsMerged = prefsOrig
+        } else {
+            hostPrefsRes = .missing
         }
-        if err1 != nil { ok = false }
 
-        if includeUserFreq && ok {
-            let hostFreq = hostDataDir.appendingPathComponent("builtin_user_freq.json")
-            let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-            var err2: NSError?
-            coordinator.coordinate(readingItemAt: groupFreq, options: [], error: &err2) { target in
-                let groupRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
-                let hostRes = readBoundedFile(at: hostFreq, maxBytes: maxUserFreqBytes)
-                if case .failed = groupRes { ok = false; return }
-                if case .failed = hostRes { ok = false; return }
-                if case .missing = groupRes { return }
-                guard let merged = mergeUserFreqData(base: hostRes, incoming: groupRes) else {
-                    ok = false
+        let hostFreqRes: BoundedReadResult
+        if includeUserFreq {
+            hostFreqRes = readBoundedFile(at: hostDataDir.appendingPathComponent("builtin_user_freq.json"), maxBytes: maxUserFreqBytes)
+            if case .failed = hostFreqRes {
+                return .failure("读取本机学习词频文件失败")
+            }
+            freqOrig = dataOf(hostFreqRes)
+            freqMerged = freqOrig
+        } else {
+            hostFreqRes = .missing
+        }
+
+        var txErr: NSError?
+        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+            if includePrefs {
+                let groupPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
+                let groupRes = readBoundedFile(at: groupPrefs)
+                switch groupRes {
+                case .failed:
+                    stepErr = "读取键盘扩展候选偏好失败"
                     return
-                }
-                if merged != dataOf(hostRes) {
-                    do { try merged.write(to: hostFreq, options: .atomic) } catch { ok = false }
+                case .missing:
+                    break
+                case .ok:
+                    guard let merged = mergePrefJsonData(base: hostPrefsRes, incoming: groupRes) else {
+                        stepErr = "合并键盘扩展候选偏好校验失败"
+                        return
+                    }
+                    prefsMerged = merged
+                    prefsChanged = (merged != prefsOrig)
                 }
             }
-            if err2 != nil { ok = false }
+            if includeUserFreq {
+                let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
+                let groupRes = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
+                switch groupRes {
+                case .failed:
+                    stepErr = "读取键盘扩展学习词频失败"
+                    return
+                case .missing:
+                    break
+                case .ok:
+                    guard let merged = mergeUserFreqData(base: hostFreqRes, incoming: groupRes) else {
+                        stepErr = "合并键盘扩展学习词频校验失败"
+                        return
+                    }
+                    freqMerged = merged
+                    freqChanged = (merged != freqOrig)
+                }
+            }
         }
-        return ok
+        if txErr != nil { return .failure("协调读取键盘扩展共享容器失败") }
+        if let e = stepErr { return .failure(e) }
+
+        return .ok(StagedExtensionHostData(
+            profileKey: profileKey,
+            personalDir: hostDataDir,
+            hasLegacySession: hasLegacy,
+            prefsOrigBytes: prefsOrig,
+            prefsMergedBytes: prefsMerged,
+            prefsChanged: prefsChanged,
+            freqOrigBytes: freqOrig,
+            freqMergedBytes: freqMerged,
+            freqChanged: freqChanged
+        ))
+        #endif
+    }
+
+    /// IC07B: Atomic foreground harvest for Host App (stages both files in memory before writing, rolls back on partial failure).
+    @discardableResult
+    public static func mergeExtensionDataIntoHost(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        includeUserFreq: Bool
+    ) -> Bool {
+        #if os(macOS)
+        return true
+        #else
+        switch stageExtensionDataForHost(
+            privateDir: privateDir,
+            engine: engine,
+            includePrefs: true,
+            includeUserFreq: includeUserFreq
+        ) {
+        case .failure:
+            return false
+        case .ok(let staged):
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: staged.personalDir, withIntermediateDirectories: true)
+            } catch {
+                return false
+            }
+            let hostPrefs = staged.personalDir.appendingPathComponent("candidate_prefs.json")
+            let hostFreq = staged.personalDir.appendingPathComponent("builtin_user_freq.json")
+            var wrotePrefs = false
+            do {
+                if staged.prefsChanged, let pBytes = staged.prefsMergedBytes {
+                    try pBytes.write(to: hostPrefs, options: .atomic)
+                    wrotePrefs = true
+                }
+                if staged.freqChanged, let fBytes = staged.freqMergedBytes {
+                    try fBytes.write(to: hostFreq, options: .atomic)
+                }
+                return true
+            } catch {
+                if wrotePrefs {
+                    if let orig = staged.prefsOrigBytes {
+                        try? orig.write(to: hostPrefs, options: .atomic)
+                    } else {
+                        try? fm.removeItem(at: hostPrefs)
+                    }
+                }
+                return false
+            }
+        }
         #endif
     }
 
@@ -839,10 +1530,20 @@ public final class XingYuSharedStorage {
         return syncReadOnlySnapshotFromHostDetailed(into: privateDir, force: force, isStillAllowed: isStillAllowed) == .synced
     }
 
+    /// AG01C: Transactional Extension profile switch + personal-file + extra_dicts sync + engine reload!
+    /// - Reads ALL App Group files consistently under `.xy_appgroup_tx.lock` BEFORE mutating any Extension file.
+    /// - Snapshots ALL root files (`settings.json`, `mobile_quick_overrides.json`, personal files) AND `extra_dicts/*.dict.yaml`
+    ///   before any mutation, with a strict `fromKey|toKey|hadMarker|STAGING` undo journal.
+    /// - Startup recovery ALWAYS undoes any `STAGING` journal (even if `marker == toKey`!), restoring full `fromCache`
+    ///   + original marker + both `reloadEngine()` and `replaceEngineFreq()`.
+    /// - Verifies BOTH `reloadEngine()` and `replaceEngineFreq()` on commit AND runs both without short-circuiting on rollback;
+    ///   rolls back cleanly even if final journal removal fails!
     public static func syncReadOnlySnapshotFromHostDetailed(
         into privateDir: URL,
         force: Bool = false,
-        isStillAllowed: () -> Bool = { true }
+        isStillAllowed: () -> Bool = { true },
+        reloadEngine: (() -> Bool)? = nil,
+        replaceEngineFreq: (() -> Bool)? = nil
     ) -> HostSyncOutcome {
         extensionStorageLock.lock()
         defer { extensionStorageLock.unlock() }
@@ -850,18 +1551,150 @@ public final class XingYuSharedStorage {
         let dirKey = privateDir.standardizedFileURL.path
         let dstEnv = privateDir.appendingPathComponent("host_snapshot.json")
         let unknownMeta = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        let fm = FileManager.default
+
         func failSync(_ outcome: HostSyncOutcome = .failed) -> HostSyncOutcome {
             invalidatedEnvDirs.insert(dirKey)
             updateCachedHostMeta(unknownMeta, forDirKey: dirKey)
-            let fm = FileManager.default
             if fm.fileExists(atPath: dstEnv.path) {
                 do { try fm.removeItem(at: dstEnv) } catch {
-                    // Best-effort truncate/invalidate fallback; `cachedHostMetaByDir` already blocks `readHostMeta`!
                     try? Data().write(to: dstEnv, options: .atomic)
                 }
             }
             lastSyncTimestamp = 0
             return outcome
+        }
+
+        // AG01C: ALWAYS recover any interrupted local `profile_switch.journal` FIRST — BEFORE throttle checks,
+        // BEFORE App Group snapshot reads (which may return early on missing/failed snapshot!), and BEFORE
+        // computing extra_dicts diffs (so recovered old extra_dicts are NEVER skipped as unchanged)!
+        let marker = privateDir.appendingPathComponent("active_profile_key.txt")
+        let journal = privateDir.appendingPathComponent("profile_switch.journal")
+        let cacheRoot = privateDir.appendingPathComponent("profile_cache", isDirectory: true)
+        let extExtraDir = privateDir.appendingPathComponent("extra_dicts", isDirectory: true)
+        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "custom_phrases.json"]
+        let allRollbackFiles = ["settings.json", "mobile_quick_overrides.json"] + personalFiles
+
+        var prevKey: String
+        var hadMarker: Bool
+        switch readBoundedFile(at: marker, maxBytes: 256) {
+        case .missing:
+            prevKey = "local"
+            hadMarker = false
+        case .failed:
+            return failSync()
+        case .ok(let data):
+            guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  isValidProfileKey(s) else {
+                return failSync()
+            }
+            prevKey = s
+            hadMarker = true
+        }
+
+        switch readBoundedFile(at: journal, maxBytes: 256) {
+        case .failed:
+            return failSync()
+        case .missing:
+            break
+        case .ok(let jData):
+            guard let raw = String(data: jData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return failSync()
+            }
+            let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            let fromKey: String
+            let toKey: String
+            let origHadMarker: Bool
+            let requireFullSnap: Bool
+            if parts.count == 4, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]),
+               (parts[2] == "0" || parts[2] == "1"), parts[3] == "STAGING" {
+                fromKey = parts[0]
+                toKey = parts[1]
+                origHadMarker = (parts[2] == "1")
+                requireFullSnap = true
+            } else if parts.count == 2, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]) {
+                fromKey = parts[0]
+                toKey = parts[1]
+                origHadMarker = (fromKey != "local")
+                requireFullSnap = false
+            } else {
+                return failSync()
+            }
+            guard prevKey == fromKey || prevKey == toKey else {
+                return failSync()
+            }
+            let fromCache = cacheRoot.appendingPathComponent(fromKey, isDirectory: true)
+            let hasFullSnap = fm.fileExists(atPath: fromCache.appendingPathComponent(".full_snap_v2").path)
+            // AG01C: A 4-part STAGING journal MUST have `.full_snap_v2` intact; NEVER downgrade or delete journal if missing!
+            if requireFullSnap && !hasFullSnap {
+                return failSync()
+            }
+            let filesToRecover = hasFullSnap ? allRollbackFiles : personalFiles
+            for fname in filesToRecover {
+                let src = fromCache.appendingPathComponent(fname)
+                let dst = privateDir.appendingPathComponent(fname)
+                let limit = (fname == "mobile_quick_overrides.json") ? (16 * 1024) : maxBytesForPersonalFile(fname)
+                switch readBoundedFile(at: src, maxBytes: limit) {
+                case .ok(let bytes):
+                    do {
+                        try bytes.write(to: dst, options: .atomic)
+                        guard (try? Data(contentsOf: dst)) == bytes else { return failSync() }
+                    } catch { return failSync() }
+                case .missing:
+                    if fm.fileExists(atPath: dst.path) {
+                        do { try fm.removeItem(at: dst) } catch { return failSync() }
+                    }
+                case .failed:
+                    return failSync()
+                }
+            }
+            if hasFullSnap {
+                let fromExtraCache = fromCache.appendingPathComponent("extra_dicts", isDirectory: true)
+                do { try fm.createDirectory(at: extExtraDir, withIntermediateDirectories: true) } catch { return failSync() }
+                for id in allowedExtraDictIds.sorted() {
+                    let fname = "\(id).dict.yaml"
+                    let src = fromExtraCache.appendingPathComponent(fname)
+                    let dst = extExtraDir.appendingPathComponent(fname)
+                    if fm.fileExists(atPath: src.path) {
+                        guard let metaSrc = fileSizeAndMtime(at: src),
+                              atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else {
+                            return failSync()
+                        }
+                    } else if fm.fileExists(atPath: dst.path) {
+                        do { try fm.removeItem(at: dst) } catch { return failSync() }
+                    }
+                }
+            }
+            if origHadMarker {
+                do {
+                    try Data(fromKey.utf8).write(to: marker, options: .atomic)
+                    guard readMarkerState(at: marker) == .valid(fromKey) else { return failSync() }
+                } catch { return failSync() }
+            } else if fm.fileExists(atPath: marker.path) {
+                do { try fm.removeItem(at: marker) } catch { return failSync() }
+            }
+            let r1 = reloadEngine?() ?? true
+            let r2 = replaceEngineFreq?() ?? true
+            guard r1 && r2 else { return failSync() }
+            // AG01C-01: Remove any uncommitted `host_snapshot.json` BEFORE deleting `profile_switch.journal`,
+            // then atomically reset cache + bump generation + remove journal under `metaCacheLock`!
+            invalidatedEnvDirs.insert(dirKey)
+            if fm.fileExists(atPath: dstEnv.path) {
+                do { try fm.removeItem(at: dstEnv) } catch { return failSync() }
+            }
+            var journalRemoveFailed = false
+            metaCacheLock.lock()
+            cachedHostMetaByDir[dirKey] = unknownMeta
+            metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+            do {
+                try fm.removeItem(at: journal)
+            } catch {
+                journalRemoveFailed = true
+            }
+            metaCacheLock.unlock()
+            if journalRemoveFailed { return failSync() }
+            prevKey = fromKey
+            hadMarker = origHadMarker
         }
 
         guard isStillAllowed() else {
@@ -873,149 +1706,535 @@ public final class XingYuSharedStorage {
             return .synced
         }
 
-        guard let groupDir = appGroupDataDirectory() else {
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
             return failSync()
         }
         let coordinator = NSFileCoordinator(filePresenter: nil)
 
-        let srcEnv = groupDir.appendingPathComponent("host_snapshot.json")
-        let dstSettings = privateDir.appendingPathComponent("settings.json")
-        var hostMeta: HostMeta? = nil
-        var envMissing = false
-        var envWritten = false
-        var settingsWritten = false
+        // Stage 0: Read ALL App Group payloads & clone extra_dicts into a private staging dir atomically under `.xy_appgroup_tx.lock`!
+        let extStageDir = privateDir.appendingPathComponent(".xy_ext_stage_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            if fm.fileExists(atPath: extStageDir.path) {
+                try? fm.removeItem(at: extStageDir)
+            }
+        }
+        enum StagedExtraAction {
+            case delete
+            case unchanged
+            case copyFrom(url: URL, mtime: TimeInterval, size: Int)
+        }
 
-        var err1: NSError?
-        coordinator.coordinate(readingItemAt: srcEnv, options: [], error: &err1) { target in
+        var hostMeta: HostMeta? = nil
+        var envBytes: Data? = nil
+        var parsedSettings: [String: Any]? = nil
+        var parsedQuickTs: [String: Int64] = [:]
+        var envMissing = false
+        var stagedPhrasesRes: BoundedReadResult = .missing
+        var stagedPrefsRes: BoundedReadResult = .missing
+        var stagedFreqRes: BoundedReadResult = .missing
+        var stagedExtraActions: [String: StagedExtraAction] = [:]
+        var readStageOk = false
+
+        var txErr: NSError?
+        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
             guard isStillAllowed() else { return }
-            let envRead = readBoundedFile(at: target)
+            let srcEnv = groupDir.appendingPathComponent("host_snapshot.json")
+            let envRead = readBoundedFile(at: srcEnv)
             if case .missing = envRead {
                 envMissing = true
                 return
             }
-            guard case .ok(let envData) = envRead,
-                  let parsed = parseEnvelope(at: target) else { return }
+            guard case .ok(let data) = envRead,
+                  let parsed = parseEnvelope(at: srcEnv) else { return }
+            envBytes = data
             hostMeta = parsed.meta
-            // B16A: Verify atomic write of local host_snapshot.json succeeds — never ignore write error!
-            do {
-                try envData.write(to: dstEnv, options: .atomic)
-                envWritten = true
-            } catch {
-                return
+            parsedSettings = parsed.settings
+            parsedQuickTs = parsed.quickFieldTs
+
+            let groupProfDir = groupProfileDir(in: groupDir, profileKey: parsed.meta.profileKey)
+            stagedPhrasesRes = readBoundedFile(at: groupProfDir.appendingPathComponent("custom_phrases.json"), maxBytes: maxSnapshotBytes)
+            if case .failed = stagedPhrasesRes { return }
+            stagedPrefsRes = readBoundedFile(at: groupProfDir.appendingPathComponent("candidate_prefs.json"))
+            if case .failed = stagedPrefsRes { return }
+            if parsed.meta.syncUserdb {
+                stagedFreqRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_freq.json"), maxBytes: maxUserFreqBytes)
+                if case .failed = stagedFreqRes { return }
             }
 
-            let srcDate = (try? FileManager.default.attributesOfItem(atPath: target.path)[.modificationDate] as? Date) ?? .distantPast
-            let dstDate = (try? FileManager.default.attributesOfItem(atPath: dstSettings.path)[.modificationDate] as? Date) ?? .distantPast
-
-            var mergedSettings = parsed.settings
-            if FileManager.default.fileExists(atPath: dstSettings.path) && dstDate > srcDate,
-               case .ok(let localData) = readBoundedFile(at: dstSettings),
-               let localDict = (try? JSONSerialization.jsonObject(with: localData)) as? [String: Any],
-               let localInput = localDict["input"] as? [String: Any] {
-                var nextInput = (mergedSettings["input"] as? [String: Any]) ?? [:]
-                if let m = localInput["input_mode"] as? String { nextInput["input_mode"] = m }
-                if let sp = localInput["shuangpin_scheme"] as? String { nextInput["shuangpin_scheme"] = sp }
-                mergedSettings["input"] = nextInput
+            let srcExtraDir = groupDir.appendingPathComponent("extra_dicts", isDirectory: true)
+            var createdStage = false
+            for id in allowedExtraDictIds.sorted() {
+                guard isStillAllowed() else { return }
+                let fname = "\(id).dict.yaml"
+                let srcFile = srcExtraDir.appendingPathComponent(fname)
+                let curDstFile = extExtraDir.appendingPathComponent(fname)
+                if !fm.fileExists(atPath: srcFile.path) {
+                    stagedExtraActions[id] = .delete
+                    continue
+                }
+                guard let srcMeta = fileSizeAndMtime(at: srcFile),
+                      srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
+                    return
+                }
+                // AP-01: Skip oversized dicts (>4 MB) in Keyboard Extension without failing sync!
+                if srcMeta.size > maxExtensionExtraDictBytes {
+                    stagedExtraActions[id] = .delete
+                    continue
+                }
+                if let dstMeta = fileSizeAndMtime(at: curDstFile),
+                   dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
+                    stagedExtraActions[id] = .unchanged
+                    continue
+                }
+                if !createdStage {
+                    do {
+                        try fm.createDirectory(at: extStageDir, withIntermediateDirectories: true)
+                        createdStage = true
+                    } catch {
+                        return
+                    }
+                }
+                let stageFile = extStageDir.appendingPathComponent(fname)
+                guard atomicCloneFile(from: srcFile, to: stageFile, preserveMtime: srcMeta.mtime, isStillAllowed: isStillAllowed) else {
+                    return
+                }
+                stagedExtraActions[id] = .copyFrom(url: stageFile, mtime: srcMeta.mtime, size: srcMeta.size)
             }
-            if let outData = try? JSONSerialization.data(withJSONObject: mergedSettings, options: [.prettyPrinted]),
-               outData.count <= maxSnapshotBytes {
-                do {
-                    try outData.write(to: dstSettings, options: .atomic)
-                    settingsWritten = true
-                } catch {}
-            }
+            readStageOk = true
         }
 
-        if isStillAllowed() && err1 == nil && envMissing {
+        if isStillAllowed() && txErr == nil && envMissing {
             return failSync(.noHostSnapshotYet)
         }
-        guard isStillAllowed(), let meta = hostMeta, meta.known, err1 == nil, envWritten, settingsWritten else {
+        guard isStillAllowed(),
+              txErr == nil,
+              readStageOk,
+              let meta = hostMeta, meta.known,
+              let finalEnvBytes = envBytes,
+              let remoteSettings = parsedSettings else {
             return failSync()
         }
 
-        // PRIV01-D: Abort merge and invalidate cached envelope if switching local personal profile failed!
-        guard switchExtensionLocalProfileIfNeeded(in: privateDir, to: meta.profileKey) else {
-            return failSync()
-        }
-        let groupProfDir = groupProfileDir(in: groupDir, profileKey: meta.profileKey)
-
-        let srcPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
-        let dstPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
-        var err2: NSError?
-        var prefsOk = false
-        coordinator.coordinate(readingItemAt: srcPrefs, options: [], error: &err2) { target in
-            guard isStillAllowed() else { return }
-            let groupRes = readBoundedFile(at: target)
-            let localRes = readBoundedFile(at: dstPrefs)
-            if case .failed = groupRes { return }
-            if case .failed = localRes { return }
-            if case .missing = groupRes {
-                prefsOk = true
-                return
+        // Snapshot ALL current root files AND current extra_dicts BEFORE modifying anything!
+        var prevRootSnapshot: [String: Data] = [:]
+        for fname in allRollbackFiles {
+            let limit = (fname == "mobile_quick_overrides.json") ? (16 * 1024) : maxBytesForPersonalFile(fname)
+            switch readBoundedFile(at: privateDir.appendingPathComponent(fname), maxBytes: limit) {
+            case .ok(let bytes): prevRootSnapshot[fname] = bytes
+            case .missing: break
+            case .failed: return failSync()
             }
-            guard let merged = mergePrefJsonData(base: localRes, incoming: groupRes) else { return }
-            if merged == dataOf(localRes) {
-                prefsOk = true
-                return
+        }
+
+        let extBakDir = privateDir.appendingPathComponent(".xy_ext_bak_\(UUID().uuidString)", isDirectory: true)
+        var createdExtBakDir = false
+        var prevExtraSnapshot: [String: (url: URL, mtime: TimeInterval, size: Int)] = [:]
+        do {
+            try fm.createDirectory(at: extExtraDir, withIntermediateDirectories: true)
+        } catch {
+            return failSync()
+        }
+        for id in allowedExtraDictIds.sorted() {
+            let fname = "\(id).dict.yaml"
+            let curFile = extExtraDir.appendingPathComponent(fname)
+            if fm.fileExists(atPath: curFile.path) {
+                guard let metaCur = fileSizeAndMtime(at: curFile) else {
+                    if createdExtBakDir { try? fm.removeItem(at: extBakDir) }
+                    return failSync()
+                }
+                if !createdExtBakDir {
+                    do {
+                        try fm.createDirectory(at: extBakDir, withIntermediateDirectories: true)
+                        createdExtBakDir = true
+                    } catch {
+                        return failSync()
+                    }
+                }
+                let bakFile = extBakDir.appendingPathComponent(fname)
+                guard atomicCloneFile(from: curFile, to: bakFile, preserveMtime: metaCur.mtime) else {
+                    try? fm.removeItem(at: extBakDir)
+                    return failSync()
+                }
+                prevExtraSnapshot[id] = (url: bakFile, mtime: metaCur.mtime, size: metaCur.size)
+            }
+        }
+        defer {
+            if createdExtBakDir && fm.fileExists(atPath: extBakDir.path) {
+                try? fm.removeItem(at: extBakDir)
+            }
+        }
+
+        let newKey = meta.profileKey
+        let switchingProfile = (prevKey != newKey)
+        var nextCacheSnapshot: [String: Data] = [:]
+        var wroteJournal = false
+
+        if switchingProfile {
+            let prevCache = cacheRoot.appendingPathComponent(prevKey, isDirectory: true)
+            let nextCache = cacheRoot.appendingPathComponent(newKey, isDirectory: true)
+            let prevExtraCache = prevCache.appendingPathComponent("extra_dicts", isDirectory: true)
+            do {
+                try fm.createDirectory(at: prevCache, withIntermediateDirectories: true)
+                try fm.createDirectory(at: nextCache, withIntermediateDirectories: true)
+                try fm.createDirectory(at: prevExtraCache, withIntermediateDirectories: true)
+            } catch {
+                return failSync()
+            }
+            for fname in personalFiles {
+                switch readBoundedFile(at: nextCache.appendingPathComponent(fname), maxBytes: maxBytesForPersonalFile(fname)) {
+                case .ok(let bytes): nextCacheSnapshot[fname] = bytes
+                case .missing: break
+                case .failed: return failSync()
+                }
+            }
+            for fname in allRollbackFiles {
+                let pf = prevCache.appendingPathComponent(fname)
+                if let bytes = prevRootSnapshot[fname] {
+                    do { try bytes.write(to: pf, options: .atomic) } catch { return failSync() }
+                } else if fm.fileExists(atPath: pf.path) {
+                    do { try fm.removeItem(at: pf) } catch { return failSync() }
+                }
+            }
+            for id in allowedExtraDictIds.sorted() {
+                let fname = "\(id).dict.yaml"
+                let dstCache = prevExtraCache.appendingPathComponent(fname)
+                if let bak = prevExtraSnapshot[id] {
+                    guard atomicCloneFile(from: bak.url, to: dstCache, preserveMtime: bak.mtime) else {
+                        return failSync()
+                    }
+                } else if fm.fileExists(atPath: dstCache.path) {
+                    do { try fm.removeItem(at: dstCache) } catch { return failSync() }
+                }
             }
             do {
-                try merged.write(to: dstPrefs, options: .atomic)
-                prefsOk = true
-            } catch {}
-        }
-        guard isStillAllowed(), err2 == nil, prefsOk else {
-            return failSync()
-        }
-
-        if meta.syncUserdb {
-            let srcFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-            let dstFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
-            var err3: NSError?
-            var freqOk = false
-            coordinator.coordinate(readingItemAt: srcFreq, options: [], error: &err3) { target in
-                guard isStillAllowed() else { return }
-                let groupRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
-                let localRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
-                if case .failed = groupRes { return }
-                if case .failed = localRes { return }
-                if case .missing = groupRes {
-                    freqOk = true
-                    return
-                }
-                guard let merged = mergeUserFreqData(base: localRes, incoming: groupRes) else { return }
-                if merged == dataOf(localRes) {
-                    freqOk = true
-                    return
-                }
+                try Data("2".utf8).write(to: prevCache.appendingPathComponent(".full_snap_v2"), options: .atomic)
+                var writeJournalFailed = false
+                metaCacheLock.lock()
                 do {
-                    try merged.write(to: dstFreq, options: .atomic)
-                    freqOk = true
-                } catch {}
-            }
-            guard isStillAllowed(), err3 == nil, freqOk else {
+                    try Data("\(prevKey)|\(newKey)|\(hadMarker ? 1 : 0)|STAGING".utf8).write(to: journal, options: .atomic)
+                    cachedHostMetaByDir[dirKey] = unknownMeta
+                    metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+                } catch {
+                    writeJournalFailed = true
+                }
+                metaCacheLock.unlock()
+                if writeJournalFailed {
+                    return failSync()
+                }
+                wroteJournal = true
+            } catch {
                 return failSync()
             }
         }
 
-        guard mirrorExtraDicts(
-            from: groupDir,
-            to: privateDir,
-            coordinator: coordinator,
-            maxBytesPerFile: maxExtensionExtraDictBytes,
-            coordinateSourceReads: true,
-            isStillAllowed: isStillAllowed
-        ) else {
+        var markerWasUpdated = false
+        func rollbackTransaction() {
+            var restoredAll = true
+            for fname in allRollbackFiles {
+                let rootFile = privateDir.appendingPathComponent(fname)
+                if let bytes = prevRootSnapshot[fname] {
+                    do {
+                        try bytes.write(to: rootFile, options: .atomic)
+                        if (try? Data(contentsOf: rootFile)) != bytes { restoredAll = false }
+                    } catch {
+                        restoredAll = false
+                    }
+                } else if fm.fileExists(atPath: rootFile.path) {
+                    do {
+                        try fm.removeItem(at: rootFile)
+                        if fm.fileExists(atPath: rootFile.path) { restoredAll = false }
+                    } catch {
+                        restoredAll = false
+                    }
+                }
+            }
+            // AG01C: Restore/remove extra_dicts/*.dict.yaml from pre-transaction snapshot!
+            for id in allowedExtraDictIds.sorted() {
+                let fname = "\(id).dict.yaml"
+                let dstFile = extExtraDir.appendingPathComponent(fname)
+                if let bak = prevExtraSnapshot[id] {
+                    if !atomicCloneFile(from: bak.url, to: dstFile, preserveMtime: bak.mtime) {
+                        restoredAll = false
+                    } else if let meta = fileSizeAndMtime(at: dstFile), meta.size != bak.size {
+                        restoredAll = false
+                    }
+                } else if fm.fileExists(atPath: dstFile.path) {
+                    do {
+                        try fm.removeItem(at: dstFile)
+                        if fm.fileExists(atPath: dstFile.path) { restoredAll = false }
+                    } catch {
+                        restoredAll = false
+                    }
+                }
+            }
+            if markerWasUpdated {
+                if hadMarker {
+                    do {
+                        try Data(prevKey.utf8).write(to: marker, options: .atomic)
+                        if readMarkerState(at: marker) != .valid(prevKey) { restoredAll = false }
+                    } catch {
+                        restoredAll = false
+                    }
+                } else if fm.fileExists(atPath: marker.path) {
+                    do {
+                        try fm.removeItem(at: marker)
+                        if fm.fileExists(atPath: marker.path) { restoredAll = false }
+                    } catch {
+                        restoredAll = false
+                    }
+                }
+            }
+            // AG01C: Run BOTH engine reload & freq disk replacement WITHOUT short-circuiting and verify BOTH!
+            let r1 = reloadEngine?() ?? true
+            let r2 = replaceEngineFreq?() ?? true
+            if !r1 || !r2 {
+                restoredAll = false
+            }
+            // AG01C-01: Remove uncommitted `host_snapshot.json` BEFORE deleting `profile_switch.journal`, then
+            // atomically reset metadata cache + bump generation + remove journal under `metaCacheLock`!
+            invalidatedEnvDirs.insert(dirKey)
+            if fm.fileExists(atPath: dstEnv.path) {
+                do {
+                    try fm.removeItem(at: dstEnv)
+                    if fm.fileExists(atPath: dstEnv.path) { restoredAll = false }
+                } catch {
+                    restoredAll = false
+                }
+            }
+            metaCacheLock.lock()
+            pendingMetaPublishDirs.remove(dirKey)
+            cachedHostMetaByDir[dirKey] = unknownMeta
+            metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+            if restoredAll && wroteJournal {
+                try? fm.removeItem(at: journal)
+            }
+            metaCacheLock.unlock()
+        }
+
+        // Stage 1: If switching profile, swap root personal files to target profile's cache first (WITHOUT updating marker yet!)
+        if switchingProfile {
+            for fname in personalFiles {
+                let rootFile = privateDir.appendingPathComponent(fname)
+                if let bytes = nextCacheSnapshot[fname] {
+                    do { try bytes.write(to: rootFile, options: .atomic) } catch {
+                        rollbackTransaction()
+                        return failSync()
+                    }
+                } else if fm.fileExists(atPath: rootFile.path) {
+                    do { try fm.removeItem(at: rootFile) } catch {
+                        rollbackTransaction()
+                        return failSync()
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Write merged settings.json (applying newer local quick overrides) & verify overrides write!
+        let dstSettings = privateDir.appendingPathComponent("settings.json")
+        var mergedSettings = remoteSettings
+        let overridesUrl = privateDir.appendingPathComponent("mobile_quick_overrides.json")
+        if let ovData = prevRootSnapshot["mobile_quick_overrides.json"],
+           var overrides = (try? JSONSerialization.jsonObject(with: ovData)) as? [String: [String: Any]] {
+            var nextInput = (mergedSettings["input"] as? [String: Any]) ?? [:]
+            var overridesChanged = false
+            for key in ["input_mode", "shuangpin_scheme", "mobile_layout", "one_handed_mode"] {
+                guard let entry = overrides[key],
+                      let localVal = entry["value"] as? String else { continue }
+                let localTs = (entry["updated_at_ms"] as? NSNumber)?.int64Value ?? 0
+                let hostFieldTs = parsedQuickTs[key] ?? 0
+                if hostFieldTs > localTs {
+                    overrides.removeValue(forKey: key)
+                    overridesChanged = true
+                } else {
+                    nextInput[key] = localVal
+                }
+            }
+            mergedSettings["input"] = nextInput
+            if overridesChanged {
+                guard let cleanOv = try? JSONSerialization.data(withJSONObject: overrides, options: [.sortedKeys]) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+                do {
+                    try cleanOv.write(to: overridesUrl, options: .atomic)
+                } catch {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            }
+        }
+        guard isStillAllowed(),
+              let outSettingsData = try? JSONSerialization.data(withJSONObject: mergedSettings, options: [.sortedKeys]),
+              outSettingsData.count <= maxSnapshotBytes else {
+            rollbackTransaction()
+            return failSync()
+        }
+        do {
+            try outSettingsData.write(to: dstSettings, options: .atomic)
+        } catch {
+            rollbackTransaction()
+            return failSync()
+        }
+
+        // Stage 3: Apply staged personal files & extra_dicts into Extension privateDir BEFORE committing marker!
+        let dstPhrases = privateDir.appendingPathComponent("custom_phrases.json")
+        switch stagedPhrasesRes {
+        case .failed:
+            rollbackTransaction()
+            return failSync()
+        case .missing:
+            if fm.fileExists(atPath: dstPhrases.path) {
+                do { try fm.removeItem(at: dstPhrases) } catch {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            }
+        case .ok(let pData):
+            do { try pData.write(to: dstPhrases, options: .atomic) } catch {
+                rollbackTransaction()
+                return failSync()
+            }
+        }
+
+        let dstPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
+        if case .ok = stagedPrefsRes {
+            let localRes = readBoundedFile(at: dstPrefs)
+            guard !localRes.isFailed,
+                  let merged = mergePrefJsonData(base: localRes, incoming: stagedPrefsRes) else {
+                rollbackTransaction()
+                return failSync()
+            }
+            if merged != dataOf(localRes) {
+                do { try merged.write(to: dstPrefs, options: .atomic) } catch {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            }
+        }
+
+        if meta.syncUserdb, case .ok = stagedFreqRes {
+            let dstFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
+            let localRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
+            guard !localRes.isFailed,
+                  let merged = mergeUserFreqData(base: localRes, incoming: stagedFreqRes) else {
+                rollbackTransaction()
+                return failSync()
+            }
+            if merged != dataOf(localRes) {
+                do { try merged.write(to: dstFreq, options: .atomic) } catch {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            }
+        }
+
+        for id in allowedExtraDictIds.sorted() {
+            guard isStillAllowed() else {
+                rollbackTransaction()
+                return failSync()
+            }
+            let fname = "\(id).dict.yaml"
+            let dstFile = extExtraDir.appendingPathComponent(fname)
+            switch stagedExtraActions[id] ?? .unchanged {
+            case .unchanged:
+                break
+            case .delete:
+                if fm.fileExists(atPath: dstFile.path) {
+                    do { try fm.removeItem(at: dstFile) } catch {
+                        rollbackTransaction()
+                        return failSync()
+                    }
+                }
+            case .copyFrom(let stageFile, let mtime, _):
+                guard atomicCloneFile(from: stageFile, to: dstFile, preserveMtime: mtime, isStillAllowed: isStillAllowed) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            }
+        }
+
+        // Stage 4 (AG01C commit point): Write marker ONLY AFTER all files succeeded, reload BOTH settings & freq,
+        // write local `host_snapshot.json`, and remove journal — rolling back cleanly on ANY failure!
+        guard isStillAllowed() else {
+            rollbackTransaction()
+            return failSync()
+        }
+        if switchingProfile || !hadMarker {
+            do {
+                try Data(newKey.utf8).write(to: marker, options: .atomic)
+                markerWasUpdated = true
+                guard readMarkerState(at: marker) == .valid(newKey) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+            } catch {
+                rollbackTransaction()
+                return failSync()
+            }
+        }
+        if let reloadFn = reloadEngine {
+            guard reloadFn() else {
+                rollbackTransaction()
+                return failSync()
+            }
+        }
+        if let replaceFreqFn = replaceEngineFreq {
+            guard replaceFreqFn() else {
+                rollbackTransaction()
+                return failSync()
+            }
+        }
+        // AG01C: Re-verify `isStillAllowed()` AFTER engine reloads and BEFORE writing `host_snapshot.json` or removing journal!
+        guard isStillAllowed() else {
+            rollbackTransaction()
+            return failSync()
+        }
+        // AG01C-02: Mark `dirKey` pending under `metaCacheLock` BEFORE writing `dstEnv` so even same-profile
+        // syncs (without `profile_switch.journal`) block cold `readHostMeta` from caching an uncommitted envelope!
+        metaCacheLock.lock()
+        pendingMetaPublishDirs.insert(dirKey)
+        metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+        metaCacheLock.unlock()
+        do {
+            try finalEnvBytes.write(to: dstEnv, options: .atomic)
+        } catch {
+            rollbackTransaction()
+            return failSync()
+        }
+        guard isStillAllowed() else {
+            rollbackTransaction()
+            return failSync()
+        }
+        // AG01C-01 + AG01C-02: Remove `profile_switch.journal`, clear pending mark, and commit new `cachedHostMetaByDir`
+        // INSIDE the same `metaCacheLock` critical section!
+        var removeJournalFailed = false
+        metaCacheLock.lock()
+        if wroteJournal {
+            do {
+                try fm.removeItem(at: journal)
+            } catch {
+                removeJournalFailed = true
+            }
+        }
+        if !removeJournalFailed {
+            pendingMetaPublishDirs.remove(dirKey)
+            cachedHostMetaByDir[dirKey] = meta
+            metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+        }
+        metaCacheLock.unlock()
+        if removeJournalFailed {
+            rollbackTransaction()
             return failSync()
         }
 
         invalidatedEnvDirs.remove(dirKey)
-        updateCachedHostMeta(meta, forDirKey: dirKey)
         lastSyncTimestamp = Date().timeIntervalSince1970
         return .synced
     }
 
-    /// PRIV01-D2 + NEW-SYNC01 + AP04-R1: Serialized under `extensionStorageLock`, re-verifies Full Access
-    /// inside EVERY coordinated App Group callback, and only mirrors when `active_profile_key.txt` matches LIVE Host.
+    /// PRIV01-D2 + NEW-SYNC01 + AP04-R1 + IC07B: Serialized under `extensionStorageLock` AND `.xy_appgroup_tx.lock`
+    /// so Extension mirroring NEVER interleaves with Host publish/rollback!
     public static func mirrorExtensionChangesIfAllowed(
         from privateDir: URL,
         hasFullAccess: Bool,
@@ -1023,56 +2242,42 @@ public final class XingYuSharedStorage {
     ) {
         extensionStorageLock.lock()
         defer { extensionStorageLock.unlock() }
-        guard hasFullAccess && isStillAllowed(), let groupDir = appGroupDataDirectory() else { return }
+        guard hasFullAccess && isStillAllowed(),
+              let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else { return }
         guard let localProfileKey = currentExtensionProfileKey(in: privateDir) else { return }
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        let liveEnvUrl = groupDir.appendingPathComponent("host_snapshot.json")
-
-        var liveMeta: HostMeta? = nil
-        var envErr: NSError?
-        coordinator.coordinate(readingItemAt: liveEnvUrl, options: [], error: &envErr) { target in
-            guard isStillAllowed() else { return }
-            liveMeta = parseEnvelope(at: target)?.meta
-        }
-        guard isStillAllowed(), let meta = liveMeta, meta.known, meta.profileKey == localProfileKey else { return }
-        let groupProfDir = groupProfileDir(in: groupDir, profileKey: meta.profileKey)
 
         let srcPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
-        let dstPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
         let localPrefsRes = readBoundedFile(at: srcPrefs)
-        if case .ok = localPrefsRes {
-            var err1: NSError?
-            coordinator.coordinate(writingItemAt: dstPrefs, options: .forMerging, error: &err1) { target in
-                guard isStillAllowed(),
-                      let cur = parseEnvelope(at: liveEnvUrl)?.meta,
-                      cur.known && cur.profileKey == localProfileKey else { return }
-                let existingRes = readBoundedFile(at: target)
+        let srcFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
+        let localFreqRes = readBoundedFile(at: srcFreq, maxBytes: maxUserFreqBytes)
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var txErr: NSError?
+        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+            guard isStillAllowed() else { return }
+            let liveEnvUrl = groupDir.appendingPathComponent("host_snapshot.json")
+            guard let meta = parseEnvelope(at: liveEnvUrl)?.meta,
+                  meta.known && meta.profileKey == localProfileKey else { return }
+            let groupProfDir = groupProfileDir(in: groupDir, profileKey: meta.profileKey)
+
+            if case .ok = localPrefsRes {
+                let dstPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
+                let existingRes = readBoundedFile(at: dstPrefs)
                 if let merged = mergePrefJsonData(base: existingRes, incoming: localPrefsRes),
                    merged != dataOf(existingRes) {
                     guard isStillAllowed() else { return }
-                    try? merged.write(to: target, options: .atomic)
+                    try? merged.write(to: dstPrefs, options: .atomic)
                 }
             }
-        }
 
-        if meta.syncUserdb && isStillAllowed() {
-            let srcFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
-            let dstFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-            let localFreqRes = readBoundedFile(at: srcFreq, maxBytes: maxUserFreqBytes)
-            if case .ok = localFreqRes {
-                var err2: NSError?
-                coordinator.coordinate(writingItemAt: dstFreq, options: .forMerging, error: &err2) { target in
-                    guard isStillAllowed(),
-                          let current = parseEnvelope(at: liveEnvUrl)?.meta,
-                          current.known && current.syncUserdb && current.profileKey == localProfileKey else {
-                        return
-                    }
-                    let existingRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
-                    if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes),
-                       merged != dataOf(existingRes) {
-                        guard isStillAllowed() else { return }
-                        try? merged.write(to: target, options: .atomic)
-                    }
+            if meta.syncUserdb && isStillAllowed(), case .ok = localFreqRes {
+                let dstFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
+                let existingRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
+                if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes),
+                   merged != dataOf(existingRes) {
+                    guard isStillAllowed() else { return }
+                    try? merged.write(to: dstFreq, options: .atomic)
                 }
             }
         }

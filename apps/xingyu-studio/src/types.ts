@@ -46,6 +46,7 @@ export interface FloatingBarSettings {
   show_cn_en_btn: boolean;
   show_trad_ja_btn: boolean;
   show_punct_btn: boolean;
+  show_shape_btn: boolean;
   show_ai_badge_btn: boolean;
   show_symbol_btn: boolean;
   show_settings_btn: boolean;
@@ -327,6 +328,18 @@ export interface BootstrapState {
   server_running: boolean;
   app_version: string;
   builtin_skins: SkinPreset[];
+}
+
+export type ReloadStatus = "ok" | "not_running" | "failed";
+
+export interface SaveOutcome<T> {
+  data: T;
+  reload_status: ReloadStatus;
+}
+
+export interface MigrationOutcome {
+  bootstrap: BootstrapState;
+  reload_warning: string | null;
 }
 
 export type NavSection =

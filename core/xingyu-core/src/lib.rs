@@ -1,6 +1,7 @@
 pub mod ai_client;
 pub mod builtin_engine;
 pub mod extra_dicts;
+pub mod ja_dict;
 pub mod phrases;
 pub mod prefs;
 pub mod rime_engine;
@@ -208,16 +209,31 @@ pub fn load_scoped_sync_cursor(data_dir: &Path, session: Option<&AuthSession>) -
     let Some(s) = session else {
         return ScopedSyncCursor::default();
     };
-    let key = sync_cursor_scope_key(&s.server_url, &s.user.user_id);
-    if let Ok(raw) = std::fs::read_to_string(data_dir.join("sync_cursors.json")) {
-        if let Ok(map) = serde_json::from_str::<HashMap<String, ScopedSyncCursor>>(&raw) {
-            if let Some(cur) = map.get(&key) {
-                return cur.clone();
-            }
-        }
-    }
+    load_scoped_sync_cursor_strict(data_dir, &s.server_url, &s.user.user_id).unwrap_or_default()
+}
+
+pub fn load_scoped_sync_cursor_strict(
+    data_dir: &Path,
+    server_url: &str,
+    user_id: &str,
+) -> std::io::Result<ScopedSyncCursor> {
+    let path = data_dir.join("sync_cursors.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScopedSyncCursor::default()),
+        Err(e) => return Err(e),
+    };
+    let map: HashMap<String, ScopedSyncCursor> = serde_json::from_str(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("解析 sync_cursors.json 失败: {e}"),
+        )
+    })?;
     // SYNC02: Never inherit sync_rev into missing prefs_sync_rev; always start prefs from 0!
-    ScopedSyncCursor::default()
+    Ok(map
+        .get(&sync_cursor_scope_key(server_url, user_id))
+        .cloned()
+        .unwrap_or_default())
 }
 
 pub fn save_scoped_sync_cursor(
@@ -227,10 +243,18 @@ pub fn save_scoped_sync_cursor(
     cursor: &ScopedSyncCursor,
 ) -> std::io::Result<()> {
     let path = data_dir.join("sync_cursors.json");
-    let mut map: HashMap<String, ScopedSyncCursor> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    // SYNC08: Strictly read & parse sync_cursors.json — ONLY NotFound defaults to empty map;
+    // I/O or corrupt JSON propagates Err so transaction rollback triggers instead of wiping other accounts!
+    let mut map: HashMap<String, ScopedSyncCursor> = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("解析 sync_cursors.json 失败: {e}"),
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(e),
+    };
     map.insert(sync_cursor_scope_key(server_url, user_id), cursor.clone());
     let bytes = serde_json::to_vec_pretty(&map)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -243,13 +267,18 @@ pub fn clear_scoped_sync_cursor(
     user_id: &str,
 ) -> std::io::Result<()> {
     let path = data_dir.join("sync_cursors.json");
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut map: HashMap<String, ScopedSyncCursor> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    // MIG03: Strictly read & parse sync_cursors.json — ONLY NotFound is a no-op; I/O or corrupt JSON aborts!
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut map: HashMap<String, ScopedSyncCursor> = serde_json::from_str(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("解析 sync_cursors.json 失败: {e}"),
+        )
+    })?;
     map.remove(&sync_cursor_scope_key(server_url, user_id));
     let bytes = serde_json::to_vec_pretty(&map)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -318,6 +347,8 @@ pub struct XingYuCore {
     displayed_history: VecDeque<(u64, Vec<CandidateSource>)>,
     last_was_digit: bool,
     ephemeral_no_learn: bool,
+    /// Active Japanese F6-F10 script conversion override: (keycode, cycle, converted_text, badge)
+    ja_override: Option<(i32, u8, String, &'static str)>,
 }
 
 impl XingYuCore {
@@ -397,6 +428,7 @@ impl XingYuCore {
             displayed_history: VecDeque::with_capacity(8),
             last_was_digit: false,
             ephemeral_no_learn: false,
+            ja_override: None,
         })
     }
 
@@ -535,12 +567,19 @@ impl XingYuCore {
         }
     }
 
-    /// A24: Disable local frequency learning across both BuiltinEngine and RimeEngine.
+    /// A24 / BG05: Disable local frequency learning across both BuiltinEngine and RimeEngine.
+    /// Invalidates displayed candidate history and bumps revision whenever ephemeral mode or context changes.
     pub fn set_ephemeral_no_learn(&mut self, no_learn: bool) {
+        let changed = self.ephemeral_no_learn != no_learn
+            || (no_learn && self.builtin.has_prediction_context());
         self.ephemeral_no_learn = no_learn;
         self.builtin.set_ephemeral_no_learn(no_learn);
         if let Some(r) = self.rime.as_mut() {
             r.set_ephemeral_no_learn(no_learn);
+        }
+        if changed {
+            self.displayed_history.clear();
+            self.bump_revision();
         }
     }
 
@@ -556,6 +595,7 @@ impl XingYuCore {
     }
 
     pub fn apply_runtime_options(&mut self, preserved_ascii: Option<bool>) {
+        let prev_schema = self.active_schema_id();
         let schema_id = self.settings.input.schema_id.clone();
         let chaifen = self.settings.input.chaifen_default_on;
         let emoji = self.settings.input.emoji_enabled;
@@ -578,12 +618,168 @@ impl XingYuCore {
             r.set_option("emoji", emoji);
             r.set_option("ascii_punct", ascii_punct);
             r.set_option("full_shape", full_shape);
-            if let Some(ascii) = preserved_ascii {
+            let effective_ascii = if let Some(ascii) = preserved_ascii {
                 r.set_option("ascii_mode", ascii);
+                ascii
             } else if self.current_app.is_none() {
                 r.set_option("ascii_mode", initial_ascii);
+                initial_ascii
+            } else {
+                r.get_option("ascii_mode")
+            };
+            if effective_ascii {
+                r.clear();
             }
         }
+        // JA06: Clear stale F6-F10 override whenever schema changed, left JA mode, or entered ASCII mode.
+        let now_ascii = self
+            .rime
+            .as_ref()
+            .map(|r| r.get_option("ascii_mode"))
+            .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
+        if now_ascii || self.active_schema_id() != prev_schema || self.active_schema_id() != "jaroomaji" {
+            self.ja_override = None;
+        }
+    }
+
+    /// AND03/BAR02/KB05/KB09/JA06: Apply ONLY changed default settings so unrelated updates
+    /// (floating bar visibility, skin, one-handed mode, mobile layout) NEVER reset active
+    /// runtime CN/EN, Japanese, Taiwan Traditional, punctuation, or full/half shape states!
+    pub fn apply_settings_delta(&mut self, prev: &XingYuSettings) {
+        let prev_schema = self.active_schema_id();
+        let ephemeral = self.ephemeral_no_learn;
+        self.builtin.apply_settings_delta(prev, &self.settings);
+        self.builtin.set_ephemeral_no_learn(ephemeral);
+        if let Some(r) = self.rime.as_mut() {
+            r.set_ephemeral_no_learn(ephemeral);
+            if prev.input.schema_id != self.settings.input.schema_id {
+                let target_schema = if self.settings.input.schema_id == "wanxiang_pro_tw" {
+                    "wanxiang_pro"
+                } else {
+                    self.settings.input.schema_id.as_str()
+                };
+                r.select_schema(target_schema);
+                r.set_option("s2tw", self.settings.input.schema_id == "wanxiang_pro_tw");
+            }
+            r.set_option("chaifen_switch", self.settings.input.chaifen_default_on);
+            r.set_option("emoji", self.settings.input.emoji_enabled);
+            if prev.input.ascii_punct_default != self.settings.input.ascii_punct_default {
+                r.set_option("ascii_punct", self.settings.input.ascii_punct_default);
+            }
+            if prev.input.full_shape_default != self.settings.input.full_shape_default {
+                r.set_option("full_shape", self.settings.input.full_shape_default);
+            }
+            if prev.input.initial_chinese != self.settings.input.initial_chinese
+                && self.current_app.is_none()
+            {
+                let next_ascii = !self.settings.input.initial_chinese;
+                r.set_option("ascii_mode", next_ascii);
+                if next_ascii {
+                    r.clear();
+                }
+            }
+        }
+        // JA06: Clear stale F6-F10 override whenever effective schema changed, left Japanese mode, or entered ASCII mode.
+        let now_ascii = self
+            .rime
+            .as_ref()
+            .map(|r| r.get_option("ascii_mode"))
+            .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
+        if now_ascii || self.active_schema_id() != prev_schema || self.active_schema_id() != "jaroomaji" {
+            self.ja_override = None;
+        }
+    }
+
+    pub fn capture_live_runtime_state(&self) -> (bool, bool, bool, bool, bool) {
+        if let Some(r) = self.rime.as_ref() {
+            (
+                r.get_option("ascii_mode"),
+                r.current_schema_id() == "jaroomaji",
+                r.get_option("s2tw"),
+                r.get_option("ascii_punct"),
+                r.get_option("full_shape"),
+            )
+        } else {
+            (
+                self.builtin.get_option("ascii_mode"),
+                self.builtin.current_schema_id() == "jaroomaji",
+                self.builtin.get_option("s2tw"),
+                self.builtin.get_option("ascii_punct"),
+                self.builtin.get_option("full_shape"),
+            )
+        }
+    }
+
+    /// CFG01: Always select the target schema FIRST and apply ALL live runtime options AFTER `select_schema`
+    /// so schema-level `reset: 0` defaults (e.g. `jaroomaji`) NEVER overwrite restored `ascii_mode`!
+    fn restore_rebuilt_rime_state(
+        &mut self,
+        live: (bool, bool, bool, bool, bool),
+        preserve_schema: bool,
+        preserve_punct: bool,
+        preserve_full_shape: bool,
+    ) {
+        let (was_ascii, was_ja, was_tw, was_punct, was_full) = live;
+        let chaifen = self.settings.input.chaifen_default_on;
+        let emoji = self.settings.input.emoji_enabled;
+        let punct = if preserve_punct {
+            was_punct
+        } else {
+            self.settings.input.ascii_punct_default
+        };
+        let full_shape = if preserve_full_shape {
+            was_full
+        } else {
+            self.settings.input.full_shape_default
+        };
+        let (target_ja, target_tw) = if preserve_schema {
+            (was_ja, was_tw)
+        } else {
+            (
+                self.settings.input.schema_id == "jaroomaji",
+                self.settings.input.schema_id == "wanxiang_pro_tw",
+            )
+        };
+        let ephemeral = self.ephemeral_no_learn;
+        if let Some(r) = self.rime.as_mut() {
+            if r.has_valid_session() {
+                r.set_ephemeral_no_learn(ephemeral);
+                if target_ja {
+                    r.select_schema("jaroomaji");
+                    r.set_option("s2tw", false);
+                } else {
+                    r.select_schema("wanxiang_pro");
+                    r.set_option("s2tw", target_tw);
+                }
+                r.set_option("chaifen_switch", chaifen);
+                r.set_option("emoji", emoji);
+                r.set_option("ascii_punct", punct);
+                r.set_option("full_shape", full_shape);
+                r.set_option("ascii_mode", was_ascii);
+                if was_ascii {
+                    r.clear();
+                }
+            }
+        }
+        // Keep BuiltinEngine state aligned as well
+        self.builtin.apply_settings(&self.settings, Some(was_ascii));
+        self.builtin.set_ephemeral_no_learn(ephemeral);
+        if target_ja {
+            self.builtin.select_schema("jaroomaji");
+        } else {
+            self.builtin
+                .select_schema(if target_tw { "wanxiang_pro_tw" } else { "wanxiang_pro" });
+        }
+        self.builtin.set_option("ascii_punct", punct);
+        self.builtin.set_option("full_shape", full_shape);
+        self.builtin.set_option("ascii_mode", was_ascii);
+        if was_ascii {
+            self.builtin.clear();
+        }
+        self.ja_override = None;
+        self.clear_ai_state();
+        self.displayed_history.clear();
+        self.bump_revision();
     }
 
     pub fn attach_rime(
@@ -639,10 +835,22 @@ impl XingYuCore {
         Ok(())
     }
 
-    /// DICT02: Redeploy Rime extra-dict configuration independently without touching BuiltinEngine maps.
-    pub fn deploy_rime_only(&mut self) -> Result<(), String> {
+    /// DICT02 / CFG01 / CFG03 / CFG04 / CFG06: Redeploy Rime configuration independently when compile-relevant
+    /// settings or extra dicts changed; returns `Ok(true)` if rebuilt, `Ok(false)` if hash matched.
+    /// Drops dead `self.rime` if deploy fails with invalid session so builtin fallback remains responsive!
+    pub fn deploy_rime_only(&mut self) -> Result<bool, String> {
+        self.deploy_rime_only_with_live(None, true, true, true)
+    }
+
+    pub fn deploy_rime_only_with_live(
+        &mut self,
+        pre_captured_live: Option<(bool, bool, bool, bool, bool)>,
+        preserve_schema: bool,
+        preserve_punct: bool,
+        preserve_full_shape: bool,
+    ) -> Result<bool, String> {
         let Some(user_dir) = self.rime_user_dir.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         let has_dicts = user_dir.join("dicts").is_dir()
             || self
@@ -658,28 +866,45 @@ impl XingYuCore {
         )
         .map_err(|e| format!("写入方案配置失败: {e}"))?;
         if prep.needs_deploy && has_dicts {
-            let Some(r) = self.rime.as_mut() else {
-                return Err("librime 引擎未就绪，无法部署方案".into());
+            // CFG01 / CFG04: Unconditionally restore live runtime state on EVERY exit path (success OR error!)
+            let live_opts = pre_captured_live.unwrap_or_else(|| self.capture_live_runtime_state());
+            let (deploy_res, session_dead) = {
+                let Some(r) = self.rime.as_mut() else {
+                    return Err("librime 引擎未就绪，无法部署方案".into());
+                };
+                let res = if schema_compiler::restore_cached_build(&user_dir, &prep.hash)
+                    && r.reinit_session().is_ok()
+                    && r.has_valid_session()
+                {
+                    schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
+                        .map_err(|e| format!("写入部署标记失败: {e}"))
+                } else {
+                    r.deploy_workspace(true).and_then(|()| {
+                        if !r.has_valid_session() {
+                            Err("部署后会话失效".into())
+                        } else {
+                            let _ = schema_compiler::save_cached_build(&user_dir, &prep.hash);
+                            schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
+                                .map_err(|e| format!("写入部署标记失败: {e}"))
+                        }
+                    })
+                };
+                (res, !r.has_valid_session())
             };
-            if schema_compiler::restore_cached_build(&user_dir, &prep.hash)
-                && r.reinit_session().is_ok()
-                && r.has_valid_session()
-            {
-                schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
-                    .map_err(|e| format!("写入部署标记失败: {e}"))?;
-            } else {
-                r.deploy_workspace(true)?;
-                if !r.has_valid_session() {
-                    return Err("部署后会话失效".into());
-                }
-                let _ = schema_compiler::save_cached_build(&user_dir, &prep.hash);
-                schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
-                    .map_err(|e| format!("写入部署标记失败: {e}"))?;
+            // CFG06: Drop dead Rime session on failure so builtin engine takes over seamlessly!
+            if deploy_res.is_err() && session_dead {
+                self.rime = None;
             }
-            self.displayed_history.clear();
-            self.bump_revision();
+            self.restore_rebuilt_rime_state(
+                live_opts,
+                preserve_schema,
+                preserve_punct,
+                preserve_full_shape,
+            );
+            deploy_res?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn reload_from_disk(&mut self) -> Result<(), String> {
@@ -725,34 +950,29 @@ impl XingYuCore {
         let new_cursor = load_scoped_sync_cursor(&self.data_dir, new_session.as_ref());
 
         // RUST04C: Cancel inflight AI and drop stale candidate history before redeploying
+        self.ja_override = None;
         self.clear_ai_state();
         self.displayed_history.clear();
 
-        // RUST05 + B09A: Preserve active application's CN/EN mode AND active runtime TW/JP mode across hot-reload
-        // when disk `schema_id` did not change (so iOS/macOS AI pre-check reload never resets JP/TW mode!).
-        let preserved_ascii = Some(
-            self.rime
-                .as_ref()
-                .map(|r| r.get_option("ascii_mode"))
-                .unwrap_or_else(|| self.builtin.get_option("ascii_mode")),
-        );
-        let preserved_runtime_schema = if new_settings.input.schema_id == prev_settings.input.schema_id {
-            let cur_ja = self
-                .rime
-                .as_ref()
-                .map(|r| r.current_schema_id() == "jaroomaji")
-                .unwrap_or_else(|| self.builtin.current_schema_id() == "jaroomaji");
-            let cur_tw = self
-                .rime
-                .as_ref()
-                .map(|r| r.get_option("s2tw"))
-                .unwrap_or_else(|| self.builtin.get_option("s2tw"));
-            Some((cur_ja, cur_tw))
-        } else {
-            None
-        };
+        // RUST05 + B09A + CFG01: Unconditionally capture FULL live runtime state (CN/EN, JA/TW, punct, full-shape)
+        // BEFORE any Rime session rebuild so BOTH success and deploy-failure rollback restore live state accurately!
+        let live_before = self.capture_live_runtime_state();
+        let schema_default_unchanged = new_settings.input.schema_id == prev_settings.input.schema_id;
+        let punct_default_unchanged =
+            new_settings.input.ascii_punct_default == prev_settings.input.ascii_punct_default;
+        let full_shape_default_unchanged =
+            new_settings.input.full_shape_default == prev_settings.input.full_shape_default;
+
+        // CFG05 + MIG02: Flush current profile user_freq BEFORE any Rime rebuild so a flush failure can NEVER
+        // abort after Rime was already rebuilt without restoring live runtime state!
+        if self.builtin.user_freq_path() != new_profile_dir.join("builtin_user_freq.json") {
+            self.builtin
+                .flush_user_freq()
+                .map_err(|e| format!("切换个人词频目录前刷盘失败: {e}"))?;
+        }
 
         // RUST04B: If a previous deploy failure dropped self.rime, re-initialize it so reload can recover!
+        let mut rime_reinitialized = false;
         if self.rime.is_none() {
             if let (Some(dll), Some(shared), Some(user)) = (
                 self.rime_dll_path.clone(),
@@ -763,6 +983,7 @@ impl XingYuCore {
                 let engine = RimeEngine::initialize(&dll, &shared, &user, &log_dir)
                     .map_err(|e| format!("无法重新初始化 librime 引擎: {e}"))?;
                 self.rime = Some(engine);
+                rime_reinitialized = true;
             }
         }
 
@@ -773,17 +994,27 @@ impl XingYuCore {
                     .as_ref()
                     .map(|d| d.join("dicts").is_dir())
                     .unwrap_or(false);
-            let prep = schema_compiler::prepare_rime_user_config_with_extras(
+            let prep = match schema_compiler::prepare_rime_user_config_with_extras(
                 &user_dir,
                 &new_settings,
                 Some(&self.data_dir),
                 self.rime_shared_dir.as_deref(),
-            )
-            .map_err(|e| format!("写入方案配置失败: {e}"))?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    // CFG08: Restore captured live runtime mode if Rime was freshly reinitialized before config prep failed!
+                    if rime_reinitialized {
+                        self.restore_rebuilt_rime_state(live_before, true, true, true);
+                    }
+                    return Err(format!("写入方案配置失败: {e}"));
+                }
+            };
             if prep.needs_deploy && has_dicts {
                 let Some(r) = self.rime.as_mut() else {
                     return Err("librime 引擎未就绪，无法部署方案".into());
                 };
+                // CFG01: Both cached-build reinit_session() and deploy_workspace() recreate the Rime session!
+                rime_reinitialized = true;
                 // Fast-path: restore cached compiled prism (<50ms instant Quanpin <-> Shuangpin switch!)
                 let deploy_res = if schema_compiler::restore_cached_build(&user_dir, &prep.hash)
                     && r.reinit_session().is_ok()
@@ -803,7 +1034,7 @@ impl XingYuCore {
                     })
                 };
                 if let Err(err_msg) = deploy_res {
-                    // RUST04 + DICT02: Unified rollback restoring prev_settings AND prev extra-dict overrides!
+                    // RUST04 + DICT02 + CFG01: Unified rollback restoring prev_settings AND full live runtime state!
                     schema_compiler::clear_deployed_hash(&user_dir);
                     let mut rollback_note = String::new();
                     match schema_compiler::prepare_rime_user_config_with_extras(
@@ -814,7 +1045,10 @@ impl XingYuCore {
                     ) {
                         Ok(rp) => {
                             if let Some(eng) = self.rime.as_mut() {
-                                if eng.has_valid_session() && eng.deploy_workspace(true).is_ok() && eng.has_valid_session() {
+                                if eng.has_valid_session()
+                                    && eng.deploy_workspace(true).is_ok()
+                                    && eng.has_valid_session()
+                                {
                                     let _ = schema_compiler::mark_deployed_hash(&user_dir, &rp.hash);
                                 } else {
                                     self.rime = None;
@@ -823,17 +1057,27 @@ impl XingYuCore {
                             }
                         }
                         Err(re) => {
+                            // CFG07: Even if rollback config prep fails, drop any invalidated Rime handle so Builtin takes over!
+                            if self.rime.as_ref().is_some_and(|eng| !eng.has_valid_session()) {
+                                self.rime = None;
+                            }
                             rollback_note = format!("（回滚配置失败: {re}）");
                         }
                     }
                     self.settings = prev_settings;
                     self.prefs = prev_prefs;
-                    self.apply_runtime_options(preserved_ascii);
-                    self.displayed_history.clear();
-                    self.bump_revision();
+                    self.restore_rebuilt_rime_state(live_before, true, true, true);
                     return Err(format!("方案热部署失败: {err_msg}{rollback_note}"));
                 }
             }
+        }
+
+        // CFG05 + MIG02: Switch active user_freq directory; if flush fails unexpectedly, restore live Rime state before returning!
+        if let Err(e) = self.builtin.switch_user_freq_dir(&new_profile_dir) {
+            if rime_reinitialized {
+                self.restore_rebuilt_rime_state(live_before, true, true, true);
+            }
+            return Err(format!("切换个人词频目录前刷盘失败: {e}"));
         }
 
         self.settings = new_settings;
@@ -848,8 +1092,11 @@ impl XingYuCore {
         self.prefs_sync_rev = new_cursor.prefs_sync_rev;
         let profile_marker_changed = new_profile_marker != self.active_profile_marker;
         self.active_profile_marker = new_profile_marker;
+        // MIG10: Clear active Rime/builtin composition, AI, JA, and predictions whenever account or profile identity changes!
+        if sess_changed || profile_marker_changed {
+            self.clear_composition_and_history();
+        }
         self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
-        self.builtin.switch_user_freq_dir(&new_profile_dir);
         if reload_builtin_extra_dicts {
             self.builtin.reload_extra_dicts(
                 &self.data_dir,
@@ -864,21 +1111,17 @@ impl XingYuCore {
         } else {
             self.builtin.reload_user_freq_from_disk();
         }
-        self.apply_runtime_options(preserved_ascii);
-        if let Some((was_ja, was_tw)) = preserved_runtime_schema {
-            if let Some(r) = self.rime.as_mut() {
-                if was_ja {
-                    r.select_schema("jaroomaji");
-                } else {
-                    r.select_schema("wanxiang_pro");
-                    r.set_option("s2tw", was_tw);
-                }
-            } else if was_ja {
-                self.builtin.select_schema("jaroomaji");
-            } else {
-                self.builtin.select_schema("wanxiang_pro");
-                self.builtin.set_option("s2tw", was_tw);
-            }
+        if rime_reinitialized {
+            // CFG01: Select final schema FIRST, then restore all live options (preventing reset:0 clobber)!
+            self.restore_rebuilt_rime_state(
+                live_before,
+                schema_default_unchanged,
+                punct_default_unchanged,
+                full_shape_default_unchanged,
+            );
+        } else {
+            // KB09 + T905: Delta-apply preserves live JA/TW/CN/EN/punct/full-shape BEFORE layout checks!
+            self.apply_settings_delta(&prev_settings);
         }
         self.clamp_builtin_page();
         self.displayed_history.clear();
@@ -906,6 +1149,8 @@ impl XingYuCore {
             } else {
                 self.builtin.clear();
             }
+            self.builtin.reset_prediction_context();
+            self.ja_override = None;
             self.clear_ai_state();
             self.displayed_history.clear();
             self.last_was_digit = false;
@@ -996,13 +1241,15 @@ impl XingYuCore {
                 self.app_ascii_memory.insert(app, next_ascii);
             }
         }
+        self.builtin.reset_prediction_context();
+        self.ja_override = None;
         self.clear_ai_state();
         self.displayed_history.clear();
         self.bump_revision();
         commit
     }
 
-    /// Mode commands: 0=toggle CN/EN, 1=toggle Taiwan Traditional, 2=toggle Full Japanese, 3=toggle CN/EN punct, 4=accent picker
+    /// Mode commands: 0=toggle CN/EN, 1=toggle Taiwan Traditional, 2=toggle Full Japanese, 3=toggle CN/EN punct, 4=accent picker, 5=toggle full/half shape
     pub fn toggle_mode(&mut self, cmd: u32) {
         match cmd {
             0 => {
@@ -1106,16 +1353,25 @@ impl XingYuCore {
                     self.builtin.enter_accent_mode();
                 }
             }
+            5 => {
+                if let Some(r) = self.rime.as_mut() {
+                    let next = !r.get_option("full_shape");
+                    r.set_option("full_shape", next);
+                } else {
+                    let next = !self.builtin.get_option("full_shape");
+                    self.builtin.set_option("full_shape", next);
+                }
+            }
             _ => {}
         }
+        self.builtin.reset_prediction_context();
+        self.ja_override = None;
         self.clear_ai_state();
         self.displayed_history.clear();
         self.bump_revision();
     }
 
-    pub fn reset_sync_rev(&mut self) -> std::io::Result<()> {
-        self.sync_rev = 0;
-        self.prefs_sync_rev = 0;
+    fn reset_sync_rev_unlocked(&mut self) -> std::io::Result<()> {
         if let Some(ref s) = self.session {
             clear_scoped_sync_cursor(&self.data_dir, &s.server_url, &s.user.user_id)?;
         }
@@ -1128,7 +1384,17 @@ impl XingYuCore {
                 Err(e) => return Err(e),
             }
         }
+        self.sync_rev = 0;
+        self.prefs_sync_rev = 0;
         Ok(())
+    }
+
+    pub fn reset_sync_rev(&mut self) -> std::io::Result<()> {
+        let data_dir = self.data_dir.clone();
+        settings::with_migrate_lock(&data_dir, || {
+            self.reset_sync_rev_unlocked().map_err(|e| e.to_string())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
 
     pub fn save_settings(&mut self) -> std::io::Result<()> {
@@ -1179,13 +1445,144 @@ impl XingYuCore {
 
     pub fn clear_composition_and_history(&mut self) {
         self.last_was_digit = false;
+        self.ja_override = None;
         if let Some(r) = self.rime.as_mut() {
             r.clear();
         }
         self.builtin.clear();
+        self.builtin.reset_prediction_context();
         self.clear_ai_state();
         self.displayed_history.clear();
         self.bump_revision();
+    }
+
+    pub fn clear_ja_override(&mut self) {
+        self.ja_override = None;
+    }
+
+    /// BAR02: Cross-process OS-file-locked read-modify-write updating ONLY `appearance.floating_bar.show_floating_bar`
+    /// directly on `settings.json` (never touching `custom_phrases.json` and committing memory ONLY after disk succeeds!).
+    pub fn set_floating_bar_visible(&mut self, visible: bool) -> Result<(), String> {
+        let data_dir = self.data_dir.clone();
+        settings::with_settings_lock(&data_dir, || -> Result<(), String> {
+            let settings_path = data_dir.join("settings.json");
+            let auth_path = data_dir.join("auth_session.json");
+            let mut disk_settings = match std::fs::read_to_string(&settings_path) {
+                Ok(raw) => serde_json::from_str::<XingYuSettings>(&raw)
+                    .map_err(|e| format!("解析 settings.json 失败: {e}"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if auth_path.exists() || self.session.is_some() {
+                        return Err("已登录状态下 settings.json 缺失，已中止写入".into());
+                    }
+                    self.settings.clone()
+                }
+                Err(e) => return Err(format!("读取 settings.json 失败: {e}")),
+            };
+            disk_settings.appearance.floating_bar.show_floating_bar = visible;
+            disk_settings.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            disk_settings
+                .save_atomic(&settings_path)
+                .map_err(|e| format!("保存悬浮栏可见性失败: {e}"))?;
+            self.settings.appearance.floating_bar.show_floating_bar = visible;
+            self.settings.updated_at_ms = disk_settings.updated_at_ms;
+            self.displayed_history.clear();
+            self.bump_revision();
+            Ok(())
+        })
+    }
+
+    /// KB02: Clear composition cleanly while marking `last_was_digit = true` for literal T9 numeric pad commits
+    /// so subsequent `.` / `:` stays half-width (`3.14`, `12:30`).
+    pub fn mark_literal_digit_commit(&mut self) {
+        self.clear_composition_and_history();
+        self.last_was_digit = true;
+    }
+
+    fn apply_ja_override(
+        &self,
+        snap: &mut CompositionSnapshot,
+        sources: &mut Vec<CandidateSource>,
+    ) {
+        let Some((_, _, ref text, badge)) = self.ja_override else {
+            return;
+        };
+        // JA02 + JA03 + JA06: Never override accent picker, ASCII mode, or pages beyond page 0!
+        if !snap.is_composing
+            || !snap.is_ja_mode
+            || snap.is_ascii_mode
+            || snap.raw_input == "/ac"
+            || snap.page_no != 0
+            || text.is_empty()
+        {
+            return;
+        }
+        let max_page_items = snap.page_size.clamp(5, 9) as usize;
+        // JA05: Preserve native pagination status and cross-page boundary neighbors cleanly!
+        let orig_first_prev = snap.candidate_prev_words.first().cloned().flatten();
+        let orig_last_next = snap.candidate_next_words.last().cloned().flatten();
+
+        let had_ranks = !snap.candidate_native_ranks.is_empty();
+        if let Some(pos) = snap.candidates.iter().position(|c| c.text == *text) {
+            snap.candidates.remove(pos);
+            if pos < sources.len() {
+                sources.remove(pos);
+            }
+            if pos < snap.candidate_native_ranks.len() {
+                snap.candidate_native_ranks.remove(pos);
+            }
+        }
+        snap.candidates.insert(
+            0,
+            CandidateItem {
+                text: text.clone(),
+                comment: badge.to_string(),
+                kind: "ja_convert".into(),
+                is_pinned: false,
+            },
+        );
+        sources.insert(0, CandidateSource::CustomPhrase(text.clone()));
+        if had_ranks || snap.candidates.len() == 1 {
+            snap.candidate_native_ranks.insert(0, 0);
+        }
+
+        // JA02 + JA05: Enforce page_size ceiling WITHOUT inventing a phantom Page 2 when native page 0 was already last!
+        // Keep `snap.is_last_page` aligned with actual native pagination since PgDn disengages override onto native pages.
+        let mut final_last_next = orig_last_next.clone();
+        if snap.candidates.len() > max_page_items {
+            final_last_next = snap
+                .candidates
+                .get(max_page_items)
+                .map(|c| c.text.clone())
+                .or(orig_last_next);
+            snap.candidates.truncate(max_page_items);
+            sources.truncate(max_page_items);
+            if snap.candidate_native_ranks.len() > max_page_items {
+                snap.candidate_native_ranks.truncate(max_page_items);
+            }
+        }
+        while snap.candidate_native_ranks.len() < snap.candidates.len() {
+            snap.candidate_native_ranks.push(0);
+        }
+        // JA05: Rebuild prev/next parallel arrays cleanly from final candidate order with exact cross-page boundaries.
+        let n = snap.candidates.len();
+        let mut rebuilt_prev = Vec::with_capacity(n);
+        let mut rebuilt_next = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 0 {
+                rebuilt_prev.push(orig_first_prev.clone());
+            } else {
+                rebuilt_prev.push(Some(snap.candidates[i - 1].text.clone()));
+            }
+            if i + 1 < n {
+                rebuilt_next.push(Some(snap.candidates[i + 1].text.clone()));
+            } else {
+                rebuilt_next.push(final_last_next.clone());
+            }
+        }
+        snap.candidate_prev_words = rebuilt_prev;
+        snap.candidate_next_words = rebuilt_next;
+        snap.highlighted_index = 0;
+        snap.preedit = text.clone();
     }
 
     pub fn clear_ai_state(&mut self) {
@@ -1286,21 +1683,23 @@ impl XingYuCore {
                     .unwrap_or(&[]);
                 let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
                 let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-                if let Some(r) = self.rime.as_ref() {
-                    r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
-                        .1
+                let (mut snap, mut srcs) = if let Some(r) = self.rime.as_ref() {
+                    let (s, src, _) =
+                        r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status);
+                    (s, src)
                 } else {
-                    self.builtin
-                        .snapshot_with_sources(
-                            &self.settings,
-                            &self.prefs,
-                            ai_cands,
-                            &custom_phrases,
-                            loading,
-                            status,
-                        )
-                        .1
-                }
+                    let (s, src, _) = self.builtin.snapshot_with_sources(
+                        &self.settings,
+                        &self.prefs,
+                        ai_cands,
+                        &custom_phrases,
+                        loading,
+                        status,
+                    );
+                    (s, src)
+                };
+                self.apply_ja_override(&mut snap, &mut srcs);
+                srcs
             }
         };
 
@@ -1310,8 +1709,15 @@ impl XingYuCore {
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
                 } else {
+                    self.builtin.record_external_commit(
+                        &text,
+                        self.settings.input.learn_freq,
+                        self.settings.input.learn_new_word,
+                    );
                     self.builtin.clear();
                 }
+                self.last_was_digit = false;
+                self.ja_override = None;
                 self.clear_ai_state();
                 Some(text)
             }
@@ -1321,6 +1727,8 @@ impl XingYuCore {
                 } else {
                     self.builtin.exit_accent_mode();
                 }
+                self.last_was_digit = false;
+                self.ja_override = None;
                 self.clear_ai_state();
                 Some(text)
             }
@@ -1331,7 +1739,11 @@ impl XingYuCore {
                     self.builtin.select_candidate_on_page(native_idx, &self.settings)
                 };
                 let after_raw = self.active_raw_input();
+                if commit.is_some() {
+                    self.last_was_digit = false;
+                }
                 if commit.is_some() || after_raw != prev_raw {
+                    self.ja_override = None;
                     self.clear_ai_state();
                 }
                 commit
@@ -1421,6 +1833,85 @@ impl XingYuCore {
             }
         }
 
+        // Standard Japanese IME F6-F10 script conversion (works uniformly on BOTH BuiltinEngine & Windows librime!)
+        // F6=Hiragana, F7=Katakana, F8=Halfwidth Katakana, F9=Fullwidth ASCII (cycle case), F10=Halfwidth ASCII (cycle case)
+        if !is_release
+            && !ctrl
+            && !alt
+            && !shift
+            && was_composing
+            && !in_accent
+            && before_schema == "jaroomaji"
+            && (0xFFC3..=0xFFC7).contains(&effective_keycode)
+        {
+            let cycle = match self.ja_override {
+                Some((prev_kc, prev_c, _, _)) if prev_kc == effective_keycode => {
+                    prev_c.wrapping_add(1)
+                }
+                _ => 0,
+            };
+            if let Some((converted, badge)) =
+                crate::ja_dict::apply_ja_fkey_convert(&before_raw, effective_keycode, cycle)
+            {
+                // JA04: Rewind native Rime page monotonically to page 0; if partial rewind failed,
+                // invalidate stale displayed mappings & revision so candidate mapping never diverges!
+                let (page0_ok, page_changed) = if let Some(r) = self.rime.as_mut() {
+                    r.reset_to_native_page0()
+                } else {
+                    self.builtin.reset_nav();
+                    (true, false)
+                };
+                if page0_ok {
+                    self.ja_override = Some((effective_keycode, cycle, converted, badge));
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                    return (true, None);
+                } else if page_changed {
+                    self.ja_override = None;
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                    return (true, None);
+                }
+            }
+        }
+
+        // JA01 + JA02: Disengage active F6-F10 script conversion override when user navigates/pages
+        // with arrows or paging keys so selection moves cleanly over unshifted native candidates!
+        if !is_release
+            && !ctrl
+            && !alt
+            && !shift
+            && was_composing
+            && !in_accent
+            && self.ja_override.is_some()
+        {
+            let is_nav_or_page = matches!(effective_keycode, 0xFF51..=0xFF56)
+                || (self.settings.hotkeys.page_minus_equal
+                    && (effective_keycode == b'=' as i32
+                        || (effective_keycode == b'-' as i32 && before_schema != "jaroomaji")))
+                || (self.settings.hotkeys.page_comma_period
+                    && matches!(effective_keycode, 0x2C | 0x2E));
+            if is_nav_or_page {
+                self.ja_override = None;
+            }
+        }
+
+        // PR03: Clear contextual next-word prediction when idle user deletes, hits Enter/Escape, or types space,
+        // and bump revision whenever non-empty prediction context actually cleared!
+        if !was_composing
+            && !is_release
+            && !ctrl
+            && !alt
+            && matches!(effective_keycode, 0xFF08 | 0xFF0D | 0xFF1B | 0x20)
+        {
+            if self.builtin.reset_prediction_context() {
+                self.displayed_history.clear();
+                self.bump_revision();
+            }
+        }
+
+        let is_t9_active = self.rime.is_none() && self.builtin.is_t9_active(&self.settings);
+
         // Guard Shift+Space against wanxiang_pro's inherited `{accept: Shift+space, select: .next}`
         // binding which otherwise wipes active composition and silently switches into Japanese mode.
         let is_shift_space = !is_release && shift && !ctrl && !alt && effective_keycode == 0x20;
@@ -1443,9 +1934,10 @@ impl XingYuCore {
             .as_ref()
             .map(|r| r.select_keys_has_letter())
             .unwrap_or(false);
-        let is_plain_alpha = (b'a' as i32..=b'z' as i32).contains(&effective_keycode)
+        let is_plain_alpha = ((b'a' as i32..=b'z' as i32).contains(&effective_keycode)
             && !shift
-            && !select_keys_has_letter;
+            && !select_keys_has_letter)
+            || (is_t9_active && (b'1' as i32..=b'9' as i32).contains(&effective_keycode) && !shift);
         let needs_pre_snapshot = matches!(
             effective_keycode,
             0x20 | 0xFF09 | 0xFF0D | 0xFF51..=0xFF56
@@ -1465,7 +1957,7 @@ impl XingYuCore {
                     .unwrap_or(&[]);
                 let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
                 let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-                let (snap, sources, keys) = if let Some(r) = self.rime.as_ref() {
+                let (mut snap, mut sources, keys) = if let Some(r) = self.rime.as_ref() {
                     r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
                 } else {
                     self.builtin.snapshot_with_sources(
@@ -1477,6 +1969,7 @@ impl XingYuCore {
                         status,
                     )
                 };
+                self.apply_ja_override(&mut snap, &mut sources);
                 Some((rev, snap, sources, keys))
             };
 
@@ -1505,7 +1998,29 @@ impl XingYuCore {
                 }
 
                 // Standard Enter key behavior (applies even when local candidates are temporarily empty)
-                if snap.is_composing && effective_keycode == 0xFF0D {
+                if snap.is_composing && !in_accent && effective_keycode == 0xFF0D {
+                    // JA06: Only consume F6-F10 override when actively in non-ASCII Japanese mode on page 0!
+                    if !snap.is_ascii_mode && snap.is_ja_mode && snap.page_no == 0 {
+                        if let Some((_, _, text, _)) = self.ja_override.take() {
+                            if let Some(r) = self.rime.as_mut() {
+                                r.clear();
+                            } else {
+                                self.builtin.record_external_commit(
+                                    &text,
+                                    self.settings.input.learn_freq,
+                                    self.settings.input.learn_new_word,
+                                );
+                                self.builtin.clear();
+                            }
+                            self.last_was_digit = false;
+                            self.clear_ai_state();
+                            self.displayed_history.clear();
+                            self.bump_revision();
+                            return (true, Some(text));
+                        }
+                    } else {
+                        self.ja_override = None;
+                    }
                     match self.settings.hotkeys.enter_key_behavior.as_str() {
                         "commit_first" => {
                             if !snap.candidates.is_empty() {
@@ -1652,8 +2167,17 @@ impl XingYuCore {
                                 if let Some(r) = self.rime.as_mut() {
                                     r.clear();
                                 } else {
+                                    // PR05: Unify bracket select-char commit context with normal commits
+                                    // so stale pre-bracket predictions & cross-word transitions are never kept!
+                                    self.builtin.record_external_commit(
+                                        &out,
+                                        self.settings.input.learn_freq,
+                                        self.settings.input.learn_new_word,
+                                    );
                                     self.builtin.clear();
                                 }
+                                self.last_was_digit = false;
+                                self.ja_override = None;
                                 self.clear_ai_state();
                                 self.displayed_history.clear();
                                 self.bump_revision();
@@ -1664,7 +2188,7 @@ impl XingYuCore {
 
                     let selected_idx = if effective_keycode == 0x20 {
                         Some(snap.highlighted_index.max(0) as usize)
-                    } else if (0x21..=0x7E).contains(&effective_keycode) {
+                    } else if !is_t9_active && (0x21..=0x7E).contains(&effective_keycode) {
                         let ch = (effective_keycode as u8) as char;
                         let effective_keys = if select_keys.is_empty() {
                             "123456789"
@@ -1759,10 +2283,14 @@ impl XingYuCore {
                 && (effective_keycode == b'.' as i32 || effective_keycode == b':' as i32)
             {
                 self.last_was_digit = false;
+                let _ = self.builtin.reset_prediction_context();
+                self.displayed_history.clear();
+                self.bump_revision();
                 let ch = (effective_keycode as u8) as char;
                 return (true, Some(ch.to_string()));
             }
-            if !shift && (b'0' as i32..=b'9' as i32).contains(&effective_keycode) {
+            // T906: T9 digits compose Chinese syllables rather than committing literal digits!
+            if !shift && !is_t9_active && (b'0' as i32..=b'9' as i32).contains(&effective_keycode) {
                 self.last_was_digit = true;
             } else if effective_keycode != 0xFFE1 && effective_keycode != 0xFFE2 {
                 self.last_was_digit = false;
@@ -1797,6 +2325,7 @@ impl XingYuCore {
             None
         };
 
+        let before_pred_ctx = self.builtin.has_prediction_context();
         let (mut handled, mut commit) = match self.rime.as_mut() {
             Some(r) => r.process_key(effective_keycode, effective_mask),
             None => self.builtin.process_key_with_total(
@@ -1806,6 +2335,7 @@ impl XingYuCore {
                 builtin_merged_total,
             ),
         };
+        let pred_ctx_cleared = before_pred_ctx && !self.builtin.has_prediction_context();
         // PUNC01 / KEY01 safety net: While actively composing, NEVER allow an unhandled printable ASCII key
         // (without Ctrl/Alt) to punch through to the host app while the composition bar stays open!
         if !handled
@@ -1845,13 +2375,26 @@ impl XingYuCore {
                 }
             }
         }
-        // AI01: Cancel inflight/displayed AI whenever composition text, schema, or commit changes (including Shift+A!)
+        // AI01 + JA03: Cancel inflight/displayed AI and F6-F10 override whenever composition text, schema, accent mode, or commit changes
         let after_raw = self.active_raw_input();
         let after_schema = self.active_schema_id();
-        if commit.is_some() || after_raw != before_raw || after_schema != before_schema {
+        let after_accent = self
+            .rime
+            .as_ref()
+            .map(|r| r.is_accent_mode())
+            .unwrap_or_else(|| self.builtin.is_accent_mode());
+        if commit.is_some()
+            || after_raw != before_raw
+            || after_schema != before_schema
+            || after_accent != in_accent
+        {
+            self.ja_override = None;
             self.clear_ai_state();
         }
-        if handled || commit.is_some() {
+        if commit.is_some() {
+            self.last_was_digit = false;
+        }
+        if handled || commit.is_some() || pred_ctx_cleared {
             self.displayed_history.clear();
             self.bump_revision();
         }
@@ -1868,9 +2411,10 @@ impl XingYuCore {
         if raw_code.len() < 2 {
             return Err("输入过短".into());
         }
-        if self.settings.ai.endpoint_url.trim().is_empty() {
-            return Err("未配置 AI 推理服务地址".into());
-        }
+        ai_client::validate_ai_endpoint_transport(
+            &self.settings.ai.endpoint_url,
+            &self.settings.ai.api_token,
+        )?;
         let is_ja = self
             .rime
             .as_ref()
@@ -1994,8 +2538,23 @@ impl XingYuCore {
     }
 
     pub fn ai_health_check_blocking(&self) -> AiHealthReport {
+        // AND13c: Refuse health-check network probe if AI feature is disabled!
+        if !self.settings.ai.enabled {
+            return AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail: "请先开启 AI 混输开关后再测试连通性".into(),
+            };
+        }
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
+        if let Err(detail) = ai_client::validate_ai_endpoint_transport(&url, &token) {
+            return AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail,
+            };
+        }
         let ai = self.ai_client();
         match self.runtime() {
             Ok(rt) => rt.block_on(ai.health_check(&url, &token)),
@@ -2019,7 +2578,7 @@ impl XingYuCore {
             .unwrap_or(&[]);
         let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
         let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-        let (snap, sources, _keys) = if let Some(r) = self.rime.as_ref() {
+        let (mut snap, mut sources, _keys) = if let Some(r) = self.rime.as_ref() {
             r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
         } else {
             self.builtin.snapshot_with_sources(
@@ -2032,6 +2591,7 @@ impl XingYuCore {
             )
         };
         drop(overlay);
+        self.apply_ja_override(&mut snap, &mut sources);
         self.record_displayed_sources(rev, sources);
         (rev, Some(snap))
     }
@@ -2045,22 +2605,20 @@ impl XingYuCore {
             .unwrap_or(&[]);
         let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
         let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-        if let Some(r) = self.rime.as_ref() {
-            Some(r.snapshot(&self.prefs, ai_cands, &custom_phrases, loading, status))
+        let (mut snap, mut sources, _) = if let Some(r) = self.rime.as_ref() {
+            r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
         } else {
-            Some(
-                self.builtin
-                    .snapshot_with_sources(
-                        &self.settings,
-                        &self.prefs,
-                        ai_cands,
-                        &custom_phrases,
-                        loading,
-                        status,
-                    )
-                    .0,
+            self.builtin.snapshot_with_sources(
+                &self.settings,
+                &self.prefs,
+                ai_cands,
+                &custom_phrases,
+                loading,
+                status,
             )
-        }
+        };
+        self.apply_ja_override(&mut snap, &mut sources);
+        Some(snap)
     }
 
     pub fn register_blocking(
@@ -2114,72 +2672,591 @@ impl XingYuCore {
     }
 
     pub fn apply_new_session(&mut self, sess: AuthSession) -> std::io::Result<()> {
-        // AUTH01B + PRIV01 + PRIV01-B: Preserve legacy local custom_phrases into local custom_phrases.json
-        // BEFORE switching to a signed-in account profile, persist auth_session.json FIRST,
-        // then switch personal prefs / user_freq / custom_phrases to the new account's isolated profile dir!
-        if self.session.is_none() && !self.settings.dict.custom_phrases.is_empty() {
-            let local_phrases_path = self.data_dir.join("custom_phrases.json");
-            if !local_phrases_path.exists() {
-                let bytes = serde_json::to_vec_pretty(&self.settings.dict.custom_phrases)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                settings::atomic_write_bytes(&local_phrases_path, &bytes)?;
+        let data_dir = self.data_dir.clone();
+        settings::with_migrate_lock(&data_dir, || -> Result<(), String> {
+            // AUTH01B + PRIV01 + MIG01 + MIG02 + MIG07: Serialize with migrate lock, preserve local phrases,
+            // flush current profile cleanly BEFORE writing new auth_session.json, and clear transient state!
+            if self.session.is_none() && !self.settings.dict.custom_phrases.is_empty() {
+                let local_phrases_path = self.data_dir.join("custom_phrases.json");
+                if !local_phrases_path.exists() {
+                    let bytes = serde_json::to_vec_pretty(&self.settings.dict.custom_phrases)
+                        .map_err(|e| format!("序列化本地短语失败: {e}"))?;
+                    settings::atomic_write_bytes(&local_phrases_path, &bytes)
+                        .map_err(|e| format!("保存本地短语失败: {e}"))?;
+                }
             }
-        }
-        let user_changed = self
-            .session
-            .as_ref()
-            .map(|old| old.user.user_id != sess.user.user_id || old.server_url != sess.server_url)
-            .unwrap_or(true);
-        let auth_path = self.data_dir.join("auth_session.json");
-        let sess_bytes = serde_json::to_vec_pretty(&sess)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        settings::atomic_write_bytes(&auth_path, &sess_bytes)?;
+            let user_changed = self
+                .session
+                .as_ref()
+                .map(|old| old.user.user_id != sess.user.user_id || old.server_url != sess.server_url)
+                .unwrap_or(true);
+            let new_pdir = profile_dir_for(&self.data_dir, Some(&sess));
+            std::fs::create_dir_all(&new_pdir)
+                .map_err(|e| format!("创建账号目录失败: {e}"))?;
+            if user_changed {
+                self.builtin
+                    .flush_user_freq()
+                    .map_err(|e| format!("切换账号前刷盘词频失败: {e}"))?;
+            }
+            let target_phrases_path = new_pdir.join("custom_phrases.json");
+            let auth_path = self.data_dir.join("auth_session.json");
+            let prev_auth = match std::fs::read(&auth_path) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("读取原会话文件失败: {e}")),
+            };
+            let sess_bytes = serde_json::to_vec_pretty(&sess)
+                .map_err(|e| format!("序列化新会话失败: {e}"))?;
 
-        let new_pdir = profile_dir_for(&self.data_dir, Some(&sess));
-        std::fs::create_dir_all(&new_pdir)?;
-        self.settings.sync.server_url = sess.server_url.clone();
-        self.session = Some(sess);
-        self.session_gen = self.session_gen.wrapping_add(1);
-        if user_changed {
-            let cur = load_scoped_sync_cursor(&self.data_dir, self.session.as_ref());
-            self.sync_rev = cur.sync_rev;
-            self.prefs_sync_rev = cur.prefs_sync_rev;
-            self.prefs = CandidatePrefStore::load_or_default(&new_pdir.join("candidate_prefs.json"));
-            self.builtin.switch_user_freq_dir(&new_pdir);
-            self.settings.dict.custom_phrases =
-                std::fs::read_to_string(new_pdir.join("custom_phrases.json"))
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
+            // BAR05 + MIG08: Acquire settings lock strictly inside migrate lock, strictly pre-read latest
+            // target custom_phrases.json AND latest settings.json INSIDE settings lock BEFORE writing
+            // auth_session.json so concurrent phrase/bar edits are NEVER stale or clobbered!
+            let settings_path = self.data_dir.join("settings.json");
+            let new_settings = settings::with_settings_lock(&data_dir, || -> Result<XingYuSettings, String> {
+                let target_phrases: Vec<settings::CustomPhraseEntry> =
+                    match std::fs::read_to_string(&target_phrases_path) {
+                        Ok(raw) => serde_json::from_str(&raw)
+                            .map_err(|e| format!("目标账号短语文件损坏: {e}"))?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                        Err(e) => return Err(format!("读取目标账号短语文件失败: {e}")),
+                    };
+                let mut disk_settings = match std::fs::read_to_string(&settings_path) {
+                    Ok(raw) => serde_json::from_str::<XingYuSettings>(&raw)
+                        .map_err(|e| format!("解析最新设置文件失败: {e}"))?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.settings.clone(),
+                    Err(e) => return Err(format!("读取最新设置文件失败: {e}")),
+                };
+                disk_settings.sync.server_url = sess.server_url.clone();
+                let mut disk_to_write = disk_settings.clone();
+                disk_to_write.dict.custom_phrases.clear();
+
+                settings::atomic_write_bytes(&auth_path, &sess_bytes)
+                    .map_err(|e| format!("写入 auth_session.json 失败: {e}"))?;
+                if let Err(e) = disk_to_write.save_atomic(&settings_path) {
+                    let rb_res: std::io::Result<()> = match &prev_auth {
+                        Some(b) => settings::atomic_write_bytes(&auth_path, b),
+                        None => match std::fs::remove_file(&auth_path) {
+                            Ok(()) => Ok(()),
+                            Err(re) if re.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(re) => Err(re),
+                        },
+                    };
+                    return match rb_res {
+                        Ok(()) => Err(format!("保存账号设置失败: {e}（已回滚会话文件）")),
+                        Err(rb) => Err(format!(
+                            "保存账号设置失败: {e}（且回滚 auth_session.json 失败，状态可能不一致: {rb}）"
+                        )),
+                    };
+                }
+                disk_settings.dict.custom_phrases = target_phrases;
+                Ok(disk_settings)
+            })?;
+
+            let prev_settings = self.settings.clone();
+            let extras_changed = prev_settings.dict.use_extended_dicts != new_settings.dict.use_extended_dicts
+                || prev_settings.dict.enabled_extra_dicts != new_settings.dict.enabled_extra_dicts;
+            self.settings = new_settings;
+            self.session = Some(sess);
+            self.session_gen = self.session_gen.wrapping_add(1);
+            // BAR05: Always invalidate stale AI overlay/requests and displayed candidate history when applying
+            // merged disk settings (including same-account re-login) so old revisions cannot commit stale picks!
+            self.clear_ai_state();
             self.displayed_history.clear();
+            if extras_changed {
+                self.builtin.reload_extra_dicts(
+                    &self.data_dir,
+                    self.settings.dict.use_extended_dicts,
+                    &self.settings.dict.enabled_extra_dicts,
+                );
+            }
+            self.apply_settings_delta(&prev_settings);
+            self.clamp_builtin_page();
+            if user_changed {
+                let cur = load_scoped_sync_cursor(&self.data_dir, self.session.as_ref());
+                self.sync_rev = cur.sync_rev;
+                self.prefs_sync_rev = cur.prefs_sync_rev;
+                self.prefs = CandidatePrefStore::load_or_default(&new_pdir.join("candidate_prefs.json"));
+                let _ = self.builtin.switch_user_freq_dir(&new_pdir);
+                self.clear_composition_and_history();
+            }
             self.bump_revision();
-        }
-        self.persist_settings_without_bump()
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
 
-    pub fn logout(&mut self) -> std::io::Result<()> {
-        // AUTH01B + PRIV01: Remove auth_session.json on disk FIRST before mutating memory,
-        // then switch personal prefs / user_freq / custom_phrases cleanly back to logged-out local profile!
+    /// MIG01-MIG07 / APP01 / AND14 / IC08: Atomic, kernel-file-locked one-time migration or detachment
+    /// for users upgrading from v1.0.x with a legacy `auth_session.json`.
+    pub fn migrate_legacy_session_to_local(&mut self, merge_personal_data: bool) -> std::io::Result<bool> {
+        let data_dir = self.data_dir.clone();
+        settings::with_migrate_lock(&data_dir, || {
+            self.migrate_legacy_session_to_local_locked(merge_personal_data)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    fn migrate_legacy_session_to_local_locked(&mut self, merge_personal_data: bool) -> std::io::Result<bool> {
+        std::fs::create_dir_all(&self.data_dir)?;
+
+        // MIG01 + MIG07: Bidirectional disk/memory identity reconciliation — reject if ONLY one side has a session!
         let auth_path = self.data_dir.join("auth_session.json");
-        match std::fs::remove_file(&auth_path) {
-            Ok(()) => {}
+        let auth_raw_bytes = match std::fs::read(&auth_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let disk_sess = match auth_raw_bytes.as_ref() {
+            None => {
+                if self.session.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "内存会话与磁盘状态不一致（auth_session.json 已不存在），请先重载配置",
+                    ));
+                }
+                return Ok(false);
+            }
+            Some(bytes) => serde_json::from_slice::<AuthSession>(bytes).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("解析 auth_session.json 失败: {e}"),
+                )
+            })?,
+        };
+        match self.session.as_ref() {
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "磁盘存在未载入内存的新会话，请先重载配置后再执行迁移",
+                ));
+            }
+            Some(mem_sess) => {
+                if mem_sess.user.user_id != disk_sess.user.user_id
+                    || mem_sess.server_url != disk_sess.server_url
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "内存登录账号与磁盘 auth_session.json 不一致，已中止迁移以防串号",
+                    ));
+                }
+            }
+        }
+
+        // MIG02: Strictly pre-validate existing source user_freq/bigrams files BEFORE flushing so a corrupt
+        // source file is NEVER overwritten by an empty fallback map!
+        self.builtin.validate_current_user_files_strict()?;
+        self.builtin.flush_user_freq().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("刷盘词频与二元记忆失败: {e}"))
+        })?;
+
+        let acct_dir = profile_dir_for(&self.data_dir, Some(&disk_sess));
+        let local_dir = profile_dir_for(&self.data_dir, None);
+        std::fs::create_dir_all(&local_dir)?;
+
+        // MIG03: Strictly read & validate ALL target local files unconditionally (both merge AND detach!)
+        // so corrupt target files abort cleanly instead of being silently zeroed by `load_or_default`!
+        let read_u32_map_strict = |p: &Path| -> std::io::Result<HashMap<String, u32>> {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => serde_json::from_str::<HashMap<String, u32>>(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("解析 {} 失败: {e}", p.display()),
+                    )
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+                Err(e) => Err(e),
+            }
+        };
+        let read_phrases_strict = |p: &Path| -> std::io::Result<Vec<settings::CustomPhraseEntry>> {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => serde_json::from_str::<Vec<settings::CustomPhraseEntry>>(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("解析 {} 失败: {e}", p.display()),
+                    )
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(e),
+            }
+        };
+
+        let mut final_local_prefs = CandidatePrefStore::load_strict(&local_dir.join("candidate_prefs.json"))?;
+        let mut final_local_freq = read_u32_map_strict(&local_dir.join("builtin_user_freq.json"))?;
+        let mut final_local_bigrams = read_u32_map_strict(&local_dir.join("builtin_user_bigrams.json"))?;
+        let mut final_local_phrases = read_phrases_strict(&local_dir.join("custom_phrases.json"))?;
+
+        let mut staged_local_writes: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
+        if merge_personal_data && acct_dir != local_dir {
+            if acct_dir.exists() && !acct_dir.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("旧账号数据路径 {} 不是有效目录", acct_dir.display()),
+                ));
+            }
+            if acct_dir.is_dir() {
+                // 1. CRDT candidate prefs
+                let acct_prefs = CandidatePrefStore::load_strict(&acct_dir.join("candidate_prefs.json"))?;
+                let acct_records = acct_prefs.active_records();
+                if !acct_records.is_empty() {
+                    final_local_prefs.merge_remote(&acct_records);
+                    let all_recs = final_local_prefs.all_records();
+                    let bytes = serde_json::to_vec_pretty(&all_recs)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    staged_local_writes.push((local_dir.join("candidate_prefs.json"), bytes, false));
+                }
+
+                // 2. Max-merge user frequency & bigram maps
+                let merge_u32_map = |src: HashMap<String, u32>, dst: &mut HashMap<String, u32>, cap: usize| -> std::io::Result<Option<Vec<u8>>> {
+                    if src.is_empty() {
+                        return Ok(None);
+                    }
+                    for (k, v) in src {
+                        if !k.is_empty() && v > 0 {
+                            let e = dst.entry(k).or_insert(0);
+                            if v > *e {
+                                *e = v;
+                            }
+                        }
+                    }
+                    if dst.len() > cap {
+                        let mut pairs: Vec<(String, u32)> = dst.drain().collect();
+                        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        pairs.truncate(cap);
+                        *dst = pairs.into_iter().collect();
+                    }
+                    let bytes = serde_json::to_vec(dst)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    Ok(Some(bytes))
+                };
+                let acct_freq = read_u32_map_strict(&acct_dir.join("builtin_user_freq.json"))?;
+                if let Some(bytes) = merge_u32_map(acct_freq, &mut final_local_freq, 4000)? {
+                    staged_local_writes.push((local_dir.join("builtin_user_freq.json"), bytes, true));
+                }
+                // MIG12: Normalize legacy & prefixed bigram keys and merge by max count BEFORE 1500-entry truncation!
+                let acct_bigrams = read_u32_map_strict(&acct_dir.join("builtin_user_bigrams.json"))?;
+                if !acct_bigrams.is_empty() {
+                    let mut combined_norm = BuiltinEngine::normalize_user_bigrams_map(std::mem::take(&mut final_local_bigrams));
+                    let acct_norm = BuiltinEngine::normalize_user_bigrams_map(acct_bigrams);
+                    for (k, v) in acct_norm {
+                        let e = combined_norm.entry(k).or_insert(0);
+                        if v > *e {
+                            *e = v;
+                        }
+                    }
+                    final_local_bigrams = BuiltinEngine::normalize_user_bigrams_map(combined_norm);
+                    let bytes = serde_json::to_vec(&final_local_bigrams)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    staged_local_writes.push((local_dir.join("builtin_user_bigrams.json"), bytes, true));
+                }
+
+                // 3. Union-dedup custom_phrases.json
+                let acct_phrases = read_phrases_strict(&acct_dir.join("custom_phrases.json"))?;
+                if !acct_phrases.is_empty() {
+                    for p in acct_phrases {
+                        if !final_local_phrases
+                            .iter()
+                            .any(|lp| lp.abbr == p.abbr && lp.text == p.text)
+                        {
+                            final_local_phrases.push(p);
+                        }
+                    }
+                    let bytes = serde_json::to_vec_pretty(&final_local_phrases)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    staged_local_writes.push((local_dir.join("custom_phrases.json"), bytes, false));
+                }
+            }
+        }
+
+        // Pre-validate sync_cursors.json BEFORE modifying any files (MIG03)
+        let cursors_path = self.data_dir.join("sync_cursors.json");
+        match std::fs::read_to_string(&cursors_path) {
+            Ok(raw) => {
+                serde_json::from_str::<HashMap<String, ScopedSyncCursor>>(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("解析 sync_cursors.json 失败: {e}"),
+                    )
+                })?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        self.reset_sync_rev()?;
+
+        // MIG04 + MIG05 + MIG06: Capture exact pre-transaction backups of EVERY file we may modify or remove
+        let marker_path = self.data_dir.join("active_profile_key.txt");
+        let legacy_rev_path = self.data_dir.join("sync_rev.txt");
+        let legacy_prefs_rev_path = self.data_dir.join("prefs_sync_rev.txt");
+
+        let read_opt = |p: &Path| -> std::io::Result<Option<Vec<u8>>> {
+            match std::fs::read(p) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let mut backups: Vec<(PathBuf, Option<Vec<u8>>, bool)> = Vec::new();
+        for (p, _, use_uf_lock) in &staged_local_writes {
+            backups.push((p.clone(), read_opt(p)?, *use_uf_lock));
+        }
+        let marker_orig = read_opt(&marker_path)?;
+        let cursors_orig = read_opt(&cursors_path)?;
+        let legacy_rev_orig = read_opt(&legacy_rev_path)?;
+        let legacy_prefs_rev_orig = read_opt(&legacy_prefs_rev_path)?;
+
+        // MIG05: Exclusively create unique 0600 archive file and remove incomplete archive on any write/sync error!
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        let mut archive_path = self
+            .data_dir
+            .join(format!("auth_session.legacy_migrated.{ts_ms}.json"));
+        let mut suffix = 1u32;
+        while archive_path.exists() {
+            archive_path = self
+                .data_dir
+                .join(format!("auth_session.legacy_migrated.{ts_ms}_{suffix}.json"));
+            suffix += 1;
+        }
+        let auth_bytes = auth_raw_bytes.unwrap();
+        {
+            use std::io::Write;
+            #[cfg(unix)]
+            let mut af = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&archive_path)?
+            };
+            #[cfg(not(unix))]
+            let mut af = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&archive_path)?;
+            if let Err(e) = af.write_all(&auth_bytes).and_then(|()| af.sync_all()) {
+                drop(af);
+                let _ = std::fs::remove_file(&archive_path);
+                return Err(e);
+            }
+        }
+
+        // MIG04: Verify EVERY rollback restore; keep archive intact if ANY restore step failed!
+        let rollback_all = |written_local: usize,
+                            marker_written: bool,
+                            auth_removed: bool,
+                            cursors_touched: bool| -> Vec<String> {
+            let mut rb_errs: Vec<String> = Vec::new();
+            let mut restore = |p: &Path, orig: &Option<Vec<u8>>, use_uf: bool| {
+                let res = match orig {
+                    Some(b) => {
+                        if use_uf {
+                            builtin_engine::write_user_freq_atomic_serialized(p, b)
+                        } else {
+                            settings::atomic_write_bytes(p, b)
+                        }
+                    }
+                    None => match std::fs::remove_file(p) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    },
+                };
+                if let Err(e) = res {
+                    rb_errs.push(format!("恢复 {} 失败: {e}", p.display()));
+                }
+            };
+            if cursors_touched {
+                restore(&cursors_path, &cursors_orig, false);
+                restore(&legacy_rev_path, &legacy_rev_orig, false);
+                restore(&legacy_prefs_rev_path, &legacy_prefs_rev_orig, false);
+            }
+            if auth_removed {
+                restore(&auth_path, &Some(auth_bytes.clone()), false);
+            }
+            if marker_written {
+                restore(&marker_path, &marker_orig, false);
+            }
+            for (p, orig, use_uf) in backups.iter().take(written_local).rev() {
+                restore(p, orig, *use_uf);
+            }
+            if rb_errs.is_empty() {
+                let _ = std::fs::remove_file(&archive_path);
+            }
+            rb_errs
+        };
+
+        let fail_with_rollback = |e: std::io::Error,
+                                  written_local: usize,
+                                  marker_written: bool,
+                                  auth_removed: bool,
+                                  cursors_touched: bool| -> std::io::Error {
+            let rb_errs = rollback_all(written_local, marker_written, auth_removed, cursors_touched);
+            if rb_errs.is_empty() {
+                e
+            } else {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("{e}（部分回滚失败，已保留归档 {}：{}）", archive_path.display(), rb_errs.join("; ")),
+                )
+            }
+        };
+
+        // Commit staged local files atomically with full rollback on error
+        let mut written_local = 0usize;
+        for (p, bytes, use_uf_lock) in &staged_local_writes {
+            let res = if *use_uf_lock {
+                builtin_engine::write_user_freq_atomic_serialized(p, bytes)
+            } else {
+                settings::atomic_write_bytes(p, bytes)
+            };
+            if let Err(e) = res {
+                return Err(fail_with_rollback(e, written_local, false, false, false));
+            }
+            written_local += 1;
+        }
+
+        // Update active_profile_key.txt if present (MIG05: verify write, part of transaction!)
+        let mut marker_written = false;
+        if marker_orig.is_some() {
+            if let Err(e) = settings::atomic_write_bytes(&marker_path, b"local") {
+                return Err(fail_with_rollback(e, written_local, false, false, false));
+            }
+            marker_written = true;
+        }
+
+        // Remove auth_session.json and clear scoped sync cursors as one rollback-protected step (MIG06)
+        if let Err(e) = std::fs::remove_file(&auth_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(fail_with_rollback(e, written_local, marker_written, false, false));
+            }
+        }
+        let cursor_res = (|| -> std::io::Result<()> {
+            clear_scoped_sync_cursor(&self.data_dir, &disk_sess.server_url, &disk_sess.user.user_id)?;
+            for p in [&legacy_rev_path, &legacy_prefs_rev_path] {
+                match std::fs::remove_file(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = cursor_res {
+            return Err(fail_with_rollback(e, written_local, marker_written, true, true));
+        }
+
+        // ALL disk mutations succeeded — commit already-validated in-memory data & clear ALL transient state (MIG03/MIG07)!
+        if marker_written {
+            self.active_profile_marker = "local".to_string();
+        }
+        self.sync_rev = 0;
+        self.prefs_sync_rev = 0;
         self.session = None;
         self.session_gen = self.session_gen.wrapping_add(1);
-        let local_dir = profile_dir_for(&self.data_dir, None);
-        self.prefs = CandidatePrefStore::load_or_default(&local_dir.join("candidate_prefs.json"));
-        self.builtin.switch_user_freq_dir(&local_dir);
-        self.settings.dict.custom_phrases =
-            std::fs::read_to_string(local_dir.join("custom_phrases.json"))
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
-        self.displayed_history.clear();
-        self.bump_revision();
-        Ok(())
+        self.prefs = final_local_prefs;
+        self.builtin
+            .commit_switched_profile_maps(&local_dir, final_local_freq, final_local_bigrams);
+        self.settings.dict.custom_phrases = final_local_phrases;
+        self.clear_composition_and_history();
+        Ok(true)
+    }
+
+    pub fn logout(&mut self) -> std::io::Result<()> {
+        let data_dir = self.data_dir.clone();
+        settings::with_migrate_lock(&data_dir, || -> Result<(), String> {
+            // AUTH01B + PRIV01 + MIG01 + MIG02 + MIG06 + MIG07:
+            // Serialize under migrate lock, flush current profile FIRST, backup ALL session & cursor files,
+            // roll back ALL of them on error, and clear all transient composition/AI/JA/prediction state!
+            let local_dir = profile_dir_for(&self.data_dir, None);
+            self.builtin
+                .flush_user_freq()
+                .map_err(|e| format!("登出前刷盘词频失败: {e}"))?;
+
+            let auth_path = self.data_dir.join("auth_session.json");
+            let cursors_path = self.data_dir.join("sync_cursors.json");
+            let rev_path = self.data_dir.join("sync_rev.txt");
+            let prefs_rev_path = self.data_dir.join("prefs_sync_rev.txt");
+            let read_opt = |p: &Path| -> Result<Option<Vec<u8>>, String> {
+                match std::fs::read(p) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(format!("读取 {} 失败: {e}", p.display())),
+                }
+            };
+            let auth_backup = read_opt(&auth_path)?;
+            let cursors_backup = read_opt(&cursors_path)?;
+            let rev_backup = read_opt(&rev_path)?;
+            let prefs_rev_backup = read_opt(&prefs_rev_path)?;
+
+            // MIG09: Verify BOTH directions of disk vs memory session identity inside migrate lock
+            // so a stale handle can NEVER delete another process's session OR wipe sync cursors when disk session is gone!
+            match auth_backup.as_ref() {
+                Some(raw_auth) => {
+                    let disk_sess: AuthSession = serde_json::from_slice(raw_auth)
+                        .map_err(|e| format!("磁盘会话文件 auth_session.json 损坏，已中止登出: {e}"))?;
+                    match self.session.as_ref() {
+                        Some(mem_sess)
+                            if mem_sess.user.user_id == disk_sess.user.user_id
+                                && mem_sess.server_url == disk_sess.server_url => {}
+                        Some(_) => {
+                            return Err("磁盘会话已切换为其他账号，已中止当前句柄登出以防误删新账号会话".into());
+                        }
+                        None => {
+                            return Err("当前句柄未登录但磁盘存在活动会话，请先重载状态后再登出".into());
+                        }
+                    }
+                }
+                None => {
+                    if self.session.is_some() {
+                        return Err("内存句柄仍处于登录状态但磁盘 auth_session.json 已不存在，已中止登出以防误清同步游标".into());
+                    }
+                }
+            }
+
+            // MIG11: Verify EVERY rollback restoration step and report explicit error on partial restore!
+            let restore_opt = |p: &Path, orig: &Option<Vec<u8>>| -> Result<(), String> {
+                match orig {
+                    Some(b) => settings::atomic_write_bytes(p, b)
+                        .map_err(|e| format!("恢复 {} 失败: {e}", p.display())),
+                    None => match std::fs::remove_file(p) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(format!("清理 {} 失败: {e}", p.display())),
+                    },
+                }
+            };
+
+            if let Err(e) = std::fs::remove_file(&auth_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("删除 auth_session.json 失败: {e}"));
+                }
+            }
+            if let Err(e) = self.reset_sync_rev_unlocked() {
+                let mut rb_errs: Vec<String> = Vec::new();
+                if let Err(re) = restore_opt(&cursors_path, &cursors_backup) { rb_errs.push(re); }
+                if let Err(re) = restore_opt(&rev_path, &rev_backup) { rb_errs.push(re); }
+                if let Err(re) = restore_opt(&prefs_rev_path, &prefs_rev_backup) { rb_errs.push(re); }
+                if let Err(re) = restore_opt(&auth_path, &auth_backup) { rb_errs.push(re); }
+                if rb_errs.is_empty() {
+                    return Err(format!("清理同步游标失败（已完整回滚）: {e}"));
+                }
+                return Err(format!(
+                    "清理同步游标失败且回滚未完全成功（{}）: {e}",
+                    rb_errs.join("；")
+                ));
+            }
+            self.session = None;
+            self.session_gen = self.session_gen.wrapping_add(1);
+            self.prefs = CandidatePrefStore::load_or_default(&local_dir.join("candidate_prefs.json"));
+            let _ = self.builtin.switch_user_freq_dir(&local_dir);
+            self.settings.dict.custom_phrases =
+                std::fs::read_to_string(local_dir.join("custom_phrases.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+            self.clear_composition_and_history();
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
 
     pub fn delete_account_blocking(&mut self) -> Result<(), SyncError> {
@@ -2205,23 +3282,77 @@ impl XingYuCore {
 
     pub fn sync_now_blocking(&mut self) -> Result<SyncOutcome, SyncError> {
         let sess = self.session.clone().ok_or(SyncError::Unauthenticated)?;
-        let sync_prefs_enabled = self.settings.sync.sync_prefs;
+        let data_dir = self.data_dir.clone();
+        let pdir = self.profile_dir();
+        let settings_path = data_dir.join("settings.json");
+        let prefs_path = pdir.join("candidate_prefs.json");
+        let phrases_path = pdir.join("custom_phrases.json");
+
+        // MIG13 + BAR04 + SYNC08: Strictly verify on-disk auth_session.json, settings.json (reject NotFound!),
+        // custom_phrases.json, candidate_prefs.json, sync_cursors.json, and live sync consent switches under
+        // migrate + settings locks BEFORE sending any network payload!
+        let (live_settings, live_prefs, preflight_cursor) = settings::with_migrate_lock(
+            &data_dir,
+            || -> Result<(XingYuSettings, CandidatePrefStore, ScopedSyncCursor), String> {
+                let disk_auth_raw = std::fs::read_to_string(data_dir.join("auth_session.json"))
+                    .map_err(|_| "磁盘会话已不存在或已退出，已取消同步上传".to_string())?;
+                let disk_sess: AuthSession = serde_json::from_str(&disk_auth_raw)
+                    .map_err(|_| "磁盘会话已损坏，已取消同步上传".to_string())?;
+                if disk_sess.user.user_id != sess.user.user_id || disk_sess.server_url != sess.server_url {
+                    return Err("磁盘账号会话已切换，已取消旧会话同步上传".into());
+                }
+                settings::with_settings_lock(
+                    &data_dir,
+                    || -> Result<(XingYuSettings, CandidatePrefStore, ScopedSyncCursor), String> {
+                        let mut live_s = match std::fs::read_to_string(&settings_path) {
+                            Ok(raw) => serde_json::from_str::<XingYuSettings>(&raw)
+                                .map_err(|e| format!("同步前解析最新设置失败: {e}"))?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                return Err("设置文件缺失，无法确认当前同步授权".into());
+                            }
+                            Err(e) => return Err(format!("同步前读取最新设置失败: {e}")),
+                        };
+                        live_s.dict.custom_phrases = match std::fs::read_to_string(&phrases_path) {
+                            Ok(raw) => serde_json::from_str(&raw)
+                                .map_err(|e| format!("同步前解析最新短语失败: {e}"))?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                            Err(e) => return Err(format!("同步前读取最新短语失败: {e}")),
+                        };
+                        if !live_s.sync.sync_settings && !live_s.sync.sync_prefs && !live_s.sync.sync_userdb {
+                            return Err("磁盘配置已关闭所有同步开关，已取消本次同步".into());
+                        }
+                        let prefs = CandidatePrefStore::load_strict(&prefs_path)
+                            .map_err(|e| format!("同步前读取偏好失败: {e}"))?;
+                        let cursor = load_scoped_sync_cursor_strict(
+                            &data_dir,
+                            &sess.server_url,
+                            &sess.user.user_id,
+                        )
+                        .map_err(|e| format!("同步前读取游标失败: {e}"))?;
+                        Ok((live_s, prefs, cursor))
+                    },
+                )
+            },
+        )
+        .map_err(SyncError::Network)?;
+
+        let sync_prefs_enabled = live_settings.sync.sync_prefs;
+        // MIG13-A: Use LIVE on-disk cursor from preflight lock as request baseline (never stale in-memory rev!)
         let req_since_rev = if sync_prefs_enabled {
-            self.prefs_sync_rev
+            preflight_cursor.prefs_sync_rev
         } else {
-            self.sync_rev
+            preflight_cursor.sync_rev
         };
-        let (udb_b64, udb_ts) = if self.settings.sync.sync_userdb {
+        let preflight_phrases = live_settings.dict.custom_phrases.clone();
+        let (udb_b64, udb_ts) = if live_settings.sync.sync_userdb {
             self.builtin.export_user_freq_b64()
         } else {
             (None, 0)
         };
 
-        // A14: Stage ALL merges (settings, prefs, user_freq, cursor) & pre-validate BEFORE writing disk;
-        // roll back earlier file writes if any later write fails so memory and disk never diverge!
-        let mut staged_settings = self.settings.clone();
-        let mut staged_prefs = self.prefs.clone();
-        let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
+        let mut staged_settings = live_settings.clone();
+        let mut staged_prefs = live_prefs;
+        let client = SyncClient::with_lan_http(live_settings.sync.allow_lan_http);
         let rt = self
             .runtime()
             .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
@@ -2248,104 +3379,268 @@ impl XingYuCore {
             None
         };
 
-        let settings_path = self.data_dir.join("settings.json");
-        let pdir = self.profile_dir();
-        let _ = std::fs::create_dir_all(&pdir);
-        let prefs_path = pdir.join("candidate_prefs.json");
-        let phrases_path = pdir.join("custom_phrases.json");
         let udb_path = self.builtin.user_freq_path().to_path_buf();
-        let prev_settings = if outcome.settings_updated {
-            (settings_path.exists(), std::fs::read(&settings_path).ok(), phrases_path.exists(), std::fs::read(&phrases_path).ok())
-        } else {
-            (false, None, false, None)
-        };
-        let prev_prefs = if sync_prefs_enabled && outcome.prefs_merged.applied > 0 {
-            (prefs_path.exists(), std::fs::read(&prefs_path).ok())
-        } else {
-            (false, None)
-        };
-        let prev_udb = if staged_udb.is_some() {
-            (udb_path.exists(), std::fs::read(&udb_path).ok())
-        } else {
-            (false, None)
-        };
-
-        let restore_or_remove = |path: &Path, existed: bool, prev: &Option<Vec<u8>>| {
-            if existed {
-                if let Some(b) = prev {
-                    let _ = settings::atomic_write_bytes(path, b);
+        let commit_res = settings::with_migrate_lock(
+            &data_dir,
+            || -> Result<(XingYuSettings, bool, Option<CandidatePrefStore>, bool, bool, ScopedSyncCursor), String> {
+                let disk_auth_raw = std::fs::read_to_string(data_dir.join("auth_session.json"))
+                    .map_err(|_| "磁盘会话已不存在或已迁移，已取消提交同步".to_string())?;
+                let disk_sess: AuthSession = serde_json::from_str(&disk_auth_raw)
+                    .map_err(|_| "磁盘会话已损坏，已取消提交同步".to_string())?;
+                if disk_sess.user.user_id != sess.user.user_id
+                    || disk_sess.server_url != sess.server_url
+                {
+                    return Err("磁盘账号会话已切换，已取消提交旧账号同步".into());
                 }
-            } else {
-                let _ = std::fs::remove_file(path);
-            }
-        };
-        let rollback_files = |wrote_s: bool, wrote_p: bool, wrote_u: bool| {
-            if wrote_s {
-                restore_or_remove(&settings_path, prev_settings.0, &prev_settings.1);
-                restore_or_remove(&phrases_path, prev_settings.2, &prev_settings.3);
-            }
-            if wrote_p {
-                restore_or_remove(&prefs_path, prev_prefs.0, &prev_prefs.1);
-            }
-            if wrote_u {
-                if prev_udb.0 {
-                    if let Some(ref b) = prev_udb.1 {
-                        let _ = builtin_engine::write_user_freq_atomic_serialized(&udb_path, b);
-                    }
-                } else {
-                    let _ = builtin_engine::remove_user_freq_serialized(&udb_path);
-                }
-            }
-        };
 
-        let mut wrote_s = false;
-        let mut wrote_p = false;
-        let mut wrote_u = false;
+                settings::with_settings_lock(
+                    &data_dir,
+                    || -> Result<(XingYuSettings, bool, Option<CandidatePrefStore>, bool, bool, ScopedSyncCursor), String> {
+                        std::fs::create_dir_all(&pdir)
+                            .map_err(|e| format!("创建账号目录失败: {e}"))?;
+                        let mut locked_next_settings = match std::fs::read_to_string(&settings_path) {
+                            Ok(raw) => serde_json::from_str::<XingYuSettings>(&raw)
+                                .map_err(|e| format!("解析最新设置失败: {e}"))?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                return Err("设置文件缺失，无法确认当前同步授权".into());
+                            }
+                            Err(e) => return Err(format!("读取最新设置失败: {e}")),
+                        };
+                        locked_next_settings.dict.custom_phrases = match std::fs::read_to_string(&phrases_path) {
+                            Ok(raw) => serde_json::from_str(&raw)
+                                .map_err(|e| format!("解析最新账号短语失败: {e}"))?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                            Err(e) => return Err(format!("读取最新账号短语失败: {e}")),
+                        };
+                        if !locked_next_settings.sync.sync_settings
+                            && !locked_next_settings.sync.sync_prefs
+                            && !locked_next_settings.sync.sync_userdb
+                        {
+                            return Err("同步开关已在其他进程关闭，已取消写入同步数据".into());
+                        }
+                        let allow_settings_commit = locked_next_settings.sync.sync_settings;
+                        let allow_prefs_commit = sync_prefs_enabled && locked_next_settings.sync.sync_prefs;
+                        let allow_udb_commit = locked_next_settings.sync.sync_userdb;
 
-        if outcome.settings_updated {
-            let phrases_bytes = serde_json::to_vec_pretty(&staged_settings.dict.custom_phrases)
-                .map_err(|e| SyncError::Network(format!("序列化短语失败: {e}")))?;
-            settings::atomic_write_bytes(&phrases_path, &phrases_bytes)
-                .map_err(|e| SyncError::Network(format!("本地保存同步短语失败: {e}")))?;
-            let mut disk_s = staged_settings.clone();
-            disk_s.dict.custom_phrases.clear();
-            if let Err(e) = disk_s.save_atomic(&settings_path) {
-                restore_or_remove(&phrases_path, prev_settings.2, &prev_settings.3);
-                return Err(SyncError::Network(format!("本地保存同步设置失败: {e}")));
-            }
-            wrote_s = true;
-        }
-        if sync_prefs_enabled && outcome.prefs_merged.applied > 0 {
-            if let Err(e) = staged_prefs.save_atomic(&prefs_path) {
-                rollback_files(wrote_s, false, false);
-                return Err(SyncError::Network(format!("本地保存同步偏好失败: {e}")));
-            }
-            wrote_p = true;
-        }
-        if let Some((_, _, ref udb_bytes, _)) = staged_udb {
-            if let Err(e) = builtin_engine::write_user_freq_atomic_serialized(&udb_path, udb_bytes) {
-                rollback_files(wrote_s, wrote_p, false);
-                return Err(SyncError::Network(format!("本地保存同步词频失败: {e}")));
-            }
-            wrote_u = true;
-        }
-        let next_cursor = ScopedSyncCursor {
-            sync_rev: outcome.server_rev,
-            prefs_sync_rev: if sync_prefs_enabled {
-                outcome.server_rev
-            } else {
-                self.prefs_sync_rev
+                        // BAR04 + MIG13-C: Preserve latest disk phrases across merge_remote, then merge ONLY genuinely
+                        // new remote phrases (not already in preflight_phrases!) so concurrent local deletions are respected!
+                        let disk_phrases = locked_next_settings.dict.custom_phrases.clone();
+                        let s_file_changed = allow_settings_commit
+                            && outcome.settings_updated
+                            && locked_next_settings.merge_remote(&staged_settings);
+                        locked_next_settings.dict.custom_phrases = disk_phrases;
+                        let mut p_phrases_changed = false;
+                        if allow_prefs_commit {
+                            for rp in &staged_settings.dict.custom_phrases {
+                                let existed_at_preflight = preflight_phrases
+                                    .iter()
+                                    .any(|bp| bp.abbr == rp.abbr && bp.text == rp.text);
+                                if existed_at_preflight {
+                                    continue;
+                                }
+                                if !locked_next_settings
+                                    .dict
+                                    .custom_phrases
+                                    .iter()
+                                    .any(|p| p.abbr == rp.abbr && p.text == rp.text)
+                                {
+                                    locked_next_settings.dict.custom_phrases.push(rp.clone());
+                                    p_phrases_changed = true;
+                                }
+                            }
+                        }
+                        let locked_settings_changed = s_file_changed || p_phrases_changed;
+
+                        // MIG13-B: Separate disk write flag (write_prefs = applied > 0) from memory refresh
+                        // (committed_prefs = Some(disk_prefs)) so concurrent disk pref edits always refresh memory!
+                        let mut committed_prefs: Option<CandidatePrefStore> = None;
+                        let mut write_prefs = false;
+                        if allow_prefs_commit {
+                            let mut disk_prefs = CandidatePrefStore::load_strict(&prefs_path)
+                                .map_err(|e| format!("读取最新偏好失败: {e}"))?;
+                            if disk_prefs.merge_remote(&staged_prefs.all_records()).applied > 0 {
+                                write_prefs = true;
+                            }
+                            committed_prefs = Some(disk_prefs);
+                        }
+                        let commit_udb = allow_udb_commit && staged_udb.is_some();
+                        // MIG13-A: Strictly read LIVE on-disk sync cursor inside commit lock & abort if another
+                        // process concurrently reset the cursor while this sync was in flight!
+                        let disk_cursor = load_scoped_sync_cursor_strict(
+                            &data_dir,
+                            &sess.server_url,
+                            &sess.user.user_id,
+                        )
+                        .map_err(|e| format!("读取当前账号同步游标失败: {e}"))?;
+                        if disk_cursor.sync_rev < preflight_cursor.sync_rev
+                            || disk_cursor.prefs_sync_rev < preflight_cursor.prefs_sync_rev
+                        {
+                            return Err("同步期间磁盘游标已被重置，已取消旧同步提交".into());
+                        }
+                        let next_cursor = ScopedSyncCursor {
+                            sync_rev: outcome.server_rev.max(disk_cursor.sync_rev),
+                            prefs_sync_rev: if allow_prefs_commit {
+                                outcome.server_rev.max(disk_cursor.prefs_sync_rev)
+                            } else {
+                                disk_cursor.prefs_sync_rev
+                            },
+                        };
+
+                        let read_backup_strict = |p: &Path| -> Result<Option<Vec<u8>>, String> {
+                            match std::fs::read(p) {
+                                Ok(b) => Ok(Some(b)),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                                Err(e) => Err(format!("备份 {} 失败: {e}", p.display())),
+                            }
+                        };
+                        let prev_settings_bytes = if s_file_changed {
+                            read_backup_strict(&settings_path)?
+                        } else {
+                            None
+                        };
+                        let prev_phrases_bytes = if p_phrases_changed {
+                            read_backup_strict(&phrases_path)?
+                        } else {
+                            None
+                        };
+                        let prev_prefs_bytes = if write_prefs {
+                            read_backup_strict(&prefs_path)?
+                        } else {
+                            None
+                        };
+                        let prev_udb_bytes = if commit_udb {
+                            read_backup_strict(&udb_path)?
+                        } else {
+                            None
+                        };
+                        let restore_or_remove_checked = |path: &Path, prev: &Option<Vec<u8>>| -> Result<(), String> {
+                            match prev {
+                                Some(b) => settings::atomic_write_bytes(path, b)
+                                    .map_err(|e| format!("恢复 {} 失败: {e}", path.display())),
+                                None => match std::fs::remove_file(path) {
+                                    Ok(()) => Ok(()),
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                    Err(e) => Err(format!("清理 {} 失败: {e}", path.display())),
+                                },
+                            }
+                        };
+                        let rollback_checked = |ws: bool, wph: bool, wp: bool, wu: bool| -> Result<(), String> {
+                            let mut errs: Vec<String> = Vec::new();
+                            if ws {
+                                if let Err(e) = restore_or_remove_checked(&settings_path, &prev_settings_bytes) {
+                                    errs.push(e);
+                                }
+                            }
+                            if wph {
+                                if let Err(e) = restore_or_remove_checked(&phrases_path, &prev_phrases_bytes) {
+                                    errs.push(e);
+                                }
+                            }
+                            if wp {
+                                if let Err(e) = restore_or_remove_checked(&prefs_path, &prev_prefs_bytes) {
+                                    errs.push(e);
+                                }
+                            }
+                            if wu {
+                                let ur = match &prev_udb_bytes {
+                                    Some(b) => builtin_engine::write_user_freq_atomic_serialized(&udb_path, b)
+                                        .map_err(|e| format!("恢复 {} 失败: {e}", udb_path.display())),
+                                    None => builtin_engine::remove_user_freq_serialized(&udb_path)
+                                        .map_err(|e| format!("清理 {} 失败: {e}", udb_path.display())),
+                                };
+                                if let Err(e) = ur {
+                                    errs.push(e);
+                                }
+                            }
+                            if errs.is_empty() {
+                                Ok(())
+                            } else {
+                                Err(errs.join("；"))
+                            }
+                        };
+                        let format_rb = |op_err: String, ws: bool, wph: bool, wp: bool, wu: bool| -> String {
+                            match rollback_checked(ws, wph, wp, wu) {
+                                Ok(()) => format!("{op_err}（已完整回滚）"),
+                                Err(rb) => format!("{op_err}（且回滚未完全成功: {rb}）"),
+                            }
+                        };
+
+                        let mut wrote_s = false;
+                        let mut wrote_ph = false;
+                        let mut wrote_p = false;
+                        let mut wrote_u = false;
+
+                        if p_phrases_changed {
+                            let phrases_bytes = serde_json::to_vec_pretty(&locked_next_settings.dict.custom_phrases)
+                                .map_err(|e| format!("序列化短语失败: {e}"))?;
+                            settings::atomic_write_bytes(&phrases_path, &phrases_bytes)
+                                .map_err(|e| format!("本地保存同步短语失败: {e}"))?;
+                            wrote_ph = true;
+                        }
+                        if s_file_changed {
+                            let mut disk_s = locked_next_settings.clone();
+                            disk_s.dict.custom_phrases.clear();
+                            if let Err(e) = disk_s.save_atomic(&settings_path) {
+                                return Err(format_rb(format!("本地保存同步设置失败: {e}"), false, wrote_ph, false, false));
+                            }
+                            wrote_s = true;
+                        }
+                        if write_prefs {
+                            if let Some(ref cp) = committed_prefs {
+                                if let Err(e) = cp.save_atomic(&prefs_path) {
+                                    return Err(format_rb(format!("本地保存同步偏好失败: {e}"), wrote_s, wrote_ph, false, false));
+                                }
+                                wrote_p = true;
+                            }
+                        }
+                        if commit_udb {
+                            if let Some((_, _, ref udb_bytes, _)) = staged_udb {
+                                if let Err(e) = builtin_engine::write_user_freq_atomic_serialized(&udb_path, udb_bytes) {
+                                    return Err(format_rb(format!("本地保存同步词频失败: {e}"), wrote_s, wrote_ph, wrote_p, false));
+                                }
+                                wrote_u = true;
+                            }
+                        }
+                        if let Err(e) = save_scoped_sync_cursor(&data_dir, &sess.server_url, &sess.user.user_id, &next_cursor) {
+                            return Err(format_rb(format!("本地保存同步游标失败: {e}"), wrote_s, wrote_ph, wrote_p, wrote_u));
+                        }
+                        Ok((
+                            locked_next_settings,
+                            locked_settings_changed,
+                            committed_prefs,
+                            allow_prefs_commit,
+                            commit_udb,
+                            next_cursor,
+                        ))
+                    },
+                )
             },
-        };
-        if let Err(e) = save_scoped_sync_cursor(&self.data_dir, &sess.server_url, &sess.user.user_id, &next_cursor) {
-            rollback_files(wrote_s, wrote_p, wrote_u);
-            return Err(SyncError::Network(format!("本地保存同步游标失败: {e}")));
-        }
+        )
+        .map_err(SyncError::Network)?;
 
-        // All disk persistence succeeded — commit staged state cleanly!
+        let (final_next_settings, final_settings_changed, final_prefs, commit_prefs, commit_udb, next_cursor) =
+            commit_res;
+
+        // All disk persistence succeeded — commit staged state strictly gated by live commit flags!
+        // MIG13-C: Also refresh in-memory settings/phrases whenever concurrent disk deletions/edits
+        // caused `final_next_settings.dict.custom_phrases` to differ from `self.settings`!
         let mut rev_bumped = false;
-        if outcome.settings_updated {
-            self.settings = staged_settings;
+        let mem_phrases_differ = final_next_settings.dict.custom_phrases.len()
+            != self.settings.dict.custom_phrases.len()
+            || final_next_settings
+                .dict
+                .custom_phrases
+                .iter()
+                .zip(self.settings.dict.custom_phrases.iter())
+                .any(|(a, b)| {
+                    a.abbr != b.abbr
+                        || a.text != b.text
+                        || a.rank != b.rank
+                        || a.enabled != b.enabled
+                });
+        if final_settings_changed || mem_phrases_differ {
+            let prev_s = self.settings.clone();
+            self.settings = final_next_settings;
             self.clear_ai_state();
             self.displayed_history.clear();
             self.builtin.reload_extra_dicts(
@@ -2353,25 +3648,30 @@ impl XingYuCore {
                 self.settings.dict.use_extended_dicts,
                 &self.settings.dict.enabled_extra_dicts,
             );
-            self.apply_runtime_options(None);
+            self.apply_settings_delta(&prev_s);
             self.clamp_builtin_page();
             self.bump_revision();
             rev_bumped = true;
         }
-        if sync_prefs_enabled && outcome.prefs_merged.applied > 0 {
-            self.prefs = staged_prefs;
-            self.displayed_history.clear();
-            if !rev_bumped {
-                self.bump_revision();
-                rev_bumped = true;
-            }
-        }
-        if let Some((next_map, next_ts, _, changed)) = staged_udb {
-            self.builtin.commit_staged_user_freq(next_map, next_ts);
-            if changed {
+        if commit_prefs {
+            if let Some(cp) = final_prefs {
+                self.prefs = cp;
+                self.clamp_builtin_page();
                 self.displayed_history.clear();
                 if !rev_bumped {
                     self.bump_revision();
+                    rev_bumped = true;
+                }
+            }
+        }
+        if commit_udb {
+            if let Some((next_map, next_ts, _, changed)) = staged_udb {
+                self.builtin.commit_staged_user_freq(next_map, next_ts);
+                if changed {
+                    self.displayed_history.clear();
+                    if !rev_bumped {
+                        self.bump_revision();
+                    }
                 }
             }
         }
@@ -2766,6 +4066,478 @@ mod grapheme_tests {
         assert!(h_d1 && c_d1.is_none(), "RAW04 digit leaked deleted candidate: {c_d1:?}");
 
         eprintln!("[librime] verified wanxiang_pro CAPS01/ACC01/SHIFT_SPACE/ZERO_CAND/RAW03/RAW04/URL01 regressions");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viterbi_t9_japanese_fkeys_and_next_word_predictions() {
+        let dir = std::env::temp_dir().join(format!("xy_v110_core_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+
+        // 1. Offline Viterbi DP sentence decoding (multi-word sentence beats naive greedy)
+        for ch in "jintiantianqihenhao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let (_, vsnap) = core.snapshot_atomic();
+        let vsnap = vsnap.unwrap();
+        let vtexts: Vec<&str> = vsnap.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            vtexts.iter().any(|t| *t == "今天天气很好"),
+            "Viterbi expected '今天天气很好', got {vtexts:?}"
+        );
+
+        // 2. Contextual next-word prediction + chaining after commit
+        core.clear_composition_and_history();
+        for ch in "nihao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let (_, c) = core.process_key_mapped(0x20, 0);
+        assert_eq!(c.as_deref(), Some("你好"));
+        let (_, idle_snap) = core.snapshot_atomic();
+        let preds = idle_snap.unwrap().next_word_predictions;
+        assert!(
+            preds.iter().any(|p| p == "请问" || p == "吗" || p == "呀"),
+            "expected next-word predictions after '你好', got {preds:?}"
+        );
+        // Commit a predicted word ("请问") and verify chained predictions update!
+        let next_w = core.builtin.commit_predicted_word("请问", true, true);
+        assert_eq!(next_w, "请问");
+        let (_, chain_snap) = core.snapshot_atomic();
+        let chain_preds = chain_snap.unwrap().next_word_predictions;
+        assert!(
+            chain_preds.iter().any(|p| p == "一下" || p == "这个"),
+            "expected chained predictions after '请问', got {chain_preds:?}"
+        );
+        // Idle Backspace clears prediction context cleanly
+        let _ = core.process_key_mapped(0xFF08, 0);
+        assert!(core.snapshot_atomic().1.unwrap().next_word_predictions.is_empty());
+
+        // 3. Professional Japanese IME:
+        //    TEST03: Verify genuine compound DP on a compound NOT in exact JA lexicon (`ashitakaigi` -> `明日会議`),
+        //    plus curated name `hoshinoerika` -> `星野絵里香` and F6/F7/F8/F9/F10 script conversion!
+        core.toggle_mode(2); // enter jaroomaji
+        assert!(
+            !crate::ja_dict::has_exact_ja_entry("ashitakaigi"),
+            "TEST03 compound test word must NOT be in exact JA lexicon"
+        );
+        for ch in "ashitakaigi".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let dp_texts: Vec<String> = core
+            .snapshot_atomic()
+            .1
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert!(
+            dp_texts.iter().any(|t| t == "明日会議"),
+            "TEST03 compound DP failed for ashitakaigi: {dp_texts:?}"
+        );
+        core.clear_composition_and_history();
+        for ch in "hoshinoerika".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let (_, jsnap) = core.snapshot_atomic();
+        let jsnap = jsnap.unwrap();
+        let jtexts: Vec<&str> = jsnap.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            jtexts.iter().any(|t| *t == "星野絵里香"),
+            "Japanese expected '星野絵里香', got {jtexts:?}"
+        );
+        // F7 -> Katakana, F8 -> Halfwidth Katakana, F10 cycles lower -> UPPER -> Capitalized, Enter commits converted text!
+        assert!(core.process_key_mapped(0xFFC4, 0).0); // F7
+        assert_eq!(
+            core.snapshot_atomic().1.unwrap().candidates[0].text,
+            "ホシノエリカ"
+        );
+        assert!(core.process_key_mapped(0xFFC5, 0).0); // F8
+        assert_eq!(
+            core.snapshot_atomic().1.unwrap().candidates[0].text,
+            "ﾎｼﾉｴﾘｶ"
+        );
+        assert!(core.process_key_mapped(0xFFC7, 0).0); // F10 #1 -> lower
+        assert_eq!(
+            core.snapshot_atomic().1.unwrap().candidates[0].text,
+            "hoshinoerika"
+        );
+        assert!(core.process_key_mapped(0xFFC7, 0).0); // F10 #2 -> UPPER
+        assert_eq!(
+            core.snapshot_atomic().1.unwrap().candidates[0].text,
+            "HOSHINOERIKA"
+        );
+        assert!(core.process_key_mapped(0xFFC7, 0).0); // F10 #3 -> Capitalized
+        assert_eq!(
+            core.snapshot_atomic().1.unwrap().candidates[0].text,
+            "Hoshinoerika"
+        );
+        let (h_ent, c_ent) = core.process_key_mapped(0xFF0D, 0);
+        assert!(h_ent && c_ent.as_deref() == Some("Hoshinoerika"));
+
+        // 4. T9 9-key Chinese decoding (`64426` -> `你好`), left-bar syllable lock (`ni`), Backspace unlock, and partial commit!
+        core.toggle_mode(2); // back to Chinese
+        core.settings.input.mobile_layout = "t9".into();
+        core.apply_runtime_options(None);
+        for d in "64426".chars() {
+            let (h, c) = core.process_key_mapped(d as i32, 0);
+            assert!(h && c.is_none(), "T9 digit {d} should compose");
+        }
+        let (_, t9_snap) = core.snapshot_atomic();
+        let t9_snap = t9_snap.unwrap();
+        assert!(
+            t9_snap.candidates.iter().any(|c| c.text == "你好"),
+            "T9 '64426' expected '你好', got {:?}",
+            t9_snap.candidates
+        );
+        assert!(
+            t9_snap.t9_syllables.iter().any(|s| s == "ni"),
+            "T9 '64426' sidebar expected 'ni', got {:?}",
+            t9_snap.t9_syllables
+        );
+        // Lock syllable "ni" -> raw becomes "ni'426", then Backspace on locked "ni'" after draining 426 unlocks back to "64"!
+        assert!(core.builtin.pick_t9_syllable("ni"));
+        assert_eq!(core.active_raw_input(), "ni'426");
+        let (_, locked_snap) = core.snapshot_atomic();
+        let locked_snap = locked_snap.unwrap();
+        assert!(
+            locked_snap.candidates.iter().any(|c| c.text == "你好"),
+            "T9 locked 'ni'426' expected '你好', got {:?}",
+            locked_snap.candidates
+        );
+        // Partial commit '你' leaves '426'
+        let idx_ni = locked_snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "你")
+            .expect("T9 locked 'ni'426' should include partial candidate '你'");
+        let commit_ni = core.select_displayed_candidate(idx_ni);
+        assert_eq!(commit_ni.as_deref(), Some("你"));
+        assert_eq!(core.active_raw_input(), "426");
+
+        // Test Backspace unlocking a trailing locked syllable (`ni'` -> `64`)
+        core.clear_composition_and_history();
+        for d in "64".chars() {
+            assert!(core.process_key_mapped(d as i32, 0).0);
+        }
+        assert!(core.builtin.pick_t9_syllable("ni"));
+        assert_eq!(core.active_raw_input(), "ni'");
+        assert!(core.process_key_mapped(0xFF08, 0).0);
+        assert_eq!(core.active_raw_input(), "64");
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_round1_core_regressions() {
+        let dir = std::env::temp_dir().join(format!("xy_r1_reg_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+
+        // TW01: Word-boundary S2TW never cross-word-corrupts 学生发言 / 医生发现 / 必须发送 / 唯一只有
+        assert_eq!(crate::builtin_engine::convert_s2tw("学生发言"), "學生發言");
+        assert_eq!(crate::builtin_engine::convert_s2tw("医生发现"), "醫生發現");
+        assert_eq!(crate::builtin_engine::convert_s2tw("必须发送"), "必須發送");
+        assert_eq!(crate::builtin_engine::convert_s2tw("唯一只有"), "唯一只有");
+        assert_eq!(crate::builtin_engine::convert_s2tw("皇后后面"), "皇后後面");
+        assert_eq!(crate::builtin_engine::convert_s2tw("网络软件鼠标"), "網絡軟件鼠標");
+        assert_eq!(crate::builtin_engine::convert_s2tw("一只猫"), "一隻貓");
+
+        // LM01: `buhaoba` keeps `(text, last_word)` states distinct so 好→吧 beats 不好把
+        for ch in "buhaoba".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let buhaoba = core.snapshot_atomic().1.unwrap();
+        assert_eq!(
+            buhaoba.candidates.first().map(|c| c.text.as_str()),
+            Some("不好吧"),
+            "LM01 expected '不好吧' first, got {:?}",
+            buhaoba.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // LM02: 17-syllable sentence decodes in full (not truncated at 16!)
+        core.clear_composition_and_history();
+        for ch in "womenjintianwanshangyiqiquchifanranhouhuijiashuijiao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let long_snap = core.snapshot_atomic().1.unwrap();
+        let top_long = long_snap.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+        assert!(
+            top_long.chars().count() >= 15,
+            "LM02 expected full 17-char sentence, got {top_long:?}"
+        );
+
+        // PR01: Chinese '了解' NEVER predicts Japanese 'しました'
+        core.clear_composition_and_history();
+        core.builtin.record_external_commit("了解", true, true);
+        let cn_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
+        assert!(
+            !cn_preds.iter().any(|p| p.contains("しました")),
+            "PR01 leaked Japanese prediction in CN mode: {cn_preds:?}"
+        );
+        assert!(cn_preds.iter().any(|p| p == "一下" || p == "了"), "CN 了解 preds: {cn_preds:?}");
+
+        // PR02: Traditional Chinese commits ('請問', '我們', '天氣') retain predictions in Traditional
+        core.toggle_mode(1); // enter Taiwan Traditional
+        core.builtin.record_external_commit("請問", true, true);
+        let tw_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
+        assert!(
+            tw_preds.iter().any(|p| p == "這個" || p == "一下"),
+            "PR02 missing Traditional predictions for 請問: {tw_preds:?}"
+        );
+        core.toggle_mode(1); // back to Simplified
+
+        // PR03: Punctuation commit resets prediction context; idle Backspace bumps revision when clearing
+        core.builtin.record_external_commit("你好", true, true);
+        assert!(!core.snapshot_atomic().1.unwrap().next_word_predictions.is_empty());
+        let (hp, cp) = core.process_key_mapped(b'.' as i32, 0);
+        assert!(hp && cp.as_deref() == Some("。"));
+        assert!(
+            core.snapshot_atomic().1.unwrap().next_word_predictions.is_empty(),
+            "PR03 period commit must clear predictions"
+        );
+        core.builtin.record_external_commit("你好", true, true);
+        let rev_before = core.state_revision();
+        let _ = core.process_key_mapped(0xFF08, 0);
+        assert!(
+            core.state_revision() > rev_before,
+            "PR03 idle Backspace clearing predictions must bump revision"
+        );
+
+        // TEST01 / BG02 / BG06 / BG07: Verify 8th commit triggers background async flush WITHOUT manual flush,
+        // verify two consecutive ephemeral words never leak to freq or bigrams, and verify BG07 learning-off gate!
+        let async_dir = std::env::temp_dir().join(format!("xy_async8_{}", uuid::Uuid::new_v4()));
+        {
+            let mut async_core = XingYuCore::open(&async_dir).unwrap();
+            for i in 0..8 {
+                let w = format!("异测{i}");
+                async_core.builtin.record_external_commit(&w, true, true);
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                // Wait up to 2s for background async flush (WITHOUT calling flush_user_freq!)
+                let mut flushed_async = false;
+                for _ in 0..80 {
+                    if let (Ok(fr), Ok(bg)) = (
+                        std::fs::read_to_string(async_dir.join("builtin_user_freq.json")),
+                        std::fs::read_to_string(async_dir.join("builtin_user_bigrams.json")),
+                    ) {
+                        if fr.contains("异测7") && bg.contains("cn\\t异测6\\t异测7") {
+                            flushed_async = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                assert!(flushed_async, "TEST01/BG06 8th commit did not asynchronously flush both freq and 8th bigram!");
+            }
+            #[cfg(target_os = "ios")]
+            {
+                // TEST04: On iOS, background thread spawning is intentionally disabled; verify explicit flush persists 8th bigram!
+                assert!(async_core.builtin.flush_user_freq().is_ok());
+                let fr = std::fs::read_to_string(async_dir.join("builtin_user_freq.json")).unwrap();
+                let bg = std::fs::read_to_string(async_dir.join("builtin_user_bigrams.json")).unwrap();
+                assert!(fr.contains("异测7") && bg.contains("cn\\t异测6\\t异测7"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&async_dir);
+
+        core.builtin.record_external_commit("正常甲", true, true);
+        core.builtin.record_external_commit("正常乙", true, true);
+        assert!(core.builtin.flush_user_freq().is_ok());
+        let bg_pos_raw = std::fs::read_to_string(dir.join("builtin_user_bigrams.json")).expect("normal bigram file must exist");
+        let bg_pos_map: std::collections::HashMap<String, u32> = serde_json::from_str(&bg_pos_raw).expect("valid bigram json");
+        assert!(bg_pos_map.get("cn\t正常甲\t正常乙").copied().unwrap_or(0) >= 1, "TEST01 positive normal bigram missing: {bg_pos_raw}");
+        let rev_eph = core.state_revision();
+        core.set_ephemeral_no_learn(true);
+        assert!(core.state_revision() > rev_eph, "BG05 ephemeral toggle must bump revision");
+        // Two consecutive ephemeral words must produce ZERO freq and ZERO ephemeral->ephemeral bigram!
+        core.builtin.record_external_commit("秘密甲", true, true);
+        core.builtin.record_external_commit("秘密乙", true, true);
+        core.set_ephemeral_no_learn(false);
+        core.builtin.record_external_commit("正常词", true, true);
+        // BG07: Word committed while learn_new_word=false must NOT become prev word when learning turns back ON!
+        core.builtin.record_external_commit("禁学前词", false, false);
+        core.builtin.record_external_commit("复学后词", true, true);
+        assert!(core.builtin.flush_user_freq().is_ok());
+        let bg_txt = std::fs::read_to_string(dir.join("builtin_user_bigrams.json")).expect("bigram file must exist");
+        let freq_txt = std::fs::read_to_string(dir.join("builtin_user_freq.json")).expect("freq file must exist");
+        assert!(!bg_txt.contains("秘密甲") && !bg_txt.contains("秘密乙"), "BG02 leaked ephemeral word into bigrams: {bg_txt}");
+        assert!(!freq_txt.contains("秘密甲") && !freq_txt.contains("秘密乙"), "BG02 leaked ephemeral word into freq: {freq_txt}");
+        assert!(!bg_txt.contains("禁学前词"), "BG07 leaked non-learnable prev word into bigrams: {bg_txt}");
+
+        // TW01 / TW02 / PR02 / PR03 / PR04 / PR05 regressions (including ALL explicit phrases in xingyu_s2tw.tsv!)
+        assert_eq!(crate::builtin_engine::convert_s2tw("女生发言"), "女生發言");
+        assert_eq!(crate::builtin_engine::convert_s2tw("星期一只有"), "星期一只有");
+        assert_eq!(crate::builtin_engine::convert_s2tw("一只猫"), "一隻貓");
+        assert_eq!(crate::builtin_engine::convert_s2tw("吃意大利面"), "吃意大利麵");
+        assert_eq!(crate::builtin_engine::convert_s2tw("吃牛肉面"), "吃牛肉麵");
+        assert_eq!(crate::builtin_engine::convert_s2tw("吃葡萄干"), "吃葡萄乾");
+        assert_eq!(crate::builtin_engine::convert_s2tw("葡萄干的价格"), "葡萄乾的價格");
+        assert_eq!(crate::builtin_engine::convert_s2tw("皇后的故事"), "皇后的故事");
+        assert_eq!(crate::builtin_engine::convert_s2tw("牛肉面的味道"), "牛肉麵的味道");
+        assert_eq!(crate::builtin_engine::convert_s2tw("看里程表"), "看里程錶");
+        for line in include_str!("../../../shared/dicts/xingyu_s2tw.tsv").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split('\t');
+            if let (Some(src), Some(dst)) = (it.next(), it.next()) {
+                if src.chars().count() >= 2 {
+                    assert_eq!(
+                        crate::builtin_engine::convert_s2tw(src),
+                        dst,
+                        "TW02 explicit S2TW phrase rule broken for {src}"
+                    );
+                }
+            }
+        }
+        assert_eq!(crate::builtin_engine::to_simplified_lookup_key("回覆"), "回复");
+        assert_eq!(crate::builtin_engine::to_simplified_lookup_key("複製"), "复制");
+        assert_eq!(crate::builtin_engine::to_simplified_lookup_key("覆盖"), "覆盖");
+        core.clear_composition_and_history();
+        core.toggle_mode(1); // TW mode
+        for ch in "xuanshoubiaoxian".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let xsbx = core.snapshot_atomic().1.unwrap();
+        assert!(
+            xsbx.candidates.iter().any(|c| c.text == "選手表現"),
+            "TW01 double-converted xuanshoubiaoxian: {:?}",
+            xsbx.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        core.clear_composition_and_history();
+        // TW04: Cross-segment Viterbi in TW mode (牛肉 + 面 -> 牛肉麵)
+        for ch in "niuroumian".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let nrm = core.snapshot_atomic().1.unwrap();
+        assert!(
+            nrm.candidates.iter().any(|c| c.text == "牛肉麵"),
+            "TW04 cross-segment Viterbi failed to produce 牛肉麵: {:?}",
+            nrm.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        core.clear_composition_and_history();
+        core.toggle_mode(1); // back to CN
+        // PR03: CN 星野 predictions must NOT contain Japanese kana/kanji
+        core.builtin.record_external_commit("星野", true, true);
+        let cn_xy = core.snapshot_atomic().1.unwrap().next_word_predictions;
+        assert!(!cn_xy.iter().any(|w| w == "絵里香" || w == "えりか"), "PR03 leaked JA into CN preds: {cn_xy:?}");
+        // PR04: Idle half-width ASCII '.' in ascii_punct mode must clear predictions and bump revision
+        core.toggle_mode(3); // ascii_punct ON first
+        core.builtin.record_external_commit("你好", true, true);
+        assert!(!core.snapshot_atomic().1.unwrap().next_word_predictions.is_empty(), "PR04 setup must have active preds");
+        let rev_p4 = core.state_revision();
+        let (hp4, _) = core.process_key_mapped(b'.' as i32, 0);
+        assert!(!hp4, "PR04 half-width period passes through");
+        assert!(core.snapshot_atomic().1.unwrap().next_word_predictions.is_empty(), "PR04 failed to clear preds");
+        assert!(core.state_revision() > rev_p4, "PR04 failed to bump revision");
+        core.toggle_mode(3); // ascii_punct OFF
+        // PR05: Bracket select-char updates context instead of keeping stale pre-bracket predictions
+        core.builtin.record_external_commit("你好", true, true);
+        for ch in "wode".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let (_, br_c) = core.process_key_mapped(b'[' as i32, 0);
+        assert_eq!(br_c.as_deref(), Some("我"));
+        let after_br_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
+        assert!(!after_br_preds.iter().any(|p| p == "请问"), "PR05 kept stale pre-bracket predictions: {after_br_preds:?}");
+
+        // AND13: AI transport policy rejects public plain HTTP with Bearer token, allows LAN/loopback & HTTPS
+        assert!(crate::ai_client::validate_ai_endpoint_transport("http://api.example.com/v1/convert", "sk-secret").is_err());
+        assert!(crate::ai_client::validate_ai_endpoint_transport("http://192.168.1.1.evil.com/v1/convert", "sk-secret").is_err());
+        assert!(crate::ai_client::validate_ai_endpoint_transport("http://192.168.1.10:8080/v1/convert", "sk-secret").is_ok());
+        assert!(crate::ai_client::validate_ai_endpoint_transport("http://127.0.0.1:11434/v1/convert", "sk-secret").is_ok());
+        assert!(crate::ai_client::validate_ai_endpoint_transport("https://api.example.com/v1/convert", "sk-secret").is_ok());
+
+        // JA01 / JA02 / JA03: page_size ceiling, nav arrow disengages override, accent mode ignores override
+        core.clear_composition_and_history();
+        core.settings.input.page_size = 5;
+        core.toggle_mode(2); // jaroomaji
+        for ch in "ka".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        assert!(core.process_key_mapped(0xFFC5, 0).0); // F8 -> ｶ
+        let f8_snap = core.snapshot_atomic().1.unwrap();
+        assert_eq!(f8_snap.candidates[0].text, "ｶ");
+        assert!(f8_snap.candidates.len() <= 5, "JA02 exceeded page_size: {}", f8_snap.candidates.len());
+        // JA01: Down arrow disengages override and selects next candidate cleanly
+        assert!(core.process_key_mapped(0xFF54, 0).0); // Down
+        let (_, sp_commit) = core.process_key_mapped(0x20, 0);
+        assert_ne!(sp_commit.as_deref(), Some("ｶ"), "JA01 Down+Space must not stay stuck on ｶ");
+        // JA03: Entering accent picker via Ctrl+Shift+' clears ja_override
+        for ch in "nihon".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        assert!(core.process_key_mapped(0xFFC5, 0).0); // F8
+        assert!(core.process_key_mapped(0x27, (1 << 0) | (1 << 2)).0); // Ctrl+Shift+'
+        assert!(core.process_key_mapped(b'a' as i32, 0).0);
+        let (_, acc_commit) = core.process_key_mapped(b'1' as i32, 0);
+        assert_eq!(acc_commit.as_deref(), Some("á"), "JA03 accent commit hijacked by ja_override");
+        core.toggle_mode(2); // back to CN
+
+        // T902 / T903 / T904 / T905 / T906 / TEST02
+        core.clear_composition_and_history();
+        let prev_s = core.settings.clone();
+        core.settings.input.mobile_layout = "t9".into();
+        // TEST02: Enable smart_punct_after_number BEFORE typing T9 digits and assert `!last_was_digit` after EACH key!
+        core.settings.input.smart_punct_after_number = true;
+        core.apply_settings_delta(&prev_s);
+        for d in "64426".chars() {
+            assert!(core.process_key_mapped(d as i32, 0).0);
+            assert!(!core.last_was_digit, "T906/TEST02 T9 digit {d} must NOT set last_was_digit");
+        }
+        // T902: Raw ASCII letter cannot mix into T9 buffer
+        assert!(core.process_key_mapped(b'a' as i32, 0).0);
+        assert_eq!(core.active_raw_input(), "64426");
+        // T903: Invalid syllable 'mh' rejected on 64; valid 'ni' and 'hao' accepted
+        assert!(!core.builtin.pick_t9_syllable("mh"));
+        assert!(core.builtin.pick_t9_syllable("ni"));
+        assert!(core.builtin.pick_t9_syllable("hao"));
+        assert_eq!(core.active_raw_input(), "ni'hao'");
+        // T904: Full-locked 2-syllable buffer still emits 1st-syllable partial candidate '你'
+        let t9_full_locked = core.snapshot_atomic().1.unwrap();
+        assert!(
+            t9_full_locked.candidates.iter().any(|c| c.text == "你"),
+            "T904 missing partial '你' on ni'hao'"
+        );
+        // T905: Reloading identical T9 settings preserves fully-locked 'ni'hao'', switching to qwerty clears it!
+        let same_s = core.settings.clone();
+        core.apply_settings_delta(&same_s);
+        assert_eq!(core.active_raw_input(), "ni'hao'");
+        // Commit 你好, then '.' MUST be Chinese '。' (not decimal '.' from T906!)
+        let (_, t9_c) = core.process_key_mapped(0x20, 0);
+        assert_eq!(t9_c.as_deref(), Some("你好"));
+        let (_, dot_c) = core.process_key_mapped(b'.' as i32, 0);
+        assert_eq!(dot_c.as_deref(), Some("。"), "T906 period misclassified as decimal after T9 commit");
+        // Positive control: KB02 literal digit commit keeps smart_punct_after_number active (3.14 -> '.')
+        core.mark_literal_digit_commit();
+        assert!(core.last_was_digit, "KB02/TEST02 mark_literal_digit_commit must set last_was_digit");
+        let (_, dec_c) = core.process_key_mapped(b'.' as i32, 0);
+        assert_eq!(dec_c.as_deref(), Some("."), "KB02/TEST02 literal digit decimal dot failed");
+        core.settings.input.smart_punct_after_number = false;
+
+        // T903: 583 locks lve (and normalizes lue -> lve) with valid candidates
+        for d in "583".chars() {
+            assert!(core.process_key_mapped(d as i32, 0).0);
+        }
+        assert!(core.builtin.pick_t9_syllable("lue"));
+        assert_eq!(core.active_raw_input(), "lve'");
+        assert!(!core.snapshot_atomic().1.unwrap().candidates.is_empty());
+
+        // AND03 / BAR02 / KB05: Unrelated setting change preserves live JA / TW / Full-shape mode
+        core.clear_composition_and_history();
+        core.toggle_mode(2); // enter JA
+        core.toggle_mode(5); // enter full-shape
+        let prev_u = core.settings.clone();
+        core.settings.appearance.floating_bar.show_floating_bar = false;
+        core.apply_settings_delta(&prev_u);
+        let snap_after = core.snapshot_atomic().1.unwrap();
+        assert!(snap_after.is_ja_mode, "delta update reset live JA mode");
+        assert!(snap_after.is_full_shape, "delta update reset live full_shape mode");
+
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
     }

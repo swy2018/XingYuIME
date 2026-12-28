@@ -14,11 +14,12 @@
 namespace xingyu::ui {
 
 struct FloatingBarConfig {
-    bool show_floating_bar = true;
+    bool show_floating_bar = false;
     bool auto_hide_edge = false;
     bool show_cn_en_btn = true;
     bool show_trad_ja_btn = true;
     bool show_punct_btn = true;
+    bool show_shape_btn = true;
     bool show_ai_badge_btn = true;
     bool show_symbol_btn = true;
     bool show_settings_btn = true;
@@ -29,6 +30,7 @@ struct FloatingBarStatus {
     bool is_traditional = false;
     bool is_ja = false;
     bool is_ascii_punct = false;
+    bool is_full_shape = false;
     bool ai_loading = false;
 
     bool operator==(const FloatingBarStatus& o) const {
@@ -36,6 +38,7 @@ struct FloatingBarStatus {
                is_traditional == o.is_traditional &&
                is_ja == o.is_ja &&
                is_ascii_punct == o.is_ascii_punct &&
+               is_full_shape == o.is_full_shape &&
                ai_loading == o.ai_loading;
     }
     bool operator!=(const FloatingBarStatus& o) const { return !(*this == o); }
@@ -52,7 +55,7 @@ public:
     void SetSuppressed(bool suppressed);
     HWND hwnd() const { return hwnd_; }
 
-    // action: "toggle_cn_en" | "cycle_lang" | "toggle_punct" | "ai" | "accent" | "settings"
+    // action: "toggle_cn_en" | "cycle_lang" | "toggle_punct" | "toggle_shape" | "ai" | "accent" | "settings" | "hide_bar"
     std::function<void(const std::string&)> on_action;
 
 private:
@@ -85,7 +88,7 @@ private:
     int last_swp_w_ = 0;
     int last_swp_h_ = 0;
     bool has_pos_ = false;
-    bool suppressed_ = false;
+    bool suppressed_ = true;
     bool dragging_ = false;
     bool dragged_moved_ = false;
     int pressed_btn_ = -1;

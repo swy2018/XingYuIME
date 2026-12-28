@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
@@ -57,6 +59,7 @@ class XingYuImeService : InputMethodService() {
     private var currentRevision: Long = 0L
     private var panelMode: PanelMode = PanelMode.LETTERS
     private var shiftState: Int = 0 // 0=lower, 1=single-upper, 2=caps-lock
+    private var shiftIsAuto: Boolean = false
     private var lastShiftTapMs: Long = 0L
     private var sensitiveField: Boolean = false
     private var noPersonalizedLearning: Boolean = false
@@ -64,8 +67,27 @@ class XingYuImeService : InputMethodService() {
     private var lastNoPersonalizedLearning: Boolean = false
     private var aiEnabledInSettings: Boolean = false
     private var shiftCommitAscii: Boolean = true
-    private var activeAccountKey: String = "local"
+    private var activeAccountKey: String? = null
     private var inputModeLabel: String = "全拼"
+    private var mobileLayout: String = "qwerty" // "qwerty" | "t9"
+    private var keyboardHeightMode: String = "normal" // "compact" | "normal" | "tall"
+    private var oneHandedMode: String = "off" // "off" | "left" | "right"
+    private var hapticFeedbackEnabled: Boolean = true
+    private var keyPopupPreviewEnabled: Boolean = true
+    private var autoCapitalizeEnabled: Boolean = true
+    private var doubleSpacePeriodEnabled: Boolean = true
+    private var nextWordPredictionEnabled: Boolean = true
+    private var lastEnSpaceMs: Long = 0L
+    private var lastEnSpacePos: Int = -1
+    private var lastEnSpaceContext: String? = null
+    private var lastKnownSelStart: Int = -1
+    private var lastKnownSelEnd: Int = -1
+    private var expectedSelfSpaceSel: Int = -1
+    private val expectedSelfCommitSels: ArrayDeque<Int> = ArrayDeque(4)
+    private var mobileLayoutGen: Long = 0L
+    private var oneHandedGen: Long = 0L
+    private var diskReloadGen: Long = 0L
+    private var backspaceRepeatTicks: Int = 0
     private var candidateGridExpanded: Boolean = false
     private var inlineAccentTarget: Char? = null
     private var numbersAsciiSubPage: Boolean = false
@@ -101,6 +123,30 @@ class XingYuImeService : InputMethodService() {
     private var spaceKeyBtn: TextView? = null
     private var punctKeyBtn: TextView? = null
     private var enterKeyBtn: TextView? = null
+    private var t9SidebarList: LinearLayout? = null
+    private var t9Key1Btn: TextView? = null
+    private var t9ClearBtn: TextView? = null
+    private var t9EnterBtn: TextView? = null
+    private var layoutTogglePill: TextView? = null
+    private var oneHandTogglePill: TextView? = null
+    private val keyHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.RIGHT
+        typeface = Typeface.DEFAULT
+    }
+
+    private inner class KeyCapView(
+        context: Context,
+        var cornerHint: String = "",
+    ) : TextView(context) {
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (cornerHint.isNotEmpty() && width > 0 && height > 0) {
+                keyHintPaint.textSize = dp(9f).toFloat()
+                keyHintPaint.color = ColorUtils.setAlphaComponent(skin.labelColor, 175)
+                canvas.drawText(cornerHint, width - dp(4f).toFloat(), dp(10.5f).toFloat(), keyHintPaint)
+            }
+        }
+    }
 
     private class CandSlotState {
         var downRev: Long = -1L
@@ -118,14 +164,22 @@ class XingYuImeService : InputMethodService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private lateinit var outerRoot: FrameLayout
+    private lateinit var keyPopupBubble: TextView
     private lateinit var rootContainer: LinearLayout
     private lateinit var topHeaderBar: FrameLayout
     private lateinit var toolbarRow: LinearLayout
+    private lateinit var predictionBar: LinearLayout
+    private lateinit var predictionStrip: LinearLayout
     private lateinit var composingContainer: LinearLayout
     private lateinit var preeditTextView: TextView
     private lateinit var aiTriggerBtn: TextView
     private lateinit var selectFirstBtn: TextView
     private lateinit var selectLastBtn: TextView
+    private lateinit var jaHiraBtn: TextView
+    private lateinit var jaKataBtn: TextView
+    private lateinit var jaHalfKataBtn: TextView
+    private lateinit var jaAsciiBtn: TextView
     private lateinit var expandGridBtn: TextView
     private lateinit var candidateScrollView: HorizontalScrollView
     private lateinit var candidateStrip: LinearLayout
@@ -140,10 +194,13 @@ class XingYuImeService : InputMethodService() {
         override fun run() {
             if (!backspaceRepeating || !isInputViewShown || backspaceSessionGen != inputSessionGen) {
                 backspaceRepeating = false
+                backspaceRepeatTicks = 0
                 return
             }
+            backspaceRepeatTicks += 1
             performBackspace(isRepeat = true)
-            mainHandler.postDelayed(this, 65L)
+            val delay = if (backspaceRepeatTicks >= 8) 38L else 65L
+            mainHandler.postDelayed(this, delay)
         }
     }
 
@@ -192,8 +249,43 @@ class XingYuImeService : InputMethodService() {
 
     private fun stopRepeaterAndPoller() {
         backspaceRepeating = false
+        backspaceRepeatTicks = 0
         mainHandler.removeCallbacks(backspaceRepeater)
         mainHandler.removeCallbacks(aiPoller)
+        hideKeyPopup()
+    }
+
+    private fun showKeyPopup(anchor: View, label: String) {
+        // AND04: Never show magnified key popup bubble in password/sensitive fields!
+        if (sensitiveField || !keyPopupPreviewEnabled || !::keyPopupBubble.isInitialized || !::outerRoot.isInitialized || label.isEmpty()) return
+        val anchorLoc = IntArray(2)
+        val rootLoc = IntArray(2)
+        anchor.getLocationInWindow(anchorLoc)
+        outerRoot.getLocationInWindow(rootLoc)
+        val popW = maxOf(anchor.width + dp(12), dp(46))
+        val popH = dp(52)
+        val cx = (anchorLoc[0] - rootLoc[0]) + anchor.width / 2
+        val maxLeft = (outerRoot.width - popW - dp(2)).coerceAtLeast(0)
+        val left = (cx - popW / 2).coerceIn(dp(2), maxLeft)
+        val top = ((anchorLoc[1] - rootLoc[1]) - popH - dp(4)).coerceAtLeast(dp(2))
+        val lp = (keyPopupBubble.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(popW, popH)
+        lp.width = popW
+        lp.height = popH
+        lp.leftMargin = left
+        lp.topMargin = top
+        keyPopupBubble.layoutParams = lp
+        keyPopupBubble.text = label
+        keyPopupBubble.setTextColor(skin.hiliteText)
+        applyRoundedBg(keyPopupBubble, skin.panelBg, skin.accentColor, 10f)
+        keyPopupBubble.elevation = dp(6).toFloat()
+        keyPopupBubble.visibility = View.VISIBLE
+        keyPopupBubble.bringToFront()
+    }
+
+    private fun hideKeyPopup() {
+        if (::keyPopupBubble.isInitialized && keyPopupBubble.visibility != View.GONE) {
+            keyPopupBubble.visibility = View.GONE
+        }
     }
 
     private fun isSystemDarkMode(config: Configuration = resources.configuration): Boolean {
@@ -240,7 +332,8 @@ class XingYuImeService : InputMethodService() {
                 nativeHandle = h
                 if (h != 0L) {
                     loadRuntimeConfig()
-                    settingsDirty = false
+                    // AND15: Preserve pending cross-process disk reload flag set by broadcasts received during cold start!
+                    settingsDirty = settingsNeedDiskReload
                     if (::rootContainer.isInitialized) {
                         applySkinToContainers()
                         currentInputEditorInfo?.let { info ->
@@ -251,9 +344,14 @@ class XingYuImeService : InputMethodService() {
                                 currentSnapshot = res.snapshot
                                 currentRevision = res.revision
                             }
+                            // AND07: Recompute auto-capitalize immediately after cold-start focusApp snapshot!
+                            syncAutoCapitalizeFromCursor(info, updateUi = false)
                             renderTopArea()
                         } ?: refreshSnapshotFromNative()
                         rebuildBody()
+                    }
+                    if (settingsDirty && isInputViewShown) {
+                        reloadThemeAndSettings(rebuildNow = true)
                     }
                 }
             }
@@ -313,17 +411,28 @@ class XingYuImeService : InputMethodService() {
         lastSystemDark = isSystemDarkMode()
         if (nativeHandle != 0L) {
             loadRuntimeConfig()
-            settingsDirty = false
+            // AND15: Keep settingsDirty when a pending cross-process disk reload still needs to run!
+            if (!settingsNeedDiskReload) {
+                settingsDirty = false
+            }
         }
         candidatePool.clear()
         candidatePoolState.clear()
         currentBodyKind = ""
         lastCandScrollKey = ""
-        rootContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        outerRoot = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        rootContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
             )
             setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
         }
@@ -350,6 +459,7 @@ class XingYuImeService : InputMethodService() {
         }
 
         toolbarRow = buildIdleToolbar()
+        predictionBar = buildPredictionBar()
         composingContainer = buildComposingBar()
         accentPopupStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -363,6 +473,7 @@ class XingYuImeService : InputMethodService() {
         }
 
         topHeaderBar.addView(toolbarRow)
+        topHeaderBar.addView(predictionBar)
         topHeaderBar.addView(composingContainer)
         topHeaderBar.addView(accentPopupStrip)
         rootContainer.addView(topHeaderBar)
@@ -375,11 +486,21 @@ class XingYuImeService : InputMethodService() {
             )
         }
         rootContainer.addView(keyboardBodySlot)
+        outerRoot.addView(rootContainer)
+
+        keyPopupBubble = TextView(this).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 25f)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(52), Gravity.TOP or Gravity.START)
+        }
+        outerRoot.addView(keyPopupBubble)
 
         applySkinToContainers()
         refreshSnapshotFromNative()
         rebuildBody()
-        return rootContainer
+        return outerRoot
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -403,18 +524,28 @@ class XingYuImeService : InputMethodService() {
             stopRepeaterAndPoller()
             if (!sameField || nextSensitive) {
                 shiftState = 0
+                shiftIsAuto = false
+                lastEnSpaceMs = 0L
+                lastEnSpacePos = -1
+                lastEnSpaceContext = null
+                expectedSelfSpaceSel = -1
+                expectedSelfCommitSels.clear()
+                lastKnownSelStart = info?.initialSelStart ?: -1
+                lastKnownSelEnd = info?.initialSelEnd ?: -1
             }
         }
         val didReloadSettings = settingsDirty && nativeHandle != 0L
         if (didReloadSettings) {
             reloadThemeAndSettings(rebuildNow = false)
-            settingsDirty = false
         }
         val wasExpanded = candidateGridExpanded
         sensitiveField = nextSensitive
         noPersonalizedLearning = nextNoLearn
         lastSensitiveField = nextSensitive
         lastNoPersonalizedLearning = nextNoLearn
+        if (::rootContainer.isInitialized) {
+            syncHapticEnabledRecursive(rootContainer, !sensitiveField && hapticFeedbackEnabled)
+        }
         candidateGridExpanded = false
         inlineAccentTarget = null
         if (!sameField) {
@@ -446,13 +577,22 @@ class XingYuImeService : InputMethodService() {
             }
         }
         renderTopArea()
+        if (sensitiveField) {
+            hideKeyPopup()
+        }
         val isEn = sensitiveField || (currentSnapshot?.isAsciiMode == true)
+        // AND07 / AND07b / AND08: Recompute auto-capitalize uniformly from cursor caps mode on every start/restart
+        // (syncAutoCapitalizeFromCursor already preserves manual Shift and Caps Lock while recomputing auto-Shift).
+        syncAutoCapitalizeFromCursor(info, updateUi = false)
+        val wantBodyKind = resolveExpectedBodyKind()
         val numbersStale = currentBodyKind == PanelMode.NUMBERS.name &&
             (numbersBuiltAsciiSubPage != numbersAsciiSubPage || numbersBuiltIsEn != isEn)
-        if (didReloadSettings || wasExpanded || currentBodyKind != panelMode.name || numbersStale) {
+        if (didReloadSettings || wasExpanded || currentBodyKind != wantBodyKind || numbersStale) {
             rebuildBody()
         } else if (currentBodyKind == PanelMode.LETTERS.name) {
             updateLettersKeyboardDynamicLabels()
+        } else if (currentBodyKind == "T9") {
+            updateT9DynamicState()
         } else if (currentBodyKind == PanelMode.NUMBERS.name) {
             enterKeyBtn?.let { btn ->
                 val lbl = resolveEnterLabel()
@@ -461,8 +601,61 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        lastKnownSelStart = newSelStart
+        lastKnownSelEnd = newSelEnd
+        if (oldSelStart == newSelStart && oldSelEnd == newSelEnd) return
+        // AND01: Exempt ONLY the exact expected selection position from Space #1 so double-space works reliably
+        // without depending on fragile alphanumeric flags cleared by normal English typing callbacks!
+        if (expectedSelfSpaceSel >= 0 && newSelStart == expectedSelfSpaceSel && newSelEnd == newSelStart) {
+            expectedSelfSpaceSel = -1
+            syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
+            return
+        }
+        expectedSelfSpaceSel = -1
+        lastEnSpaceMs = 0L
+        lastEnSpacePos = -1
+        lastEnSpaceContext = null
+        // AND10: Match exact expected selection from single or consecutive commits (including selection replacement!)
+        if (newSelStart == newSelEnd && expectedSelfCommitSels.isNotEmpty()) {
+            val matchIdx = expectedSelfCommitSels.indexOf(newSelStart)
+            if (matchIdx >= 0) {
+                repeat(matchIdx + 1) { expectedSelfCommitSels.removeFirst() }
+                return
+            }
+        }
+        expectedSelfCommitSels.clear()
+        // AND10: External cursor jump/selection change clears stale next-word predictions immediately
+        if (!sensitiveField && currentSnapshot?.isComposing != true && currentSnapshot?.nextWordPredictions?.isNotEmpty() == true) {
+            clearPredictionsAction()
+        }
+        // AND07: Recompute auto-Shift uniformly after cursor movement while preserving manual Shift
+        syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         inputSessionGen += 1L
+        lastEnSpaceMs = 0L
+        lastEnSpacePos = -1
+        lastEnSpaceContext = null
+        expectedSelfSpaceSel = -1
+        expectedSelfCommitSels.clear()
+        lastKnownSelStart = -1
+        lastKnownSelEnd = -1
+        // AND07b: Clear auto-generated shiftState along with shiftIsAuto so restarting the same field
+        // never misclassifies stale auto-Shift as explicit manual Shift!
+        if (shiftIsAuto && shiftState == 1) {
+            shiftState = 0
+        }
+        shiftIsAuto = false
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
         if (nativeHandle != 0L) {
@@ -470,6 +663,44 @@ class XingYuImeService : InputMethodService() {
             flushUserFreqAsync()
         }
         super.onFinishInputView(finishingInput)
+    }
+
+    // AND07: Unified auto-capitalization driven strictly by InputConnection.getCursorCapsMode,
+    // preserving explicit manual Shift (`shiftState == 1 && !shiftIsAuto`) and Caps Lock (`shiftState == 2`).
+    private fun syncAutoCapitalizeFromCursor(info: EditorInfo?, updateUi: Boolean) {
+        if (shiftState == 2 || (shiftState == 1 && !shiftIsAuto)) return
+        val isEn = sensitiveField || (currentSnapshot?.isAsciiMode == true)
+        val allow = isEn && isPlainTextAutoAssistAllowed(info) && autoCapitalizeEnabled && !sensitiveField
+        val nextShift = if (allow) {
+            val it = info?.inputType ?: 0
+            val capsMode = safeIc { ic -> ic.getCursorCapsMode(it) } ?: (info?.initialCapsMode ?: 0)
+            if (capsMode != 0) 1 else 0
+        } else {
+            0
+        }
+        val nextAuto = (nextShift == 1)
+        if (shiftState != nextShift || shiftIsAuto != nextAuto) {
+            shiftState = nextShift
+            shiftIsAuto = nextAuto
+            if (updateUi && currentBodyKind == PanelMode.LETTERS.name) {
+                updateLettersKeyboardDynamicLabels()
+            }
+        }
+    }
+
+    private fun isPlainTextAutoAssistAllowed(info: EditorInfo?): Boolean {
+        if (sensitiveField || info == null) return false
+        val it = info.inputType
+        val cls = it and InputType.TYPE_MASK_CLASS
+        if (cls != InputType.TYPE_CLASS_TEXT) return false
+        val variation = it and InputType.TYPE_MASK_VARIATION
+        return variation != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS &&
+            variation != InputType.TYPE_TEXT_VARIATION_URI &&
+            variation != InputType.TYPE_TEXT_VARIATION_PASSWORD &&
+            variation != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD &&
+            variation != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD &&
+            variation != InputType.TYPE_TEXT_VARIATION_FILTER
     }
 
     private fun isPasswordInput(info: EditorInfo?): Boolean {
@@ -517,6 +748,14 @@ class XingYuImeService : InputMethodService() {
         val hotkeysObj = settingsObj?.optJSONObject("hotkeys")
         shiftCommitAscii = hotkeysObj?.optBoolean("shift_commit_ascii", true) ?: true
         val inpObj = settingsObj?.optJSONObject("input")
+        mobileLayout = inpObj?.optString("mobile_layout", "qwerty") ?: "qwerty"
+        keyboardHeightMode = inpObj?.optString("keyboard_height", "normal") ?: "normal"
+        oneHandedMode = inpObj?.optString("one_handed_mode", "off") ?: "off"
+        hapticFeedbackEnabled = inpObj?.optBoolean("haptic_feedback", true) ?: true
+        keyPopupPreviewEnabled = inpObj?.optBoolean("key_popup_preview", true) ?: true
+        autoCapitalizeEnabled = inpObj?.optBoolean("auto_capitalize", true) ?: true
+        doubleSpacePeriodEnabled = inpObj?.optBoolean("double_space_period", true) ?: true
+        nextWordPredictionEnabled = inpObj?.optBoolean("next_word_prediction", true) ?: true
         val mode = inpObj?.optString("input_mode", "quanpin") ?: "quanpin"
         val sp = inpObj?.optString("shuangpin_scheme", "xiaohe") ?: "xiaohe"
         inputModeLabel = if (mode == "shuangpin") {
@@ -536,19 +775,62 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
+    // AND04: Propagate haptic feedback suppression across ALL reused views whenever sensitiveField or setting changes!
+    private fun syncHapticEnabledRecursive(v: View, enabled: Boolean) {
+        if (v.isHapticFeedbackEnabled != enabled) {
+            v.isHapticFeedbackEnabled = enabled
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                syncHapticEnabledRecursive(v.getChildAt(i), enabled)
+            }
+        }
+    }
+
     private fun reloadThemeAndSettings(rebuildNow: Boolean = true) {
-        if (nativeHandle != 0L && settingsNeedDiskReload) {
-            runCatching { XingYuNative.reloadSettings(nativeHandle) }
+        val h = nativeHandle
+        if (h != 0L && settingsNeedDiskReload) {
+            // AND15 + AND15b: Offload cross-process disk/dictionary reload onto coreIo; verify reloadSettings() == 1
+            // and keep dirty/disk-reload flags set on failure so the next input session retries!
             settingsNeedDiskReload = false
+            val gen = ++diskReloadGen
+            XingYuCoreHolder.coreIo.execute {
+                val reloadedOk = runCatching { XingYuNative.reloadSettings(h) == 1 }.getOrDefault(false)
+                mainHandler.post {
+                    if (serviceDestroyed || nativeHandle != h || diskReloadGen != gen) return@post
+                    if (!reloadedOk) {
+                        settingsNeedDiskReload = true
+                        settingsDirty = true
+                        return@post
+                    }
+                    loadRuntimeConfig()
+                    if (::rootContainer.isInitialized) {
+                        applySkinToContainers()
+                        syncHapticEnabledRecursive(rootContainer, !sensitiveField && hapticFeedbackEnabled)
+                        refreshSnapshotFromNative()
+                        // AND07b: Recompute auto-Shift after reloaded autoCapitalizeEnabled / mode settings!
+                        syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = false)
+                        rebuildBody()
+                        settingsDirty = settingsNeedDiskReload
+                    } else {
+                        settingsDirty = true
+                    }
+                }
+            }
+            return
         }
         loadRuntimeConfig()
-        settingsDirty = false
         if (::rootContainer.isInitialized) {
             applySkinToContainers()
+            syncHapticEnabledRecursive(rootContainer, !sensitiveField && hapticFeedbackEnabled)
             if (rebuildNow) {
                 refreshSnapshotFromNative()
+                syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = false)
                 rebuildBody()
+            } else {
+                syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
             }
+            settingsDirty = settingsNeedDiskReload
         }
     }
 
@@ -577,11 +859,39 @@ class XingYuImeService : InputMethodService() {
         modeBadgeBtn = makeToolbarPill("中") { if (!sensitiveField) toggleModeCmd(0) }
         twBadgeBtn = makeToolbarPill("繁") { if (!sensitiveField) toggleModeCmd(1) }
         jaBadgeBtn = makeToolbarPill("あ") { if (!sensitiveField) toggleModeCmd(2) }
-        val accentBtn = makeToolbarPill("é") { if (!sensitiveField) toggleModeCmd(4) }
+        val layBtn = makeToolbarPill(if (mobileLayout == "t9") "26" else "九") {
+            if (!sensitiveField) {
+                val next = if (mobileLayout == "t9") "qwerty" else "t9"
+                switchMobileLayout(next)
+            }
+        }
+        layoutTogglePill = layBtn
+        val handBtn = makeToolbarPill("单手") {
+            if (!isLandscape) {
+                val next = when (oneHandedMode) {
+                    "off" -> "right"
+                    "right" -> "left"
+                    else -> "off"
+                }
+                switchOneHandedMode(next)
+            }
+        }
+        oneHandTogglePill = handBtn
         val symBtn = makeToolbarPill("符") {
             panelMode = if (panelMode == PanelMode.SYMBOLS) PanelMode.LETTERS else PanelMode.SYMBOLS
             candidateGridExpanded = false
             rebuildBody()
+        }.apply {
+            // AND12: Long-press "符" opens native full accented-letter picker (all diacritics including ă/ě/ı/ű)
+            setOnLongClickListener {
+                if (!sensitiveField) {
+                    performHaptic(it)
+                    panelMode = PanelMode.LETTERS
+                    candidateGridExpanded = false
+                    toggleModeCmd(4)
+                }
+                true
+            }
         }
         val emojiBtn = makeToolbarPill("😊") {
             panelMode = if (panelMode == PanelMode.EMOJI) PanelMode.LETTERS else PanelMode.EMOJI
@@ -598,9 +908,293 @@ class XingYuImeService : InputMethodService() {
         }
         val hideBtn = makeToolbarPill("⌄") { requestHideSelf(0) }
 
-        listOf(modeBadgeBtn, twBadgeBtn, jaBadgeBtn, accentBtn, symBtn, emojiBtn, settingsBtn, hideBtn)
+        listOf(modeBadgeBtn, twBadgeBtn, jaBadgeBtn, layBtn, handBtn, symBtn, emojiBtn, settingsBtn, hideBtn)
             .forEach { row.addView(it) }
         return row
+    }
+
+    private fun buildPredictionBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        predictionStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        scroll.addView(predictionStrip)
+        bar.addView(scroll)
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginStart = dp(4)
+            }
+            setOnClickListener {
+                performHaptic(it)
+                clearPredictionsAction()
+            }
+        }
+        bar.addView(closeBtn)
+        return bar
+    }
+
+    private fun switchMobileLayout(nextLayout: String) {
+        if (mobileLayout == nextLayout) return
+        val h = nativeHandle
+        if (h == 0L) return
+        // AND02 / AND03 / AND13b: Capture non-null activeAccountKey before enqueuing and re-verify on coreIo!
+        val expectedAcct = activeAccountKey
+        if (expectedAcct == null) {
+            loadRuntimeConfig()
+            return
+        }
+        val reqGen = ++mobileLayoutGen
+        val boundSessionGen = inputSessionGen
+        XingYuCoreHolder.coreIo.execute {
+            val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+            if (liveAcct == null || liveAcct != expectedAcct) {
+                mainHandler.post {
+                    if (serviceDestroyed || nativeHandle != h) return@post
+                    loadRuntimeConfig()
+                    refreshSnapshotFromNative()
+                    rebuildBody()
+                }
+                return@execute
+            }
+            val ok = runCatching {
+                val obj = JSONObject(XingYuNative.getSettingsJson(h))
+                val inp = obj.optJSONObject("input") ?: JSONObject().also { obj.put("input", it) }
+                inp.put("mobile_layout", nextLayout)
+                XingYuNative.updateSettingsJson(h, obj.toString()) == 1
+            }.getOrDefault(false)
+            val freshSettings = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
+            val snapRaw = runCatching { XingYuNative.getSnapshotJson(h) }.getOrNull()
+            mainHandler.post {
+                if (serviceDestroyed || nativeHandle != h || mobileLayoutGen != reqGen) return@post
+                if (inputSessionGen != boundSessionGen) {
+                    // AND02/03: Session changed while async toggle ran — resync current session config, toolbar & body cleanly!
+                    loadRuntimeConfig()
+                    refreshSnapshotFromNative()
+                    rebuildBody()
+                    return@post
+                }
+                freshSettings?.optJSONObject("input")?.let { inp ->
+                    mobileLayout = inp.optString("mobile_layout", mobileLayout)
+                    oneHandedMode = inp.optString("one_handed_mode", oneHandedMode)
+                }
+                if (ok && mobileLayout == nextLayout) {
+                    panelMode = PanelMode.LETTERS
+                    candidateGridExpanded = false
+                }
+                if (snapRaw != null) {
+                    val res = XingYuCoreHolder.parseKeyResult(snapRaw)
+                    if (res.snapshot != null && (res.revision == 0L || res.revision >= currentRevision)) {
+                        currentSnapshot = res.snapshot
+                        if (res.revision > 0L) currentRevision = res.revision
+                    }
+                }
+                renderTopArea()
+                rebuildBody()
+            }
+        }
+    }
+
+    private fun switchOneHandedMode(nextMode: String) {
+        if (oneHandedMode == nextMode) return
+        val h = nativeHandle
+        if (h == 0L) return
+        // AND02 / AND03 / AND13b: Capture non-null activeAccountKey before enqueuing and re-verify on coreIo!
+        val expectedAcct = activeAccountKey
+        if (expectedAcct == null) {
+            loadRuntimeConfig()
+            return
+        }
+        val reqGen = ++oneHandedGen
+        val boundSessionGen = inputSessionGen
+        XingYuCoreHolder.coreIo.execute {
+            val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+            if (liveAcct == null || liveAcct != expectedAcct) {
+                mainHandler.post {
+                    if (serviceDestroyed || nativeHandle != h) return@post
+                    loadRuntimeConfig()
+                    refreshSnapshotFromNative()
+                    rebuildBody()
+                }
+                return@execute
+            }
+            val ok = runCatching {
+                val obj = JSONObject(XingYuNative.getSettingsJson(h))
+                val inp = obj.optJSONObject("input") ?: JSONObject().also { obj.put("input", it) }
+                inp.put("one_handed_mode", nextMode)
+                XingYuNative.updateSettingsJson(h, obj.toString()) == 1
+            }.getOrDefault(false)
+            val freshSettings = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
+            val snapRaw = runCatching { XingYuNative.getSnapshotJson(h) }.getOrNull()
+            mainHandler.post {
+                if (serviceDestroyed || nativeHandle != h || oneHandedGen != reqGen) return@post
+                if (inputSessionGen != boundSessionGen) {
+                    // AND02/03: Session changed while async toggle ran — resync current session config, toolbar & body cleanly!
+                    loadRuntimeConfig()
+                    refreshSnapshotFromNative()
+                    rebuildBody()
+                    return@post
+                }
+                freshSettings?.optJSONObject("input")?.let { inp ->
+                    mobileLayout = inp.optString("mobile_layout", mobileLayout)
+                    oneHandedMode = inp.optString("one_handed_mode", oneHandedMode)
+                }
+                if (snapRaw != null) {
+                    val res = XingYuCoreHolder.parseKeyResult(snapRaw)
+                    if (res.snapshot != null && (res.revision == 0L || res.revision >= currentRevision)) {
+                        currentSnapshot = res.snapshot
+                        if (res.revision > 0L) currentRevision = res.revision
+                    }
+                }
+                renderTopArea()
+                rebuildBody()
+            }
+        }
+    }
+
+    private fun clearPredictionsAction() {
+        val h = nativeHandle
+        if (h == 0L) return
+        val expectedAcct = activeAccountKey
+        if (expectedAcct == null) {
+            loadRuntimeConfig()
+            return
+        }
+        // AND13b: Pass "acct:<expected>" so Rust core atomically verifies active account inside core lock!
+        val raw = runCatching {
+            XingYuNative.candidateAction(h, "clear_predictions", "", "", "", 1, "acct:$expectedAcct")
+        }.getOrNull() ?: return
+        val replyObj = runCatching { JSONObject(raw) }.getOrNull()
+        if (replyObj?.optBoolean("ok", false) != true) {
+            if (replyObj?.optString("error") == "account_mismatch") loadRuntimeConfig()
+            return
+        }
+        val res = XingYuCoreHolder.parseKeyResult(raw)
+        if (res.snapshot != null) {
+            currentSnapshot = res.snapshot
+            if (res.revision > 0L) currentRevision = res.revision
+            renderTopArea()
+        }
+    }
+
+    // AND10: Track expected selection after commit across both collapsed cursors and selection replacements,
+    // supporting queued consecutive commits cleanly!
+    private fun enqueueExpectedCommitSel(commitLen: Int): Boolean {
+        val baseSel = if (expectedSelfCommitSels.isNotEmpty()) {
+            expectedSelfCommitSels.last()
+        } else if (lastKnownSelStart >= 0 && lastKnownSelEnd >= 0) {
+            minOf(lastKnownSelStart, lastKnownSelEnd)
+        } else {
+            -1
+        }
+        if (baseSel < 0) return false
+        // AND10: Retain all unconfirmed commit positions in this burst until matched or cleared by session reset!
+        expectedSelfCommitSels.addLast(baseSel + commitLen)
+        return true
+    }
+
+    private fun commitPredictionWord(word: String, boundSessionGen: Long, boundRev: Long) {
+        // AND05: Validate in Rust core FIRST (atomic expected_rev + idle + membership check) BEFORE committing to editor!
+        val h = nativeHandle
+        val snap = currentSnapshot
+        if (h == 0L ||
+            word.isEmpty() ||
+            sensitiveField ||
+            inputSessionGen != boundSessionGen ||
+            currentRevision != boundRev ||
+            snap == null ||
+            snap.isComposing ||
+            !snap.nextWordPredictions.contains(word)
+        ) {
+            return
+        }
+        val expectedAcct = activeAccountKey
+        if (expectedAcct == null) {
+            loadRuntimeConfig()
+            return
+        }
+        val schemaId = snap.schemaId
+        // AND13b: Pass "acct:<expected>" so Rust core atomically verifies active account inside core lock!
+        val raw = runCatching {
+            XingYuNative.candidateAction(h, "predict_commit", schemaId, "rev:$boundRev", word, 1, "acct:$expectedAcct")
+        }.getOrNull() ?: return
+        val replyObj = runCatching { JSONObject(raw) }.getOrNull()
+        val ok = replyObj?.optBoolean("ok", false) == true
+        val res = XingYuCoreHolder.parseKeyResult(raw)
+        if (!ok || inputSessionGen != boundSessionGen) {
+            if (replyObj?.optString("error") == "account_mismatch") {
+                loadRuntimeConfig()
+                refreshSnapshotFromNative()
+                return
+            }
+            if (res.snapshot != null && (res.revision == 0L || res.revision >= currentRevision)) {
+                currentSnapshot = res.snapshot
+                if (res.revision > 0L) currentRevision = res.revision
+                renderTopArea()
+            }
+            return
+        }
+        lastEnSpaceMs = 0L
+        lastEnSpacePos = -1
+        lastEnSpaceContext = null
+        expectedSelfSpaceSel = -1
+        val pushed = enqueueExpectedCommitSel(word.length)
+        val committed = safeIc { it.commitText(word, 1) } == true
+        if (!committed) {
+            if (pushed && expectedSelfCommitSels.isNotEmpty()) expectedSelfCommitSels.removeLast()
+            // AND05: Editor rejected commitText after Rust advanced — clear stale predictions & resync UI snapshot!
+            clearPredictionsAction()
+            refreshSnapshotFromNative()
+            return
+        }
+        commitsSinceFlush += 1
+        if (commitsSinceFlush >= 16) flushUserFreqAsync()
+        if (res.snapshot != null) {
+            currentSnapshot = res.snapshot
+            if (res.revision > 0L) currentRevision = res.revision
+            renderTopArea()
+        }
+    }
+
+    private fun pickT9SyllableAction(syllable: String) {
+        val h = nativeHandle
+        if (h == 0L || syllable.isEmpty()) return
+        val expectedAcct = activeAccountKey
+        if (expectedAcct == null) {
+            loadRuntimeConfig()
+            return
+        }
+        // AND06: Stop active AI polling immediately before locking T9 syllable (native clears AI state atomically)
+        mainHandler.removeCallbacks(aiPoller)
+        val schemaId = currentSnapshot?.schemaId ?: "wanxiang_pro"
+        // AND13b: Pass "acct:<expected>" so Rust core atomically verifies active account inside core lock!
+        val raw = runCatching {
+            XingYuNative.candidateAction(h, "t9_pick", schemaId, syllable, "", 1, "acct:$expectedAcct")
+        }.getOrNull() ?: return
+        val replyObj = runCatching { JSONObject(raw) }.getOrNull()
+        if (replyObj?.optBoolean("ok", false) != true) {
+            if (replyObj?.optString("error") == "account_mismatch") loadRuntimeConfig()
+            return
+        }
+        applyKeyResult(XingYuCoreHolder.parseKeyResult(raw))
     }
 
     private fun makeToolbarPill(label: String, onClick: () -> Unit): TextView {
@@ -609,6 +1203,7 @@ class XingYuImeService : InputMethodService() {
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
@@ -647,6 +1242,10 @@ class XingYuImeService : InputMethodService() {
         }
         selectFirstBtn = makeBoundPartialChip("首字", '[')
         selectLastBtn = makeBoundPartialChip("尾字", ']')
+        jaHiraBtn = makeMiniActionChip("ひら") { sendNativeKey(0xFFC3, 0) }
+        jaKataBtn = makeMiniActionChip("カタ") { sendNativeKey(0xFFC4, 0) }
+        jaHalfKataBtn = makeMiniActionChip("半ｶﾀ") { sendNativeKey(0xFFC5, 0) }
+        jaAsciiBtn = makeMiniActionChip("英") { sendNativeKey(0xFFC7, 0) }
         aiTriggerBtn = makeMiniActionChip("✨AI") { triggerAiMixedInput() }
         expandGridBtn = makeMiniActionChip("▾") {
             candidateGridExpanded = !candidateGridExpanded
@@ -657,6 +1256,10 @@ class XingYuImeService : InputMethodService() {
         preRow.addView(preeditTextView)
         preRow.addView(selectFirstBtn)
         preRow.addView(selectLastBtn)
+        preRow.addView(jaHiraBtn)
+        preRow.addView(jaKataBtn)
+        preRow.addView(jaHalfKataBtn)
+        preRow.addView(jaAsciiBtn)
         preRow.addView(aiTriggerBtn)
         preRow.addView(expandGridBtn)
         box.addView(preRow)
@@ -762,9 +1365,14 @@ class XingYuImeService : InputMethodService() {
         currentSnapshot = res.snapshot
         currentRevision = res.revision
         renderTopArea()
-        // AND25: Keep Enter/mode key labels in sync after non-applyKeyResult snapshot refreshes (e.g. partial-char commit)
-        if (currentBodyKind == PanelMode.LETTERS.name) {
+        // AND12 + AND25: Rebuild keyboard if body kind changed (e.g. exiting /ac back to T9); otherwise sync labels!
+        val wantKind = resolveExpectedBodyKind()
+        if (currentBodyKind != wantKind) {
+            rebuildBody()
+        } else if (currentBodyKind == PanelMode.LETTERS.name) {
             updateLettersKeyboardDynamicLabels()
+        } else if (currentBodyKind == "T9") {
+            updateT9DynamicState()
         } else if (currentBodyKind == PanelMode.NUMBERS.name) {
             enterKeyBtn?.let { btn ->
                 val lbl = resolveEnterLabel()
@@ -786,14 +1394,28 @@ class XingYuImeService : InputMethodService() {
                 candidateGridExpanded = false
                 rebuildBody()
             }
-            if (toolbarRow.visibility != View.VISIBLE) toolbarRow.visibility = View.VISIBLE
             if (composingContainer.visibility != View.GONE) composingContainer.visibility = View.GONE
             lastCandScrollKey = ""
-            styleToolbarBadges(snap)
+            val preds = if (!sensitiveField && nextWordPredictionEnabled && snap != null) {
+                snap.nextWordPredictions
+            } else {
+                emptyList()
+            }
+            if (preds.isNotEmpty() && inlineAccentTarget == null) {
+                if (toolbarRow.visibility != View.GONE) toolbarRow.visibility = View.GONE
+                if (predictionBar.visibility != View.VISIBLE) predictionBar.visibility = View.VISIBLE
+                renderPredictionStrip(preds)
+            } else {
+                if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
+                if (toolbarRow.visibility != View.VISIBLE) toolbarRow.visibility = View.VISIBLE
+                styleToolbarBadges(snap)
+            }
+            if (currentBodyKind == "T9") updateT9DynamicState()
             return
         }
 
         if (toolbarRow.visibility != View.GONE) toolbarRow.visibility = View.GONE
+        if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
         if (composingContainer.visibility != View.VISIBLE) composingContainer.visibility = View.VISIBLE
 
         val preText = buildString {
@@ -811,8 +1433,26 @@ class XingYuImeService : InputMethodService() {
         }
         preeditTextView.setTextColor(skin.preeditText)
 
-        styleMiniChip(selectFirstBtn, false)
-        styleMiniChip(selectLastBtn, false)
+        val isJa = snap.isJaMode
+        val cnChipVis = if (isJa) View.GONE else View.VISIBLE
+        val jaChipVis = if (isJa) View.VISIBLE else View.GONE
+        if (selectFirstBtn.visibility != cnChipVis) selectFirstBtn.visibility = cnChipVis
+        if (selectLastBtn.visibility != cnChipVis) selectLastBtn.visibility = cnChipVis
+        if (jaHiraBtn.visibility != jaChipVis) jaHiraBtn.visibility = jaChipVis
+        if (jaKataBtn.visibility != jaChipVis) jaKataBtn.visibility = jaChipVis
+        if (jaHalfKataBtn.visibility != jaChipVis) jaHalfKataBtn.visibility = jaChipVis
+        if (jaAsciiBtn.visibility != jaChipVis) jaAsciiBtn.visibility = jaChipVis
+        if (!isJa) {
+            styleMiniChip(selectFirstBtn, false)
+            styleMiniChip(selectLastBtn, false)
+        } else {
+            val activeTag = snap.candidates.firstOrNull()?.takeIf { it.kind == "ja_convert" }?.comment ?: ""
+            styleMiniChip(jaHiraBtn, activeTag == "ひら")
+            styleMiniChip(jaKataBtn, activeTag == "カタ")
+            styleMiniChip(jaHalfKataBtn, activeTag == "半ｶﾀ")
+            styleMiniChip(jaAsciiBtn, activeTag == "半英" || activeTag == "全英")
+        }
+        if (currentBodyKind == "T9") updateT9DynamicState()
         val wantAiVis = if (aiEnabledInSettings && !sensitiveField && !noPersonalizedLearning) View.VISIBLE else View.GONE
         if (aiTriggerBtn.visibility != wantAiVis) aiTriggerBtn.visibility = wantAiVis
         val wantAiLbl = if (snap.aiLoading) "✨..." else "✨AI"
@@ -837,6 +1477,7 @@ class XingYuImeService : InputMethodService() {
             val tv = TextView(this).apply {
                 typeface = Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setPadding(dp(11), dp(4), dp(11), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -933,11 +1574,54 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
+    private fun renderPredictionStrip(preds: List<String>) {
+        predictionStrip.removeAllViews()
+        val closeBtn = predictionBar.getChildAt(1) as? TextView
+        closeBtn?.setTextColor(skin.labelColor)
+        val boundSessionGen = inputSessionGen
+        val boundRev = currentRevision
+        preds.forEach { word ->
+            val chip = TextView(this).apply {
+                text = word
+                typeface = Typeface.DEFAULT
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+                setTextColor(skin.textColor)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                applyRoundedBg(
+                    this,
+                    fill = ColorUtils.setAlphaComponent(skin.dividerColor, 125),
+                    stroke = Color.TRANSPARENT,
+                    radiusDp = 8f
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(6)
+                }
+                setOnClickListener {
+                    performHaptic(it)
+                    commitPredictionWord(word, boundSessionGen, boundRev)
+                }
+            }
+            predictionStrip.addView(chip)
+        }
+    }
+
     private fun styleToolbarBadges(snap: CompositionSnapshot?) {
         val isEn = sensitiveField || (snap?.isAsciiMode == true)
         val isTw = !isEn && (snap?.isTraditional == true) && (snap?.isJaMode != true)
         val isJa = !isEn && (snap?.isJaMode == true)
         modeBadgeBtn.text = if (isEn) "英" else "中"
+        layoutTogglePill?.text = if (mobileLayout == "t9") "26" else "九"
+        oneHandTogglePill?.text = when {
+            isLandscape -> "单手"
+            oneHandedMode == "left" -> "⇤左"
+            oneHandedMode == "right" -> "右⇥"
+            else -> "单手"
+        }
 
         for (i in 0 until toolbarRow.childCount) {
             val tv = toolbarRow.getChildAt(i) as? TextView ?: continue
@@ -945,6 +1629,8 @@ class XingYuImeService : InputMethodService() {
                 modeBadgeBtn -> !isEn && !isJa
                 twBadgeBtn -> isTw
                 jaBadgeBtn -> isJa
+                layoutTogglePill -> mobileLayout == "t9" && !isEn && !isJa
+                oneHandTogglePill -> !isLandscape && oneHandedMode != "off"
                 else -> false
             }
             tv.setTextColor(if (active) skin.hiliteText else skin.textColor)
@@ -1011,8 +1697,26 @@ class XingYuImeService : InputMethodService() {
         accentPopupStrip.addView(closeBtn)
     }
 
+    private fun isT9ModeActive(): Boolean {
+        val snap = currentSnapshot
+        val isEn = sensitiveField || (snap?.isAsciiMode == true)
+        val isJa = !isEn && (snap?.isJaMode == true)
+        // AND12: Force QWERTY letter layout whenever accent picker (`/ac`) is active so user can filter ă/ě/ı/ű!
+        val isAccent = snap?.rawInput == "/ac"
+        return panelMode == PanelMode.LETTERS && !sensitiveField && !isEn && !isJa && !isAccent && mobileLayout == "t9"
+    }
+
+    private fun resolveExpectedBodyKind(): String {
+        return when {
+            candidateGridExpanded && currentSnapshot?.isComposing == true -> "GRID"
+            isT9ModeActive() -> "T9"
+            else -> panelMode.name
+        }
+    }
+
     private fun rebuildBody() {
         if (!::keyboardBodySlot.isInitialized) return
+        hideKeyPopup()
         letterKeyViews.clear()
         shiftKeyBtn = null
         langToggleKeyBtn = null
@@ -1020,9 +1724,14 @@ class XingYuImeService : InputMethodService() {
         spaceKeyBtn = null
         punctKeyBtn = null
         enterKeyBtn = null
+        t9SidebarList = null
+        t9Key1Btn = null
+        t9ClearBtn = null
+        t9EnterBtn = null
         keyboardBodySlot.removeAllViews()
-        val (kind, view) = when {
+        val (kind, rawView) = when {
             candidateGridExpanded && currentSnapshot?.isComposing == true -> "GRID" to buildExpandedCandidateGrid()
+            isT9ModeActive() -> "T9" to buildT9Keyboard()
             panelMode == PanelMode.LETTERS -> PanelMode.LETTERS.name to buildLettersKeyboard()
             panelMode == PanelMode.NUMBERS -> PanelMode.NUMBERS.name to buildNumbersKeyboard()
             panelMode == PanelMode.SYMBOLS -> PanelMode.SYMBOLS.name to buildSymbolsPanel()
@@ -1030,7 +1739,284 @@ class XingYuImeService : InputMethodService() {
             else -> PanelMode.LETTERS.name to buildLettersKeyboard()
         }
         currentBodyKind = kind
-        keyboardBodySlot.addView(view)
+        val finalView = if (!isLandscape && oneHandedMode != "off" && kind != "GRID") {
+            wrapOneHanded(rawView)
+        } else {
+            rawView
+        }
+        keyboardBodySlot.addView(finalView)
+    }
+
+    private fun wrapOneHanded(content: View): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.17f)
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+        }
+        val swapBtn = TextView(this).apply {
+            text = if (oneHandedMode == "right") "⬅" else "➡"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            gravity = Gravity.CENTER
+            styleKeyButton(this, isSpecial = true)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { bottomMargin = dp(10) }
+            setOnClickListener {
+                performHaptic(it)
+                switchOneHandedMode(if (oneHandedMode == "right") "left" else "right")
+            }
+        }
+        val expandBtn = TextView(this).apply {
+            text = "⤢"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            gravity = Gravity.CENTER
+            styleKeyButton(this, isSpecial = true)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            setOnClickListener {
+                performHaptic(it)
+                switchOneHandedMode("off")
+            }
+        }
+        dock.addView(swapBtn)
+        dock.addView(expandBtn)
+
+        content.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.83f)
+        if (oneHandedMode == "right") {
+            container.addView(dock)
+            container.addView(content)
+        } else {
+            container.addView(content)
+            container.addView(dock)
+        }
+        return container
+    }
+
+    private fun buildT9Keyboard(): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val rowH = resolvedRowHeightDp()
+        val gridHeightPx = dp(rowH * 3 + 12)
+
+        // Upper 3-row T9 matrix: Left sidebar (syllables/punct) | Center 3x3 T9 | Right action column
+        val upper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                gridHeightPx
+            ).apply {
+                topMargin = dp(3)
+            }
+        }
+
+        // Left scrollable sidebar
+        val sideScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f).apply {
+                setMargins(dp(2), dp(1), dp(3), dp(1))
+            }
+            background = roundedRect(
+                fill = ColorUtils.setAlphaComponent(skin.panelBg, 225),
+                stroke = ColorUtils.setAlphaComponent(skin.panelBorder, 140),
+                radiusDp = 7f
+            )
+        }
+        val sideList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(2), dp(3), dp(2), dp(3))
+        }
+        t9SidebarList = sideList
+        sideScroll.addView(sideList)
+        upper.addView(sideScroll)
+
+        // Center 3x3 T9 digit pad
+        val centerPad = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 3.85f)
+        }
+        val t9Rows = listOf(
+            listOf(1 to "分词", 2 to "ABC", 3 to "DEF"),
+            listOf(4 to "GHI", 5 to "JKL", 6 to "MNO"),
+            listOf(7 to "PQRS", 8 to "TUV", 9 to "WXYZ"),
+        )
+        t9Rows.forEachIndexed { rIdx, rowItems ->
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                ).apply {
+                    if (rIdx > 0) topMargin = dp(4)
+                }
+            }
+            rowItems.forEach { (digit, letters) ->
+                val isKey1 = digit == 1
+                val display = if (isKey1) {
+                    if (currentSnapshot?.isComposing == true) "分词" else "，"
+                } else {
+                    letters
+                }
+                val btn = makeKeyButton(
+                    label = display,
+                    weight = 1f,
+                    isSpecial = isKey1,
+                    cornerHint = digit.toString(),
+                    showPopup = !isKey1,
+                    onLongPress = { commitDirectText(digit.toString()) }
+                ) {
+                    if (isKey1) {
+                        if (currentSnapshot?.isComposing == true) {
+                            sendNativeKey('1'.code, 0)
+                        } else {
+                            handlePunctKey(',')
+                        }
+                    } else {
+                        sendNativeKey(('0'.code + digit), 0)
+                    }
+                }
+                if (isKey1) t9Key1Btn = btn
+                r.addView(btn)
+            }
+            centerPad.addView(r)
+        }
+        upper.addView(centerPad)
+
+        // Right action column (Backspace / Clear or '？' / Enter)
+        val rightCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
+        }
+        val bs = makeBackspaceButton(1f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                setMargins(dp(3), dp(1), dp(2), dp(3))
+            }
+        }
+        val clearOrQ = makeKeyButton(
+            label = if (currentSnapshot?.isComposing == true) "重输" else "？",
+            weight = 1f,
+            isSpecial = true
+        ) {
+            if (currentSnapshot?.isComposing == true) {
+                sendNativeKey(0xFF1B, 0)
+            } else {
+                handlePunctKey('?')
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                setMargins(dp(3), dp(2), dp(2), dp(3))
+            }
+        }
+        t9ClearBtn = clearOrQ
+        val ent = makeKeyButton(resolveEnterLabel(), 1f, isPrimary = true) { handleEnterKey() }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                setMargins(dp(3), dp(2), dp(2), dp(1))
+            }
+        }
+        t9EnterBtn = ent
+        enterKeyBtn = ent
+        rightCol.addView(bs)
+        rightCol.addView(clearOrQ)
+        rightCol.addView(ent)
+        upper.addView(rightCol)
+        box.addView(upper)
+
+        // Bottom row: 123 | 英 | 空格 (with slide cursor) | 26键 | 🌐
+        box.addView(makeKeyRow().apply {
+            addView(makeKeyButton("123", 1.25f, isSpecial = true) {
+                panelMode = PanelMode.NUMBERS
+                rebuildBody()
+            })
+            addView(makeKeyButton("英", 1.1f, isSpecial = true) {
+                if (!sensitiveField) toggleModeCmd(0)
+            })
+            val spLabel = if (currentSnapshot?.isTraditional == true) "星语 · 九宫格(繁)" else "星语 · 九宫格"
+            val spBtn = makeSpaceKeyButton(spLabel, 3.3f)
+            spaceKeyBtn = spBtn
+            addView(spBtn)
+            addView(makeKeyButton("26键", 1.15f, isSpecial = true) {
+                switchMobileLayout("qwerty")
+            })
+            addView(makeKeyButton("🌐", 0.95f, isSpecial = true) {
+                switchInputMethodCompat()
+            })
+        })
+
+        updateT9DynamicState()
+        return box
+    }
+
+    private fun updateT9DynamicState() {
+        val snap = currentSnapshot
+        val composing = !sensitiveField && snap?.isComposing == true
+        t9Key1Btn?.text = if (composing) "分词" else "，"
+        t9ClearBtn?.text = if (composing) "重输" else "？"
+        t9EnterBtn?.let { btn ->
+            val lbl = resolveEnterLabel()
+            if (!btn.text.contentEquals(lbl)) btn.text = lbl
+        }
+        val list = t9SidebarList ?: return
+        list.removeAllViews()
+        if (composing && snap!!.t9Syllables.isNotEmpty()) {
+            snap.t9Syllables.forEach { syl ->
+                val tv = TextView(this).apply {
+                    text = syl
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(skin.hiliteText)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(2), dp(7), dp(2), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(3) }
+                    applyRoundedBg(
+                        this,
+                        fill = skin.hiliteBg,
+                        stroke = Color.TRANSPARENT,
+                        radiusDp = 6f
+                    )
+                    setOnClickListener {
+                        performHaptic(it)
+                        pickT9SyllableAction(syl)
+                    }
+                }
+                list.addView(tv)
+            }
+        } else {
+            val quickPuncts = listOf("，", "。", "？", "！", "、", "：", "；", "～")
+            quickPuncts.forEach { p ->
+                val tv = TextView(this).apply {
+                    text = p
+                    typeface = Typeface.DEFAULT
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                    setTextColor(skin.textColor)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(2), dp(6), dp(2), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    setOnClickListener {
+                        performHaptic(it)
+                        commitDirectText(p)
+                    }
+                }
+                list.addView(tv)
+            }
+        }
     }
 
     private fun updateLettersKeyboardDynamicLabels() {
@@ -1114,6 +2100,7 @@ class XingYuImeService : InputMethodService() {
                 text = if (cand.isPinned) "${cand.text}•" else cand.text
                 typeface = Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setTextColor(if (idx == snap.highlightedIndex) skin.hiliteText else skin.textColor)
                 gravity = Gravity.CENTER
                 setPadding(dp(6), dp(10), dp(6), dp(10))
@@ -1205,6 +2192,7 @@ class XingYuImeService : InputMethodService() {
                 val now = System.currentTimeMillis()
                 val snap = currentSnapshot
                 val allowCapsLock = sensitiveField || (snap != null && !snap.isComposing && snap.isAsciiMode) || nativeHandle == 0L
+                shiftIsAuto = false
                 if (allowCapsLock) {
                     shiftState = when {
                         shiftState == 1 && (now - lastShiftTapMs) < 350L -> 2
@@ -1361,19 +2349,26 @@ class XingYuImeService : InputMethodService() {
             })
         }
         box.addView(makeKeyRow().apply {
-            addView(makeKeyButton("返回键盘", 2f, isPrimary = true) {
+            addView(makeKeyButton("返回键盘", 1.8f, isPrimary = true) {
                 panelMode = PanelMode.LETTERS
                 rebuildBody()
             })
-            addView(makeKeyButton("123", 1.4f, isSpecial = true) {
+            addView(makeKeyButton("123", 1.2f, isSpecial = true) {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            addView(makeKeyButton("😊 表情国旗", 2f, isSpecial = true) {
+            // AND12: Direct entry to full native accented-letter picker (ă, ě, ı, ű, é, ö, ü, ñ, ß...)
+            addView(makeKeyButton("变音 é", 1.4f, isSpecial = true) {
+                if (!sensitiveField) {
+                    panelMode = PanelMode.LETTERS
+                    toggleModeCmd(4)
+                }
+            })
+            addView(makeKeyButton("😊 表情", 1.5f, isSpecial = true) {
                 panelMode = PanelMode.EMOJI
                 rebuildBody()
             })
-            addView(makeBackspaceButton(1.4f))
+            addView(makeBackspaceButton(1.3f))
         })
         return box
     }
@@ -1407,8 +2402,17 @@ class XingYuImeService : InputMethodService() {
         return box
     }
 
+    private fun resolvedRowHeightDp(): Int {
+        if (isLandscape) return 38
+        return when (keyboardHeightMode) {
+            "compact" -> 42
+            "tall" -> 54
+            else -> 48
+        }
+    }
+
     private fun makeKeyRow(): LinearLayout {
-        val rowHeightDp = if (isLandscape) 38 else 48
+        val rowHeightDp = resolvedRowHeightDp()
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1425,15 +2429,31 @@ class XingYuImeService : InputMethodService() {
         val ch = letter[0]
         val display = if (upper) letter.uppercase() else letter
         val hasAccent = ACCENT_LONG_PRESS.containsKey(ch)
-        val btn = makeKeyButton(
-            label = display,
-            weight = 1f,
-            onLongPress = if (hasAccent) {
+        val topDigit = TOP_ROW_DIGITS[ch]
+        val longSym = LETTER_LONG_SYMBOLS[ch]
+        // AND11: Top-row digits (q..p -> 1..0) take priority on long-press; accent picker stays accessible
+        // on a/c/n/s long-press, long-press "符", and the "变音 é" button inside the symbols panel!
+        val longAction: (() -> Unit)? = when {
+            topDigit != null -> {
+                { commitDirectText(topDigit) }
+            }
+            hasAccent -> {
                 {
                     inlineAccentTarget = if (shiftState > 0) ch.uppercaseChar() else ch
                     renderInlineAccentStrip()
                 }
-            } else null
+            }
+            longSym != null -> {
+                { commitDirectText(longSym) }
+            }
+            else -> null
+        }
+        val btn = makeKeyButton(
+            label = display,
+            weight = 1f,
+            cornerHint = topDigit ?: "",
+            showPopup = true,
+            onLongPress = longAction
         ) {
             val activeChar = if (shiftState > 0) ch.uppercaseChar() else ch
             handleLetterTap(activeChar)
@@ -1471,15 +2491,18 @@ class XingYuImeService : InputMethodService() {
         weight: Float,
         isSpecial: Boolean = false,
         isPrimary: Boolean = false,
+        cornerHint: String = "",
+        showPopup: Boolean = false,
         onLongPress: (() -> Unit)? = null,
         onClick: () -> Unit,
     ): TextView {
-        return TextView(this).apply {
+        return KeyCapView(this, cornerHint).apply {
             text = label
             typeface = Typeface.DEFAULT
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (label.length > 3) 12.5f else 17.5f)
             gravity = Gravity.CENTER
             isClickable = true
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2.5f), dp(1), dp(2.5f), dp(1))
@@ -1492,10 +2515,12 @@ class XingYuImeService : InputMethodService() {
             val longRunnable = if (onLongPress != null) {
                 Runnable {
                     if (cancelled || downSessionGen != inputSessionGen || !isInputViewShown) {
+                        hideKeyPopup()
                         styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = false)
                         return@Runnable
                     }
                     longFired = true
+                    hideKeyPopup()
                     performHaptic(this)
                     styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = false)
                     onLongPress()
@@ -1509,9 +2534,12 @@ class XingYuImeService : InputMethodService() {
                         downSessionGen = inputSessionGen
                         performHaptic(v)
                         styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = true)
+                        if (showPopup) {
+                            showKeyPopup(v, text.toString())
+                        }
                         if (longRunnable != null) {
                             mainHandler.removeCallbacks(longRunnable)
-                            mainHandler.postDelayed(longRunnable, 420L)
+                            mainHandler.postDelayed(longRunnable, 380L)
                         }
                         true
                     }
@@ -1522,12 +2550,14 @@ class XingYuImeService : InputMethodService() {
                         if (!inside && !cancelled) {
                             cancelled = true
                             downSessionGen = -1L
+                            hideKeyPopup()
                             if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
                             styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = false)
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
+                        hideKeyPopup()
                         if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
                         styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = false)
                         val sessionOk = (downSessionGen == inputSessionGen)
@@ -1540,6 +2570,7 @@ class XingYuImeService : InputMethodService() {
                     MotionEvent.ACTION_CANCEL -> {
                         cancelled = true
                         downSessionGen = -1L
+                        hideKeyPopup()
                         if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
                         styleKeyButton(this, isSpecial = isSpecial, isPrimary = isPrimary, isPressed = false)
                         true
@@ -1550,8 +2581,8 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    // AND11: Bind rendered (snapshot, revision, sessionGen) on ACTION_DOWN so async AI updates before ACTION_UP
-    // never cause Space to commit an unseen candidate.
+    // AND11 + Spacebar Slide Cursor Control (iOS / Gboard standard):
+    // Bind rendered (snapshot, revision, sessionGen) on ACTION_DOWN; when idle, horizontal slide moves cursor!
     private fun makeSpaceKeyButton(label: String, weight: Float): TextView {
         return TextView(this).apply {
             text = label
@@ -1559,14 +2590,50 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (label.length > 3) 12.5f else 17.5f)
             gravity = Gravity.CENTER
             isClickable = true
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             styleKeyButton(this, isSpecial = false, isPrimary = false)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2.5f), dp(1), dp(2.5f), dp(1))
             }
             var cancelled = false
+            var cursorTracking = false
+            var cursorMovedSteps = 0
+            var downX = 0f
+            var lastStepX = 0f
+            var savedLabel = label
             var downSnap: CompositionSnapshot? = null
             var downRev: Long = -1L
             var downSessionGen: Long = -1L
+            var cursorDispatchFailed = false
+            // AND09a: Count ONLY actually succeeded sendKeyEvent pairs; abort entire gesture immediately on any IC failure!
+            val dispatchCursorSteps: (View, Int) -> Int = { view, steps ->
+                if (!cursorDispatchFailed && steps != 0 && downSessionGen == inputSessionGen) {
+                    val kc = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                    val count = kotlin.math.abs(steps).coerceAtMost(6)
+                    var sentAbs = 0
+                    val icRan = safeIc { ic ->
+                        for (i in 0 until count) {
+                            if (downSessionGen != inputSessionGen) break
+                            val okDown = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, kc))
+                            val okUp = if (okDown) ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, kc)) else false
+                            if (!okDown || !okUp) {
+                                cursorDispatchFailed = true
+                                break
+                            }
+                            sentAbs += 1
+                        }
+                        true
+                    } == true
+                    if (!icRan) {
+                        cursorDispatchFailed = true
+                    }
+                    if (sentAbs > 0) {
+                        cursorMovedSteps += sentAbs
+                        performHaptic(view)
+                    }
+                    if (steps > 0) sentAbs else -sentAbs
+                } else 0
+            }
             setOnClickListener {
                 if (downRev != -1L) {
                     val snap = downSnap
@@ -1586,6 +2653,12 @@ class XingYuImeService : InputMethodService() {
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         cancelled = false
+                        cursorTracking = false
+                        cursorMovedSteps = 0
+                        cursorDispatchFailed = false
+                        downX = ev.rawX
+                        lastStepX = ev.rawX
+                        savedLabel = text.toString()
                         downSnap = currentSnapshot
                         downRev = currentRevision
                         downSessionGen = inputSessionGen
@@ -1594,6 +2667,27 @@ class XingYuImeService : InputMethodService() {
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
+                        val isIdle = downSnap?.isComposing != true
+                        if (isIdle && downSessionGen == inputSessionGen) {
+                            if (!cursorTracking && kotlin.math.abs(ev.rawX - downX) > cachedTouchSlop) {
+                                cursorTracking = true
+                                text = "◀ 移动光标 ▶"
+                                // AND09: Preserve overflow dx past touchSlop so fast single-MOVE swipes move cursor immediately!
+                                lastStepX = downX + if (ev.rawX > downX) cachedTouchSlop else -cachedTouchSlop
+                            }
+                            if (cursorTracking) {
+                                if (!cursorDispatchFailed) {
+                                    val stepPx = dp(14).toFloat().coerceAtLeast(18f)
+                                    val dx = ev.rawX - lastStepX
+                                    val steps = (dx / stepPx).toInt()
+                                    if (steps != 0) {
+                                        val sent = dispatchCursorSteps(v, steps)
+                                        lastStepX += sent * stepPx
+                                    }
+                                }
+                                return@setOnTouchListener true
+                            }
+                        }
                         val slop = cachedTouchSlop
                         val inside = ev.x >= -slop && ev.x <= v.width + slop &&
                             ev.y >= -slop && ev.y <= v.height + slop
@@ -1608,7 +2702,38 @@ class XingYuImeService : InputMethodService() {
                     }
                     MotionEvent.ACTION_UP -> {
                         styleKeyButton(this, isSpecial = false, isPrimary = false, isPressed = false)
-                        if (!cancelled && downSessionGen == inputSessionGen) {
+                        val isIdle = downSnap?.isComposing != true
+                        // AND09b: Also detect slide threshold crossed directly on ACTION_UP so fast swipes never commit a stray space!
+                        if (!cursorTracking && isIdle && downSessionGen == inputSessionGen &&
+                            kotlin.math.abs(ev.rawX - downX) > cachedTouchSlop
+                        ) {
+                            cursorTracking = true
+                            lastStepX = downX + if (ev.rawX > downX) cachedTouchSlop else -cachedTouchSlop
+                        }
+                        if (cursorTracking) {
+                            // AND09a/b: Flush ALL remaining slide steps cleanly on ACTION_UP without arbitrary batch cap,
+                            // aborting immediately on any dispatch failure or session switch!
+                            if (!cursorDispatchFailed && downSessionGen == inputSessionGen) {
+                                val stepPx = dp(14).toFloat().coerceAtLeast(18f)
+                                while (!cursorDispatchFailed && downSessionGen == inputSessionGen) {
+                                    val remSteps = ((ev.rawX - lastStepX) / stepPx).toInt()
+                                    if (remSteps == 0) break
+                                    val sent = dispatchCursorSteps(v, remSteps)
+                                    if (sent == 0) break
+                                    lastStepX += sent * stepPx
+                                }
+                                if (!cursorDispatchFailed && cursorMovedSteps == 0 && downSessionGen == inputSessionGen &&
+                                    kotlin.math.abs(ev.rawX - downX) > cachedTouchSlop
+                                ) {
+                                    dispatchCursorSteps(v, if (ev.rawX > downX) 1 else -1)
+                                }
+                            }
+                            text = savedLabel
+                            cursorTracking = false
+                            downSnap = null
+                            downRev = -1L
+                            downSessionGen = -1L
+                        } else if (!cancelled && downSessionGen == inputSessionGen) {
                             v.performClick()
                         } else {
                             downSnap = null
@@ -1618,6 +2743,10 @@ class XingYuImeService : InputMethodService() {
                         true
                     }
                     MotionEvent.ACTION_CANCEL -> {
+                        if (cursorTracking) {
+                            text = savedLabel
+                            cursorTracking = false
+                        }
                         cancelled = true
                         downSnap = null
                         downRev = -1L
@@ -1638,6 +2767,7 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             gravity = Gravity.CENTER
             isClickable = true
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             styleKeyButton(this, isSpecial = true)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
                 setMargins(dp(2.5f), dp(1), dp(2.5f), dp(1))
@@ -1647,6 +2777,7 @@ class XingYuImeService : InputMethodService() {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         backspaceSessionGen = inputSessionGen
+                        backspaceRepeatTicks = 0
                         performHaptic(v)
                         styleKeyButton(this, isSpecial = true, isPressed = true)
                         performBackspace(isRepeat = false)
@@ -1669,6 +2800,7 @@ class XingYuImeService : InputMethodService() {
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         backspaceRepeating = false
+                        backspaceRepeatTicks = 0
                         backspaceSessionGen = -1L
                         mainHandler.removeCallbacks(backspaceRepeater)
                         styleKeyButton(this, isSpecial = true, isPressed = false)
@@ -1685,8 +2817,13 @@ class XingYuImeService : InputMethodService() {
         inlineAccentTarget = null
         if (nativeHandle == 0L || sensitiveField || currentSnapshot?.isAsciiMode == true) {
             safeIc { it.commitText(ch.toString(), 1) }
+            lastEnSpaceMs = 0L
+            lastEnSpacePos = -1
+            lastEnSpaceContext = null
+            expectedSelfSpaceSel = -1
             if (shiftState == 1) {
                 shiftState = 0
+                shiftIsAuto = false
                 updateLettersKeyboardDynamicLabels()
             }
             return
@@ -1696,6 +2833,7 @@ class XingYuImeService : InputMethodService() {
         sendNativeKey(ch.code, mask, fallbackText = ch.toString())
         if (shiftState == 1) {
             shiftState = 0
+            shiftIsAuto = false
             updateLettersKeyboardDynamicLabels()
         }
     }
@@ -1704,11 +2842,39 @@ class XingYuImeService : InputMethodService() {
         mainHandler.removeCallbacks(aiPoller)
         if (nativeHandle == 0L || sensitiveField || currentSnapshot?.isAsciiMode == true) {
             safeIc { it.commitText(asciiPunct.toString(), 1) }
+            lastEnSpaceMs = 0L
+            lastEnSpacePos = -1
+            lastEnSpaceContext = null
+            expectedSelfSpaceSel = -1
+            // AND07: Recompute auto-capitalize uniformly from cursor caps mode!
+            syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
             return
         }
         // AND04: Drain full composing buffer; if preedit cannot make progress, keep it intact without injecting suffix ahead
         if (!flushComposingBeforeDirect()) return
         sendNativeKey(asciiPunct.code, 0, fallbackText = asciiPunct.toString())
+    }
+
+    // AND01: Query live collapsed caret offset and preceding context atomically on ALL API levels
+    // (API 31+ getSurroundingText; API <= 30 single ExtractedText snapshot — never mixing two separate IPC reads!).
+    private fun queryLiveCollapsedBefore(maxChars: Int): Pair<Int, String>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val st = safeIc { it.getSurroundingText(maxChars, 0, 0) } ?: return null
+            if (st.offset < 0 || st.selectionStart < 0 || st.selectionStart != st.selectionEnd) return null
+            val before = st.text.subSequence(0, st.selectionStart.coerceAtMost(st.text.length)).toString()
+            return (st.offset + st.selectionStart) to before
+        }
+        val req = android.view.inputmethod.ExtractedTextRequest().apply { flags = 0 }
+        val et = safeIc { it.getExtractedText(req, 0) } ?: return null
+        val fullText = et.text ?: return null
+        if (et.startOffset < 0 || et.selectionStart < 0 || et.selectionStart != et.selectionEnd) return null
+        val relSel = et.selectionStart
+        if (relSel > fullText.length) return null
+        // If extracted window starts mid-document and lacks enough preceding chars, abort replacement safely!
+        if (et.startOffset > 0 && relSel < maxChars) return null
+        val start = (relSel - maxChars).coerceAtLeast(0)
+        val before = fullText.subSequence(start, relSel).toString()
+        return (et.startOffset + relSel) to before
     }
 
     private fun switchInputMethodCompat() {
@@ -1737,7 +2903,66 @@ class XingYuImeService : InputMethodService() {
             }
         } else {
             mainHandler.removeCallbacks(aiPoller)
-            safeIc { it.commitText(" ", 1) }
+            val isEn = sensitiveField || (snap?.isAsciiMode == true)
+            val allowAutoAssist = isPlainTextAutoAssistAllowed(currentInputEditorInfo)
+            val now = SystemClock.elapsedRealtime()
+            // AND01 + AND01b: Verify exact collapsed position AND saved preceding context from Space #1
+            // before deleting; if uncertain or delete fails, never blindly replace!
+            val anchorCtx = lastEnSpaceContext
+            if (isEn && allowAutoAssist && doubleSpacePeriodEnabled &&
+                (now - lastEnSpaceMs) in 1L..420L &&
+                lastEnSpacePos >= 0 && !anchorCtx.isNullOrEmpty()
+            ) {
+                val liveNow = queryLiveCollapsedBefore(4)
+                if (liveNow != null && liveNow.first == lastEnSpacePos && liveNow.second.endsWith(anchorCtx)) {
+                    lastEnSpaceMs = 0L
+                    lastEnSpacePos = -1
+                    lastEnSpaceContext = null
+                    expectedSelfSpaceSel = -1
+                    val deleted = safeIc { it.deleteSurroundingText(1, 0) } == true
+                    if (deleted) {
+                        val replaced = safeIc { it.commitText(". ", 1) } == true
+                        if (!replaced) {
+                            // AND01b: Restore deleted space if committing ". " failed
+                            safeIc { it.commitText(" ", 1) }
+                        }
+                        syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
+                        return
+                    }
+                    // AND01b: If deleteSurroundingText failed, fall through so the second space is NOT swallowed!
+                }
+            }
+            val liveBefore = if (isEn && allowAutoAssist && doubleSpacePeriodEnabled) {
+                queryLiveCollapsedBefore(3)
+            } else null
+            val validBefore = if (liveBefore?.second?.lastOrNull()?.isLetterOrDigit() == true) liveBefore else null
+            val anchorPos = validBefore?.let { it.first + 1 } ?: -1
+            expectedSelfSpaceSel = anchorPos
+            val committedSpace = safeIc { it.commitText(" ", 1) } == true
+            if (!committedSpace) {
+                expectedSelfSpaceSel = -1
+                lastEnSpaceMs = 0L
+                lastEnSpacePos = -1
+                lastEnSpaceContext = null
+            } else if (validBefore != null && anchorPos >= 0) {
+                lastEnSpaceMs = now
+                lastEnSpacePos = anchorPos
+                lastEnSpaceContext = (validBefore.second + " ").takeLast(4)
+            } else {
+                lastEnSpaceMs = 0L
+                lastEnSpacePos = -1
+                lastEnSpaceContext = null
+                if (!isEn && !sensitiveField && currentSnapshot?.nextWordPredictions?.isNotEmpty() == true) {
+                    clearPredictionsAction()
+                }
+            }
+            if (isEn) {
+                syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
+            }
+            if (panelMode == PanelMode.SYMBOLS || (panelMode == PanelMode.NUMBERS && !isNumericOnlyInput(currentInputEditorInfo))) {
+                panelMode = PanelMode.LETTERS
+                rebuildBody()
+            }
         }
     }
 
@@ -1755,6 +2980,14 @@ class XingYuImeService : InputMethodService() {
                 ic.performEditorAction(action)
             } else {
                 ic.commitText("\n", 1)
+                syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = true)
+            }
+            lastEnSpaceMs = 0L
+            lastEnSpacePos = -1
+            lastEnSpaceContext = null
+            expectedSelfSpaceSel = -1
+            if (!sensitiveField && currentSnapshot?.nextWordPredictions?.isNotEmpty() == true) {
+                clearPredictionsAction()
             }
         }
     }
@@ -1781,6 +3014,13 @@ class XingYuImeService : InputMethodService() {
         }
         // AND12: Always dispatch editor-native KEYCODE_DEL directly (zero synchronous getSelectedText/getTextBeforeCursor
         // Binder IPC stalls on main thread; editors natively handle selection, ZWJ emoji/surrogates, and password fields).
+        lastEnSpaceMs = 0L
+        lastEnSpacePos = -1
+        lastEnSpaceContext = null
+        expectedSelfSpaceSel = -1
+        if (!isRepeat && !sensitiveField && currentSnapshot?.nextWordPredictions?.isNotEmpty() == true) {
+            clearPredictionsAction()
+        }
         safeIc { ic ->
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
@@ -1794,7 +3034,7 @@ class XingYuImeService : InputMethodService() {
         }
         val raw = runCatching { XingYuNative.processKey(nativeHandle, keycode, mask, sensitiveField) }.getOrNull()
         val res = if (raw != null) XingYuCoreHolder.parseKeyResult(raw) else KeyResult(false, null, 0L, null)
-        applyKeyResult(res)
+        if (!applyKeyResult(res)) return
         if (!res.handled && res.commit.isNullOrEmpty() && !fallbackText.isNullOrEmpty()) {
             // AND01: Always settle active preedit BEFORE committing an unhandled fallback char so order never inverts!
             if (!sensitiveField && currentSnapshot?.isComposing == true) {
@@ -1804,11 +3044,14 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    private fun commitCandidateAt(index: Int, expectedRev: Long = currentRevision) {
-        if (nativeHandle == 0L) return
+    private fun commitCandidateAt(index: Int, expectedRev: Long = currentRevision): Boolean {
+        if (nativeHandle == 0L) return false
         mainHandler.removeCallbacks(aiPoller)
-        val raw = runCatching { XingYuNative.selectCandidate(nativeHandle, index, expectedRev) }.getOrNull() ?: return
-        applyKeyResult(XingYuCoreHolder.parseKeyResult(raw))
+        val raw = runCatching { XingYuNative.selectCandidate(nativeHandle, index, expectedRev) }.getOrNull() ?: return false
+        val res = XingYuCoreHolder.parseKeyResult(raw)
+        val applied = applyKeyResult(res)
+        // AND05: Selection succeeds ONLY when native handled it, produced a non-empty commit, AND editor accepted commitText!
+        return res.handled && !res.commit.isNullOrEmpty() && applied
     }
 
     private fun commitPartialBracket(bracket: Char) {
@@ -1840,10 +3083,15 @@ class XingYuImeService : InputMethodService() {
         val raw = runCatching { XingYuNative.toggleMode(nativeHandle, cmd) }.getOrNull() ?: return
         val res = XingYuCoreHolder.parseKeyResult(raw)
         applyKeyResult(res)
-        if (currentBodyKind == PanelMode.LETTERS.name) {
-            updateLettersKeyboardDynamicLabels()
-        } else if (currentBodyKind == PanelMode.NUMBERS.name) {
+        // AND07: Recompute auto-Shift on mode transitions (CN <-> EN / JA), preserving manual Shift & Caps Lock!
+        syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = false)
+        val wantKind = resolveExpectedBodyKind()
+        if (currentBodyKind != wantKind || currentBodyKind == PanelMode.NUMBERS.name) {
             rebuildBody()
+        } else if (currentBodyKind == PanelMode.LETTERS.name) {
+            updateLettersKeyboardDynamicLabels()
+        } else if (currentBodyKind == "T9") {
+            updateT9DynamicState()
         }
     }
 
@@ -1867,8 +3115,8 @@ class XingYuImeService : InputMethodService() {
     }
 
     private fun flushComposingBeforeDirect(): Boolean {
-        // AND04 + AND40: Loop strictly while rawInput shrinks; if a composing state has zero candidates,
-        // return false instead of simulating Enter (never dump raw codes like `woZZ` on punctuation/digits!).
+        // AND04 + AND05 + AND40: Loop strictly while rawInput shrinks AND editor accepts every commit;
+        // abort immediately on commitText failure or zero-candidate stall so suffix/punct never inserts out of order!
         while (!sensitiveField && currentSnapshot?.isComposing == true) {
             val snap = currentSnapshot ?: break
             val prevRaw = snap.rawInput
@@ -1876,7 +3124,9 @@ class XingYuImeService : InputMethodService() {
                 return false
             }
             val hi = snap.highlightedIndex.coerceIn(0, snap.candidates.size - 1)
-            commitCandidateAt(hi, currentRevision)
+            if (!commitCandidateAt(hi, currentRevision)) {
+                return false
+            }
             val after = currentSnapshot
             if (after?.isComposing == true && after.rawInput.length >= prevRaw.length) {
                 return false
@@ -1888,12 +3138,31 @@ class XingYuImeService : InputMethodService() {
     private fun commitDirectText(text: String) {
         // AND04: Ensure all composing segments are flushed before inserting trailing digits/symbols
         if (!flushComposingBeforeDirect()) return
+        // AND01 + AND10: Direct symbol/digit commits invalidate double-space period AND clear stale predictions!
+        lastEnSpaceMs = 0L
+        lastEnSpacePos = -1
+        lastEnSpaceContext = null
+        expectedSelfSpaceSel = -1
+        expectedSelfCommitSels.clear()
         safeIc { it.commitText(text, 1) }
+        if (!sensitiveField && currentSnapshot?.isComposing != true && currentSnapshot?.nextWordPredictions?.isNotEmpty() == true) {
+            clearPredictionsAction()
+        }
     }
 
-    private fun applyKeyResult(res: KeyResult) {
+    private fun applyKeyResult(res: KeyResult): Boolean {
         if (!res.commit.isNullOrEmpty()) {
-            safeIc { it.commitText(res.commit, 1) }
+            val pushed = enqueueExpectedCommitSel(res.commit.length)
+            val committed = safeIc { it.commitText(res.commit, 1) } == true
+            if (!committed) {
+                if (pushed && expectedSelfCommitSels.isNotEmpty()) {
+                    expectedSelfCommitSels.removeLast()
+                }
+                // AND05: Editor rejected commitText -> clear predictions derived from uncommitted word, resync, and report failure!
+                clearPredictionsAction()
+                refreshSnapshotFromNative()
+                return false
+            }
             commitsSinceFlush += 1
             if (commitsSinceFlush >= 16) {
                 flushUserFreqAsync()
@@ -1907,14 +3176,21 @@ class XingYuImeService : InputMethodService() {
             if (res.revision > 0L) currentRevision = res.revision
             renderTopArea()
             val nowIsEn = sensitiveField || res.snapshot.isAsciiMode
+            if (prevIsEn != nowIsEn) {
+                syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = false)
+            }
             // A23: Refresh expanded candidate grid on snapshot update; otherwise update dynamic labels
             // in place on LETTERS keyboard instead of tearing down and re-inflating ~35 Views per word!
             if (candidateGridExpanded) {
+                rebuildBody()
+            } else if (currentBodyKind != resolveExpectedBodyKind()) {
                 rebuildBody()
             } else if (currentBodyKind == PanelMode.LETTERS.name) {
                 if (prevComposing != res.snapshot.isComposing || prevMode != res.snapshot.modeBadge) {
                     updateLettersKeyboardDynamicLabels()
                 }
+            } else if (currentBodyKind == "T9") {
+                updateT9DynamicState()
             } else if (currentBodyKind == PanelMode.NUMBERS.name) {
                 if (prevIsEn != nowIsEn || numbersBuiltIsEn != nowIsEn) {
                     rebuildBody()
@@ -1926,6 +3202,7 @@ class XingYuImeService : InputMethodService() {
                 }
             }
         }
+        return true
     }
 
     private fun showCandidateActionMenu(snap: CompositionSnapshot, idx: Int, cand: CandidateItem) {
@@ -1939,13 +3216,14 @@ class XingYuImeService : InputMethodService() {
         val neighborPrev = snap.candidatePrevWords.getOrNull(idx) ?: snap.candidates.getOrNull(idx - 1)?.text ?: ""
         val neighborNext = snap.candidateNextWords.getOrNull(idx) ?: snap.candidates.getOrNull(idx + 1)?.text ?: ""
 
-        // AND04: In incognito / IME_FLAG_NO_PERSONALIZED_LEARNING fields, hide all persistent preference mutations!
+        // AND04 + AND13b: In incognito / IME_FLAG_NO_PERSONALIZED_LEARNING fields or unknown account state, hide all persistent preference mutations!
+        val canMutatePrefs = !noPersonalizedLearning && dialogAcctKey != null
         val entries = ArrayList<Pair<String, () -> Unit>>(7)
-        if (!noPersonalizedLearning) {
-            entries.add("📌 固定到首位（云同步）" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+        if (canMutatePrefs) {
+            entries.add("📌 固定到首位" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
             entries.add("◀ 前移一位" to { runCandidateAction("up", snap, cand.text, coreRank, neighborPrev, dialogSessionGen, dialogRev, dialogAcctKey) })
             entries.add("▶ 后移一位" to { runCandidateAction("down", snap, cand.text, coreRank, neighborNext, dialogSessionGen, dialogRev, dialogAcctKey) })
-            entries.add("🗑 删词隐藏（云同步）" to { runCandidateAction("delete", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+            entries.add("🗑 删词隐藏" to { runCandidateAction("delete", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
         }
         entries.add("「首字」以词定字上屏" to {
             val first = firstGrapheme(cand.text)
@@ -1963,7 +3241,7 @@ class XingYuImeService : InputMethodService() {
                 refreshSnapshotFromNative()
             }
         })
-        if (!noPersonalizedLearning) {
+        if (canMutatePrefs) {
             entries.add("↺ 还原该编码默认排序" to { runCandidateAction("reset", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
         }
         val options = entries.map { it.first }.toTypedArray()
@@ -2003,14 +3281,15 @@ class XingYuImeService : InputMethodService() {
         neighbor: String,
         reqSessionGen: Long,
         reqRev: Long,
-        expectedAcctKey: String,
+        expectedAcctKey: String?,
     ) {
         val h = nativeHandle
-        if (h == 0L || sensitiveField || noPersonalizedLearning) return
-        // AND21: Offload synchronous disk-writing candidateAction onto serial coreIo guarded by (sessionGen, rev, accountKey)
+        if (h == 0L || sensitiveField || noPersonalizedLearning || expectedAcctKey == null) return
+        // AND21 + AND13b: Offload synchronous disk-writing candidateAction onto serial coreIo guarded by (sessionGen, rev, non-null accountKey)
         XingYuCoreHolder.coreIo.execute {
             if (serviceDestroyed) return@execute
-            if (XingYuCoreHolder.accountSessionKey(h) != expectedAcctKey) return@execute
+            val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+            if (liveAcct == null || liveAcct != expectedAcctKey) return@execute
             val liveSnap = runCatching { XingYuCoreHolder.parseKeyResult(XingYuNative.getSnapshotJson(h)) }.getOrNull()
             if (liveSnap == null || liveSnap.revision != reqRev || liveSnap.snapshot?.rawInput != snap.rawInput) {
                 return@execute
@@ -2079,7 +3358,10 @@ class XingYuImeService : InputMethodService() {
     }
 
     private fun performHaptic(v: View) {
-        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        // AND04: Never vibrate on password/sensitive fields!
+        if (!sensitiveField && hapticFeedbackEnabled) {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
     }
 
     private fun dp(v: Int): Int = (v * cachedDensity + 0.5f).toInt()
@@ -2087,17 +3369,26 @@ class XingYuImeService : InputMethodService() {
     private fun dp(v: Float): Int = (v * cachedDensity + 0.5f).toInt()
 
     companion object {
+        private val TOP_ROW_DIGITS: Map<Char, String> = mapOf(
+            'q' to "1", 'w' to "2", 'e' to "3", 'r' to "4", 't' to "5",
+            'y' to "6", 'u' to "7", 'i' to "8", 'o' to "9", 'p' to "0",
+        )
+        private val LETTER_LONG_SYMBOLS: Map<Char, String> = mapOf(
+            'd' to "@", 'f' to "#", 'g' to "$", 'h' to "%", 'j' to "&",
+            'k' to "-", 'l' to "+", 'z' to "(", 'x' to ")", 'v' to "/",
+            'b' to "?", 'm' to "!",
+        )
         private val ACCENT_LONG_PRESS: Map<Char, List<String>> = mapOf(
-            'a' to listOf("á", "à", "â", "ä", "ã", "å", "ā", "æ"),
-            'A' to listOf("Á", "À", "Â", "Ä", "Ã", "Å", "Ā", "Æ"),
-            'e' to listOf("é", "è", "ê", "ë", "ē", "ė", "ę"),
-            'E' to listOf("É", "È", "Ê", "Ë", "Ē", "Ė", "Ę"),
-            'i' to listOf("í", "ì", "î", "ï", "ī", "į"),
-            'I' to listOf("Í", "Ì", "Î", "Ï", "Ī", "Į"),
+            'a' to listOf("á", "à", "â", "ä", "ã", "å", "ā", "æ", "ă"),
+            'A' to listOf("Á", "À", "Â", "Ä", "Ã", "Å", "Ā", "Æ", "Ă"),
+            'e' to listOf("é", "è", "ê", "ë", "ē", "ė", "ę", "ě"),
+            'E' to listOf("É", "È", "Ê", "Ë", "Ē", "Ė", "Ę", "Ě"),
+            'i' to listOf("í", "ì", "î", "ï", "ī", "į", "ı"),
+            'I' to listOf("Í", "Ì", "Î", "Ï", "Ī", "Į", "İ"),
             'o' to listOf("ó", "ò", "ô", "ö", "õ", "ø", "ō", "œ"),
             'O' to listOf("Ó", "Ò", "Ô", "Ö", "Õ", "Ø", "Ō", "Œ"),
-            'u' to listOf("ú", "ù", "û", "ü", "ū", "ů"),
-            'U' to listOf("Ú", "Ù", "Û", "Ü", "Ū", "Ů"),
+            'u' to listOf("ú", "ù", "û", "ü", "ū", "ů", "ű"),
+            'U' to listOf("Ú", "Ù", "Û", "Ü", "Ū", "Ů", "Ű"),
             'c' to listOf("ç", "ć", "č"),
             'C' to listOf("Ç", "Ć", "Č"),
             'n' to listOf("ñ", "ń", "ň"),

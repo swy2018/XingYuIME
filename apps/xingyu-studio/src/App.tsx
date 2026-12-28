@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookMarked,
-  Cloud,
   Globe,
   Keyboard,
   Monitor,
@@ -13,7 +12,6 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "./api";
-import { AccountPage } from "./pages/AccountPage";
 import { AdvancedPage } from "./pages/AdvancedPage";
 import { AiPage } from "./pages/AiPage";
 import { AppearancePage } from "./pages/AppearancePage";
@@ -34,7 +32,7 @@ import type {
   HotkeySettings,
   InputSettings,
   NavSection,
-  SyncSettings,
+  ReloadStatus,
   XingYuSettings,
 } from "./types";
 
@@ -47,7 +45,6 @@ const NAV_ITEMS: { id: NavSection; label: string; short: string; icon: React.Rea
   { id: "dict", label: "词库与短语", short: "词库", icon: <BookMarked /> },
   { id: "advanced", label: "高级", short: "高级", icon: <Wrench /> },
   { id: "ai", label: "AI 混输", short: "AI", icon: <Sparkles /> },
-  { id: "account", label: "账号与同步", short: "同步", icon: <Cloud /> },
   { id: "ecosystem", label: "五端与关于", short: "关于", icon: <Globe /> },
 ];
 
@@ -70,6 +67,7 @@ function applyColorScheme(mode: ColorMode) {
 export default function App() {
   const [section, setSection] = useState<NavSection>("common");
   const [boot, setBoot] = useState<BootstrapState | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [colorMode, setColorMode] = useState<ColorMode>(() => {
     try {
       const s = localStorage.getItem("xingyu-color-scheme");
@@ -81,8 +79,10 @@ export default function App() {
   });
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const settingsRef = useRef<XingYuSettings | null>(null);
+  const lastCommittedSettingsRef = useRef<XingYuSettings | null>(null);
   const saveTimerRef = useRef<number | null>(null);
-  const saveSeqRef = useRef<number>(0);
+  const settingsSeqRef = useRef<number>(0);
+  const prefsSeqRef = useRef<number>(0);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const accountOpChainRef = useRef<Promise<void>>(Promise.resolve());
   const accountEpochRef = useRef<number>(0);
@@ -93,7 +93,52 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>("");
+  const [migratingLegacy, setMigratingLegacy] = useState<boolean>(false);
+  const [lastReloadFailed, setLastReloadFailed] = useState<boolean>(false);
+  const [unresolvedOpError, setUnresolvedOpError] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const pendingPatchRef = useRef<Record<string, unknown>>({});
+  const failedPatchRef = useRef<Record<string, unknown>>({});
+  const inFlightPatchesRef = useRef<Map<number, Record<string, unknown>>>(new Map());
+  const nextInFlightPatchIdRef = useRef<number>(0);
+  const unresolvedOpErrorRef = useRef<string | null>(null);
+  const activeSaveErrorCountRef = useRef<number>(0);
+
+  // BAR03-C: Treat `skin_overrides` as whole-object replacement so clearing `{}` never merges over stale keys
+  const mergePlainPatch = (target: Record<string, unknown>, src: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(src)) {
+      if (k === "skin_overrides") {
+        target[k] = v;
+      } else if (
+        v !== null &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        target[k] !== null &&
+        typeof target[k] === "object" &&
+        !Array.isArray(target[k])
+      ) {
+        mergePlainPatch(target[k] as Record<string, unknown>, v as Record<string, unknown>);
+      } else {
+        target[k] = v;
+      }
+    }
+  };
+
+  // BAR03-H: Overlay ALL uncommitted edits (failed -> queued in-flight -> debounced pending) on top of an
+  // authoritative base snapshot so UI NEVER drops newer queued edits or reverts to stale pre-focus state!
+  const overlayUncommittedEdits = (base: XingYuSettings): XingYuSettings => {
+    const hasFailed = Object.keys(failedPatchRef.current).length > 0;
+    const hasInFlight = inFlightPatchesRef.current.size > 0;
+    const hasPending = Object.keys(pendingPatchRef.current).length > 0;
+    if (!hasFailed && !hasInFlight && !hasPending) return base;
+    const cloned = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+    if (hasFailed) mergePlainPatch(cloned, failedPatchRef.current);
+    for (const p of inFlightPatchesRef.current.values()) {
+      mergePlainPatch(cloned, p);
+    }
+    if (hasPending) mergePlainPatch(cloned, pendingPatchRef.current);
+    return cloned as unknown as XingYuSettings;
+  };
 
   const showToast = useCallback((text: string, isError = false, durationMs = 3200) => {
     setToast({ text, isError });
@@ -101,32 +146,290 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
 
-  useEffect(() => {
+  // APP01-E: Distinguish server liveness from hot-reload outcome — "failed" means the server pipe existed
+  // (service IS running) while hot-reload failed, so never mislabel a live server as standby/stopped!
+  const serverRunningFromReload = (reloadStatus: ReloadStatus): boolean => reloadStatus !== "not_running";
+
+  // APP01-E: Track latest hot-reload failure synchronously in a ref so refreshBootstrap preserves
+  // a failed reload warning from an already-in-flight save even when the retry batch has no new patch!
+  const lastReloadFailedRef = useRef(false);
+  const updateLastReloadFailed = useCallback((failed: boolean) => {
+    lastReloadFailedRef.current = failed;
+    setLastReloadFailed(failed);
+  }, []);
+
+  const reportSaveToast = useCallback(
+    (baseOkMsg: string | null, reloadStatus: ReloadStatus) => {
+      updateLastReloadFailed(reloadStatus === "failed");
+      if (reloadStatus === "failed") {
+        const prefix = baseOkMsg ? `${baseOkMsg}（已保存至本地）` : "配置已保存至本地";
+        showToast(`${prefix}，但通知运行中的星语服务热重载失败，请点击热刷新或重启服务后生效`, true, 6000);
+      } else if (reloadStatus === "not_running") {
+        if (baseOkMsg) {
+          showToast(`${baseOkMsg}（已保存，星语服务未运行，启动后生效）`, false, 4000);
+        }
+      } else if (baseOkMsg) {
+        showToast(baseOkMsg, false, 3200);
+      }
+    },
+    [showToast, updateLastReloadFailed]
+  );
+
+  const loadInitialBootstrap = useCallback(() => {
+    setBootError(null);
     const epoch = accountEpochRef.current;
-    const seq = saveSeqRef.current;
+    const sSeq = settingsSeqRef.current;
+    const pSeq = prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || seq !== saveSeqRef.current) return;
+      if (epoch !== accountEpochRef.current || sSeq !== settingsSeqRef.current || pSeq !== prefsSeqRef.current) return;
       try {
         const data = await api.getBootstrap();
-        if (epoch !== accountEpochRef.current || seq !== saveSeqRef.current) return;
+        if (epoch !== accountEpochRef.current || sSeq !== settingsSeqRef.current || pSeq !== prefsSeqRef.current) return;
+        bootstrapStaleRef.current = false;
+        setBootstrapStale(false);
+        setBootError(null);
+        lastCommittedSettingsRef.current = data.settings;
         settingsRef.current = data.settings;
         setBoot(data);
       } catch (err) {
         if (epoch === accountEpochRef.current) {
-          showToast(`加载星语内核失败: ${err}`, true);
+          const msg = `加载星语内核失败: ${err}`;
+          setBootError(msg);
+          showToast(msg, true, 6000);
         }
       }
     });
     saveChainRef.current = task.catch(() => {});
   }, [showToast]);
 
+  useEffect(() => {
+    loadInitialBootstrap();
+  }, [loadInitialBootstrap]);
+
   const handleColorMode = (mode: ColorMode) => {
     setColorMode(mode);
     applyColorScheme(mode);
   };
 
-  const commitSettings = useCallback(
+  // BAR03-A / BAR03-B / BAR03-G: Serialize focus refresh INSIDE saveChainRef so an earlier focus refresh
+  // can NEVER race with or overwrite a newly started save or extra-dict install/uninstall!
+  useEffect(() => {
+    const onFocus = () => {
+      if (
+        switchingAccountRef.current ||
+        saveTimerRef.current !== null ||
+        Object.keys(pendingPatchRef.current).length > 0 ||
+        Object.keys(failedPatchRef.current).length > 0
+      ) {
+        return;
+      }
+      const epoch = accountEpochRef.current;
+      const sSeq = settingsSeqRef.current;
+      const pSeq = prefsSeqRef.current;
+      const task = saveChainRef.current.then(async () => {
+        if (
+          switchingAccountRef.current ||
+          saveTimerRef.current !== null ||
+          Object.keys(pendingPatchRef.current).length > 0 ||
+          Object.keys(failedPatchRef.current).length > 0 ||
+          epoch !== accountEpochRef.current ||
+          sSeq !== settingsSeqRef.current ||
+          pSeq !== prefsSeqRef.current
+        ) {
+          return;
+        }
+        try {
+          const data = await api.getBootstrap();
+          if (epoch === accountEpochRef.current && sSeq === settingsSeqRef.current && pSeq === prefsSeqRef.current) {
+            bootstrapStaleRef.current = false;
+            setBootstrapStale(false);
+            setBootError(null);
+            // BAR03-H: Keep lastCommittedSettingsRef synchronized on focus refresh!
+            lastCommittedSettingsRef.current = data.settings;
+            settingsRef.current = data.settings;
+            setBoot(data);
+          }
+        } catch (err) {
+          if (epoch === accountEpochRef.current) {
+            showToast(`刷新本地配置失败: ${err}`, true, 5000);
+          }
+        }
+      });
+      saveChainRef.current = task.catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [showToast]);
+
+  // BAR03-H + APP01-E: Single unified flush helper registering extracted pending edits in `inFlightPatchesRef`,
+  // retrying `failedPatchRef` + `pendingToFlush` in order inside `saveChainRef`, re-overlaying uncommitted edits
+  // on BOTH success and failure so UI never regresses behind failed patches, and returning real `reloadStatus`!
+  const enqueueFlushUncommitted = useCallback(
     (
+      epoch: number,
+      opts?: {
+        errorPrefix?: string;
+        showErrorToast?: boolean;
+        updateUi?: boolean;
+        emitReloadToast?: boolean;
+      }
+    ): Promise<{ ok: boolean; reloadStatus: import("./types").ReloadStatus | null }> => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const pendingToFlush = pendingPatchRef.current;
+      pendingPatchRef.current = {};
+      const patchId = ++nextInFlightPatchIdRef.current;
+      if (Object.keys(pendingToFlush).length > 0) {
+        inFlightPatchesRef.current.set(patchId, pendingToFlush);
+      }
+      const resultBox: { ok: boolean; reloadStatus: import("./types").ReloadStatus | null } = {
+        ok: true,
+        reloadStatus: null,
+      };
+      const flushTask = saveChainRef.current.then(async () => {
+        if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
+          inFlightPatchesRef.current.delete(patchId);
+          return;
+        }
+        const effectiveFlush: Record<string, unknown> = {};
+        mergePlainPatch(effectiveFlush, failedPatchRef.current);
+        mergePlainPatch(effectiveFlush, pendingToFlush);
+        failedPatchRef.current = {};
+        if (Object.keys(effectiveFlush).length === 0) {
+          inFlightPatchesRef.current.delete(patchId);
+          return;
+        }
+        try {
+          const flushed = await api.patchSettings(effectiveFlush);
+          inFlightPatchesRef.current.delete(patchId);
+          resultBox.reloadStatus = flushed.reload_status;
+          if (epoch === accountEpochRef.current) {
+            lastCommittedSettingsRef.current = flushed.data;
+            updateLastReloadFailed(flushed.reload_status === "failed");
+            if (opts?.updateUi !== false) {
+              const nextUi = overlayUncommittedEdits(flushed.data);
+              settingsRef.current = nextUi;
+              setBoot((prev) =>
+                prev
+                  ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(flushed.reload_status) }
+                  : prev
+              );
+            } else {
+              setBoot((prev) =>
+                prev ? { ...prev, server_running: serverRunningFromReload(flushed.reload_status) } : prev
+              );
+            }
+            if (opts?.emitReloadToast !== false && flushed.reload_status === "failed") {
+              reportSaveToast(null, flushed.reload_status);
+            }
+          }
+        } catch (err) {
+          inFlightPatchesRef.current.delete(patchId);
+          const restored: Record<string, unknown> = {};
+          mergePlainPatch(restored, effectiveFlush);
+          mergePlainPatch(restored, failedPatchRef.current);
+          failedPatchRef.current = restored;
+          activeSaveErrorCountRef.current += 1;
+          resultBox.ok = false;
+          if (epoch === accountEpochRef.current) {
+            if (lastCommittedSettingsRef.current) {
+              const nextUi = overlayUncommittedEdits(lastCommittedSettingsRef.current);
+              settingsRef.current = nextUi;
+              setBoot((prev) => (prev ? { ...prev, settings: nextUi } : prev));
+            }
+            if (opts?.showErrorToast) {
+              showToast(`${opts.errorPrefix ?? "保存待写入配置失败"}: ${err}`, true);
+            }
+          }
+        }
+      });
+      saveChainRef.current = flushTask.catch(() => {});
+      return flushTask.then(() => resultBox);
+    },
+    [reportSaveToast, showToast]
+  );
+
+  // APP01-A / APP01-C / APP01-D: Freeze NEW edits at entry only, drain ALL already-accepted operations
+  // (including queued dict installs/removals/resets), retry & preserve any failed patch across retries,
+  // and abort migration if ANY accepted save or operation remains unresolved!
+  const handleMigrateLegacySession = async (merge: boolean) => {
+    if (migratingLegacy || switchingAccountRef.current) return;
+    setMigratingLegacy(true);
+    switchingAccountRef.current = true;
+    const drainEpoch = accountEpochRef.current;
+    const errCountBeforeDrain = activeSaveErrorCountRef.current;
+
+    ++settingsSeqRef.current;
+    const flushPromise = enqueueFlushUncommitted(drainEpoch, {
+      updateUi: true,
+      emitReloadToast: false,
+      showErrorToast: false,
+    });
+
+    try {
+      await flushPromise;
+      await saveChainRef.current.catch(() => {});
+      if (Object.keys(failedPatchRef.current).length > 0) {
+        showToast("迁移前保存待提交的配置或短语失败，已保留未保存修改并中止迁移；请修复后重试", true, 6500);
+        return;
+      }
+      if (activeSaveErrorCountRef.current > errCountBeforeDrain || unresolvedOpErrorRef.current !== null) {
+        const detail = unresolvedOpErrorRef.current ?? "有未完成的写入失败";
+        showToast(`迁移前存在未解决的操作失败（${detail}），已中止迁移；请先重试该操作或点击顶部刷新确认`, true, 6500);
+        return;
+      }
+      ++settingsSeqRef.current;
+      ++prefsSeqRef.current;
+      ++accountEpochRef.current;
+      const outcome = await api.migrateLegacySession(merge);
+      ++settingsSeqRef.current;
+      ++prefsSeqRef.current;
+      ++accountEpochRef.current;
+      failedPatchRef.current = {};
+      unresolvedOpErrorRef.current = null;
+      setUnresolvedOpError(null);
+      updateLastReloadFailed(Boolean(outcome.reload_warning));
+      bootstrapStaleRef.current = false;
+      setBootstrapStale(false);
+      lastCommittedSettingsRef.current = outcome.bootstrap.settings;
+      settingsRef.current = outcome.bootstrap.settings;
+      setBoot(outcome.bootstrap);
+      if (outcome.reload_warning) {
+        showToast(outcome.reload_warning, true, 6500);
+      } else {
+        showToast(
+          merge
+            ? "已将旧账号个人词库无损合并到本机，并解除旧会话绑定"
+            : "已解除旧账号绑定并切回原本地词库（旧账号目录原样保留）"
+        );
+      }
+    } catch (err) {
+      showToast(`处理旧会话失败: ${err}`, true, 6000);
+      try {
+        const refreshed = await api.getBootstrap();
+        ++settingsSeqRef.current;
+        ++prefsSeqRef.current;
+        ++accountEpochRef.current;
+        bootstrapStaleRef.current = false;
+        setBootstrapStale(false);
+        lastCommittedSettingsRef.current = refreshed.settings;
+        settingsRef.current = refreshed.settings;
+        setBoot(refreshed);
+      } catch {
+        bootstrapStaleRef.current = true;
+        setBootstrapStale(true);
+      }
+    } finally {
+      switchingAccountRef.current = false;
+      setMigratingLegacy(false);
+    }
+  };
+
+  const commitPatch = useCallback(
+    (
+      patchObj: Record<string, unknown>,
       updater: (prev: XingYuSettings) => XingYuSettings,
       immediate = false,
       progressMsg?: { start: string; done: string }
@@ -142,34 +445,60 @@ export default function App() {
       const nextSnapshot = updater(current);
       settingsRef.current = nextSnapshot;
       setBoot((prev) => (prev ? { ...prev, settings: nextSnapshot } : prev));
+      mergePlainPatch(pendingPatchRef.current, patchObj);
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      const seq = ++saveSeqRef.current;
+      ++settingsSeqRef.current;
       const epoch = accountEpochRef.current;
       const runSave = () => {
-        const payload = nextSnapshot;
-        if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
+        // BAR03-A: Clear timer handle immediately when debounced save fires so future focus refreshes aren't blocked!
+        saveTimerRef.current = null;
+        const queuedPatch = pendingPatchRef.current;
+        pendingPatchRef.current = {};
+        if (Object.keys(queuedPatch).length === 0) return;
+        if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
           return;
         }
+        const patchId = ++nextInFlightPatchIdRef.current;
+        inFlightPatchesRef.current.set(patchId, queuedPatch);
         if (progressMsg) {
           showToast(progressMsg.start, false, 20000);
         }
         saveChainRef.current = saveChainRef.current.then(async () => {
-          if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
+          // APP01-D: Already-accepted saves MUST run to completion and merge failedPatchRef AT EXECUTION TIME
+          // so newer field edits cleanly supersede earlier failed keys instead of leaving stale retries behind!
+          if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
+            inFlightPatchesRef.current.delete(patchId);
             return;
           }
+          const effectivePayload: Record<string, unknown> = {};
+          mergePlainPatch(effectivePayload, failedPatchRef.current);
+          mergePlainPatch(effectivePayload, queuedPatch);
+          failedPatchRef.current = {};
           try {
-            const saved = await api.saveSettings(payload);
-            if (seq === saveSeqRef.current && epoch === accountEpochRef.current) {
-              settingsRef.current = saved;
-              setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
-              if (progressMsg) {
-                showToast(progressMsg.done, false, 3200);
-              }
+            const res = await api.patchSettings(effectivePayload);
+            inFlightPatchesRef.current.delete(patchId);
+            if (epoch === accountEpochRef.current) {
+              lastCommittedSettingsRef.current = res.data;
+              const nextUi = overlayUncommittedEdits(res.data);
+              settingsRef.current = nextUi;
+              setBoot((prev) =>
+                prev
+                  ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) }
+                  : prev
+              );
+              reportSaveToast(progressMsg ? progressMsg.done : null, res.reload_status);
             }
           } catch (err) {
+            inFlightPatchesRef.current.delete(patchId);
+            // APP01-D: Retain merged failed payload (with any newer failed keys winning) for next retry/migration!
+            const restored: Record<string, unknown> = {};
+            mergePlainPatch(restored, effectivePayload);
+            mergePlainPatch(restored, failedPatchRef.current);
+            failedPatchRef.current = restored;
+            activeSaveErrorCountRef.current += 1;
             if (epoch === accountEpochRef.current) {
               showToast(`保存设置失败: ${err}`, true);
             }
@@ -182,7 +511,7 @@ export default function App() {
         saveTimerRef.current = window.setTimeout(runSave, 180);
       }
     },
-    [showToast]
+    [reportSaveToast, showToast]
   );
 
   const patchInput = (patch: Partial<InputSettings>) => {
@@ -192,7 +521,8 @@ export default function App() {
       "super_jianpin" in patch ||
       "last_initial_enabled" in patch ||
       "xiaohe_aux_enabled" in patch;
-    commitSettings(
+    commitPatch(
+      { input: patch },
       (s) => ({ ...s, input: { ...s.input, ...patch } }),
       true,
       needsRedeploy
@@ -205,7 +535,8 @@ export default function App() {
   };
 
   const patchFuzzy = (patch: Partial<FuzzyPinyinSettings>) =>
-    commitSettings(
+    commitPatch(
+      { input: { fuzzy: patch } },
       (s) => ({ ...s, input: { ...s.input, fuzzy: { ...s.input.fuzzy, ...patch } } }),
       true,
       {
@@ -215,13 +546,14 @@ export default function App() {
     );
 
   const patchCompat = (patch: Partial<AppCompatSettings>) =>
-    commitSettings((s) => ({ ...s, app_compat: { ...s.app_compat, ...patch } }), true);
+    commitPatch({ app_compat: patch }, (s) => ({ ...s, app_compat: { ...s.app_compat, ...patch } }), true);
 
   const patchAppearance = (patch: Partial<AppearanceSettings>) =>
-    commitSettings((s) => ({ ...s, appearance: { ...s.appearance, ...patch } }));
+    commitPatch({ appearance: patch }, (s) => ({ ...s, appearance: { ...s.appearance, ...patch } }));
 
   const patchFloatingBar = (patch: Partial<FloatingBarSettings>) =>
-    commitSettings(
+    commitPatch(
+      { appearance: { floating_bar: patch } },
       (s) => ({
         ...s,
         appearance: {
@@ -233,44 +565,66 @@ export default function App() {
     );
 
   const patchHotkeys = (patch: Partial<HotkeySettings>) =>
-    commitSettings((s) => ({ ...s, hotkeys: { ...s.hotkeys, ...patch } }));
+    commitPatch({ hotkeys: patch }, (s) => ({ ...s, hotkeys: { ...s.hotkeys, ...patch } }));
 
   const patchDict = (patch: Partial<DictSettings>) =>
-    commitSettings((s) => ({ ...s, dict: { ...s.dict, ...patch } }), true);
+    commitPatch({ dict: patch }, (s) => ({ ...s, dict: { ...s.dict, ...patch } }), true);
 
   const patchAdvanced = (patch: Partial<AdvancedSettings>) =>
-    commitSettings((s) => ({ ...s, advanced: { ...s.advanced, ...patch } }), true);
+    commitPatch({ advanced: patch }, (s) => ({ ...s, advanced: { ...s.advanced, ...patch } }), true);
 
   const patchAi = (patch: Partial<AiSettings>) =>
-    commitSettings((s) => ({ ...s, ai: { ...s.ai, ...patch } }));
+    commitPatch({ ai: patch }, (s) => ({ ...s, ai: { ...s.ai, ...patch } }));
 
-  const patchSync = (patch: Partial<SyncSettings>) =>
-    commitSettings((s) => ({ ...s, sync: { ...s.sync, ...patch } }), true);
-
+  // BAR03-D / BAR03-H / APP01-D: Flush any accepted pending+failed patches (tracked in inFlightPatchesRef!)
+  // BEFORE resetting defaults; freeze only at entry so accepted resets still drain cleanly before migration!
   const handleResetDefaults = async () => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) {
       showToast("账号切换后配置尚未刷新，请先点击重试加载最新配置", true);
       return;
     }
     const epoch = accountEpochRef.current;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    const errCountBeforeReset = activeSaveErrorCountRef.current;
+    void enqueueFlushUncommitted(epoch, {
+      errorPrefix: "重置前保存待写入配置失败",
+      showErrorToast: true,
+      updateUi: true,
+      emitReloadToast: false,
+    });
+    ++settingsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
+      // APP01-D: Entry-only freeze — an already-accepted reset runs to completion even if migration started!
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
+        return;
+      }
+      if (Object.keys(failedPatchRef.current).length > 0 || activeSaveErrorCountRef.current > errCountBeforeReset) {
+        const msg = "重置前个人数据保存未成功，已中止恢复默认以防数据丢失";
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        showToast(msg, true, 6000);
         return;
       }
       try {
-        const saved = await api.resetDefaultSettings();
+        const res = await api.resetDefaultSettings();
         if (epoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
-        settingsRef.current = saved;
-        setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
-        showToast("已恢复默认设置（同步与 AI 地址已保留）");
+        lastCommittedSettingsRef.current = res.data;
+        // BAR03-H: Overlay ALL post-reset uncommitted edits (queued in-flight + debounced pending + failed)
+        // on top of the freshly reset settings so neither queued edits nor reset defaults are ever lost!
+        const nextUi = overlayUncommittedEdits(res.data);
+        settingsRef.current = nextUi;
+        setBoot((prev) =>
+          prev
+            ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) }
+            : prev
+        );
+        reportSaveToast("已恢复默认设置（个人短语、扩展词库与 AI 地址已保留）", res.reload_status);
       } catch (err) {
+        activeSaveErrorCountRef.current += 1;
+        const msg = `恢复默认设置失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
         if (epoch === accountEpochRef.current) {
-          showToast(String(err), true);
+          showToast(msg, true);
         }
       }
     });
@@ -282,12 +636,13 @@ export default function App() {
     try {
       const msg = await api.launchDirect2dDemo();
       showToast(msg);
+      // BAR01 + APP01-E: Pure MsgType::Ping updates ONLY server liveness (never clearing lastReloadFailed without a real reload!)
       window.setTimeout(() => {
         api
-          .notifyImeReload()
-          .then((ok) =>
-            setBoot((prev) => (prev ? { ...prev, server_running: ok } : prev))
-          )
+          .pingImeServer()
+          .then((ok) => {
+            setBoot((prev) => (prev ? { ...prev, server_running: ok } : prev));
+          })
           .catch(() => {});
       }, 600);
     } catch (err) {
@@ -298,9 +653,17 @@ export default function App() {
   const handleHotReload = async () => {
     try {
       const ok = await api.notifyImeReload();
-      setBoot((prev) => (prev ? { ...prev, server_running: ok } : prev));
+      if (ok) {
+        updateLastReloadFailed(false);
+        setBoot((prev) => (prev ? { ...prev, server_running: true } : prev));
+      } else {
+        const alive = await api.pingImeServer().catch(() => false);
+        updateLastReloadFailed(alive);
+        setBoot((prev) => (prev ? { ...prev, server_running: alive } : prev));
+      }
       showToast(
-        ok ? "已实时热刷新悬浮候选窗样式" : "未检测到运行中的悬浮窗，点击左侧即可拉起演示"
+        ok ? "已实时热刷新悬浮候选窗样式" : "热刷新未生效（服务未运行或通讯失败）",
+        !ok
       );
     } catch (err) {
       showToast(String(err), true);
@@ -313,23 +676,54 @@ export default function App() {
       return null;
     }
     const epoch = accountEpochRef.current;
-    showToast(`正在下载并热部署「${name}」(${approxSize})...`);
+    // BAR03-H: ALWAYS retry/flush BOTH failedPatchRef and pendingPatchRef BEFORE installing a dict;
+    // if an earlier failed patch still fails to save, abort so stale failed dict settings NEVER later overwrite B!
+    void enqueueFlushUncommitted(epoch, {
+      errorPrefix: "安装词库前保存待提交配置失败",
+      showErrorToast: true,
+      updateUi: true,
+      emitReloadToast: true,
+    });
+    // BAR03-G: Increment settingsSeqRef at start so any earlier focus refresh cannot overwrite the new dict list!
+    ++settingsSeqRef.current;
     let resultList: import("./types").ExtraDictStatus[] | null = null;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
+      // APP01-D: Entry-only freeze — already-accepted dict installs complete during migration drain!
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
         return;
       }
+      if (Object.keys(failedPatchRef.current).length > 0) {
+        const msg = `安装「${name}」已中止：存在未保存成功的本地配置，请先修复或重试后再操作`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        showToast(msg, true, 6000);
+        return;
+      }
+      showToast(`正在下载并热部署「${name}」(${approxSize})...`);
       try {
-        const [list, saved] = await api.installExtraDict(id);
+        const res = await api.installExtraDict(id);
+        const [list, saved] = res.data;
         if (epoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
-        settingsRef.current = saved;
-        setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
+        lastCommittedSettingsRef.current = saved;
+        const nextUi = overlayUncommittedEdits(saved);
+        settingsRef.current = nextUi;
+        setBoot((prev) =>
+          prev ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
         resultList = list;
-        showToast(`已安装并启用「${name}」`);
+        reportSaveToast(`已安装并启用「${name}」`, res.reload_status);
       } catch (err) {
+        activeSaveErrorCountRef.current += 1;
+        const msg = `安装「${name}」失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
         if (epoch === accountEpochRef.current) {
-          showToast(`安装「${name}」失败: ${err}`, true);
+          if (lastCommittedSettingsRef.current) {
+            const nextUi = overlayUncommittedEdits(lastCommittedSettingsRef.current);
+            settingsRef.current = nextUi;
+            setBoot((prev) => (prev ? { ...prev, settings: nextUi } : prev));
+          }
+          showToast(msg, true);
         }
       }
     });
@@ -344,22 +738,53 @@ export default function App() {
       return null;
     }
     const epoch = accountEpochRef.current;
+    // BAR03-H: ALWAYS retry/flush BOTH failedPatchRef and pendingPatchRef BEFORE removing a dict;
+    // abort if failedPatchRef still cannot be persisted!
+    void enqueueFlushUncommitted(epoch, {
+      errorPrefix: "卸载词库前保存待提交配置失败",
+      showErrorToast: true,
+      updateUi: true,
+      emitReloadToast: true,
+    });
+    // BAR03-G: Increment settingsSeqRef at start so any earlier focus refresh cannot restore the removed dict!
+    ++settingsSeqRef.current;
     let resultList: import("./types").ExtraDictStatus[] | null = null;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
+      // APP01-D: Entry-only freeze — already-accepted dict removals complete during migration drain!
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
+        return;
+      }
+      if (Object.keys(failedPatchRef.current).length > 0) {
+        const msg = `卸载「${name}」已中止：存在未保存成功的本地配置，请先修复或重试后再操作`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        showToast(msg, true, 6000);
         return;
       }
       try {
-        const [list, saved] = await api.removeExtraDict(id);
+        const res = await api.removeExtraDict(id);
+        const [list, saved] = res.data;
         if (epoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
-        settingsRef.current = saved;
-        setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
+        lastCommittedSettingsRef.current = saved;
+        const nextUi = overlayUncommittedEdits(saved);
+        settingsRef.current = nextUi;
+        setBoot((prev) =>
+          prev ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
         resultList = list;
-        showToast(`已卸载「${name}」`);
+        reportSaveToast(`已卸载「${name}」`, res.reload_status);
       } catch (err) {
+        activeSaveErrorCountRef.current += 1;
+        const msg = `卸载「${name}」失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
         if (epoch === accountEpochRef.current) {
-          showToast(`卸载失败: ${err}`, true);
+          if (lastCommittedSettingsRef.current) {
+            const nextUi = overlayUncommittedEdits(lastCommittedSettingsRef.current);
+            settingsRef.current = nextUi;
+            setBoot((prev) => (prev ? { ...prev, settings: nextUi } : prev));
+          }
+          showToast(msg, true);
         }
       }
     });
@@ -371,15 +796,22 @@ export default function App() {
   const handlePinWord = async (schemaId: string, code: string, word: string) => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
+    ++prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) return;
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
       try {
-        const prefs = await api.pinWord(schemaId, code, word);
+        const res = await api.pinWord(schemaId, code, word);
         if (epoch !== accountEpochRef.current) return;
-        setBoot((prev) => (prev ? { ...prev, prefs } : prev));
-        showToast(`已将「${word}」固定到 ${code} 首位`);
+        setBoot((prev) =>
+          prev ? { ...prev, prefs: res.data, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
+        reportSaveToast(`已将「${word}」固定到 ${code} 首位`, res.reload_status);
       } catch (err) {
-        if (epoch === accountEpochRef.current) showToast(String(err), true);
+        activeSaveErrorCountRef.current += 1;
+        const msg = `置顶「${word}」失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        if (epoch === accountEpochRef.current) showToast(msg, true);
       }
     });
     saveChainRef.current = task.catch(() => {});
@@ -389,15 +821,22 @@ export default function App() {
   const handleDeleteWord = async (schemaId: string, code: string, word: string) => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
+    ++prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) return;
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
       try {
-        const prefs = await api.deleteWord(schemaId, code, word);
+        const res = await api.deleteWord(schemaId, code, word);
         if (epoch !== accountEpochRef.current) return;
-        setBoot((prev) => (prev ? { ...prev, prefs } : prev));
-        showToast(`已隐藏「${word}」（${code}）`);
+        setBoot((prev) =>
+          prev ? { ...prev, prefs: res.data, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
+        reportSaveToast(`已隐藏「${word}」（${code}）`, res.reload_status);
       } catch (err) {
-        if (epoch === accountEpochRef.current) showToast(String(err), true);
+        activeSaveErrorCountRef.current += 1;
+        const msg = `隐藏「${word}」失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        if (epoch === accountEpochRef.current) showToast(msg, true);
       }
     });
     saveChainRef.current = task.catch(() => {});
@@ -407,15 +846,22 @@ export default function App() {
   const handleClearPref = async (schemaId: string, code: string, word: string) => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
+    ++prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) return;
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
       try {
-        const prefs = await api.clearPref(schemaId, code, word);
+        const res = await api.clearPref(schemaId, code, word);
         if (epoch !== accountEpochRef.current) return;
-        setBoot((prev) => (prev ? { ...prev, prefs } : prev));
-        showToast(`已还原「${word}」的默认排序`);
+        setBoot((prev) =>
+          prev ? { ...prev, prefs: res.data, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
+        reportSaveToast(`已还原「${word}」的默认排序`, res.reload_status);
       } catch (err) {
-        if (epoch === accountEpochRef.current) showToast(String(err), true);
+        activeSaveErrorCountRef.current += 1;
+        const msg = `还原「${word}」失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        if (epoch === accountEpochRef.current) showToast(msg, true);
       }
     });
     saveChainRef.current = task.catch(() => {});
@@ -425,44 +871,71 @@ export default function App() {
   const handleImportLegacy = async () => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
+    ++prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) return;
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
       try {
-        const [count, prefs] = await api.importLegacyRimePrefs();
+        const res = await api.importLegacyRimePrefs();
+        const [count, prefs] = res.data;
         if (epoch !== accountEpochRef.current) return;
-        setBoot((prev) => (prev ? { ...prev, prefs } : prev));
-        showToast(
+        setBoot((prev) =>
+          prev ? { ...prev, prefs, server_running: serverRunningFromReload(res.reload_status) } : prev
+        );
+        reportSaveToast(
           count > 0
             ? `已成功导入 ${count} 条外部置顶/删词记忆`
-            : "未检测到新增可导入的外部记忆记录"
+            : "未检测到新增可导入的外部记忆记录",
+          res.reload_status
         );
       } catch (err) {
-        if (epoch === accountEpochRef.current) showToast(String(err), true);
+        activeSaveErrorCountRef.current += 1;
+        const msg = `导入外部记忆失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        if (epoch === accountEpochRef.current) showToast(msg, true);
       }
     });
     saveChainRef.current = task.catch(() => {});
     await task;
   };
 
-  // PRIV01-A: Serialize account switches & bootstrap retries on `accountOpChainRef`, bump `accountEpochRef`
-  // immediately on any switch, and drain `saveChainRef` (including pending saves/sync/reset) BEFORE auth IPC
-  // so stale responses from a previous account epoch can NEVER clear the stale lock or overwrite `settingsRef`.
+  // PRIV01-A + APP01-D + APP01-E: Drain saveChainRef and retry any pending/failed patch (registered in inFlightPatchesRef!)
+  // BEFORE reloading bootstrap; preserve real reload_status === "failed" warning instead of overwriting with success toast!
   const refreshBootstrap = async () => {
     const run = accountOpChainRef.current.then(async () => {
       const myEpoch = accountEpochRef.current;
       switchingAccountRef.current = true;
+      await enqueueFlushUncommitted(myEpoch, {
+        updateUi: true,
+        emitReloadToast: true,
+        showErrorToast: false,
+      });
+
       try {
+        await saveChainRef.current.catch(() => {});
+        if (Object.keys(failedPatchRef.current).length > 0) {
+          showToast("仍有未保存的本地修改写入失败，已保留您的修改；请修复后重试，暂不丢弃覆盖", true, 6500);
+          return;
+        }
         const fresh = await api.getBootstrap();
         if (myEpoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
+        ++settingsSeqRef.current;
+        ++prefsSeqRef.current;
+        unresolvedOpErrorRef.current = null;
+        setUnresolvedOpError(null);
+        lastCommittedSettingsRef.current = fresh.settings;
         settingsRef.current = fresh.settings;
         setBoot(fresh);
         bootstrapStaleRef.current = false;
         setBootstrapStale(false);
-        showToast("账号与个人配置已重新同步");
+        if (lastReloadFailedRef.current) {
+          reportSaveToast(null, "failed");
+        } else {
+          showToast("已重新加载最新本地配置");
+        }
       } catch (err) {
         if (myEpoch === accountEpochRef.current) {
-          showToast(`重新加载账号配置失败: ${err}`, true);
+          showToast(`重新加载本地配置失败: ${err}`, true);
         }
       } finally {
         if (myEpoch === accountEpochRef.current) {
@@ -473,161 +946,6 @@ export default function App() {
     accountOpChainRef.current = run.catch(() => {});
     await run;
   };
-
-  const withAccountSwitch = async (op: () => Promise<string>) => {
-    // Immediately invalidate any in-flight saves/syncs/resets/refreshes before even entering queue!
-    const myEpoch = ++accountEpochRef.current;
-    switchingAccountRef.current = true;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    ++saveSeqRef.current;
-
-    const run = accountOpChainRef.current.then(async () => {
-      if (myEpoch !== accountEpochRef.current) return;
-      switchingAccountRef.current = true;
-      let authChanged = false;
-      try {
-        if (saveTimerRef.current) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        ++saveSeqRef.current;
-        await saveChainRef.current;
-        const msg = await op();
-        authChanged = true;
-        bootstrapStaleRef.current = true;
-        void authChanged;
-        const fresh = await api.getBootstrap();
-        if (myEpoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
-        settingsRef.current = fresh.settings;
-        setBoot(fresh);
-        bootstrapStaleRef.current = false;
-        setBootstrapStale(false);
-        showToast(msg);
-      } finally {
-        if (myEpoch === accountEpochRef.current) {
-          switchingAccountRef.current = bootstrapStaleRef.current;
-          setBootstrapStale(bootstrapStaleRef.current);
-        }
-      }
-    });
-    accountOpChainRef.current = run.catch(() => {});
-    await run;
-  };
-
-  const handleRegister = async (
-    url: string,
-    username: string,
-    email: string,
-    password: string,
-    deviceName: string
-  ) => {
-    try {
-      await withAccountSwitch(async () => {
-        const session = await api.authRegister(url, username, email, password, deviceName);
-        return `欢迎加入星语，${session.user.username}`;
-      });
-    } catch (err) {
-      showToast(`注册失败: ${err}`, true);
-    }
-  };
-
-  const handleLogin = async (
-    url: string,
-    identifier: string,
-    password: string,
-    deviceName: string
-  ) => {
-    try {
-      await withAccountSwitch(async () => {
-        const session = await api.authLogin(url, identifier, password, deviceName);
-        return `已登录 ${session.user.username}`;
-      });
-    } catch (err) {
-      showToast(`登录失败: ${err}`, true);
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await withAccountSwitch(async () => {
-        await api.authLogout();
-        return "已退出当前账号（已切回本机个人词库）";
-      });
-    } catch (err) {
-      showToast(String(err), true);
-    }
-  };
-
-  const handleDeleteAccount = async () => {
-    try {
-      await withAccountSwitch(async () => {
-        await api.authDeleteAccount();
-        return "账号及云端同步数据已永久注销删除";
-      });
-    } catch (err) {
-      showToast(`注销账号失败: ${err}`, true);
-    }
-  };
-
-  const handleSyncNow = async () => {
-    if (switchingAccountRef.current || bootstrapStaleRef.current) {
-      showToast("账号切换后配置尚未刷新，请先点击重试加载最新配置", true);
-      return;
-    }
-    const epoch = accountEpochRef.current;
-    const pendingSnapshot = saveTimerRef.current ? settingsRef.current : null;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-      ++saveSeqRef.current;
-    }
-    const task = saveChainRef.current.then(async () => {
-      if (epoch !== accountEpochRef.current || switchingAccountRef.current || bootstrapStaleRef.current) {
-        return;
-      }
-      try {
-        if (pendingSnapshot) {
-          await api.saveSettings(pendingSnapshot);
-          if (epoch !== accountEpochRef.current) return;
-        }
-        const view = await api.syncNow();
-        if (epoch !== accountEpochRef.current) return;
-        ++saveSeqRef.current;
-        settingsRef.current = view.settings;
-        setBoot((prev) =>
-          prev
-            ? {
-                ...prev,
-                settings: view.settings,
-                prefs: view.prefs,
-                sync_rev: view.sync_rev,
-              }
-            : prev
-        );
-        showToast(
-          `同步完成 (Rev.${view.sync_rev}) · 合并 ${view.outcome.prefs_merged.applied} 条偏好`
-        );
-      } catch (err) {
-        if (epoch === accountEpochRef.current) {
-          showToast(`同步失败: ${err}`, true);
-        }
-      }
-    });
-    saveChainRef.current = task.catch(() => {});
-    await task;
-  };
-
-  const handleLoadSummary = useCallback(async () => {
-    try {
-      return await api.getAccountSummary();
-    } catch {
-      return null;
-    }
-  }, []);
 
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
@@ -677,10 +995,22 @@ export default function App() {
           minBlockSize: "100dvh",
           display: "grid",
           placeItems: "center",
+          padding: 24,
           color: "var(--text-secondary)",
         }}
       >
-        正在连接星语 Rust 内核...
+        {bootError ? (
+          <div style={{ maxInlineSize: 480, textAlign: "center", display: "grid", gap: 14 }}>
+            <div style={{ fontWeight: 600, color: "var(--danger, #dc2626)" }}>{bootError}</div>
+            <div>
+              <button type="button" className="btn btn-primary" onClick={loadInitialBootstrap}>
+                重试连接星语内核
+              </button>
+            </div>
+          </div>
+        ) : (
+          "正在连接星语 Rust 内核..."
+        )}
       </div>
     );
   }
@@ -751,15 +1081,8 @@ export default function App() {
 
           <div className="status-mini">
             <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-              <span
-                className={`dot ${boot.session ? "ok" : "muted"}`}
-                aria-hidden="true"
-              />
-              <span>
-                {boot.session
-                  ? `${boot.session.user.username} · Rev.${boot.sync_rev}`
-                  : "未登录同步账号"}
-              </span>
+              <span className="dot ok" aria-hidden="true" />
+              <span>纯本地离线存储 · 零遥测</span>
             </div>
             {boot.platform === "windows" ? (
               <button
@@ -779,6 +1102,46 @@ export default function App() {
       </aside>
 
       <main className="main-pane">
+        {boot.session && (
+          <div
+            className="card"
+            role="status"
+            style={{
+              marginBlockEnd: 14,
+              padding: "12px 16px",
+              borderColor: "color-mix(in srgb, #f59e0b 55%, transparent)",
+              background: "color-mix(in srgb, #f59e0b 8%, var(--bg-surface))",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ fontSize: 13 }}>
+              <strong>检测到旧版云账号会话（{boot.session.user.username}）：</strong>
+              v1.1.0 桌面端已切换为纯本地离线存储。您可将旧账号专属词库无损合并至本机，或仅解除绑定以切回原本地词库（原目录始终保留）。
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={migratingLegacy}
+                onClick={() => handleMigrateLegacySession(true)}
+              >
+                {migratingLegacy ? "处理中..." : "合并词库并解绑"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={migratingLegacy}
+                onClick={() => handleMigrateLegacySession(false)}
+              >
+                仅解绑（切回原本地）
+              </button>
+            </div>
+          </div>
+        )}
         {updateInfo?.has_update &&
           boot.platform === "windows" &&
           dismissedUpdateVer !== updateInfo.latest_version && (
@@ -829,6 +1192,50 @@ export default function App() {
               </div>
             </div>
           )}
+        {lastReloadFailed && (
+          <div
+            className="card"
+            role="status"
+            style={{
+              marginBlockEnd: 14,
+              padding: "10px 16px",
+              borderColor: "color-mix(in srgb, #f59e0b 55%, transparent)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <span style={{ fontSize: 13 }}>
+              最新配置已保存至本地，但通知运行中的星语服务热重载未成功；您可点击重试热刷新或重启服务。
+            </span>
+            <button type="button" className="btn" onClick={handleHotReload}>
+              重试热刷新
+            </button>
+          </div>
+        )}
+        {unresolvedOpError && (
+          <div
+            className="card"
+            role="alert"
+            style={{
+              marginBlockEnd: 14,
+              padding: "10px 16px",
+              borderColor: "rgba(239, 68, 68, 0.45)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <span style={{ fontSize: 13 }}>
+              存在未解决的写入异常（{unresolvedOpError}），刷新最新本地配置确认后可清除提示。
+            </span>
+            <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>
+              刷新本地配置
+            </button>
+          </div>
+        )}
         {bootstrapStale && (
           <div
             className="card"
@@ -905,22 +1312,6 @@ export default function App() {
             settings={boot.settings}
             onPatchAi={patchAi}
             onTestAi={api.testAiHealth}
-          />
-        )}
-        {section === "account" && (
-          <AccountPage
-            settings={boot.settings}
-            session={boot.session}
-            syncRev={boot.sync_rev}
-            hostname={boot.hostname}
-            onPatchSync={patchSync}
-            onTestServer={api.testSyncHealth}
-            onRegister={handleRegister}
-            onLogin={handleLogin}
-            onLogout={handleLogout}
-            onDeleteAccount={handleDeleteAccount}
-            onSyncNow={handleSyncNow}
-            onLoadSummary={handleLoadSummary}
           />
         )}
         {section === "ecosystem" && (

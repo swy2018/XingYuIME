@@ -205,7 +205,7 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
       skin_overrides: {},
     });
     setNewSkinName("");
-    onNotify(`已保存自定义皮肤「${name}」（支持五端云同步）`);
+    onNotify(`已保存自定义皮肤「${name}」（已保存到本机配置）`);
   };
 
   const handleDeleteCustomSkin = (customId: string) => {
@@ -451,7 +451,7 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
               皮肤深度自定义工坊
             </h2>
             <p className="card-subtitle">
-              在任意内置皮肤基础上微调色彩、背景渐变、高亮风格、边框阴影与留白，满意后可另存为专属皮肤并同步五端。
+              在任意内置皮肤基础上微调色彩、背景渐变、高亮风格、边框阴影与留白，满意后可另存为专属皮肤并保存在本机。
             </p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1055,6 +1055,7 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
                   <span className="floatbar-btn">繁 / あ</span>
                 )}
                 {fb.show_punct_btn && <span className="floatbar-btn">。，</span>}
+                {fb.show_shape_btn !== false && <span className="floatbar-btn">半</span>}
                 {fb.show_ai_badge_btn && (
                   <span className="floatbar-btn accent">
                     <Sparkles size={13} />
@@ -1101,6 +1102,16 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
                   }
                 />
                 <span>中英标点</span>
+              </label>
+              <label className="check-pill">
+                <input
+                  type="checkbox"
+                  checked={fb.show_shape_btn !== false}
+                  onChange={(e) =>
+                    onPatchFloatingBar({ show_shape_btn: e.target.checked })
+                  }
+                />
+                <span>全 / 半角</span>
               </label>
               <label className="check-pill">
                 <input

@@ -3,17 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State};
 use xingyu_core::ai_client::{AiClient, AiHealthReport};
-use xingyu_core::prefs::PrefRecord;
+use xingyu_core::prefs::{CandidatePrefStore, PrefRecord};
 use xingyu_core::settings::XingYuSettings;
 use xingyu_core::skins::{builtin_skins, SkinPreset};
-use xingyu_core::sync_client::{AccountSummary, AuthSession, SyncClient, SyncOutcome, UserProfile};
+use xingyu_core::sync_client::{AuthSession, UserProfile};
 use xingyu_core::updater::AppUpdateInfo;
 use xingyu_core::XingYuCore;
 
 pub struct AppState {
     pub core: Arc<Mutex<XingYuCore>>,
     pub ai: Arc<AiClient>,
-    pub sync: Arc<SyncClient>,
     pub data_dir: PathBuf,
     pub cached_update: Mutex<Option<AppUpdateInfo>>,
 }
@@ -52,11 +51,24 @@ pub struct BootstrapState {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct SyncNowView {
-    pub outcome: SyncOutcome,
-    pub settings: XingYuSettings,
-    pub prefs: Vec<PrefRecord>,
-    pub sync_rev: i64,
+pub struct MigrationOutcome {
+    pub bootstrap: BootstrapState,
+    pub reload_warning: Option<String>,
+}
+
+/// APP01-E: Structured save outcome distinguishing clean reload vs server not running vs reload failure!
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveOutcome<T> {
+    pub data: T,
+    pub reload_status: &'static str,
+}
+
+fn notify_server_reload_status() -> &'static str {
+    match send_pipe_command_detailed(7, 45_000) {
+        PipeSendStatus::Ok => "ok",
+        PipeSendStatus::NotRunning => "not_running",
+        PipeSendStatus::CommFailed => "failed",
+    }
 }
 
 fn current_platform_tag() -> &'static str {
@@ -145,8 +157,15 @@ fn find_windows_server_exe() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeSendStatus {
+    Ok,
+    NotRunning,
+    CommFailed,
+}
+
 #[cfg(target_os = "windows")]
-fn send_pipe_command_timeout(msg_type: u32, timeout_ms: u32) -> bool {
+fn send_pipe_command_detailed(msg_type: u32, timeout_ms: u32) -> PipeSendStatus {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -158,6 +177,7 @@ fn send_pipe_command_timeout(msg_type: u32, timeout_ms: u32) -> bool {
     const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
     const SECURITY_SQOS_PRESENT: u32 = 0x00100000;
     const SECURITY_ANONYMOUS: u32 = 0x00000000;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_IO_PENDING: u32 = 997;
     const WAIT_OBJECT_0: u32 = 0;
 
@@ -215,12 +235,17 @@ fn send_pipe_command_timeout(msg_type: u32, timeout_ms: u32) -> bool {
         )
     };
     if h == -1 {
-        return false;
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_FILE_NOT_FOUND {
+            PipeSendStatus::NotRunning
+        } else {
+            PipeSendStatus::CommFailed
+        };
     }
     let ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if ev.is_null() {
         unsafe { CloseHandle(h) };
-        return false;
+        return PipeSendStatus::CommFailed;
     }
 
     let io_exact = |is_write: bool, buf: *mut u8, len: u32| -> bool {
@@ -277,22 +302,50 @@ fn send_pipe_command_timeout(msg_type: u32, timeout_ms: u32) -> bool {
         CloseHandle(h);
     }
     if !ok {
-        return false;
+        return PipeSendStatus::CommFailed;
     }
     let ver = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
     let handled = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
-    ver == 2 && handled == 1
-}
-
-#[cfg(target_os = "windows")]
-fn send_pipe_command(msg_type: u32) -> bool {
-    let timeout_ms = if msg_type == 7 { 45_000 } else { 300 };
-    send_pipe_command_timeout(msg_type, timeout_ms)
+    if ver == 2 && handled == 1 {
+        PipeSendStatus::Ok
+    } else {
+        PipeSendStatus::CommFailed
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn send_pipe_command(_msg_type: u32) -> bool {
-    false
+fn send_pipe_command_detailed(_msg_type: u32, _timeout_ms: u32) -> PipeSendStatus {
+    PipeSendStatus::NotRunning
+}
+
+fn send_pipe_command(msg_type: u32) -> bool {
+    let timeout_ms = if msg_type == 7 {
+        45_000
+    } else if msg_type == 18 {
+        5_000
+    } else {
+        600
+    };
+    send_pipe_command_detailed(msg_type, timeout_ms) == PipeSendStatus::Ok
+}
+
+/// BAR03-C: Recursive object merge with explicit whole-object replacement for map/override keys (`skin_overrides`)
+/// so clearing overrides (`skin_overrides: {}`) or switching skins NEVER resurrects old keys!
+fn deep_merge_json(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(bmap), serde_json::Value::Object(pmap)) => {
+            for (k, v) in pmap {
+                if k == "skin_overrides" {
+                    bmap.insert(k, v);
+                } else {
+                    deep_merge_json(bmap.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+        }
+        (slot, v) => {
+            *slot = v;
+        }
+    }
 }
 
 #[tauri::command]
@@ -301,7 +354,10 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (settings, prefs, session, sync_rev, device_id) = {
-            let core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            // BAR03-B: Propagate disk reload/parse errors so corrupt disk settings are never silently masked!
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取本地配置文件失败: {e}"))?;
             (
                 core.settings.clone(),
                 core.prefs.active_records(),
@@ -331,24 +387,156 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
     .map_err(|e| e.to_string())?
 }
 
+/// BAR02 / BAR03-B / BAR03-C / APP01-E: Acquire cross-process settings lock, strictly reload latest disk settings
+/// (aborting on read/parse error!), merge ONLY patched fields (whole-object replace on `skin_overrides`),
+/// persist atomically, and return structured hot-reload status!
 #[tauri::command]
-async fn save_settings(
+async fn patch_settings(
     state: State<'_, AppState>,
-    settings: XingYuSettings,
-) -> Result<XingYuSettings, String> {
+    patch: serde_json::Value,
+) -> Result<SaveOutcome<XingYuSettings>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let saved = {
+        let saved = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<XingYuSettings, String> {
             let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.settings = settings;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("保存前读取本地配置失败（已中止以防覆盖）: {e}"))?;
+            let mut merged_val = serde_json::to_value(&core.settings)
+                .map_err(|e| format!("序列化当前设置失败: {e}"))?;
+            deep_merge_json(&mut merged_val, patch);
+            let merged: XingYuSettings = serde_json::from_value(merged_val)
+                .map_err(|e| format!("合并设置字段失败: {e}"))?;
+            core.settings = merged;
             core.save_settings().map_err(|e| format!("保存设置失败: {e}"))?;
-            core.settings.clone()
-        };
-        let _ = send_pipe_command(7);
-        Ok(saved)
+            Ok(core.settings.clone())
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: saved,
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// APP01-B / APP01-C: Strictly distinguish "server not running" (`ERROR_FILE_NOT_FOUND`) vs pipe busy/timeout
+/// (retrying & aborting migration rather than skipping `FlushUserFreq`), and return structured `MigrationOutcome`
+/// so Studio ALWAYS receives the fresh local snapshot even if post-migration hot-reload warns!
+#[tauri::command]
+async fn migrate_legacy_session(
+    state: State<'_, AppState>,
+    merge: bool,
+) -> Result<MigrationOutcome, String> {
+    let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // APP01-B: Probe Ping with retries on CommFailed; only ERROR_FILE_NOT_FOUND means server is genuinely stopped!
+        let mut ping_status = PipeSendStatus::NotRunning;
+        for attempt in 0..3 {
+            ping_status = send_pipe_command_detailed(8, 800);
+            if ping_status != PipeSendStatus::CommFailed {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        let server_was_running = match ping_status {
+            PipeSendStatus::NotRunning => false,
+            PipeSendStatus::CommFailed => {
+                return Err("星语候选服务正忙或通信超时，为防漏刷最新词频与二元记忆已中止迁移，请稍后重试".into());
+            }
+            PipeSendStatus::Ok => true,
+        };
+        if server_was_running {
+            let mut flush_status = PipeSendStatus::CommFailed;
+            for attempt in 0..2 {
+                flush_status = send_pipe_command_detailed(18, 5_000);
+                if flush_status == PipeSendStatus::Ok {
+                    break;
+                }
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            if flush_status != PipeSendStatus::Ok {
+                return Err("运行中的星语候选服务刷盘词频失败，已中止迁移以防丢失最新词频与二元记忆".into());
+            }
+        }
+        let (settings, prefs, session, sync_rev, device_id) = {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            let migrated = core
+                .migrate_legacy_session_to_local(merge)
+                .map_err(|e| format!("迁移旧账号会话失败: {e}"))?;
+            if !migrated {
+                return Err("当前不存在待迁移的旧账号会话".into());
+            }
+            (
+                core.settings.clone(),
+                core.prefs.active_records(),
+                core.session.as_ref().map(SessionView::from),
+                core.sync_rev,
+                core.device_id.clone(),
+            )
+        };
+        // APP01-C: Migration already committed cleanly on disk — surface reload failure as warning while returning fresh BootstrapState!
+        let post_ping = send_pipe_command_detailed(8, 800);
+        let mut reload_warning = None;
+        if post_ping != PipeSendStatus::NotRunning || server_was_running {
+            if send_pipe_command_detailed(7, 45_000) != PipeSendStatus::Ok {
+                reload_warning = Some("本地会话已成功迁移解绑，但通知运行中的输入法服务热重载失败，请重启星语服务后生效".into());
+            }
+        }
+        let bootstrap = BootstrapState {
+            settings,
+            prefs,
+            session,
+            sync_rev,
+            platform: current_platform_tag().to_string(),
+            hostname: detect_hostname(),
+            device_id,
+            data_dir: data_dir.to_string_lossy().to_string(),
+            has_windows_server: find_windows_server_exe().is_some(),
+            server_running: send_pipe_command(8),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            builtin_skins: builtin_skins().to_vec(),
+        };
+        Ok(MigrationOutcome {
+            bootstrap,
+            reload_warning,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// APP01-F: Mutate candidate preferences strictly under cross-process settings lock by reading the latest
+/// on-disk `candidate_prefs.json` first (preserving concurrent XingYuServer hover edits), applying the single op,
+/// saving atomically, and updating in-memory `core.prefs` only on success!
+fn mutate_prefs_locked<R, F>(
+    core_arc: &Arc<Mutex<XingYuCore>>,
+    data_dir: &Path,
+    op: F,
+) -> Result<(R, Vec<PrefRecord>), String>
+where
+    F: FnOnce(&mut CandidatePrefStore, &str) -> R,
+{
+    xingyu_core::settings::with_settings_lock(data_dir, || -> Result<(R, Vec<PrefRecord>), String> {
+        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+        let prefs_path = core.profile_dir().join("candidate_prefs.json");
+        let mut fresh = CandidatePrefStore::load_strict(&prefs_path)
+            .map_err(|e| format!("读取最新候选偏好失败（已中止以防覆盖）: {e}"))?;
+        let dev = core.device_id.clone();
+        let ret = op(&mut fresh, &dev);
+        fresh
+            .save_atomic(&prefs_path)
+            .map_err(|e| format!("保存偏好失败: {e}"))?;
+        let active = fresh.active_records();
+        core.prefs = fresh;
+        Ok((ret, active))
+    })
 }
 
 #[tauri::command]
@@ -368,18 +556,18 @@ async fn pin_word(
     schema_id: String,
     code: String,
     word: String,
-) -> Result<Vec<PrefRecord>, String> {
+) -> Result<SaveOutcome<Vec<PrefRecord>>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let list = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            let dev = core.device_id.clone();
-            core.prefs.pin_top(&schema_id, &code, &word, 1, &dev);
-            core.save_prefs().map_err(|e| format!("保存偏好失败: {e}"))?;
-            core.prefs.active_records()
-        };
-        let _ = send_pipe_command(7);
-        Ok(list)
+        let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
+            prefs.pin_top(&schema_id, &code, &word, 1, dev);
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: list,
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -391,18 +579,18 @@ async fn delete_word(
     schema_id: String,
     code: String,
     word: String,
-) -> Result<Vec<PrefRecord>, String> {
+) -> Result<SaveOutcome<Vec<PrefRecord>>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let list = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            let dev = core.device_id.clone();
-            core.prefs.delete_word(&schema_id, &code, &word, &dev);
-            core.save_prefs().map_err(|e| format!("保存偏好失败: {e}"))?;
-            core.prefs.active_records()
-        };
-        let _ = send_pipe_command(7);
-        Ok(list)
+        let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
+            prefs.delete_word(&schema_id, &code, &word, dev);
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: list,
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -414,18 +602,18 @@ async fn clear_pref(
     schema_id: String,
     code: String,
     word: String,
-) -> Result<Vec<PrefRecord>, String> {
+) -> Result<SaveOutcome<Vec<PrefRecord>>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let list = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            let dev = core.device_id.clone();
-            core.prefs.clear_word(&schema_id, &code, &word, &dev);
-            core.save_prefs().map_err(|e| format!("保存偏好失败: {e}"))?;
-            core.prefs.active_records()
-        };
-        let _ = send_pipe_command(7);
-        Ok(list)
+        let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
+            prefs.clear_word(&schema_id, &code, &word, dev);
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: list,
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -434,20 +622,20 @@ async fn clear_pref(
 #[tauri::command]
 async fn import_legacy_rime_prefs(
     state: State<'_, AppState>,
-) -> Result<(usize, Vec<PrefRecord>), String> {
+) -> Result<SaveOutcome<(usize, Vec<PrefRecord>)>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let rime_dir = detect_legacy_rime_dir()
             .ok_or_else(|| "未在本机找到旧版 Rime 用户目录".to_string())?;
-        let (imported, list) = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            let dev = core.device_id.clone();
-            let imported = core.prefs.import_legacy_rime_files(&rime_dir, &dev);
-            core.save_prefs().map_err(|e| format!("保存偏好失败: {e}"))?;
-            (imported, core.prefs.active_records())
-        };
-        let _ = send_pipe_command(7);
-        Ok((imported, list))
+        let (imported, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
+            prefs.import_legacy_rime_files(&rime_dir, dev)
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: (imported, list),
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -476,360 +664,12 @@ fn detect_legacy_rime_dir() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-async fn auth_register(
-    state: State<'_, AppState>,
-    server_url: String,
-    username: String,
-    email: String,
-    password: String,
-    device_name: String,
-) -> Result<SessionView, String> {
-    let dev_name = if device_name.trim().is_empty() {
-        detect_hostname()
-    } else {
-        device_name.trim().to_string()
-    };
-    let allow_lan_http = {
-        let core = state.core.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        core.settings.sync.allow_lan_http
-    };
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    // Run network I/O completely outside core mutex
-    let sess = client
-        .register(
-            server_url.trim(),
-            username.trim(),
-            email.trim(),
-            &password,
-            &dev_name,
-            current_platform_tag(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let view = SessionView::from(&sess);
-    let core_arc = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        core.apply_new_session(sess)
-            .map_err(|e| format!("保存会话失败: {e}"))?;
-        drop(core);
-        let _ = send_pipe_command(7);
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(view)
-}
-
-#[tauri::command]
-async fn auth_login(
-    state: State<'_, AppState>,
-    server_url: String,
-    identifier: String,
-    password: String,
-    device_name: String,
-) -> Result<SessionView, String> {
-    let dev_name = if device_name.trim().is_empty() {
-        detect_hostname()
-    } else {
-        device_name.trim().to_string()
-    };
-    let allow_lan_http = {
-        let core = state.core.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        core.settings.sync.allow_lan_http
-    };
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    let sess = client
-        .login(
-            server_url.trim(),
-            identifier.trim(),
-            &password,
-            &dev_name,
-            current_platform_tag(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let view = SessionView::from(&sess);
-    let core_arc = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        core.apply_new_session(sess)
-            .map_err(|e| format!("保存会话失败: {e}"))?;
-        drop(core);
-        let _ = send_pipe_command(7);
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(view)
-}
-
-#[tauri::command]
-async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
-    let core_arc = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.logout().map_err(|e| format!("退出登录失败: {e}"))?;
-        }
-        let _ = send_pipe_command(7);
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn auth_delete_account(state: State<'_, AppState>) -> Result<(), String> {
-    let core_arc = state.core.clone();
-    let (sess, allow_lan_http) = tauri::async_runtime::spawn_blocking(move || {
-        let core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        let s = core.session.clone().ok_or_else(|| "Not logged in".to_string())?;
-        Ok::<_, String>((s, core.settings.sync.allow_lan_http))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    client
-        .delete_account(&sess)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let core_arc = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.logout().map_err(|e| format!("远端已注销但本地会话清理失败: {e}"))?;
-        }
-        let _ = send_pipe_command(7);
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_account_summary(state: State<'_, AppState>) -> Result<AccountSummary, String> {
-    let core_arc = state.core.clone();
-    let (sess, allow_lan_http) = tauri::async_runtime::spawn_blocking(move || {
-        let core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        let s = core.session.clone().ok_or_else(|| "Not logged in".to_string())?;
-        Ok::<_, String>((s, core.settings.sync.allow_lan_http))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    client
-        .account_summary(&sess)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn sync_now(state: State<'_, AppState>) -> Result<SyncNowView, String> {
-    let core_arc = state.core.clone();
-    let (sess, since_rev, sync_prefs_enabled, allow_lan_http, mut settings_snap, mut prefs_snap, udb_b64, udb_ts) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            // PRIV03 + NEW-PRIV04: Strictly reload latest disk config & prefs; abort sync on corrupt/unreadable config!
-            core.reload_from_disk()
-                .map_err(|e| format!("同步前重载本地配置失败，已中止同步: {e}"))?;
-            let s = core.session.clone().ok_or_else(|| "Not logged in".to_string())?;
-            let sp = core.settings.sync.sync_prefs;
-            let since = if sp { core.prefs_sync_rev } else { core.sync_rev };
-            let (udb, ts) = if core.settings.sync.sync_userdb {
-                core.builtin.export_user_freq_b64()
-            } else {
-                (None, 0)
-            };
-            Ok::<_, String>((
-                s,
-                since,
-                sp,
-                core.settings.sync.allow_lan_http,
-                core.settings.clone(),
-                core.prefs.clone(),
-                udb,
-                ts,
-            ))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-    // Network exchange runs completely outside core mutex
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    let (outcome, returned_udb, returned_udb_ts) = client
-        .sync_now(
-            &sess,
-            since_rev,
-            &mut settings_snap,
-            &mut prefs_snap,
-            udb_b64,
-            udb_ts,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let core_arc = state.core.clone();
-    let view = tauri::async_runtime::spawn_blocking(move || {
-        let view = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            if core.session.as_ref().map(|s| (&s.user.user_id, &s.server_url))
-                != Some((&sess.user.user_id, &sess.server_url))
-            {
-                return Err("同步期间账号已变更，已放弃合并".to_string());
-            }
-            // PRIV03/PRIV04: Reload latest disk prefs & stage all merges BEFORE persisting; commit memory ONLY on full disk success!
-            let pdir = core.profile_dir();
-            std::fs::create_dir_all(&pdir).map_err(|e| format!("创建账号目录失败: {e}"))?;
-            let mut staged_settings = core.settings.clone();
-            let mut settings_changed = outcome.settings_updated && staged_settings.merge_remote(&settings_snap);
-            if sync_prefs_enabled && staged_settings.dict.custom_phrases != settings_snap.dict.custom_phrases {
-                for rp in &settings_snap.dict.custom_phrases {
-                    if !staged_settings
-                        .dict
-                        .custom_phrases
-                        .iter()
-                        .any(|p| p.abbr == rp.abbr && p.text == rp.text)
-                    {
-                        staged_settings.dict.custom_phrases.push(rp.clone());
-                        settings_changed = true;
-                    }
-                }
-            }
-            let mut staged_prefs =
-                xingyu_core::prefs::CandidatePrefStore::load_or_default(&pdir.join("candidate_prefs.json"));
-            let _ = staged_prefs.merge_remote(&core.prefs.all_records());
-            let merged_stats = if sync_prefs_enabled {
-                staged_prefs.merge_remote(&prefs_snap.all_records())
-            } else {
-                Default::default()
-            };
-            let staged_udb = if outcome.userdb_updated {
-                if let Some(b64) = returned_udb.as_deref() {
-                    Some(
-                        core.builtin
-                            .stage_user_freq_import(b64, returned_udb_ts)
-                            .map_err(|e| format!("校验同步词频失败: {e}"))?,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if settings_changed {
-                let phrases_bytes = serde_json::to_vec_pretty(&staged_settings.dict.custom_phrases)
-                    .map_err(|e| format!("序列化短语失败: {e}"))?;
-                xingyu_core::settings::atomic_write_bytes(&pdir.join("custom_phrases.json"), &phrases_bytes)
-                    .map_err(|e| format!("保存同步短语失败: {e}"))?;
-                let mut disk_s = staged_settings.clone();
-                disk_s.dict.custom_phrases.clear();
-                disk_s
-                    .save_atomic(&core.data_dir.join("settings.json"))
-                    .map_err(|e| format!("保存同步设置失败: {e}"))?;
-            }
-            if sync_prefs_enabled && merged_stats.applied > 0 {
-                staged_prefs
-                    .save_atomic(&pdir.join("candidate_prefs.json"))
-                    .map_err(|e| format!("保存同步偏好失败: {e}"))?;
-            }
-            if let Some((_, _, ref udb_bytes, _)) = staged_udb {
-                xingyu_core::settings::atomic_write_bytes(core.builtin.user_freq_path(), udb_bytes)
-                    .map_err(|e| format!("保存同步词频失败: {e}"))?;
-            }
-            let next_cursor = xingyu_core::ScopedSyncCursor {
-                sync_rev: outcome.server_rev,
-                prefs_sync_rev: if sync_prefs_enabled {
-                    outcome.server_rev
-                } else {
-                    core.prefs_sync_rev
-                },
-            };
-            xingyu_core::save_scoped_sync_cursor(
-                &core.data_dir,
-                &sess.server_url,
-                &sess.user.user_id,
-                &next_cursor,
-            )
-            .map_err(|e| format!("保存同步游标失败: {e}"))?;
-
-            if settings_changed {
-                core.settings = staged_settings;
-            }
-            if sync_prefs_enabled && merged_stats.applied > 0 {
-                core.prefs = staged_prefs;
-            }
-            if let Some((next_map, next_ts, _, _)) = staged_udb {
-                core.builtin.commit_staged_user_freq(next_map, next_ts);
-            }
-            core.sync_rev = next_cursor.sync_rev;
-            core.prefs_sync_rev = next_cursor.prefs_sync_rev;
-            SyncNowView {
-                outcome,
-                settings: core.settings.clone(),
-                prefs: core.prefs.active_records(),
-                sync_rev: core.sync_rev,
-            }
-        };
-        let _ = send_pipe_command(7);
-        Ok::<_, String>(view)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(view)
-}
-
-#[tauri::command]
 async fn test_ai_health(
     state: State<'_, AppState>,
     endpoint_url: String,
     api_token: String,
 ) -> Result<AiHealthReport, String> {
     Ok(state.ai.health_check(&endpoint_url, &api_token).await)
-}
-
-#[tauri::command]
-async fn test_sync_health(
-    state: State<'_, AppState>,
-    server_url: String,
-) -> Result<AiHealthReport, String> {
-    let clean = server_url.trim().trim_end_matches('/').to_string();
-    if clean.is_empty() {
-        return Ok(AiHealthReport {
-            reachable: false,
-            latency_ms: 0,
-            detail: "请先填写同步服务器地址".into(),
-        });
-    }
-    // LAN01: Reuse SyncClient's exact URL parsing, HTTPS/RFC1918 private-LAN policy, and no-redirect client!
-    let allow_lan_http = state
-        .core
-        .lock()
-        .map(|c| c.settings.sync.allow_lan_http)
-        .unwrap_or(false);
-    let client = SyncClient::with_lan_http(allow_lan_http);
-    match client.health_check(&clean).await {
-        Ok(ms) => Ok(AiHealthReport {
-            reachable: true,
-            latency_ms: ms,
-            detail: "同步节点在线".into(),
-        }),
-        Err(e) => Ok(AiHealthReport {
-            reachable: false,
-            latency_ms: 0,
-            detail: e.to_string(),
-        }),
-    }
 }
 
 #[tauri::command]
@@ -860,23 +700,35 @@ async fn launch_direct2d_demo() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn reset_default_settings(state: State<'_, AppState>) -> Result<XingYuSettings, String> {
+async fn reset_default_settings(state: State<'_, AppState>) -> Result<SaveOutcome<XingYuSettings>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let saved = {
+        // BAR03-D: Acquire cross-process settings lock, reload fresh disk state strictly, and preserve
+        // personal custom_phrases + device AI/sync endpoint fields when restoring defaults!
+        let saved = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<XingYuSettings, String> {
             let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("恢复默认前读取本地配置失败: {e}"))?;
+            let preserved_phrases = core.settings.dict.custom_phrases.clone();
+            let preserved_extra_dicts = core.settings.dict.enabled_extra_dicts.clone();
             let sync_url = core.settings.sync.server_url.clone();
             let ai_url = core.settings.ai.endpoint_url.clone();
             let ai_token = core.settings.ai.api_token.clone();
             core.settings = XingYuSettings::default();
+            core.settings.dict.custom_phrases = preserved_phrases;
+            core.settings.dict.enabled_extra_dicts = preserved_extra_dicts;
             core.settings.sync.server_url = sync_url;
             core.settings.ai.endpoint_url = ai_url;
             core.settings.ai.api_token = ai_token;
             core.save_settings().map_err(|e| format!("恢复默认失败: {e}"))?;
-            core.settings.clone()
-        };
-        let _ = send_pipe_command(7);
-        Ok(saved)
+            Ok(core.settings.clone())
+        })?;
+        let reload_status = notify_server_reload_status();
+        Ok(SaveOutcome {
+            data: saved,
+            reload_status,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -897,77 +749,105 @@ async fn list_extra_dicts(state: State<'_, AppState>) -> Result<Vec<xingyu_core:
 async fn install_extra_dict(
     state: State<'_, AppState>,
     dict_id: String,
-) -> Result<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings), String> {
+) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
     let (spec, url, bytes, entries) = xingyu_core::extra_dicts::download_extra_dict_bytes(&dict_id).await?;
     let (list, settings) = tauri::async_runtime::spawn_blocking(move || {
-        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        let prev_file = xingyu_core::extra_dicts::extra_dict_path(&data_dir, &dict_id)
-            .map(|p| (p.clone(), p.exists(), std::fs::read(&p).ok()));
-        let _ = xingyu_core::extra_dicts::write_extra_dict_bytes(&data_dir, spec, url, &bytes, entries)?;
-        let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
-        if !core.settings.dict.enabled_extra_dicts.iter().any(|x| x == &dict_id) {
-            core.settings.dict.enabled_extra_dicts.push(dict_id);
-        }
-        if let Err(e) = core.save_settings() {
-            core.settings.dict.enabled_extra_dicts = prev_enabled;
-            if let Some((p, existed, prev_bytes)) = prev_file {
-                if existed {
-                    if let Some(b) = prev_bytes {
-                        let _ = xingyu_core::settings::atomic_write_bytes(&p, &b);
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
+        // BAR03-E: Serialize with cross-process settings lock and reload fresh disk settings BEFORE updating enabled_extra_dicts!
+        xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取最新配置失败: {e}"))?;
+            let prev_file = xingyu_core::extra_dicts::extra_dict_path(&data_dir, &dict_id)
+                .map(|p| (p.clone(), p.exists(), std::fs::read(&p).ok()));
+            let _ = xingyu_core::extra_dicts::write_extra_dict_bytes(&data_dir, spec, url, &bytes, entries)?;
+            let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
+            if !core.settings.dict.enabled_extra_dicts.iter().any(|x| x == &dict_id) {
+                core.settings.dict.enabled_extra_dicts.push(dict_id);
             }
-            return Err(format!("保存扩展词库配置失败: {e}"));
-        }
-        let use_ext = core.settings.dict.use_extended_dicts;
-        let enabled = core.settings.dict.enabled_extra_dicts.clone();
-        core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
-        Ok::<_, String>((core.list_extra_dicts(), core.settings.clone()))
+            if let Err(e) = core.save_settings() {
+                core.settings.dict.enabled_extra_dicts = prev_enabled;
+                if let Some((p, existed, prev_bytes)) = prev_file {
+                    if existed {
+                        if let Some(b) = prev_bytes {
+                            let _ = xingyu_core::settings::atomic_write_bytes(&p, &b);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+                return Err(format!("保存扩展词库配置失败: {e}"));
+            }
+            let use_ext = core.settings.dict.use_extended_dicts;
+            let enabled = core.settings.dict.enabled_extra_dicts.clone();
+            core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
+            Ok((core.list_extra_dicts(), core.settings.clone()))
+        })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = tauri::async_runtime::spawn_blocking(|| send_pipe_command(7)).await;
-    Ok((list, settings))
+    let reload_status = tauri::async_runtime::spawn_blocking(notify_server_reload_status)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SaveOutcome {
+        data: (list, settings),
+        reload_status,
+    })
 }
 
 #[tauri::command]
 async fn remove_extra_dict(
     state: State<'_, AppState>,
     dict_id: String,
-) -> Result<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings), String> {
+) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
     let (list, settings) = tauri::async_runtime::spawn_blocking(move || {
-        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-        let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
-        core.settings.dict.enabled_extra_dicts.retain(|x| x != &dict_id);
-        if let Err(e) = core.save_settings() {
-            core.settings.dict.enabled_extra_dicts = prev_enabled;
-            return Err(format!("保存扩展词库配置失败: {e}"));
-        }
-        if let Err(e) = xingyu_core::extra_dicts::remove_extra_dict(&data_dir, &dict_id) {
-            core.settings.dict.enabled_extra_dicts = prev_enabled;
-            let _ = core.save_settings();
-            return Err(e);
-        }
-        let use_ext = core.settings.dict.use_extended_dicts;
-        let enabled = core.settings.dict.enabled_extra_dicts.clone();
-        core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
-        Ok::<_, String>((core.list_extra_dicts(), core.settings.clone()))
+        // BAR03-E: Reload fresh disk settings under cross-process settings lock before updating enabled_extra_dicts!
+        xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取最新配置失败: {e}"))?;
+            let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
+            core.settings.dict.enabled_extra_dicts.retain(|x| x != &dict_id);
+            if let Err(e) = core.save_settings() {
+                core.settings.dict.enabled_extra_dicts = prev_enabled;
+                return Err(format!("保存扩展词库配置失败: {e}"));
+            }
+            if let Err(e) = xingyu_core::extra_dicts::remove_extra_dict(&data_dir, &dict_id) {
+                core.settings.dict.enabled_extra_dicts = prev_enabled;
+                let _ = core.save_settings();
+                return Err(e);
+            }
+            let use_ext = core.settings.dict.use_extended_dicts;
+            let enabled = core.settings.dict.enabled_extra_dicts.clone();
+            core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
+            Ok((core.list_extra_dicts(), core.settings.clone()))
+        })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = tauri::async_runtime::spawn_blocking(|| send_pipe_command(7)).await;
-    Ok((list, settings))
+    let reload_status = tauri::async_runtime::spawn_blocking(notify_server_reload_status)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SaveOutcome {
+        data: (list, settings),
+        reload_status,
+    })
 }
 
 #[tauri::command]
 async fn notify_ime_reload() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| send_pipe_command(7))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// BAR01: Pure non-mutating readiness probe (MsgType::Ping = 8) so launching Demo never clobbers Demo state!
+#[tauri::command]
+async fn ping_ime_server() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| send_pipe_command(8))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1127,34 +1007,30 @@ pub fn run() {
             app.manage(AppState {
                 core: Arc::new(Mutex::new(core)),
                 ai,
-                sync: Arc::new(SyncClient::new()),
                 data_dir,
                 cached_update: Mutex::new(None),
             });
             Ok(())
         })
+        // DOC01-B: Desktop Studio is strictly local-only (zero online account login/sync command registrations;
+        // keeps ONLY local legacy session migration + opt-in AI health check).
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
-            save_settings,
+            patch_settings,
+            migrate_legacy_session,
             list_prefs,
             pin_word,
             delete_word,
             clear_pref,
             import_legacy_rime_prefs,
-            auth_register,
-            auth_login,
-            auth_logout,
-            auth_delete_account,
-            get_account_summary,
-            sync_now,
             test_ai_health,
-            test_sync_health,
             launch_direct2d_demo,
             reset_default_settings,
             list_extra_dicts,
             install_extra_dict,
             remove_extra_dict,
             notify_ime_reload,
+            ping_ime_server,
             check_app_update,
             download_and_launch_update,
         ])

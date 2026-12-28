@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Download, Pin, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { SwitchRow } from "../components/SwitchRow";
@@ -42,16 +42,34 @@ export const DictPage: React.FC<DictPageProps> = ({
   const [busy, setBusy] = useState(false);
   const [extraDicts, setExtraDicts] = useState<ExtraDictStatus[]>([]);
   const [busyDictId, setBusyDictId] = useState<string | null>(null);
+  const listReqSeqRef = useRef<number>(0);
 
+  // BAR03-G: Version-tag listExtraDicts queries so late responses can NEVER overwrite a newer install/remove list!
   useEffect(() => {
-    api.listExtraDicts().then(setExtraDicts).catch(() => {});
+    let cancelled = false;
+    const reqSeq = ++listReqSeqRef.current;
+    api
+      .listExtraDicts()
+      .then((list) => {
+        if (!cancelled && reqSeq === listReqSeqRef.current) {
+          setExtraDicts(list);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [dict.enabled_extra_dicts]);
 
   const handleInstallExtraDict = async (item: ExtraDictStatus) => {
     setBusyDictId(item.id);
+    const mutSeq = ++listReqSeqRef.current;
     try {
       const list = await onInstallExtraDict(item.id, item.name, item.approx_size);
-      if (list) setExtraDicts(list);
+      if (list) {
+        listReqSeqRef.current = Math.max(listReqSeqRef.current, mutSeq) + 1;
+        setExtraDicts(list);
+      }
     } finally {
       setBusyDictId(null);
     }
@@ -67,9 +85,13 @@ export const DictPage: React.FC<DictPageProps> = ({
 
   const handleRemoveExtraDict = async (item: ExtraDictStatus) => {
     setBusyDictId(item.id);
+    const mutSeq = ++listReqSeqRef.current;
     try {
       const list = await onRemoveExtraDict(item.id, item.name);
-      if (list) setExtraDicts(list);
+      if (list) {
+        listReqSeqRef.current = Math.max(listReqSeqRef.current, mutSeq) + 1;
+        setExtraDicts(list);
+      }
     } finally {
       setBusyDictId(null);
     }
@@ -147,7 +169,7 @@ export const DictPage: React.FC<DictPageProps> = ({
         <div>
           <h1 className="page-title">词库、自定义短语与置顶删词</h1>
           <p className="page-desc">
-            管理主词库更新、专业扩展词库、自定义短语与跨设备 CRDT 置顶/删词记忆。
+            管理专业扩展词库、自定义短语与本机置顶/删词偏好（所有个人数据 100% 离线保存在本机）。
           </p>
         </div>
         <div className="page-actions">
@@ -175,23 +197,9 @@ export const DictPage: React.FC<DictPageProps> = ({
           <span className="badge badge-ok">离线优先 · 隐私安全</span>
         </div>
 
-        <div className="grid-2" style={{ marginBottom: 12 }}>
-          <label className="field">
-            <span className="field-label">词库自动更新频率</span>
-            <select
-              className="select"
-              value={dict.auto_update_hours}
-              onChange={(e) =>
-                onPatchDict({ auto_update_hours: Number(e.target.value) })
-              }
-            >
-              <option value={8}>每 8 小时自动检查更新（推荐）</option>
-              <option value={24}>每天检查一次</option>
-              <option value={168}>每周检查一次</option>
-              <option value={0}>仅手动更新</option>
-            </select>
-          </label>
-        </div>
+        <p className="field-hint" style={{ marginBottom: 12 }}>
+          以下 7 套万象官方专业扩展词库均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取，并可随时一键移除。
+        </p>
 
         <div className="switch-list">
           <SwitchRow
@@ -218,8 +226,8 @@ export const DictPage: React.FC<DictPageProps> = ({
         >
           <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
           <span>
-            <strong>个人词库严格隔离：</strong>
-            未登录时个人词频与置顶/删词 100% 仅保存在本机；登录自托管同步账号后也仅按您的账号 ID 私有隔离同步，绝不共享给其他用户，公开安装包中不包含任何个人词库。
+            <strong>个人词库 100% 本地离线存储：</strong>
+            Windows / macOS / Android 无需联网账号，您的个人词频、二元联想、自定义短语与置顶/删词记忆全部仅保存在本机目录，绝不上传任何第三方服务器，公开安装包中不包含任何个人词库。
           </span>
         </div>
       </section>
@@ -304,7 +312,7 @@ export const DictPage: React.FC<DictPageProps> = ({
           <div>
             <h2 className="card-title">自定义短语设置</h2>
             <p className="card-subtitle">
-              输入缩写直出符号、邮箱或动态日期（支持 $year / $month / $day / $hour / $minute），5 端自动同步。
+              输入缩写直出符号、邮箱或动态日期（支持 $year / $month / $day / $hour / $minute），本地持久化保存。
             </p>
           </div>
           <span className="badge badge-accent">{dict.custom_phrases.length} 条</span>
@@ -384,7 +392,7 @@ export const DictPage: React.FC<DictPageProps> = ({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">置顶与删词记忆（CRDT 多端同步）</h2>
+            <h2 className="card-title">置顶与删词记忆（本机偏好管理）</h2>
             <p className="card-subtitle">
               按「方案 + 编码」精准隔离；打字时鼠标悬停在候选词上也能直接操作。
             </p>

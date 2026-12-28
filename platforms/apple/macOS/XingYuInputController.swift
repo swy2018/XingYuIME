@@ -137,13 +137,22 @@ final class XingYuInputController: IMKInputController {
         wasComposing = false
 
         if let client = client {
-            // B05 + B07A: Never insert stale composition in SecureEventInput or virtual `/ac` accent picker placeholder!
+            // B05 + B07A + MAC01: Never insert stale composition in SecureEventInput or virtual `/ac`;
+            // when F6-F10 Japanese script conversion is active, commit the converted text instead of rawInput!
             if !IsSecureEventInputEnabled(),
                let snap = snapToCommit,
                snap.isComposing,
                !snap.rawInput.isEmpty,
                snap.rawInput != "/ac" {
-                client.insertText(snap.rawInput, replacementRange: NSRange(location: NSNotFound, length: 0))
+                let textToCommit: String = {
+                    if let first = snap.candidates.first,
+                       first.kind == "ja_convert",
+                       !first.text.isEmpty {
+                        return first.text
+                    }
+                    return snap.rawInput
+                }()
+                client.insertText(textToCommit, replacementRange: NSRange(location: NSNotFound, length: 0))
             } else if hadMarked {
                 client.setMarkedText(
                     "",
@@ -404,6 +413,11 @@ final class XingYuInputController: IMKInputController {
         case kVK_DownArrow: return (0xFF54, mask)
         case kVK_PageUp: return (0xFF55, mask)
         case kVK_PageDown: return (0xFF56, mask)
+        case kVK_F6: return (0xFFC3, mask)
+        case kVK_F7: return (0xFFC4, mask)
+        case kVK_F8: return (0xFFC5, mask)
+        case kVK_F9: return (0xFFC6, mask)
+        case kVK_F10: return (0xFFC7, mask)
         default: break
         }
 

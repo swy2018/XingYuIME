@@ -28,6 +28,51 @@ fn jstr_to_cstring(env: &mut JNIEnv, s: JString) -> CString {
     CString::new(rust_s).unwrap_or_else(|_| CString::new("").unwrap())
 }
 
+// AND13b-3: Strict JNI UTF-16 string conversion via GetStringLength + GetStringRegion!
+// Handles ALL valid UTF-16 including surrogate pairs (Emoji / CJK Ext B-G) identically on Android ART
+// and Hotspot, cannot leak native buffers, and strictly rejects null JString, pending JNI exceptions,
+// embedded NUL (0x0000), and lone UTF-16 surrogates with ZERO lossy fallback!
+fn try_jstr_to_cstring(env: &mut JNIEnv, s: JString) -> Result<CString, ()> {
+    if s.is_null() {
+        return Err(());
+    }
+    if env.exception_check().unwrap_or(true) {
+        return Err(());
+    }
+    let raw_env = env.get_raw();
+    if raw_env.is_null() {
+        return Err(());
+    }
+    let vtbl = unsafe { *raw_env };
+    if vtbl.is_null() {
+        return Err(());
+    }
+    let get_len = unsafe { (*vtbl).GetStringLength.ok_or(())? };
+    let get_region = unsafe { (*vtbl).GetStringRegion.ok_or(())? };
+
+    let len = unsafe { get_len(raw_env, s.as_raw()) };
+    if env.exception_check().unwrap_or(true) || len < 0 || len > 1_048_576 {
+        return Err(());
+    }
+    if len == 0 {
+        return Ok(CString::new("").unwrap());
+    }
+    let mut buf = vec![0u16; len as usize];
+    unsafe { get_region(raw_env, s.as_raw(), 0, len, buf.as_mut_ptr()) };
+    if env.exception_check().unwrap_or(true) {
+        return Err(());
+    }
+    let mut out = String::with_capacity(buf.len());
+    for ch_res in std::char::decode_utf16(buf.iter().copied()) {
+        let ch = ch_res.map_err(|_| ())?;
+        if ch == '\0' {
+            return Err(());
+        }
+        out.push(ch);
+    }
+    CString::new(out).map_err(|_| ())
+}
+
 fn cptr_to_jstring(env: &mut JNIEnv, ptr: *mut c_char) -> jstring {
     if ptr.is_null() {
         return env
@@ -161,11 +206,24 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_candidateAction(
     from_pos: jint,
     neighbor: JString,
 ) -> jstring {
-    let a = jstr_to_cstring(&mut env, action);
-    let sc = jstr_to_cstring(&mut env, schema_id);
-    let cd = jstr_to_cstring(&mut env, code);
-    let wd = jstr_to_cstring(&mut env, word);
-    let nb = jstr_to_cstring(&mut env, neighbor);
+    // AND13b-3: Short-circuit on first conversion failure so no subsequent JNI call runs with a pending exception!
+    let parsed = (|| -> Result<(CString, CString, CString, CString, CString), ()> {
+        let a = try_jstr_to_cstring(&mut env, action)?;
+        let sc = try_jstr_to_cstring(&mut env, schema_id)?;
+        let cd = try_jstr_to_cstring(&mut env, code)?;
+        let wd = try_jstr_to_cstring(&mut env, word)?;
+        let nb = try_jstr_to_cstring(&mut env, neighbor)?;
+        Ok((a, sc, cd, wd, nb))
+    })();
+    let Ok((a, sc, cd, wd, nb)) = parsed else {
+        if env.exception_check().unwrap_or(true) {
+            return std::ptr::null_mut();
+        }
+        return env
+            .new_string(r#"{"ok":false,"error":"invalid_jni_string"}"#)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut());
+    };
     let ptr = xingyu_candidate_action(
         handle as *mut XingYuHandle,
         a.as_ptr(),

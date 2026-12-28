@@ -96,6 +96,8 @@ pub struct CompositionSnapshot {
     pub is_composing: bool,
     pub is_ascii_mode: bool,
     pub is_ascii_punct: bool,
+    #[serde(default)]
+    pub is_full_shape: bool,
     pub is_traditional: bool,
     pub is_ja_mode: bool,
     pub preedit: String,
@@ -118,6 +120,12 @@ pub struct CompositionSnapshot {
     /// B09C / AND03: Exact cross-page next candidate word in the full merged list.
     #[serde(default)]
     pub candidate_next_words: Vec<Option<String>>,
+    /// Valid Mandarin syllables matching the current T9 digit prefix (for mobile 9-key sidebar).
+    #[serde(default)]
+    pub t9_syllables: Vec<String>,
+    /// Contextual next-word predictions when idle after committing a word (mobile prediction strip).
+    #[serde(default)]
+    pub next_word_predictions: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -411,6 +419,63 @@ impl RimeEngine {
         self.display_highlight = 0;
         self.overflow_subpage = 0;
         self.page0_overflow_pages = 0;
+    }
+
+    /// JA04: Synchronously rewind librime's native page to page 0 and confirm `page_no == 0`
+    /// JA04: Rewinds native Rime menu monotonically back to page 0 before installing an F6-F10 override.
+    /// Returns `(reached_page0, page_changed)` so callers can invalidate stale mappings if partial rewind failed.
+    pub fn reset_to_native_page0(&mut self) -> (bool, bool) {
+        let read_page = |eng: &RimeEngine| -> Option<i32> {
+            let mut ctx = RimeContext {
+                data_size: std::mem::size_of::<RimeContext>() as c_int - std::mem::size_of::<c_int>() as c_int,
+                composition: RimeComposition {
+                    length: 0,
+                    cursor_pos: 0,
+                    sel_start: 0,
+                    sel_end: 0,
+                    preedit: ptr::null(),
+                },
+                menu: RimeMenu {
+                    page_size: 0,
+                    page_no: 0,
+                    is_last_page: 0,
+                    highlighted_candidate_index: 0,
+                    num_candidates: 0,
+                    candidates: ptr::null(),
+                    select_keys: ptr::null(),
+                },
+                commit_text_preview: ptr::null(),
+                select_labels: ptr::null(),
+            };
+            let ok = unsafe { (eng.fn_get_context)(eng.session_id, &mut ctx) != 0 };
+            if !ok {
+                return None;
+            }
+            let p = ctx.menu.page_no;
+            unsafe { (eng.fn_free_context)(&mut ctx) };
+            Some(p)
+        };
+        // JA07: Read native context FIRST before mutating display navigation, and include display-nav reset in page_changed!
+        let initial_page = match read_page(self) {
+            Some(p) => p,
+            None => return (false, false),
+        };
+        let had_display_nav =
+            self.display_highlight != 0 || self.overflow_subpage != 0 || self.page0_overflow_pages != 0;
+        self.reset_display_nav();
+        let mut page = initial_page;
+        while page > 0 {
+            let _ = unsafe { (self.fn_process_key)(self.session_id, 0xFF55, 0) };
+            let next_page = match read_page(self) {
+                Some(p) => p,
+                None => return (false, true),
+            };
+            if next_page >= page {
+                break;
+            }
+            page = next_page;
+        }
+        (page == 0, had_display_nav || page != initial_page)
     }
 
     /// RIME01 / RIME02 / RIME02B / RIME02C: Unified display-layer navigation & arbitrary-page
@@ -1073,6 +1138,7 @@ impl RimeEngine {
                     is_composing: false,
                     is_ascii_mode: false,
                     is_ascii_punct: false,
+                    is_full_shape: false,
                     is_traditional: false,
                     is_ja_mode: false,
                     preedit: String::new(),
@@ -1089,6 +1155,8 @@ impl RimeEngine {
                     candidate_native_ranks: Vec::new(),
                     candidate_prev_words: Vec::new(),
                     candidate_next_words: Vec::new(),
+                    t9_syllables: Vec::new(),
+                    next_word_predictions: Vec::new(),
                 },
                 Vec::new(),
                 "123456789".into(),
@@ -1110,6 +1178,7 @@ impl RimeEngine {
         let schema_id = unsafe { cstr_to_string(st.schema_id) };
         let is_ascii_mode = st.is_ascii_mode != 0;
         let is_ascii_punct = st.is_ascii_punct != 0;
+        let is_full_shape = st.is_full_shape != 0;
         let is_composing_rime = st.is_composing != 0;
         let is_traditional = schema_id == "wanxiang_pro_tw" || st.is_traditional != 0 || self.get_option("s2tw");
         let is_ja_mode = schema_id == "jaroomaji";
@@ -1143,6 +1212,7 @@ impl RimeEngine {
                     is_composing: true,
                     is_ascii_mode: false,
                     is_ascii_punct,
+                    is_full_shape,
                     is_traditional,
                     is_ja_mode,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
@@ -1159,6 +1229,8 @@ impl RimeEngine {
                     candidate_native_ranks: Vec::new(),
                     candidate_prev_words: Vec::new(),
                     candidate_next_words: Vec::new(),
+                    t9_syllables: Vec::new(),
+                    next_word_predictions: Vec::new(),
                 },
                 sources,
                 "123456789".to_string(),
@@ -1309,6 +1381,7 @@ impl RimeEngine {
                 is_composing: is_composing_rime || !displayed_cands.is_empty(),
                 is_ascii_mode,
                 is_ascii_punct,
+                is_full_shape,
                 is_traditional,
                 is_ja_mode,
                 preedit,
@@ -1325,6 +1398,8 @@ impl RimeEngine {
                 candidate_native_ranks,
                 candidate_prev_words,
                 candidate_next_words,
+                t9_syllables: Vec::new(),
+                next_word_predictions: Vec::new(),
             },
             displayed_sources,
             select_keys,

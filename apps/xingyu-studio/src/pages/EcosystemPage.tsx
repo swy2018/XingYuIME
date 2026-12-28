@@ -18,32 +18,26 @@ interface EcosystemPageProps {
 const PLATFORMS = [
   {
     name: "Windows 10 / 11",
-    stack: "x64 + x86 双架构 TSF · Direct2D 候选窗 · XingYu Studio · 内置 SHA-256 自动更新",
-    status: "正式支持",
+    stack: "x64 + x86 双架构 TSF · Direct2D 候选窗 · 离线整句/专业日语 F6–F10 · 纯本地存储 · SHA-256 自更新",
+    status: "免费开源",
     ready: true,
   },
   {
     name: "Android 9 – 16",
-    stack: "arm64-v8a (16KB 页对齐) · Kotlin InputMethodService · 内置 SHA-256 在线更新",
-    status: "正式支持",
+    stack: "arm64-v8a (16KB 页对齐) · 26键/九宫格 T9 · 联想词预测/空格移光标/单手模式 · 纯本地存储 · SHA-256 自更新",
+    status: "免费开源",
     ready: true,
   },
   {
     name: "iPhone & iPad",
-    stack: "iOS / iPadOS 16+ · 原生键盘扩展 · 前往 App Store 买断下载（$0.99，随系统自动更新）",
+    stack: "iOS / iPadOS 16+ · 26键/九宫格 T9 · 联想预测/空格移光标 · 原生 iCloud 自动同步（免账号登录）",
     status: "App Store · $0.99",
     ready: true,
   },
   {
     name: "macOS 13+",
-    stack: "Universal2 (Apple Silicon + Intel) · InputMethodKit · SwiftUI 偏好设置",
-    status: "正式支持",
-    ready: true,
-  },
-  {
-    name: "自托管私有同步服务",
-    stack: "Rust Axum + SQLite WAL + Argon2id + CRDT 无冲突合并（支持 Docker 一键部署）",
-    status: "开源可自建",
+    stack: "Universal2 (Apple Silicon + Intel) · InputMethodKit · 离线整句/专业日语 F6–F10 · 纯本地存储 · Apple 公证自更新",
+    status: "免费开源",
     ready: true,
   },
 ];
@@ -186,7 +180,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
               零遥测与个人词库隔离
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              所有打字解码、词频学习与置顶记忆均在本地离线完成。未登录仅存本机，登录后仅同步至本人私有账号空间，密码框自动零留存。
+              所有打字解码、词频与二元联想学习、置顶/删词记忆均在本地离线完成。Windows / macOS / Android 无需注册账号、100% 仅存本机；iPhone / iPad 通过 Apple 原生 iCloud 在本人设备间私有同步，密码框自动零留存。
             </p>
           </div>
           <div

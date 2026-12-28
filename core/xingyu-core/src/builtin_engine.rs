@@ -77,7 +77,7 @@ pub fn remove_user_freq_serialized(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "ios"))]
-fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) {
+fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) -> u64 {
     let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let q: &'static AsyncFreqFlushQueue = *USER_FREQ_ASYNC_Q.get_or_init(|| {
         let leaked: &'static AsyncFreqFlushQueue = Box::leak(Box::new(AsyncFreqFlushQueue {
@@ -118,12 +118,24 @@ fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) {
             q.cv.notify_one();
         }
     }
+    seq
+}
+
+fn is_user_freq_path_flushed_at(path: &Path, seq: u64) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    let flushed = user_freq_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    flushed.get(path).copied().unwrap_or(0) >= seq
 }
 
 const LEXICON_TSV: &str = include_str!("../../../shared/dicts/xingyu_core_lexicon.tsv");
 const S2TW_TSV: &str = include_str!("../../../shared/dicts/xingyu_s2tw.tsv");
 const XIAOHE_AUX_TSV: &str = include_str!("../../../shared/dicts/xingyu_xiaohe_aux.tsv");
 const MAX_USER_FREQ_ENTRIES: usize = 4000;
+const MAX_USER_BIGRAM_ENTRIES: usize = 1500;
 
 struct CompactLexicon {
     by_full_py: HashMap<&'static str, Vec<(&'static str, u32)>>,
@@ -132,20 +144,266 @@ struct CompactLexicon {
     by_joined: HashMap<String, Vec<(&'static str, u32)>>,
     by_initials: HashMap<String, Vec<(&'static str, u32)>>,
     valid_syllables: HashSet<&'static str>,
+    /// Zero-copy 2..=4 char CJK dictionary words + max corpus weight for DP word-boundary S2TW disambiguation (TW01/TW02)
+    known_word_weight: HashMap<&'static str, u32>,
+    /// Zero-copy 2-char Chinese word completions indexed by first char for O(1) offline next-word prediction
+    next_by_first_char: HashMap<char, Vec<(&'static str, u32)>>,
     s2tw_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>>,
+    /// PR02: Phrase-level Traditional -> Simplified reverse lookup (e.g. 回覆->回复, 複製->复制)
+    tw2s_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>>,
     s2tw_chars: HashMap<char, char>,
+    tw2s_chars: HashMap<char, char>,
     xiaohe_aux: HashMap<char, &'static str>,
 }
 
-static LEXICON: OnceLock<CompactLexicon> = OnceLock::new();
-/// PERF01: Independent lazy Japanese romaji lexicon so Japanese first-keystroke NEVER parses Chinese lexicon!
-static JA_LEXICON: OnceLock<Vec<(&'static str, &'static [&'static str])>> = OnceLock::new();
+/// Independent lazy T9 9-key Chinese index so desktop QWERTY users pay zero RAM or startup latency.
+struct T9Index {
+    syllables_by_digits: HashMap<String, Vec<(&'static str, u32)>>,
+    words_by_digits: HashMap<String, Vec<(&'static str, &'static str, u32)>>,
+    initials_by_digits: HashMap<String, Vec<(&'static str, u32)>>,
+}
 
-fn ja_lexicon() -> &'static [(&'static str, &'static [&'static str])] {
-    JA_LEXICON.get_or_init(|| {
-        let mut by_ja_word: Vec<(&'static str, &'static [&'static str])> = JA_COMMON_WORDS.to_vec();
-        by_ja_word.sort_unstable_by_key(|e| e.0);
-        by_ja_word
+static LEXICON: OnceLock<CompactLexicon> = OnceLock::new();
+static T9_INDEX: OnceLock<T9Index> = OnceLock::new();
+static BUILTIN_BIGRAMS_CN_MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
+static BUILTIN_BIGRAMS_JA_MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
+
+pub fn pinyin_to_t9_digits(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let d = match b.to_ascii_lowercase() {
+            b'a'..=b'c' => '2',
+            b'd'..=b'f' => '3',
+            b'g'..=b'i' => '4',
+            b'j'..=b'l' => '5',
+            b'm'..=b'o' => '6',
+            b'p'..=b's' => '7',
+            b't'..=b'v' => '8',
+            b'w'..=b'z' => '9',
+            _ => continue,
+        };
+        out.push(d);
+    }
+    out
+}
+
+fn t9_index() -> &'static T9Index {
+    T9_INDEX.get_or_init(|| {
+        let lex = lexicon();
+        let mut syllables_by_digits: HashMap<String, Vec<(&'static str, u32)>> =
+            HashMap::with_capacity(320);
+        for &syl in &lex.valid_syllables {
+            // T903: Only index syllables that have actual lexicon entries (so `lve`/`nve` appear, never orphan `lue`/`nue`).
+            let Some(list) = lex.by_full_py.get(syl) else {
+                continue;
+            };
+            let wt = list.first().map(|e| e.1).unwrap_or(100);
+            syllables_by_digits
+                .entry(pinyin_to_t9_digits(syl))
+                .or_default()
+                .push((syl, wt));
+        }
+        for list in syllables_by_digits.values_mut() {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        }
+
+        let mut words_by_digits: HashMap<String, Vec<(&'static str, &'static str, u32)>> =
+            HashMap::with_capacity(14000);
+        for (&full_py, list) in &lex.by_full_py {
+            let mut digits = String::with_capacity(full_py.len());
+            let mut valid = true;
+            for b in full_py.bytes() {
+                if b == b' ' {
+                    continue;
+                }
+                match b {
+                    b'a'..=b'c' => digits.push('2'),
+                    b'd'..=b'f' => digits.push('3'),
+                    b'g'..=b'i' => digits.push('4'),
+                    b'j'..=b'l' => digits.push('5'),
+                    b'm'..=b'o' => digits.push('6'),
+                    b'p'..=b's' => digits.push('7'),
+                    b't'..=b'v' => digits.push('8'),
+                    b'w'..=b'z' => digits.push('9'),
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || digits.is_empty() || digits.len() > 18 {
+                continue;
+            }
+            let bucket = words_by_digits.entry(digits).or_default();
+            for &(text, wt) in list.iter().take(4) {
+                bucket.push((full_py, text, wt));
+            }
+        }
+        for list in words_by_digits.values_mut() {
+            list.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            list.truncate(18);
+        }
+
+        let mut initials_by_digits: HashMap<String, Vec<(&'static str, u32)>> =
+            HashMap::with_capacity(4096);
+        for (init, list) in &lex.by_initials {
+            if !(2..=6).contains(&init.len()) || !init.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            let digits = pinyin_to_t9_digits(init);
+            let bucket = initials_by_digits.entry(digits).or_default();
+            for &(text, wt) in list.iter().take(3) {
+                bucket.push((text, wt));
+            }
+        }
+        for list in initials_by_digits.values_mut() {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            list.truncate(8);
+        }
+
+        T9Index {
+            syllables_by_digits,
+            words_by_digits,
+            initials_by_digits,
+        }
+    })
+}
+
+/// PR01: Language-isolated high-frequency Chinese word-to-word transitions powering BOTH
+/// offline Viterbi sentence disambiguation and mobile next-word prediction.
+const BUILTIN_BIGRAMS_CN: &[(&str, &[&str])] = &[
+    ("我", &["们", "的", "在", "想", "要", "是", "觉得", "也", "会", "先"]),
+    ("你", &["好", "们", "的", "在", "看", "说", "觉得", "要", "能", "先"]),
+    ("他", &["们", "的", "说", "在", "是", "也", "会", "已经"]),
+    ("她", &["们", "的", "说", "在", "是", "也", "会", "已经"]),
+    ("它", &["们", "的", "是", "在", "会", "可以"]),
+    ("这", &["个", "样", "里", "些", "次", "种", "是", "边"]),
+    ("那", &["个", "样", "里", "些", "边", "么", "就", "我"]),
+    ("今", &["天", "年", "晚", "后"]),
+    ("明", &["天", "年", "白", "确", "显"]),
+    ("昨", &["天", "晚", "夜"]),
+    ("今天", &["天气", "晚上", "下午", "上午", "怎么", "有", "去", "要"]),
+    ("明天", &["见", "早上", "下午", "晚上", "有", "去", "天气", "再说"]),
+    ("昨天", &["晚上", "下午", "已经", "刚", "去", "说"]),
+    ("现在", &["可以", "就", "已经", "在", "还", "有点", "方便", "怎么样"]),
+    ("我们", &["一起", "现在", "可以", "先", "去", "的", "这边", "再"]),
+    ("你们", &["好", "现在", "那边", "可以", "先", "一起", "的"]),
+    ("他们", &["的", "都", "已经", "现在", "说", "去"]),
+    ("你好", &["请问", "呀", "吗", "我", "这边", "最近", "麻烦"]),
+    ("谢谢", &["你", "大家", "了", "老板", "哈", "帮忙", "支持"]),
+    ("感谢", &["你", "大家", "支持", "反馈", "理解", "配合"]),
+    ("不好意思", &["打扰", "麻烦", "刚才", "来晚了", "我", "久等了"]),
+    ("麻烦", &["你", "帮我", "看一下", "确认", "发一下", "了"]),
+    ("请问", &["一下", "这个", "怎么", "现在", "可以", "还有"]),
+    ("了解", &["一下", "了", "情况", "清楚", "到", "吗"]),
+    ("确认", &["一下", "了", "无误", "收到", "好", "过"]),
+    ("联系", &["我", "方式", "一下", "我们", "不上"]),
+    ("可以", &["的", "吗", "先", "帮", "直接", "用", "看看", "啊"]),
+    ("没有", &["问题", "关系", "办法", "时间", "人", "收到", "必要"]),
+    ("没", &["问题", "关系", "事", "有", "办法", "想到", "看"]),
+    ("怎么", &["样", "办", "回事", "说", "弄", "了", "会", "这么"]),
+    ("什么", &["时候", "意思", "情况", "地方", "东西", "原因", "问题"]),
+    ("为什么", &["会", "不", "要", "这样", "这么", "没有"]),
+    ("如果", &["可以", "有", "你", "需要", "方便", "没问题", "不行"]),
+    ("因为", &["我", "这个", "之前", "现在", "所以", "当时"]),
+    ("所以", &["我", "我们", "还是", "先", "就", "直接", "干脆"]),
+    ("但是", &["我", "现在", "这个", "还是", "没", "感觉", "有点"]),
+    ("不过", &["我", "还是", "这个", "现在", "也", "挺好"]),
+    ("虽然", &["但是", "有点", "现在", "已经", "不太"]),
+    ("需要", &["我", "什么", "多久", "重新", "注意", "先", "确认"]),
+    ("已经", &["好了", "完成", "发了", "收到", "开始", "到了", "解决", "处理"]),
+    ("正在", &["处理", "路上", "开会", "看", "做", "写", "准备"]),
+    ("刚刚", &["看到", "收到", "发了", "回来", "弄好", "试了"]),
+    ("一下", &["吧", "哦", "看", "吗", "这个", "就行", "好吗"]),
+    ("一起", &["去", "吃饭", "看", "做", "玩", "聊聊", "解决"]),
+    ("问题", &["不大", "已经", "解决", "在哪", "是", "有点", "来了"]),
+    ("时间", &["不够", "差不多", "可以", "安排", "到了", "挺长"]),
+    ("工作", &["顺利", "辛苦", "安排", "内容", "进度", "量"]),
+    ("天气", &["不错", "真好", "很冷", "很热", "预报", "怎么样"]),
+    ("手机", &["号", "码", "壳", "屏幕", "电池", "系统", "上"]),
+    ("电脑", &["上", "屏幕", "系统", "重启", "配置", "版"]),
+    ("收到", &["了", "谢谢", "好的", "马上", "我", "这边"]),
+    ("好的", &["没问题", "谢谢", "收到", "我", "那我", "马上"]),
+    ("觉得", &["怎么样", "挺好", "可以", "有点", "不太", "应该", "这个"]),
+    ("感觉", &["怎么样", "不错", "有点", "还行", "挺好", "不太"]),
+    ("应该", &["可以", "没有", "是", "会", "没问题", "很快", "不会"]),
+    ("可能", &["会", "有点", "需要", "不太", "已经", "要", "是"]),
+    ("希望", &["能", "可以", "一切", "大家", "这次", "早点"]),
+    ("准备", &["好了", "出发", "开始", "一下", "做", "去"]),
+    ("直接", &["用", "发", "看", "去", "改", "点", "说", "搞"]),
+    ("还是", &["算了", "先", "要", "可以", "比较", "有点", "觉得"]),
+    ("或者", &["直接", "先", "等", "你", "我们", "换"]),
+    ("而且", &["还", "也", "非常", "很", "更", "速度"]),
+    ("其实", &["我", "这个", "也", "挺", "没", "还好"]),
+    ("确实", &["不错", "有点", "是", "很", "可以", "如此"]),
+    ("非常", &["感谢", "好", "棒", "不错", "方便", "快", "重要"]),
+    ("特别", &["好", "方便", "快", "喜欢", "明显", "重要"]),
+    ("比较", &["好", "方便", "快", "慢", "稳", "适合", "常见"]),
+    ("大家", &["好", "一起", "都", "看看", "辛苦了", "注意"]),
+    ("朋友", &["们", "圈", "聚会", "介绍", "帮忙"]),
+    ("公司", &["这边", "同事", "项目", "内部", "安排"]),
+    ("项目", &["进度", "已经", "计划", "方案", "文档", "发布"]),
+    ("代码", &["已经", "写好了", "审查", "提交", "逻辑", "性能"]),
+    ("系统", &["设置", "更新", "自带", "版本", "性能", "稳定"]),
+    ("输入法", &["真好用", "候选", "词库", "切换", "皮肤", "设置"]),
+    ("功能", &["已经", "齐全", "完善", "支持", "开关", "很实用"]),
+    ("性能", &["优化", "稳定", "很好", "测试", "瓶颈"]),
+    ("版本", &["更新", "发布", "已经", "号", "升级"]),
+    ("下载", &["安装", "好了", "链接", "速度", "地址"]),
+    ("安装", &["包", "完成", "好了", "失败", "步骤"]),
+    ("星野", &["绘里香", "先生", "同学"]),
+    ("好", &["的", "吗", "啊", "吧", "像", "吃", "看", "用"]),
+    ("不", &["是", "会", "要", "能", "错", "知道", "行", "用"]),
+    ("是", &["的", "不", "啊", "吗", "因为", "这个", "真"]),
+    ("在", &["哪", "吗", "家", "这里", "路上", "忙", "看"]),
+    ("有", &["点", "没有", "人", "时间", "问题", "空", "个"]),
+    ("想", &["去", "要", "吃", "看", "问", "起", "法"]),
+    ("要", &["不", "去", "是", "吗", "紧", "求", "看"]),
+    ("去", &["哪", "看", "吃", "年", "掉", "做", "吧"]),
+    ("来", &["了", "不及", "看", "自", "一", "吧"]),
+    ("看", &["一下", "起来", "看", "到", "见", "法", "不"]),
+    ("说", &["得", "的", "了", "一下", "明", "话", "吧"]),
+    ("做", &["完", "好", "法", "事", "什么", "了", "到"]),
+    ("写", &["完", "好", "了", "一个", "代码", "文章"]),
+    ("发", &["给", "现", "布", "了", "消息", "一下", "送"]),
+    ("用", &["起来", "户", "了", "于", "的", "吗"]),
+];
+
+/// PR01: Dedicated Japanese contextual continuations (never mixed into Chinese predictions).
+const BUILTIN_BIGRAMS_JA: &[(&str, &[&str])] = &[
+    ("お", &["疲れ様", "願いします", "はようございます", "世話になっております"]),
+    ("よろしく", &["お願いします", "お願いいたします"]),
+    ("ありがとう", &["ございます", "ございました"]),
+    ("お疲れ様", &["です", "でした"]),
+    ("申し訳", &["ございません", "ありません"]),
+    ("承知", &["いたしました", "しました"]),
+    ("了解", &["しました", "いたしました", "です"]),
+    ("確認", &["お願いします", "しました", "いたします", "ください"]),
+    ("連絡", &["ありがとうございます", "します", "いたします", "ください"]),
+    ("今日", &["は", "も", "の", "から", "中に"]),
+    ("明日", &["は", "も", "の", "会議", "から"]),
+    ("私", &["は", "の", "も", "たち"]),
+    ("日本語", &["入力", "で", "の", "を", "が"]),
+    ("星野", &["絵里香", "えりか", "さん"]),
+];
+
+fn builtin_bigrams_cn() -> &'static HashMap<&'static str, &'static [&'static str]> {
+    BUILTIN_BIGRAMS_CN_MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(BUILTIN_BIGRAMS_CN.len() + 16);
+        for &(k, vals) in BUILTIN_BIGRAMS_CN {
+            m.insert(k, vals);
+        }
+        m
+    })
+}
+
+fn builtin_bigrams_ja() -> &'static HashMap<&'static str, &'static [&'static str]> {
+    BUILTIN_BIGRAMS_JA_MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(BUILTIN_BIGRAMS_JA.len() + 8);
+        for &(k, vals) in BUILTIN_BIGRAMS_JA {
+            m.insert(k, vals);
+        }
+        m
     })
 }
 
@@ -158,6 +416,9 @@ fn lexicon() -> &'static CompactLexicon {
         let mut by_initials: HashMap<String, Vec<(&'static str, u32)>> =
             HashMap::with_capacity(8000);
         let mut valid_syllables: HashSet<&'static str> = HashSet::with_capacity(512);
+        let mut known_word_weight: HashMap<&'static str, u32> = HashMap::with_capacity(14000);
+        let mut next_by_first_char: HashMap<char, Vec<(&'static str, u32)>> =
+            HashMap::with_capacity(2048);
 
         for line in LEXICON_TSV.lines() {
             let mut it = line.split('\t');
@@ -166,6 +427,29 @@ fn lexicon() -> &'static CompactLexicon {
             };
             let wt = wt_s.parse::<u32>().unwrap_or(10);
             by_full_py.entry(py).or_default().push((text, wt));
+
+            let char_cnt = text.chars().count();
+            if (2..=4).contains(&char_cnt)
+                && text.chars().all(|c| (0x4E00..=0x9FFF).contains(&(c as u32)))
+            {
+                let entry = known_word_weight.entry(text).or_insert(0);
+                if wt > *entry {
+                    *entry = wt;
+                }
+            }
+
+            // Index 2-char CJK words by first char (zero-copy slices) for instant next-char prediction
+            if wt >= 1500 && char_cnt == 2 {
+                let mut ch_iter = text.chars();
+                if let (Some(c0), Some(c1), None) = (ch_iter.next(), ch_iter.next(), ch_iter.next()) {
+                    if (0x4E00..=0x9FFF).contains(&(c0 as u32))
+                        && (0x4E00..=0x9FFF).contains(&(c1 as u32))
+                    {
+                        let rest = &text[c0.len_utf8()..];
+                        next_by_first_char.entry(c0).or_default().push((rest, wt));
+                    }
+                }
+            }
 
             let mut joined = String::with_capacity(py.len());
             let mut initials = String::with_capacity(6);
@@ -190,6 +474,17 @@ fn lexicon() -> &'static CompactLexicon {
                 // QP03: Collect all entries first, then sort by weight BEFORE truncating to top 12
                 by_initials.entry(initials).or_default().push((text, wt));
             }
+        }
+
+        // TW06: Common multi-character boundary words absent from the compact lexicon so 2-char S2TW
+        // disambiguation phrases (`生发`, `一只`) NEVER straddle real word boundaries
+        // (e.g. `女生|发消息 -> 女生發消息`, `星期一|只想|睡觉 -> 星期一只想睡覺`, `男生|发微信 -> 男生發微信`).
+        for guard_word in [
+            "女生", "男生", "医生", "先生", "高中生", "大学生", "小学生", "研究生", "毕业生",
+            "星期一", "礼拜一", "周一", "初一", "十一", "高一", "大一",
+            "发消息", "发微信", "发邮件", "发短信", "发语音", "发视频", "发图片", "发链接", "发红包", "发烧", "发炎",
+        ] {
+            known_word_weight.entry(guard_word).or_insert(100_000);
         }
 
         // Ensure standard Mandarin syllables are always recognized by segmenter
@@ -255,10 +550,18 @@ fn lexicon() -> &'static CompactLexicon {
             list.sort_by(|a, b| b.1.cmp(&a.1));
             list.truncate(12);
         }
+        for list in next_by_first_char.values_mut() {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            list.dedup_by(|a, b| a.0 == b.0);
+            list.truncate(6);
+        }
 
         let mut s2tw_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>> =
             HashMap::with_capacity(256);
+        let mut tw2s_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>> =
+            HashMap::with_capacity(256);
         let mut s2tw_chars = HashMap::with_capacity(1024);
+        let mut tw2s_chars = HashMap::with_capacity(1024);
         for line in S2TW_TSV.lines() {
             let mut it = line.split('\t');
             let (Some(s), Some(t)) = (it.next(), it.next()) else {
@@ -267,14 +570,36 @@ fn lexicon() -> &'static CompactLexicon {
             if s.chars().count() == 1 && t.chars().count() == 1 {
                 if let (Some(sc), Some(tc)) = (s.chars().next(), t.chars().next()) {
                     s2tw_chars.insert(sc, tc);
+                    tw2s_chars.entry(tc).or_insert(sc);
                 }
             } else if !s.is_empty() && !t.is_empty() {
                 if let Some(first_ch) = s.chars().next() {
                     s2tw_phrases_by_first.entry(first_ch).or_default().push((s, t));
                 }
+                if s != t {
+                    if let Some(t_first) = t.chars().next() {
+                        tw2s_phrases_by_first.entry(t_first).or_default().push((t, s));
+                    }
+                }
             }
         }
+        // PR02: Ensure canonical 1-to-many Traditional -> Simplified reverse lookup for prediction keys.
+        // Do NOT map '覆' -> '复' unconditionally (breaks Simplified '覆盖' -> '复盖'); rely on phrase rules ('回覆' -> '回复')!
+        for (tc, sc) in [
+            ('後', '后'), ('發', '发'), ('髮', '发'), ('裡', '里'), ('裏', '里'),
+            ('麵', '面'), ('錶', '表'), ('乾', '干'), ('幹', '干'), ('隻', '只'),
+            ('週', '周'), ('複', '复'), ('復', '复'), ('準', '准'), ('餘', '余'),
+            ('範', '范'), ('曆', '历'), ('歷', '历'), ('臺', '台'), ('鬆', '松'),
+            ('鍾', '钟'), ('鐘', '钟'), ('鬚', '须'), ('闆', '板'), ('帳', '账'),
+            ('註', '注'), ('麼', '么'), ('為', '为'), ('這', '这'), ('們', '们'),
+            ('請', '请'), ('問', '问'), ('氣', '气'), ('製', '制'),
+        ] {
+            tw2s_chars.insert(tc, sc);
+        }
         for bucket in s2tw_phrases_by_first.values_mut() {
+            bucket.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        }
+        for bucket in tw2s_phrases_by_first.values_mut() {
             bucket.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         }
 
@@ -297,24 +622,138 @@ fn lexicon() -> &'static CompactLexicon {
             by_joined,
             by_initials,
             valid_syllables,
+            known_word_weight,
+            next_by_first_char,
             s2tw_phrases_by_first,
+            tw2s_phrases_by_first,
             s2tw_chars,
+            tw2s_chars,
             xiaohe_aux,
         }
     })
 }
 
-/// TW01: Single-pass left-to-right longest-match S2TW conversion so replaced phrases
-/// NEVER get double-converted (e.g. "皇后" stays "皇后", never becomes "皇後").
-pub fn convert_s2tw(input: &str) -> String {
-    let lex = lexicon();
-    let mut out = String::with_capacity(input.len() + 8);
-    let mut rest = input;
-    while let Some(ch) = rest.chars().next() {
-        let mut matched_phrase = None;
+// TW06: Shared boundary guard for `"一只"` -> `"一隻"` (applied BOTH in DP segmentation AND inside multi-char spans!)
+// Distinguishes unambiguous weekday/holiday/graduate boundaries (`星期一`, `礼拜一`, `周一`, `初一`, `五一`, `研一`, `博一`),
+// verb-complement phrases (`举高一只手`, `养大一只松鼠`), and context-aware `大一`/`高一`/`十一` adverb vs classifier
+// (`大一只花了一千元`, `高一只想学习`, `十一只休一天` vs `十一只蝴蝶`, `十一只猫`, `养大一只猫`)!
+fn is_yizhi_adverb_multi_prefix(after: &str) -> bool {
+    const ADVERB_PREFIXES: &[&str] = &[
+        "花了", "花钱", "花费", "花掉", "花去", "花时间", "花在", "花过",
+        "手洗", "上班", "上课", "工作", "休息", "学习", "运动", "旅行", "在家", "出门",
+        "参加", "报名", "考试", "复习", "预习", "放假", "休假", "营业", "开放", "支持",
+    ];
+    ADVERB_PREFIXES.iter().any(|p| after.starts_with(p))
+}
+
+fn is_yizhi_adverb_single_char(after: &str) -> bool {
+    let Some(ch) = after.chars().next() else {
+        return true;
+    };
+    matches!(
+        ch,
+        '想' | '要' | '有' | '能' | '会' | '可' | '好' | '得' | '是' | '休' | '放' | '喝' | '吃'
+            | '看' | '去' | '来' | '给' | '拿' | '买' | '卖' | '用' | '选' | '学' | '玩' | '住'
+            | '坐' | '走' | '写' | '读' | '发' | '收' | '开' | '关' | '等' | '找' | '问' | '答'
+            | '回' | '睡' | '打' | '穿' | '点' | '换' | '退' | '修' | '送' | '借' | '还' | '赚'
+            | '存' | '取' | '算' | '记' | '认' | '信' | '爱' | '恨' | '求' | '愿' | '望' | '须'
+            | '需' | '剩' | '待' | '留' | '够' | '顾' | '管' | '怕' | '见' | '听' | '说' | '做'
+            | '因' | '为' | '向' | '对' | '把' | '被' | '让' | '叫' | '使' | '靠' | '凭' | '按'
+            | '照' | '从' | '到' | '在' | '于' | '跟' | '和' | '与' | '同' | '比' | '像' | '如'
+            | '当' | '作' | '差' | '少' | '多' | '占' | '含' | '具' | '属' | '限' | '供' | '适'
+            | '允' | '准' | '许' | '禁'
+    )
+}
+
+fn is_yizhi_classifier_multi_noun(after: &str) -> bool {
+    const CLASSIFIER_NOUNS: &[&str] = &[
+        "蝴蝶", "松鼠", "青蛙", "乌龟", "螃蟹", "龙虾", "蜻蜓", "蜜蜂", "蚂蚁", "蜘蛛", "蜗牛",
+        "苍蝇", "蚊子", "蟑螂", "蚯蚓", "蟋蟀", "螳螂", "瓢虫", "甲虫", "萤火虫", "企鹅", "鹦鹉",
+        "孔雀", "天鹅", "老鹰", "猫头鹰", "啄木鸟", "喜鹊", "乌鸦", "麻雀", "燕子", "海鸥", "鸽子",
+        "仙鹤", "大雁", "火烈鸟", "鸵鸟", "鸳鸯", "白鹭", "熊猫", "大象", "长颈鹿", "斑马", "河马",
+        "犀牛", "袋鼠", "考拉", "刺猬", "仓鼠", "豚鼠", "龙猫", "雪貂", "水獭", "海豹", "海狮",
+        "海豚", "鲸鱼", "鲨鱼", "鳄鱼", "蜥蜴", "壁虎", "变色龙", "穿山甲", "浣熊", "狐狸", "野狼",
+        "狮子", "老虎", "猎豹", "黑豹", "雪豹", "灰熊", "北极熊", "黑熊", "棕熊", "猩猩", "猴子",
+        "狒狒", "梅花鹿", "驯鹿", "羚羊", "骆驼", "牦牛", "水牛", "黄牛", "野猪", "野兔", "白兔",
+        "绵羊", "山羊", "奶牛", "公鸡", "母鸡", "猫咪", "狗狗", "柴犬", "柯基", "金毛", "橘猫",
+        "蓝猫", "布偶", "耳朵", "眼睛", "手臂", "胳膊", "肩膀", "翅膀", "爪子", "尾巴", "鞋子",
+        "袜子", "拖鞋", "皮鞋", "球鞋", "靴子", "手套", "耳环", "耳钉", "手镯", "手表", "怀表",
+        "闹钟", "茶杯", "水杯", "酒杯", "咖啡杯", "饭碗", "汤碗", "花瓶", "酒瓶", "水瓶", "木桶",
+        "水桶", "箱子", "皮箱", "木箱", "袋子", "盒子", "罐子", "花盆", "茶壶", "水壶", "碟子",
+        "盘子", "小船", "木船", "渔船", "帆船", "游艇", "快艇", "气球", "足球", "篮球", "排球",
+        "网球", "羽毛球", "乒乓球", "口红", "铅笔", "钢笔", "毛笔", "画笔", "蜡烛", "风筝", "灯笼",
+        "铃铛", "笛子", "小猫", "小狗", "小鸟", "小鸡", "小鸭", "小羊", "小猪", "小兔", "小熊",
+        "小虎", "小鹿", "小猴", "小狐", "小象", "小马", "小牛", "小鱼", "小虾", "小龟", "小蛙",
+        "小虫", "花猫", "花狗", "白猫", "黑猫", "黑狗", "白狗", "黄狗", "野猫", "野狗",
+    ];
+    CLASSIFIER_NOUNS.iter().any(|n| after.starts_with(n))
+}
+
+fn is_yizhi_classifier_single_char(after: &str) -> bool {
+    let Some(ch) = after.chars().next() else {
+        return false;
+    };
+    matches!(
+        ch,
+        '猫' | '狗' | '鸡' | '鸭' | '鹅' | '鸟' | '猪' | '羊' | '牛' | '马' | '虎' | '熊' | '兔' | '鼠'
+            | '蛇' | '虫' | '蝶' | '蜂' | '虾' | '蟹' | '鱼' | '龟' | '蛙' | '猴' | '鹿' | '狼' | '狐'
+            | '狮' | '象' | '燕' | '鹰' | '鸽' | '鸦' | '鹤' | '鸥' | '雀' | '蝉' | '蚁' | '蚊' | '蝇'
+            | '蛛' | '蜗' | '蚕' | '鲸' | '鲨' | '鳄' | '豹' | '猿' | '猩' | '狸' | '手' | '眼' | '脚'
+            | '耳' | '臂' | '膀' | '翅' | '爪' | '蹄' | '角' | '尾' | '鞋' | '袜' | '碗' | '杯' | '瓶'
+            | '桶' | '箱' | '袋' | '盒' | '罐' | '缸' | '盆' | '壶' | '碟' | '盘' | '钟' | '表' | '铃'
+            | '笛' | '笔' | '船' | '舟' | '艇' | '舰' | '箭' | '枪' | '炮' | '球'
+    )
+}
+
+fn should_block_yizhi_at(run: &str, offsets: &[usize], pos: usize) -> bool {
+    let n = offsets.len().saturating_sub(1);
+    if pos + 2 > n || &run[offsets[pos]..offsets[pos + 2]] != "一只" {
+        return false;
+    }
+    let prev1 = if pos >= 1 { &run[offsets[pos - 1]..offsets[pos]] } else { "" };
+    let prev2 = if pos >= 2 { &run[offsets[pos - 2]..offsets[pos]] } else { "" };
+    // Unambiguous weekday / date / holiday / graduate-grade prefixes (`星期一`, `礼拜一`, `周一`, `初一`, `五一`, `研一`, `博一`)
+    if matches!(prev2, "星期" | "礼拜") || matches!(prev1, "周" | "初" | "五" | "研" | "博") {
+        return true;
+    }
+    // Ambiguous `大一`/`高一`/`十一`: prioritize explicit multi-char adverb phrases (`花了`) and explicit multi-char
+    // classifier nouns (`穿山甲`, `蝴蝶`, `松鼠`) BEFORE single-char adverb fallback (so `十一只穿山甲` -> `隻` while
+    // `十一只穿一件` -> `只`!), and allow verb complements (`举高`, `养大`, ...) when not followed by an adverb!
+    if matches!(prev1, "大" | "高" | "十") {
+        let after = if pos + 2 < n { &run[offsets[pos + 2]..] } else { "" };
+        if is_yizhi_adverb_multi_prefix(after) {
+            return true;
+        }
+        if is_yizhi_classifier_multi_noun(after) {
+            return false;
+        }
+        if is_yizhi_adverb_single_char(after) {
+            return true;
+        }
+        if matches!(
+            prev2,
+            "养大" | "长大" | "放大" | "变大" | "加大" | "举高" | "抬高" | "垫高" | "升高"
+                | "拉高" | "拔高" | "架高" | "托高" | "捧高" | "挂高" | "飞高" | "跳高"
+        ) {
+            return false;
+        }
+        return !is_yizhi_classifier_single_char(after);
+    }
+    false
+}
+
+fn convert_s2tw_unit_at(run: &str, offsets: &[usize], s_idx: usize, e_idx: usize, lex: &CompactLexicon, out: &mut String) {
+    let mut cur = s_idx;
+    while cur < e_idx {
+        let rest = &run[offsets[cur]..offsets[e_idx]];
+        let ch = rest.chars().next().unwrap();
+        let mut matched_phrase: Option<(&'static str, &'static str)> = None;
         if let Some(bucket) = lex.s2tw_phrases_by_first.get(&ch) {
             for &(src, dst) in bucket {
                 if rest.starts_with(src) {
+                    if src == "一只" && should_block_yizhi_at(run, offsets, cur) {
+                        continue;
+                    }
                     matched_phrase = Some((src, dst));
                     break;
                 }
@@ -322,9 +761,162 @@ pub fn convert_s2tw(input: &str) -> String {
         }
         if let Some((src, dst)) = matched_phrase {
             out.push_str(dst);
-            rest = &rest[src.len()..];
+            cur += src.chars().count();
         } else {
             out.push(lex.s2tw_chars.get(&ch).copied().unwrap_or(ch));
+            cur += 1;
+        }
+    }
+}
+
+fn convert_s2tw_cjk_run(run: &str, lex: &CompactLexicon, out: &mut String) {
+    let mut offsets: Vec<usize> = run.char_indices().map(|(i, _)| i).collect();
+    let n = offsets.len();
+    offsets.push(run.len());
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        let ch = run.chars().next().unwrap();
+        out.push(lex.s2tw_chars.get(&ch).copied().unwrap_or(ch));
+        return;
+    }
+
+    // TW02: Exact full-run phrase match takes highest priority (e.g. 意大利面, 牛肉面, 葡萄干, 里程表, 仪表面板)
+    let first_run_ch = run.chars().next().unwrap();
+    if let Some(bucket) = lex.s2tw_phrases_by_first.get(&first_run_ch) {
+        if let Some(&(_, dst)) = bucket.iter().find(|&&(src, _)| src == run) {
+            out.push_str(dst);
+            return;
+        }
+    }
+
+    // TW02: Corpus-weight DP word-boundary segmentation over CJK runs so:
+    // 1. 2-char disambiguation phrases (`生发`, `须发`, `一只`) NEVER straddle adjacent word boundaries
+    //    (e.g. `女生|发言 -> 女生發言`, `星期一|只有 -> 星期一只有`, `学生|发言 -> 學生發言`, `一只|猫 -> 一隻貓`);
+    // 2. 3+ char explicit orthography phrases (`意大利面`, `牛肉面`, `葡萄干`, `里程表`) ALWAYS beat shorter prefix + leftover char!
+    let mut dp: Vec<i64> = vec![i64::MIN / 4; n + 1];
+    let mut choice: Vec<(usize, Option<&'static str>)> = vec![(0, None); n + 1];
+    dp[0] = 0;
+
+    for i in 0..n {
+        let base = dp[i];
+        // Length 1 transition (single-char orthography fallback, score +0)
+        if base > dp[i + 1] {
+            dp[i + 1] = base;
+            choice[i + 1] = (i, None);
+        }
+        let first_ch = run[offsets[i]..].chars().next().unwrap();
+        let max_len = 6.min(n - i);
+        for len in 2..=max_len {
+            let sub = &run[offsets[i]..offsets[i + len]];
+            // TW06: Prevent ANY span starting with `"一只"` (both `"一只"` and longer spans like `"一只手"`)
+            // from straddling a weekday/holiday/grade `...一` boundary!
+            if sub.starts_with("一只") && should_block_yizhi_at(run, &offsets, i) {
+                continue;
+            }
+            let phrase_dst: Option<&'static str> = lex
+                .s2tw_phrases_by_first
+                .get(&first_ch)
+                .and_then(|bucket| bucket.iter().find(|&&(src, _)| src == sub).map(|&(_, dst)| dst));
+            let word_wt = lex.known_word_weight.get(sub).copied();
+            if word_wt.is_none() && phrase_dst.is_none() {
+                continue;
+            }
+            // TW02 + TW03: Balanced boundary-aware scoring so:
+            // - 2-char explicit disambiguation phrases (`皇后` +160) beat generic 2-char corpus words (`后的`) at equal coverage
+            //   ("皇后的故事" -> "皇后的故事") while NEVER straddling real word boundaries
+            //   ("女生|发言" 1000+ > "女|生发|言" 660; "星期一|只有" 1250+ > "星期|一只|有" 1160);
+            // - 3+ char explicit orthography phrases (`葡萄干` +420, `意大利面` +420, `牛肉面` +420) beat broken suffix pairs
+            //   ("葡萄干|的|价格" 1670+ > "葡萄|干的|价格" 1530)!
+            let seg_score = match (word_wt, phrase_dst) {
+                (Some(wt), Some(_)) => {
+                    let bonus = if len >= 3 { 420 } else { 160 };
+                    250 * (len as i64) + ((wt as f64 + 1.0).ln() as i64) + bonus
+                }
+                (Some(wt), None) => 250 * (len as i64) + ((wt as f64 + 1.0).ln() as i64),
+                (None, Some(_)) => {
+                    if len >= 3 {
+                        250 * (len as i64) + 420
+                    } else {
+                        // Non-dictionary 2-char phrases (`生发`, `须发`) beat single-char fallback (0)
+                        // without straddling real corpus words (`女生` = 500+ > 480)!
+                        240 * (len as i64)
+                    }
+                }
+                (None, None) => unreachable!(),
+            };
+            let cand_score = base + seg_score;
+            if cand_score > dp[i + len] {
+                dp[i + len] = cand_score;
+                choice[i + len] = (i, phrase_dst);
+            }
+        }
+    }
+
+    let mut spans: Vec<(usize, usize, Option<&'static str>)> = Vec::new();
+    let mut cur = n;
+    while cur > 0 {
+        let (prev, phrase_dst) = choice[cur];
+        spans.push((prev, cur, phrase_dst));
+        cur = prev;
+    }
+    spans.reverse();
+    for (s_idx, e_idx, phrase_dst) in spans {
+        if let Some(dst) = phrase_dst {
+            out.push_str(dst);
+        } else {
+            convert_s2tw_unit_at(run, &offsets, s_idx, e_idx, lex, out);
+        }
+    }
+}
+
+/// TW01 / TW02: Word-boundary-DP single-pass S2TW conversion so replaced phrases NEVER get double-converted
+/// (e.g. "皇后" stays "皇后") AND 2-char disambiguation phrases NEVER straddle word boundaries
+/// (e.g. "学生发言" -> "學生發言", "女生发言" -> "女生發言", "星期一只有" -> "星期一只有").
+pub fn convert_s2tw(input: &str) -> String {
+    let lex = lexicon();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut run_start: Option<usize> = None;
+    for (idx, ch) in input.char_indices() {
+        if (0x4E00..=0x9FFF).contains(&(ch as u32)) {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else {
+            if let Some(st) = run_start.take() {
+                convert_s2tw_cjk_run(&input[st..idx], lex, &mut out);
+            }
+            out.push(lex.s2tw_chars.get(&ch).copied().unwrap_or(ch));
+        }
+    }
+    if let Some(st) = run_start {
+        convert_s2tw_cjk_run(&input[st..], lex, &mut out);
+    }
+    out
+}
+
+/// PR02: Convert Traditional Chinese commit text back to canonical Simplified lookup key for CN bigrams
+/// using phrase-level reverse rules (`回覆->回复`, `複製->复制`) before single-char fallback.
+pub fn to_simplified_lookup_key(input: &str) -> String {
+    let lex = lexicon();
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(ch) = rest.chars().next() {
+        let mut matched: Option<(&str, &str)> = None;
+        if let Some(bucket) = lex.tw2s_phrases_by_first.get(&ch) {
+            for &(src, dst) in bucket {
+                if rest.starts_with(src) {
+                    matched = Some((src, dst));
+                    break;
+                }
+            }
+        }
+        if let Some((src, dst)) = matched {
+            out.push_str(dst);
+            rest = &rest[src.len()..];
+        } else {
+            out.push(lex.tw2s_chars.get(&ch).copied().unwrap_or(ch));
             rest = &rest[ch.len_utf8()..];
         }
     }
@@ -902,318 +1494,7 @@ fn expand_fuzzy_syllable(syl: &str, f: &FuzzyPinyinSettings) -> Vec<String> {
     res
 }
 
-// ---------- Japanese Romaji -> Hiragana / Katakana + Common Kanji ----------
-
-const JA_ROMAJI_TABLE: &[(&str, &str)] = &[
-    // Small kana (x-, l-, ll- matching Microsoft/Apple/Sogou!)
-    ("lla", "ぁ"), ("lli", "ぃ"), ("llu", "ぅ"), ("lle", "ぇ"), ("llo", "ぉ"),
-    ("llya", "ゃ"), ("llyu", "ゅ"), ("llyo", "ょ"), ("lltu", "っ"), ("lltsu", "っ"), ("llwa", "ゎ"),
-    ("la", "ぁ"), ("li", "ぃ"), ("lu", "ぅ"), ("le", "ぇ"), ("lo", "ぉ"),
-    ("lya", "ゃ"), ("lyu", "ゅ"), ("lyo", "ょ"), ("ltu", "っ"), ("ltsu", "っ"), ("lwa", "ゎ"),
-    ("xa", "ぁ"), ("xi", "ぃ"), ("xu", "ぅ"), ("xe", "ぇ"), ("xo", "ぉ"),
-    ("xya", "ゃ"), ("xyu", "ゅ"), ("xyo", "ょ"), ("xtu", "っ"), ("xtsu", "っ"), ("xwa", "ゎ"),
-    // 3-char yoon & special
-    ("kya", "きゃ"), ("kyu", "きゅ"), ("kyo", "きょ"),
-    ("gya", "ぎゃ"), ("gyu", "ぎゅ"), ("gyo", "ぎょ"),
-    ("sha", "しゃ"), ("shi", "し"), ("shu", "しゅ"), ("she", "しぇ"), ("sho", "しょ"),
-    ("sya", "しゃ"), ("syu", "しゅ"), ("syo", "しょ"),
-    ("ja", "じゃ"), ("ji", "じ"), ("ju", "じゅ"), ("je", "じぇ"), ("jo", "じょ"),
-    ("jya", "じゃ"), ("jyu", "じゅ"), ("jyo", "じょ"),
-    ("zya", "じゃ"), ("zyu", "じゅ"), ("zyo", "じょ"),
-    ("cha", "ちゃ"), ("chi", "ち"), ("chu", "ちゅ"), ("che", "ちぇ"), ("cho", "ちょ"),
-    ("tya", "ちゃ"), ("tyu", "ちゅ"), ("tyo", "ちょ"), ("tsu", "つ"),
-    ("nya", "にゃ"), ("nyu", "にゅ"), ("nyo", "にょ"),
-    ("hya", "ひゃ"), ("hyu", "ひゅ"), ("hyo", "ひょ"),
-    ("bya", "びゃ"), ("byu", "びゅ"), ("byo", "びょ"),
-    ("pya", "ぴゃ"), ("pyu", "ぴゅ"), ("pyo", "ぴょ"),
-    ("mya", "みゃ"), ("myu", "みゅ"), ("myo", "みょ"),
-    ("rya", "りゃ"), ("ryu", "りゅ"), ("ryo", "りょ"),
-    ("fa", "ふぁ"), ("fi", "ふぃ"), ("fu", "ふ"), ("fe", "ふぇ"), ("fo", "ふぉ"),
-    ("va", "ゔぁ"), ("vi", "ゔぃ"), ("vu", "ゔ"), ("ve", "ゔぇ"), ("vo", "ゔぉ"),
-    ("wi", "うぃ"), ("we", "うぇ"), ("wo", "を"),
-    // 2-char gojuon
-    ("ka", "か"), ("ki", "き"), ("ku", "く"), ("ke", "け"), ("ko", "こ"),
-    ("ga", "が"), ("gi", "ぎ"), ("gu", "ぐ"), ("ge", "げ"), ("go", "ご"),
-    ("sa", "さ"), ("si", "し"), ("su", "す"), ("se", "せ"), ("so", "そ"),
-    ("za", "ざ"), ("zi", "じ"), ("zu", "ず"), ("ze", "ぜ"), ("zo", "ぞ"),
-    ("ta", "た"), ("ti", "ち"), ("tu", "つ"), ("te", "て"), ("to", "と"),
-    ("da", "だ"), ("di", "ぢ"), ("du", "づ"), ("de", "で"), ("do", "ど"),
-    ("na", "な"), ("ni", "に"), ("nu", "ぬ"), ("ne", "ね"), ("no", "の"),
-    ("ha", "は"), ("hi", "ひ"), ("hu", "ふ"), ("he", "へ"), ("ho", "ほ"),
-    ("ba", "ば"), ("bi", "び"), ("bu", "ぶ"), ("be", "べ"), ("bo", "ぼ"),
-    ("pa", "ぱ"), ("pi", "ぴ"), ("pu", "ぷ"), ("pe", "ぺ"), ("po", "ぽ"),
-    ("ma", "ま"), ("mi", "み"), ("mu", "む"), ("me", "め"), ("mo", "も"),
-    ("ya", "や"), ("yu", "ゆ"), ("yo", "よ"),
-    ("ra", "ら"), ("ri", "り"), ("ru", "る"), ("re", "れ"), ("ro", "ろ"),
-    ("wa", "わ"), ("nn", "ん"), ("n'", "ん"),
-    // 1-char vowels & long mark
-    ("a", "あ"), ("i", "い"), ("u", "う"), ("e", "え"), ("o", "お"), ("-", "ー"),
-];
-
-const JA_COMMON_WORDS: &[(&str, &[&str])] = &[
-    // Academia, Seminar & Research
-    ("zemi", &["ゼミ", "ぜみ"]),
-    ("kenkyuu", &["研究", "けんきゅう"]),
-    ("kenkyuushitsu", &["研究室", "けんきゅうしつ"]),
-    ("ronbun", &["論文", "ろんぶん"]),
-    ("happyou", &["発表", "はっぴょう"]),
-    ("happyo", &["発表", "はっぴょう"]),
-    ("purezen", &["プレゼン", "プレゼンテーション"]),
-    ("shiryou", &["資料", "しりょう"]),
-    ("gakkai", &["学会", "がっかい"]),
-    ("jugyou", &["授業", "じゅぎょう"]),
-    ("kougi", &["講義", "こうぎ"]),
-    ("kadai", &["課題", "かだい"]),
-    ("repooto", &["レポート"]),
-    ("shiken", &["試験", "しけん"]),
-    ("sotsugyou", &["卒業", "そつぎょう"]),
-    ("nyuugaku", &["入学", "にゅうがく"]),
-    ("ryuugaku", &["留学", "りゅうがく"]),
-    ("daigaku", &["大学", "だいがく"]),
-    ("daigakuin", &["大学院", "だいがくいん"]),
-    ("kyouju", &["教授", "きょうじゅ"]),
-    ("sensei", &["先生", "せんせい"]),
-    ("gakusei", &["学生", "がくせい"]),
-    ("senpai", &["先輩", "せんぱい"]),
-    ("kouhai", &["後輩", "こうはい"]),
-    ("benkyou", &["勉強", "べんきょう"]),
-    ("toshokan", &["図書館", "としょかん"]),
-    ("jikken", &["実験", "じっけん"]),
-    ("bunseki", &["分析", "ぶんせき"]),
-    ("kekka", &["結果", "けっか"]),
-    ("ketsuron", &["結論", "けつろん"]),
-    // Business, Engineering & Tech
-    ("kaigi", &["会議", "かいぎ"]),
-    ("miitingu", &["ミーティング"]),
-    ("shigoto", &["仕事", "しごと"]),
-    ("kaisha", &["会社", "かいしゃ"]),
-    ("gyoumu", &["業務", "ぎょうむ"]),
-    ("renraku", &["連絡", "れんらく"]),
-    ("kakunin", &["確認", "かくにん"]),
-    ("shitsumon", &["質問", "しつもん"]),
-    ("setsumei", &["説明", "せつめい"]),
-    ("houkoku", &["報告", "ほうこく"]),
-    ("soudan", &["相談", "そうだん"]),
-    ("teian", &["提案", "ていあん"]),
-    ("yotei", &["予定", "よてい"]),
-    ("sukejuuru", &["スケジュール"]),
-    ("shimekiri", &["締切", "締め切り", "しめきり"]),
-    ("junbi", &["準備", "じゅんび"]),
-    ("taiou", &["対応", "たいおう"]),
-    ("kaiketsu", &["解決", "かいけつ"]),
-    ("mondai", &["問題", "もんだい"]),
-    ("riyuu", &["理由", "りゆう"]),
-    ("hitsuyou", &["必要", "ひつよう"]),
-    ("juuyou", &["重要", "じゅうよう"]),
-    ("kanou", &["可能", "かのう"]),
-    ("purojekuto", &["プロジェクト"]),
-    ("enjinia", &["エンジニア"]),
-    ("kaihatsu", &["開発", "かいはつ"]),
-    ("sekkei", &["設計", "せっけい"]),
-    ("jissou", &["実装", "じっそう"]),
-    ("tesuto", &["テスト"]),
-    ("shisutemu", &["システム"]),
-    ("deeta", &["データ"]),
-    ("saabaa", &["サーバー"]),
-    ("kuraudo", &["クラウド"]),
-    ("apuri", &["アプリ", "アプリケーション"]),
-    ("sofuto", &["ソフト", "ソフトウェア"]),
-    ("dezain", &["デザイン"]),
-    ("rebyuu", &["レビュー"]),
-    ("ririisu", &["リリース"]),
-    ("bagu", &["バグ"]),
-    ("shuusei", &["修正", "しゅうせい"]),
-    ("koushin", &["更新", "こうしん"]),
-    ("settei", &["設定", "せってい"]),
-    ("hozon", &["保存", "ほぞん"]),
-    ("sakujo", &["削除", "さくじょ"]),
-    ("meeru", &["メール"]),
-    ("chatto", &["チャット"]),
-    ("pasokon", &["パソコン"]),
-    ("sumaho", &["スマホ"]),
-    // Keigo & Professional Greetings
-    ("otsukaresama", &["お疲れ様", "お疲れ様です", "おつかれさま"]),
-    ("osewa", &["お世話", "お世話になっております", "おせわ"]),
-    ("shouchi", &["承知", "承知いたしました", "しょうち"]),
-    ("kashikomarimashita", &["かしこまりました", "畏まりました"]),
-    ("moushiwake", &["申し訳", "申し訳ございません", "もうしわけ"]),
-    ("kyoushuku", &["恐縮", "きょうしゅく"]),
-    ("gokakunin", &["ご確認", "ごかくにん"]),
-    ("gorenraku", &["ご連絡", "ごれんらく"]),
-    ("onegaishimasu", &["お願いします", "お願いいたします", "おねがいします"]),
-    ("onegai", &["お願い", "おねがい"]),
-    ("yoroshiku", &["よろしく", "よろしくお願いします", "宜しく"]),
-    ("arigatou", &["ありがとう", "ありがとうございます", "有難う"]),
-    ("sumimasen", &["すみません", "済みません"]),
-    ("shitsurei", &["失礼", "失礼します", "しつれい"]),
-    ("ohayou", &["おはよう", "おはようございます", "お早う"]),
-    ("konnichiwa", &["こんにちは", "今日は"]),
-    ("konbanwa", &["こんばんは", "今晩は"]),
-    ("oyasumi", &["おやすみ", "お休みなさい"]),
-    ("sayounara", &["さようなら"]),
-    ("wakarimashita", &["分かりました", "わかりました"]),
-    ("daijoubu", &["大丈夫", "だいじょうぶ"]),
-    ("gomen", &["ごめん", "ごめんなさい", "御免"]),
-    // Geography, Languages & Daily High-Frequency
-    ("nihongo", &["日本語", "にほんご"]),
-    ("chuugokugo", &["中国語", "ちゅうごくご"]),
-    ("eigo", &["英語", "えいご"]),
-    ("nihon", &["日本", "にほん", "🇯🇵"]),
-    ("chuugoku", &["中国", "ちゅうごく", "🇨🇳"]),
-    ("taiwan", &["台湾", "たいわん", "🇹🇼"]),
-    ("tokyo", &["東京", "とうきょう"]),
-    ("toukyou", &["東京", "とうきょう"]),
-    ("osaka", &["大阪", "おおさか"]),
-    ("oosaka", &["大阪", "おおさか"]),
-    ("kyoto", &["京都", "きょうと"]),
-    ("kyouto", &["京都", "きょうと"]),
-    ("yokohama", &["横浜", "よこはま"]),
-    ("shibuya", &["渋谷", "しぶや"]),
-    ("shinjuku", &["新宿", "しんじゅく"]),
-    ("akihabara", &["秋葉原", "あきはばら"]),
-    ("ashita", &["明日", "あした"]),
-    ("kyou", &["今日", "きょう"]),
-    ("kinou", &["昨日", "きのう"]),
-    ("raishuu", &["来週", "らいしゅう"]),
-    ("konshuu", &["今週", "こんしゅう"]),
-    ("senshuu", &["先週", "せんしゅう"]),
-    ("raigetsu", &["来月", "らいげつ"]),
-    ("kongetsu", &["今月", "こんげつ"]),
-    ("kotoshi", &["今年", "ことし"]),
-    ("rainen", &["来年", "らいねん"]),
-    ("mainichi", &["毎日", "まいにち"]),
-    ("jikan", &["時間", "じかん"]),
-    ("basho", &["場所", "ばしょ"]),
-    ("yasashii", &["優しい", "やさしい", "易しい"]),
-    ("kawaii", &["可愛い", "かわいい", "カワイイ"]),
-    ("oishii", &["美味しい", "おいしい"]),
-    ("tanoshii", &["楽しい", "たのしい"]),
-    ("ureshii", &["嬉しい", "うれしい"]),
-    ("kanashii", &["悲しい", "かなしい"]),
-    ("isogashii", &["忙しい", "いそがしい"]),
-    ("muzukashii", &["難しい", "むずかしい"]),
-    ("atarashii", &["新しい", "あたらしい"]),
-    ("subarashii", &["素晴らしい", "すばらしい"]),
-    ("omoshiroi", &["面白い", "おもしろい"]),
-    ("sugoi", &["凄い", "すごい", "スゴイ"]),
-    ("hontou", &["本当", "ほんとう"]),
-    ("chotto", &["ちょっと"]),
-    ("motto", &["もっと"]),
-    ("tabun", &["多分", "たぶん"]),
-    ("zettai", &["絶対", "ぜったい"]),
-    ("watashi", &["私", "わたし"]),
-    ("boku", &["僕", "ぼく"]),
-    ("anata", &["あなた", "貴方"]),
-    ("minna", &["みんな", "皆"]),
-    ("tomodachi", &["友達", "ともだち"]),
-    ("kazoku", &["家族", "かぞく"]),
-    ("denwa", &["電話", "でんわ"]),
-    ("densha", &["電車", "でんしゃ"]),
-    ("shashin", &["写真", "しゃしん"]),
-    ("ongaku", &["音楽", "おんがく"]),
-    ("eiga", &["映画", "えいが"]),
-    ("anime", &["アニメ", "あにめ"]),
-    ("manga", &["漫画", "マンガ", "まんが"]),
-    ("geemu", &["ゲーム", "げーむ"]),
-    ("koohii", &["コーヒー"]),
-    ("raamen", &["ラーメン"]),
-    ("sushi", &["寿司", "すし"]),
-    ("ryokou", &["旅行", "りょこう"]),
-    ("tenki", &["天気", "てんき"]),
-    ("genki", &["元気", "げんき"]),
-];
-
-/// JP01/JP02/JP03/JP05: Accurate Japanese Romaji -> Hiragana conversion.
-/// - Handles `nn` + vowel/y (`onnanoko` -> `おんなのこ`, `minna` -> `みんな`)
-/// - Handles `tch` geminate (`matcha` -> `まっちゃ`)
-/// - Converts trailing `n` -> `ん` when `finalize_trailing_n == true` (`kaban` -> `かばん`)
-/// - Advances safely by `ch.len_utf8()` on non-ASCII inputs.
-fn romaji_to_hiragana_ex(input: &str, finalize_trailing_n: bool) -> String {
-    let lower = input.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let n = bytes.len();
-    let mut out = String::with_capacity(n * 3);
-    let mut i = 0usize;
-    while i < n {
-        // JP03: `tch` -> `っ` + `ch` (e.g. matcha -> まっちゃ)
-        if lower[i..].starts_with("tch") {
-            out.push('っ');
-            i += 1;
-            continue;
-        }
-        // Geminate double consonant -> っ (except vowels, 'n', 'l', 'x')
-        if i + 1 < n
-            && bytes[i] == bytes[i + 1]
-            && bytes[i].is_ascii_alphabetic()
-            && !matches!(bytes[i], b'a' | b'i' | b'u' | b'e' | b'o' | b'n' | b'l' | b'x')
-        {
-            out.push('っ');
-            i += 1;
-            continue;
-        }
-        // JP01: `nn` before vowel or 'y' -> emit `ん` for ONLY the first 'n' so second 'n' forms `na/ni/nu/ne/no/ny`!
-        if i + 2 < n
-            && bytes[i] == b'n'
-            && bytes[i + 1] == b'n'
-            && matches!(bytes[i + 2], b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
-        {
-            out.push('ん');
-            i += 1;
-            continue;
-        }
-        let mut matched = false;
-        for (rom, hira) in JA_ROMAJI_TABLE {
-            if lower[i..].starts_with(rom) {
-                out.push_str(hira);
-                i += rom.len();
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            continue;
-        }
-        // Standalone 'n' before non-vowel/non-y consonant, OR trailing 'n' when finalizing
-        if bytes[i] == b'n' {
-            if i + 1 < n
-                && !matches!(
-                    bytes[i + 1],
-                    b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b'n' | b'\''
-                )
-            {
-                out.push('ん');
-                i += 1;
-                continue;
-            }
-            if finalize_trailing_n && i + 1 == n {
-                out.push('ん');
-                i += 1;
-                continue;
-            }
-        }
-        // JP05: Advance by full UTF-8 scalar length on unknown/non-ASCII chars
-        if let Some(ch) = lower[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn hiragana_to_katakana(hira: &str) -> String {
-    hira.chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0x3041..=0x3096).contains(&u) {
-                char::from_u32(u + 0x60).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect()
-}
+// Japanese Romaji/Kana/Kanji lexicon & conversion live in `crate::ja_dict`.
 
 fn japanese_punctuation(ch: char) -> Option<&'static str> {
     match ch {
@@ -1307,6 +1588,8 @@ fn to_full_width(ch: char) -> char {
 
 pub struct BuiltinEngine {
     raw_buffer: String,
+    /// T905: Explicitly tracks whether the active `raw_buffer` was composed via T9 9-key input.
+    raw_is_t9: bool,
     page_no: usize,
     highlighted_index: usize,
     is_ascii_mode: bool,
@@ -1325,6 +1608,15 @@ pub struct BuiltinEngine {
     user_freq_updated_at_ms: i64,
     dirty_freq: bool,
     pending_freq_writes: u32,
+    user_bigrams: HashMap<String, u32>,
+    user_bigrams_path: PathBuf,
+    dirty_bigrams: bool,
+    async_bigrams_pending: bool,
+    async_bigrams_seq: u64,
+    last_committed_word: String,
+    /// BG07: Tracks whether `last_committed_word` was committed while learning was enabled so toggling
+    /// learning back ON can NEVER retroactively learn a bigram starting with a non-learnable word.
+    last_committed_learnable: bool,
     extra_by_full_py: HashMap<String, Vec<(String, u32)>>,
     extra_by_joined: HashMap<String, Vec<(String, u32)>>,
     loaded_extra_stats: HashMap<String, (usize, bool)>,
@@ -1332,6 +1624,62 @@ pub struct BuiltinEngine {
 }
 
 impl BuiltinEngine {
+    /// MIG12: Shared language-prefix validation & normalization used by both disk loader and migration commit!
+    pub(crate) fn normalize_user_bigrams_map(raw_map: HashMap<String, u32>) -> HashMap<String, u32> {
+        let mut map: HashMap<String, u32> = HashMap::with_capacity(raw_map.len());
+        for (k, v) in raw_map {
+            if k.is_empty() || k.len() > MAX_USER_FREQ_KEY_BYTES * 2 + 4 || v == 0 {
+                continue;
+            }
+            let parts: Vec<&str> = k.split('\t').collect();
+            let norm_key = match parts.as_slice() {
+                [lang, prev, next]
+                    if (*lang == "cn" || *lang == "ja")
+                        && !prev.is_empty()
+                        && !next.is_empty()
+                        && prev.len() <= MAX_USER_FREQ_KEY_BYTES
+                        && next.len() <= MAX_USER_FREQ_KEY_BYTES =>
+                {
+                    k
+                }
+                [prev, next]
+                    if !prev.is_empty()
+                        && !next.is_empty()
+                        && prev.len() <= MAX_USER_FREQ_KEY_BYTES
+                        && next.len() <= MAX_USER_FREQ_KEY_BYTES =>
+                {
+                    let is_ja = prev
+                        .chars()
+                        .chain(next.chars())
+                        .any(|c| (0x3040..=0x30FF).contains(&(c as u32)));
+                    format!("{}\t{prev}\t{next}", if is_ja { "ja" } else { "cn" })
+                }
+                _ => continue,
+            };
+            let entry = map.entry(norm_key).or_insert(0);
+            if v > *entry {
+                *entry = v;
+            }
+        }
+        if map.len() > MAX_USER_BIGRAM_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = map.into_iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_BIGRAM_ENTRIES);
+            map = pairs.into_iter().collect();
+        }
+        map
+    }
+
+    fn load_user_bigrams_map(path: &Path) -> HashMap<String, u32> {
+        let raw_map: HashMap<String, u32> = std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.len() <= MAX_USER_FREQ_FILE_BYTES)
+            .and_then(|_| std::fs::read_to_string(path).ok())
+            .and_then(|s| serde_json::from_str::<HashMap<String, u32>>(&s).ok())
+            .unwrap_or_default();
+        Self::normalize_user_bigrams_map(raw_map)
+    }
+
     fn load_user_freq_map(path: &Path) -> (HashMap<String, u32>, i64) {
         let updated_at_ms = std::fs::metadata(path)
             .ok()
@@ -1358,8 +1706,11 @@ impl BuiltinEngine {
     pub fn new(profile_dir: &Path) -> Self {
         let user_freq_path = profile_dir.join("builtin_user_freq.json");
         let (user_freq, user_freq_updated_at_ms) = Self::load_user_freq_map(&user_freq_path);
+        let user_bigrams_path = profile_dir.join("builtin_user_bigrams.json");
+        let user_bigrams = Self::load_user_bigrams_map(&user_bigrams_path);
         Self {
             raw_buffer: String::new(),
+            raw_is_t9: false,
             page_no: 0,
             highlighted_index: 0,
             is_ascii_mode: false,
@@ -1378,6 +1729,13 @@ impl BuiltinEngine {
             user_freq_updated_at_ms,
             dirty_freq: false,
             pending_freq_writes: 0,
+            user_bigrams,
+            user_bigrams_path,
+            dirty_bigrams: false,
+            async_bigrams_pending: false,
+            async_bigrams_seq: 0,
+            last_committed_word: String::new(),
+            last_committed_learnable: false,
             extra_by_full_py: HashMap::new(),
             extra_by_joined: HashMap::new(),
             loaded_extra_stats: HashMap::new(),
@@ -1385,29 +1743,208 @@ impl BuiltinEngine {
         }
     }
 
-    /// PRIV01: Switch active personal word-frequency profile directory cleanly on login/logout/account switch.
-    pub fn switch_user_freq_dir(&mut self, profile_dir: &Path) {
-        let target = profile_dir.join("builtin_user_freq.json");
-        if target == self.user_freq_path {
-            return;
+    /// MIG02: Strictly validate existing on-disk user_freq & user_bigrams files before flushing
+    /// so migration NEVER overwrites a corrupt source file with an empty fallback map!
+    pub fn validate_current_user_files_strict(&self) -> std::io::Result<()> {
+        for p in [&self.user_freq_path, &self.user_bigrams_path] {
+            match std::fs::read_to_string(p) {
+                Ok(raw) => {
+                    serde_json::from_str::<HashMap<String, u32>>(&raw).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("源词频/二元文件 {} 已损坏: {e}", p.display()),
+                        )
+                    })?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
-        let _ = self.flush_user_freq();
-        let (user_freq, updated_at_ms) = Self::load_user_freq_map(&target);
+        Ok(())
+    }
+
+    /// MIG03 + MIG12: Commit strictly-validated profile maps directly using unified bigram normalization!
+    pub fn commit_switched_profile_maps(
+        &mut self,
+        profile_dir: &Path,
+        mut user_freq: HashMap<String, u32>,
+        user_bigrams: HashMap<String, u32>,
+    ) {
+        let target = profile_dir.join("builtin_user_freq.json");
+        let bg_target = profile_dir.join("builtin_user_bigrams.json");
+        user_freq.retain(|k, v| !k.is_empty() && k.len() <= MAX_USER_FREQ_KEY_BYTES && *v > 0);
+        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = user_freq.into_iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_FREQ_ENTRIES);
+            user_freq = pairs.into_iter().collect();
+        }
+        let user_bigrams = Self::normalize_user_bigrams_map(user_bigrams);
+        let updated_at_ms = std::fs::metadata(&target)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         self.user_freq = user_freq;
         self.user_freq_path = target;
         self.user_freq_updated_at_ms = updated_at_ms;
         self.dirty_freq = false;
         self.pending_freq_writes = 0;
+        self.user_bigrams = user_bigrams;
+        self.user_bigrams_path = bg_target;
+        self.dirty_bigrams = false;
+        self.async_bigrams_pending = false;
+        self.async_bigrams_seq = 0;
+        self.last_committed_word.clear();
+        self.last_committed_learnable = false;
     }
 
-    /// AP02: Replace in-memory `user_freq` cleanly from disk when active account profile switches
-    /// on the same sandbox directory (e.g., iOS Keyboard Extension), preventing Account A -> B bleed!
+    /// PRIV01 / MIG02: Switch active personal word-frequency profile directory cleanly on login/logout/account switch.
+    /// Propagates flush error BEFORE mutating in-memory maps or clearing dirty flags so unsaved learning is NEVER lost!
+    pub fn switch_user_freq_dir(&mut self, profile_dir: &Path) -> std::io::Result<()> {
+        let target = profile_dir.join("builtin_user_freq.json");
+        if target == self.user_freq_path {
+            return Ok(());
+        }
+        self.flush_user_freq()?;
+        let (user_freq, updated_at_ms) = Self::load_user_freq_map(&target);
+        let bg_target = profile_dir.join("builtin_user_bigrams.json");
+        let user_bigrams = Self::load_user_bigrams_map(&bg_target);
+        self.user_freq = user_freq;
+        self.user_freq_path = target;
+        self.user_freq_updated_at_ms = updated_at_ms;
+        self.dirty_freq = false;
+        self.pending_freq_writes = 0;
+        self.user_bigrams = user_bigrams;
+        self.user_bigrams_path = bg_target;
+        self.dirty_bigrams = false;
+        self.async_bigrams_pending = false;
+        self.async_bigrams_seq = 0;
+        self.last_committed_word.clear();
+        self.last_committed_learnable = false;
+        Ok(())
+    }
+
+    /// AP02 + IC07E: Replace in-memory `user_freq` cleanly from disk under `user_freq_disk_lock` while cancelling
+    /// any stale queued async writes so older background snapshots can NEVER overwrite the replaced files!
     pub fn replace_user_freq_from_disk(&mut self) {
+        let mut flushed = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(not(target_os = "ios"))]
+        if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+            if let Ok(mut pending) = q.state.lock() {
+                for p in [&self.user_freq_path, &self.user_bigrams_path] {
+                    if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
+                        pending.remove(p);
+                    }
+                }
+            }
+        }
+        flushed.insert(self.user_freq_path.clone(), seq);
+        flushed.insert(self.user_bigrams_path.clone(), seq);
         let (user_freq, updated_at_ms) = Self::load_user_freq_map(&self.user_freq_path);
+        let user_bigrams = Self::load_user_bigrams_map(&self.user_bigrams_path);
+        drop(flushed);
         self.user_freq = user_freq;
         self.user_freq_updated_at_ms = updated_at_ms;
         self.dirty_freq = false;
         self.pending_freq_writes = 0;
+        self.user_bigrams = user_bigrams;
+        self.dirty_bigrams = false;
+        self.async_bigrams_pending = false;
+        self.async_bigrams_seq = 0;
+        self.last_committed_word.clear();
+        self.last_committed_learnable = false;
+    }
+
+    /// IC07D + IC07E: Strictly replace in-memory `user_freq` and `user_bigrams` from disk under `user_freq_disk_lock`
+    /// while cancelling previously queued async writes & advancing write generation (returning Err on unreadable,
+    /// oversized, or corrupt JSON; treating missing files as empty) so same-profile rollback never leaves pulled
+    /// entries in memory or gets clobbered by a queued background flush!
+    pub fn replace_user_freq_from_disk_strict(&mut self) -> std::io::Result<()> {
+        let mut flushed = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // IC07E: Strictly read & validate BOTH files BEFORE advancing USER_FREQ_FLUSH_GEN or cancelling queued
+        // async writes so a failed reload never silently discards in-flight local learning writes!
+        let mut user_freq: HashMap<String, u32> = match std::fs::metadata(&self.user_freq_path) {
+            Ok(meta) => {
+                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "builtin_user_freq.json exceeds size limit",
+                    ));
+                }
+                let raw = std::fs::read_to_string(&self.user_freq_path)?;
+                serde_json::from_str(&raw).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid user_freq JSON: {e}"))
+                })?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e),
+        };
+        user_freq.retain(|k, v| !k.is_empty() && k.len() <= MAX_USER_FREQ_KEY_BYTES && *v > 0);
+        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = user_freq.into_iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_FREQ_ENTRIES);
+            user_freq = pairs.into_iter().collect();
+        }
+
+        let raw_bigrams: HashMap<String, u32> = match std::fs::metadata(&self.user_bigrams_path) {
+            Ok(meta) => {
+                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "builtin_user_bigrams.json exceeds size limit",
+                    ));
+                }
+                let raw = std::fs::read_to_string(&self.user_bigrams_path)?;
+                serde_json::from_str(&raw).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid user_bigrams JSON: {e}"))
+                })?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e),
+        };
+        let user_bigrams = Self::normalize_user_bigrams_map(raw_bigrams);
+        let updated_at_ms = std::fs::metadata(&self.user_freq_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(not(target_os = "ios"))]
+        if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+            if let Ok(mut pending) = q.state.lock() {
+                for p in [&self.user_freq_path, &self.user_bigrams_path] {
+                    if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
+                        pending.remove(p);
+                    }
+                }
+            }
+        }
+        flushed.insert(self.user_freq_path.clone(), seq);
+        flushed.insert(self.user_bigrams_path.clone(), seq);
+        drop(flushed);
+
+        self.user_freq = user_freq;
+        self.user_freq_updated_at_ms = updated_at_ms;
+        self.dirty_freq = false;
+        self.pending_freq_writes = 0;
+        self.user_bigrams = user_bigrams;
+        self.dirty_bigrams = false;
+        self.async_bigrams_pending = false;
+        self.async_bigrams_seq = 0;
+        self.last_committed_word.clear();
+        self.last_committed_learnable = false;
+        Ok(())
     }
 
     /// B14: After `symbol_pair_completion` emits a complete `“”`, reset open-quote toggle so next `"` opens again.
@@ -1563,19 +2100,110 @@ impl BuiltinEngine {
     }
 
     pub fn set_ephemeral_no_learn(&mut self, no_learn: bool) {
+        // BG02 / BG07: Never carry context across ephemeral/password-field boundaries into bigram learning.
+        if no_learn || self.ephemeral_no_learn != no_learn {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
+        }
         self.ephemeral_no_learn = no_learn;
     }
 
+    pub fn is_composing(&self) -> bool {
+        self.accent_mode || !self.raw_buffer.is_empty()
+    }
+
+    pub fn reset_nav(&mut self) {
+        self.page_no = 0;
+        self.highlighted_index = 0;
+    }
+
     pub fn apply_settings(&mut self, settings: &XingYuSettings, preserved_ascii: Option<bool>) {
+        let prev_ja = self.is_ja_mode;
         self.is_ascii_punct = settings.input.ascii_punct_default;
         self.is_full_shape = settings.input.full_shape_default;
         self.is_traditional = settings.input.schema_id == "wanxiang_pro_tw";
         self.is_ja_mode = settings.input.schema_id == "jaroomaji";
+        if self.is_ja_mode != prev_ja {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
+        }
+        if !settings.input.learn_freq || !settings.input.learn_new_word {
+            self.last_committed_learnable = false;
+        }
         if let Some(a) = preserved_ascii {
             self.is_ascii_mode = a;
         } else {
             self.is_ascii_mode = !settings.input.initial_chinese;
         }
+        if self.is_ascii_mode {
+            self.clear();
+        } else if !self.accent_mode
+            && !self.raw_buffer.is_empty()
+            && self.raw_is_t9 != self.is_t9_active(settings)
+        {
+            // T905 / T907: Only clear composition when actual layout/mode mismatches (not while accent picker pauses T9)
+            self.clear();
+        }
+    }
+
+    /// AND03/BAR02/KB05/KB09/PR01/T907/BG07/JA06: Delta-apply changed settings while preserving live runtime
+    /// CN/EN/JA/TW/punct/shape state when unrelated settings are updated!
+    pub fn apply_settings_delta(&mut self, prev: &XingYuSettings, next: &XingYuSettings) {
+        if prev.input.ascii_punct_default != next.input.ascii_punct_default {
+            self.is_ascii_punct = next.input.ascii_punct_default;
+        }
+        if prev.input.full_shape_default != next.input.full_shape_default {
+            self.is_full_shape = next.input.full_shape_default;
+        }
+        if prev.input.schema_id != next.input.schema_id {
+            let prev_ja = self.is_ja_mode;
+            self.is_traditional = next.input.schema_id == "wanxiang_pro_tw";
+            self.is_ja_mode = next.input.schema_id == "jaroomaji";
+            if self.is_ja_mode != prev_ja {
+                self.last_committed_word.clear();
+                self.last_committed_learnable = false;
+            }
+        }
+        if prev.input.initial_chinese != next.input.initial_chinese {
+            self.is_ascii_mode = !next.input.initial_chinese;
+            if self.is_ascii_mode {
+                self.clear();
+            }
+        }
+        // BG07: If learning settings changed, revoke prior word's bigram learning eligibility immediately.
+        if prev.input.learn_freq != next.input.learn_freq
+            || prev.input.learn_new_word != next.input.learn_new_word
+        {
+            self.last_committed_learnable = false;
+        }
+        // T907: Distinguish actual mobile_layout change from temporary accent-picker pause (`accent_mode == true`).
+        let layout_changed = (prev.input.mobile_layout == "t9") != (next.input.mobile_layout == "t9");
+        if layout_changed {
+            if !self.raw_buffer.is_empty() {
+                self.clear();
+            }
+        } else if !self.accent_mode
+            && !self.raw_buffer.is_empty()
+            && self.raw_is_t9 != self.is_t9_active(next)
+        {
+            self.clear();
+        }
+    }
+
+    pub fn is_t9_active(&self, settings: &XingYuSettings) -> bool {
+        settings.input.mobile_layout == "t9"
+            && !self.is_ascii_mode
+            && !self.is_ja_mode
+            && !self.accent_mode
+    }
+
+    pub fn reset_prediction_context(&mut self) -> bool {
+        self.last_committed_learnable = false;
+        if self.last_committed_word.is_empty() {
+            return false;
+        }
+        self.last_committed_word.clear();
+        true
     }
 
     pub fn current_schema_id(&self) -> String {
@@ -1608,8 +2236,13 @@ impl BuiltinEngine {
         }
     }
 
+    pub fn has_prediction_context(&self) -> bool {
+        !self.last_committed_word.is_empty()
+    }
+
     pub fn select_schema(&mut self, schema_id: &str) {
-        // TW02: Reset mutually exclusive language flags cleanly on schema change
+        let prev_ja = self.is_ja_mode;
+        // TW02 + PR01: Reset mutually exclusive language flags cleanly on schema change & drop cross-language context
         if schema_id == "jaroomaji" {
             self.is_ja_mode = true;
             self.is_traditional = false;
@@ -1619,6 +2252,10 @@ impl BuiltinEngine {
         } else {
             self.is_ja_mode = false;
             self.is_traditional = false;
+        }
+        if self.is_ja_mode != prev_ja {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
         }
     }
 
@@ -1653,6 +2290,7 @@ impl BuiltinEngine {
 
     pub fn clear(&mut self) {
         self.raw_buffer.clear();
+        self.raw_is_t9 = false;
         self.page_no = 0;
         self.highlighted_index = 0;
         self.exit_accent_mode();
@@ -1680,32 +2318,268 @@ impl BuiltinEngine {
         self.dirty_freq = true;
         self.user_freq_updated_at_ms = chrono::Utc::now().timestamp_millis();
         self.pending_freq_writes = self.pending_freq_writes.saturating_add(1);
-        // DATA01 + AND-P0-02: Coalesced non-blocking background flush every 8 commits (off keystroke hot path!)
-        // so Windows Server / desktop sessions never lose learned words or expose stale data to Studio sync.
+    }
+
+    fn maybe_enqueue_async_flush(&mut self) {
+        // DATA01 + AND-P0-02 + BG03 + BG06: Coalesced non-blocking background flush every 8 commits
+        // AFTER BOTH user_freq AND user_bigrams for the current commit have been updated!
         #[cfg(not(target_os = "ios"))]
         if self.pending_freq_writes >= 8 {
             if let Ok(bytes) = serde_json::to_vec(&self.user_freq) {
-                enqueue_async_user_freq_flush(self.user_freq_path.clone(), bytes);
+                let _ = enqueue_async_user_freq_flush(self.user_freq_path.clone(), bytes);
                 self.pending_freq_writes = 0;
             }
+            if self.dirty_bigrams && self.async_bigrams_pending {
+                if let Ok(bg_bytes) = serde_json::to_vec(&self.user_bigrams) {
+                    let seq = enqueue_async_user_freq_flush(self.user_bigrams_path.clone(), bg_bytes);
+                    self.async_bigrams_seq = seq;
+                    self.async_bigrams_pending = false;
+                }
+            }
         }
+    }
+
+    fn record_bigram(&mut self, prev: &str, next: &str, learn_freq: bool, learn_new_word: bool) {
+        if !learn_freq
+            || !learn_new_word
+            || self.ephemeral_no_learn
+            || prev.is_empty()
+            || next.is_empty()
+            || prev.len() > MAX_USER_FREQ_KEY_BYTES
+            || next.len() > MAX_USER_FREQ_KEY_BYTES
+            || next.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+        {
+            return;
+        }
+        let lang = if self.is_ja_mode { "ja" } else { "cn" };
+        // PR02: Canonicalize Chinese bigrams to Simplified lookup keys so Traditional & Simplified share learning seamlessly.
+        let key = if self.is_ja_mode {
+            format!("{lang}\t{prev}\t{next}")
+        } else {
+            format!(
+                "{lang}\t{}\t{}",
+                to_simplified_lookup_key(prev),
+                to_simplified_lookup_key(next)
+            )
+        };
+        let count = self.user_bigrams.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        while self.user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
+            if let Some(min_k) = self
+                .user_bigrams
+                .iter()
+                .min_by_key(|(_, v)| *v)
+                .map(|(k, _)| k.clone())
+            {
+                self.user_bigrams.remove(&min_k);
+            } else {
+                break;
+            }
+        }
+        self.dirty_bigrams = true;
+        self.async_bigrams_pending = true;
+        self.async_bigrams_seq = 0;
+    }
+
+    fn bigram_bonus(&self, prev: &str, next: &str) -> i64 {
+        if prev.is_empty() || next.is_empty() {
+            return 0;
+        }
+        let mut bonus = 0i64;
+        if let Some(list) = builtin_bigrams_cn().get(prev) {
+            if let Some(pos) = list.iter().position(|&w| w == next) {
+                bonus += 260 - (pos as i64 * 12).min(100);
+            }
+        }
+        if !self.user_bigrams.is_empty() {
+            let mut key = String::with_capacity(3 + prev.len() + 1 + next.len());
+            key.push_str("cn\t");
+            key.push_str(prev);
+            key.push('\t');
+            key.push_str(next);
+            let mut cnt = self.user_bigrams.get(&key).copied().unwrap_or(0);
+            if cnt == 0 && self.is_traditional {
+                let tw_key = format!("cn\t{}\t{}", convert_s2tw(prev), convert_s2tw(next));
+                cnt = self.user_bigrams.get(&tw_key).copied().unwrap_or(0);
+            }
+            if cnt > 0 {
+                bonus += 220 + (((cnt as f64 + 1.0).ln() * 85.0) as i64).min(380);
+            }
+        }
+        bonus
+    }
+
+    pub fn record_external_commit(&mut self, word: &str, learn_freq: bool, learn_new_word: bool) {
+        // BG02 / BG07: Never record or retain commit context during ephemeral/password-field sessions,
+        // and only allow bigram learning when BOTH previous and current words were committed with learning enabled!
+        if self.ephemeral_no_learn
+            || word.is_empty()
+            || word.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+        {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
+            return;
+        }
+        let curr_learnable = learn_freq && learn_new_word && !self.ephemeral_no_learn;
+        self.record_freq(word, learn_freq);
+        if self.last_committed_learnable && !self.last_committed_word.is_empty() {
+            let prev = self.last_committed_word.clone();
+            self.record_bigram(&prev, word, learn_freq, learn_new_word);
+        }
+        self.maybe_enqueue_async_flush();
+        if word.len() <= MAX_USER_FREQ_KEY_BYTES {
+            self.last_committed_word = word.to_string();
+            self.last_committed_learnable = curr_learnable;
+        } else {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
+        }
+    }
+
+    pub fn commit_predicted_word(&mut self, word: &str, learn_freq: bool, learn_new_word: bool) -> String {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        self.record_external_commit(trimmed, learn_freq, learn_new_word);
+        trimmed.to_string()
+    }
+
+    pub fn next_word_predictions(&self, settings: &XingYuSettings) -> Vec<String> {
+        if !settings.input.next_word_prediction
+            || self.is_ascii_mode
+            || self.accent_mode
+            || !self.raw_buffer.is_empty()
+            || self.last_committed_word.is_empty()
+        {
+            return Vec::new();
+        }
+        let prev = self.last_committed_word.as_str();
+        let is_trad = self.is_traditional && !self.is_ja_mode;
+        let prev_simp_owned = if is_trad {
+            Some(to_simplified_lookup_key(prev))
+        } else {
+            None
+        };
+        let lookup_prev = prev_simp_owned.as_deref().unwrap_or(prev);
+        let lang = if self.is_ja_mode { "ja" } else { "cn" };
+        let mut out: Vec<String> = Vec::with_capacity(8);
+        let mut seen: HashSet<String> = HashSet::with_capacity(12);
+        let push_pred = |out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str| {
+            if raw.is_empty() || out.len() >= 8 {
+                return;
+            }
+            let text = if is_trad {
+                // PR02: Convert compound `lookup_prev + raw` as a whole word so 頭→髮, 皇→后, 這→裡
+                // strictly obey whole-word Traditional orthography instead of isolated character conversion!
+                let combined_s = format!("{lookup_prev}{raw}");
+                let combined_t = convert_s2tw(&combined_s);
+                let prev_chars = lookup_prev.chars().count();
+                let cand_chars = raw.chars().count();
+                let t_chars: Vec<char> = combined_t.chars().collect();
+                if t_chars.len() == prev_chars + cand_chars {
+                    t_chars[prev_chars..].iter().collect()
+                } else {
+                    convert_s2tw(raw)
+                }
+            } else {
+                raw.to_string()
+            };
+            if seen.insert(text.clone()) {
+                out.push(text);
+            }
+        };
+
+        // 1. Personal learned bigrams strictly isolated by language (PR01/PR02)
+        if !self.user_bigrams.is_empty() {
+            let prefix_exact = format!("{lang}\t{prev}\t");
+            let prefix_simp = if lookup_prev != prev {
+                Some(format!("{lang}\t{lookup_prev}\t"))
+            } else {
+                None
+            };
+            let mut learned: Vec<(&str, u32)> = self
+                .user_bigrams
+                .iter()
+                .filter_map(|(k, &v)| {
+                    if let Some(next) = k.strip_prefix(&prefix_exact) {
+                        Some((next, v))
+                    } else if let Some(ref ps) = prefix_simp {
+                        k.strip_prefix(ps.as_str()).map(|next| (next, v))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            learned.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            for (w, _) in learned.into_iter().take(4) {
+                push_pred(&mut out, &mut seen, w);
+            }
+        }
+
+        // 2. Language-isolated curated built-in natural bigrams (PR01/PR02)
+        let builtin_map = if self.is_ja_mode {
+            builtin_bigrams_ja()
+        } else {
+            builtin_bigrams_cn()
+        };
+        if let Some(list) = builtin_map.get(lookup_prev) {
+            for &w in *list {
+                push_pred(&mut out, &mut seen, w);
+            }
+        }
+
+        // 3. Fast O(1) 2-char CJK completion index for single-character commits
+        if !self.is_ja_mode && out.len() < 8 {
+            let mut chars = lookup_prev.chars();
+            if let (Some(c0), None) = (chars.next(), chars.next()) {
+                if let Some(suffixes) = lexicon().next_by_first_char.get(&c0) {
+                    for &(suf, _) in suffixes {
+                        push_pred(&mut out, &mut seen, suf);
+                    }
+                }
+            } else if out.len() < 3 {
+                // Soft contextual fallback on trailing char for multi-char words when few direct bigrams exist
+                if let Some(last_ch) = lookup_prev.chars().last() {
+                    let mut buf = [0u8; 4];
+                    let last_s = last_ch.encode_utf8(&mut buf);
+                    if let Some(list) = builtin_bigrams_cn().get(last_s as &str) {
+                        for &w in list.iter().take(4) {
+                            push_pred(&mut out, &mut seen, w);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn pending_freq_writes(&self) -> u32 {
         self.pending_freq_writes
     }
 
-    /// MEM03 / MEM03B / DATA01: Synchronously flush unsaved user frequency updates cleanly and
-    /// supersede any older queued background write for the same path.
+    /// MEM03 / MEM03B / DATA01 / BG03: Synchronously flush unsaved user frequency & bigram updates cleanly and
+    /// supersede any older queued background write; retry bigrams whenever background flush was not confirmed!
     pub fn flush_user_freq(&mut self) -> std::io::Result<()> {
-        if !self.dirty_freq {
-            return Ok(());
+        if self.dirty_freq {
+            let bytes = serde_json::to_vec(&self.user_freq)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
+            self.dirty_freq = false;
+            self.pending_freq_writes = 0;
         }
-        let bytes = serde_json::to_vec(&self.user_freq)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
+        if self.dirty_bigrams {
+            let already_flushed = !self.async_bigrams_pending
+                && is_user_freq_path_flushed_at(&self.user_bigrams_path, self.async_bigrams_seq);
+            if !already_flushed {
+                let bg_bytes = serde_json::to_vec(&self.user_bigrams)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                write_user_freq_atomic_serialized(&self.user_bigrams_path, &bg_bytes)?;
+            }
+            self.dirty_bigrams = false;
+            self.async_bigrams_pending = false;
+            self.async_bigrams_seq = 0;
+        }
         Ok(())
     }
 
@@ -1834,62 +2708,510 @@ impl BuiltinEngine {
         Ok(changed)
     }
 
-    fn build_all_candidates(&self, settings: &XingYuSettings) -> (String, Vec<(CandidateItem, usize)>, Option<usize>) {
+    /// Offline beam-4 Viterbi DP Chinese sentence decoder with unigram log-probability + bigram LM.
+    /// LM01: Dedup intermediate states by `(text, last_word)` so bigram continuations like `好→吧` survive.
+    /// LM02: Bounded DP up to 24 syllables with greedy longest-match fallback for 25+ syllable sentences.
+    /// TW01: Returns already-word-boundary-converted Traditional text when `self.is_traditional` is active.
+    fn decode_viterbi_sentences(
+        &self,
+        syllables: &[String],
+        lex: &CompactLexicon,
+    ) -> Vec<String> {
+        let n = syllables.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        let convert_word = |w: &str| -> String {
+            if self.is_traditional {
+                convert_s2tw(w)
+            } else {
+                w.to_string()
+            }
+        };
+        // LM02 + TW05: Greedy longest-match fallback for ultra-long (>24 syllable) sentences;
+        // accumulate full Simplified sentence FIRST and run ONE boundary-aware convert_s2tw pass so
+        // cross-segment orthography phrases (`牛肉` + `面` -> `牛肉麵`) convert accurately!
+        if n > 24 {
+            let mut out = String::new();
+            let mut pos = 0usize;
+            while pos < n {
+                let mut matched = None;
+                let max_span = (n - pos).min(4);
+                for span in (1..=max_span).rev() {
+                    let key = syllables[pos..pos + span].join(" ");
+                    if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
+                        if let Some((t, _)) = list.first() {
+                            matched = Some((span, t.as_str()));
+                            break;
+                        }
+                    }
+                    if let Some(list) = lex.by_full_py.get(key.as_str()) {
+                        if let Some(&(t, _)) = list.first() {
+                            matched = Some((span, t));
+                            break;
+                        }
+                    }
+                }
+                if let Some((span, w)) = matched {
+                    out.push_str(w);
+                    pos += span;
+                } else {
+                    return Vec::new();
+                }
+            }
+            if out.is_empty() {
+                return Vec::new();
+            }
+            return vec![if self.is_traditional { convert_s2tw(&out) } else { out }];
+        }
+
+        let seed_last = if self.is_traditional && !self.last_committed_word.is_empty() {
+            to_simplified_lookup_key(&self.last_committed_word)
+        } else {
+            self.last_committed_word.clone()
+        };
+        // dp[i] = top-4 paths (score_centinats, output_text, last_word_simplified)
+        let mut dp: Vec<Vec<(i64, String, String)>> = vec![Vec::new(); n + 1];
+        dp[0].push((0, String::new(), seed_last));
+
+        for i in 0..n {
+            if dp[i].is_empty() {
+                continue;
+            }
+            let prev_states = dp[i].clone();
+            let max_span = (n - i).min(4);
+            for span in 1..=max_span {
+                let key = syllables[i..i + span].join(" ");
+                let mut span_words: Vec<(&str, u32)> = Vec::with_capacity(5);
+                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
+                    for (t, wt) in list.iter().take(2) {
+                        span_words.push((t.as_str(), (*wt).max(150_000)));
+                    }
+                }
+                if let Some(list) = lex.by_full_py.get(key.as_str()) {
+                    for &(t, wt) in list.iter().take(3) {
+                        if !span_words.iter().any(|(ew, _)| *ew == t) {
+                            span_words.push((t, wt));
+                        }
+                    }
+                }
+                if span_words.is_empty() {
+                    continue;
+                }
+                let next_i = i + span;
+                for (w, wt) in span_words {
+                    let uf = self.user_freq.get(w).copied().unwrap_or(0);
+                    let uf_bonus = if uf > 0 {
+                        (((uf as f64 + 1.0).ln() * 120.0) as i64).min(420)
+                    } else {
+                        0
+                    };
+                    // TW04: Keep Viterbi DP path in Simplified so cross-segment disambiguation phrases
+                    // (e.g. `牛肉` + `面` -> `牛肉面` -> `牛肉麵`) run ONE boundary-aware convert_s2tw pass at the end!
+                    // Log-probability in centi-nats relative to N = 10^8 (ln N ≈ 18.50)
+                    let unigram = (((wt.max(1) as f64).ln() * 100.0) as i64) - 1850 + uf_bonus;
+                    for (prev_score, prev_text, prev_last) in &prev_states {
+                        let bg = self.bigram_bonus(prev_last.as_str(), w);
+                        let score = prev_score + unigram + bg;
+                        let mut next_text = String::with_capacity(prev_text.len() + w.len());
+                        next_text.push_str(prev_text);
+                        next_text.push_str(w);
+                        let bucket = &mut dp[next_i];
+                        // LM01: Deduplicate intermediate states by (text, last_word) so distinct segmentations
+                        // like ("不好", "不好") and ("不好", "好") both remain available for next-word bigrams!
+                        if let Some(existing) =
+                            bucket.iter_mut().find(|(_, t, lw)| *t == next_text && lw == w)
+                        {
+                            if score > existing.0 {
+                                existing.0 = score;
+                            }
+                        } else {
+                            bucket.push((score, next_text, w.to_string()));
+                        }
+                    }
+                }
+                let bucket = &mut dp[next_i];
+                if bucket.len() > 4 {
+                    bucket.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    bucket.truncate(4);
+                }
+            }
+        }
+
+        let mut finals = dp[n].clone();
+        finals.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut out = Vec::with_capacity(2);
+        for (_, simp_text, _) in finals {
+            if simp_text.is_empty() {
+                continue;
+            }
+            let text = convert_word(&simp_text);
+            if !text.is_empty() && !out.contains(&text) {
+                out.push(text);
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Split T9 raw_buffer into `(locked_lowercase_syllables, unlocked_tail, tail_byte_offset)`.
+    /// Example: `"ni'426"` -> `(["ni"], "426", 3)`; `"64426"` -> `([], "64426", 0)`.
+    fn split_t9_locked_and_tail(raw: &str) -> (Vec<&str>, &str, usize) {
+        let mut locked: Vec<&str> = Vec::new();
+        let mut pos = 0usize;
+        while let Some(rel) = raw[pos..].find('\'') {
+            let seg = &raw[pos..pos + rel];
+            if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase()) {
+                locked.push(seg);
+                pos += rel + 1;
+            } else {
+                break;
+            }
+        }
+        (locked, &raw[pos..], pos)
+    }
+
+    fn t9_sidebar_syllables(tail: &str) -> Vec<&'static str> {
+        let t9 = t9_index();
+        let first_digit_grp: &str = tail
+            .trim_start_matches('\'')
+            .split('\'')
+            .next()
+            .unwrap_or("");
+        let mut out: Vec<&'static str> = Vec::with_capacity(16);
+        let mut seen: HashSet<&'static str> = HashSet::with_capacity(16);
+        if !first_digit_grp.is_empty() && first_digit_grp.bytes().all(|b| (b'2'..=b'9').contains(&b)) {
+            let max_l = first_digit_grp.len().min(6);
+            for len in (1..=max_l).rev() {
+                if let Some(list) = t9.syllables_by_digits.get(&first_digit_grp[..len]) {
+                    for &(syl, _) in list {
+                        if seen.insert(syl) {
+                            out.push(syl);
+                            if out.len() >= 16 {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Lock a Mandarin syllable chosen from the mobile T9 left syllable sidebar (e.g. `"ni"` on `"64426"` -> `"ni'426"`).
+    /// T903: Strictly validates against current selectable sidebar syllables and normalizes `lue->lve` / `nue->nve`.
+    pub fn pick_t9_syllable(&mut self, syllable: &str) -> bool {
+        if !self.raw_is_t9 || self.raw_buffer.is_empty() {
+            return false;
+        }
+        let raw_syl = syllable.trim().to_ascii_lowercase();
+        let syl = match raw_syl.as_str() {
+            "lue" => "lve",
+            "nue" => "nve",
+            other => other,
+        };
+        if syl.is_empty() || syl.len() > 6 || !syl.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        let (_, tail, tail_offset) = Self::split_t9_locked_and_tail(&self.raw_buffer);
+        let valid_sidebar = Self::t9_sidebar_syllables(tail);
+        if !valid_sidebar.iter().any(|&s| s == syl) {
+            return false;
+        }
+        let syl_digits = pinyin_to_t9_digits(syl);
+        if syl_digits.is_empty() {
+            return false;
+        }
+        let leading_seps = tail.bytes().take_while(|&b| b == b'\'').count();
+        let clean_tail = &tail[leading_seps..];
+        if !clean_tail.starts_with(&syl_digits) {
+            return false;
+        }
+        let after = &clean_tail[syl_digits.len()..];
+        let after = after.strip_prefix('\'').unwrap_or(after);
+        let mut next_buf = String::with_capacity(self.raw_buffer.len() + 4);
+        next_buf.push_str(&self.raw_buffer[..tail_offset]);
+        next_buf.push_str(syl);
+        next_buf.push('\'');
+        next_buf.push_str(after);
+        self.raw_buffer = next_buf;
+        self.page_no = 0;
+        self.highlighted_index = 0;
+        true
+    }
+
+    /// Commercial-grade 9-key Chinese T9 decoder:
+    /// - Locked syllable prefix support (`ni'426`)
+    /// - Left sidebar syllable disambiguation (`t9_syllables`)
+    /// - Exact T9 dictionary match + Beam-6 T9-to-Pinyin DP + Viterbi Chinese sentence assembly
+    /// - Partial 1–2 syllable prefix candidates with exact raw_buffer byte consumption
+    fn build_t9_candidates(
+        &self,
+        settings: &XingYuSettings,
+    ) -> (String, Vec<(CandidateItem, usize)>, Vec<String>, Option<usize>) {
+        let lex = lexicon();
+        let t9 = t9_index();
+        let inp = &settings.input;
+        let full_len = self.raw_buffer.len();
+        let (locked_syls, tail, tail_offset) = Self::split_t9_locked_and_tail(&self.raw_buffer);
+
+        // T902: Reject any non-T9 characters mixed into unlocked tail instead of silently stripping them.
+        if !tail.bytes().all(|b| (b'2'..=b'9').contains(&b) || b == b'\'') {
+            return (self.raw_buffer.clone(), Vec::new(), Vec::new(), None);
+        }
+
+        // 1. Build left sidebar syllable candidates from the first unlocked digit group
+        let first_digit_grp: &str = tail
+            .trim_start_matches('\'')
+            .split('\'')
+            .next()
+            .unwrap_or("");
+        let t9_syllables: Vec<String> = Self::t9_sidebar_syllables(tail)
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        // 2. Collect all T9 digits (locked syllables converted back to digits + tail digits without separators)
+        let mut all_digits = String::with_capacity(full_len);
+        for &s in &locked_syls {
+            all_digits.push_str(&pinyin_to_t9_digits(s));
+        }
+        for b in tail.bytes() {
+            if (b'2'..=b'9').contains(&b) {
+                all_digits.push(b as char);
+            }
+        }
+
+        let mut scored: Vec<(String, u8, u64, usize)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize, preconverted: bool| {
+            let text = if self.is_traditional && !preconverted {
+                convert_s2tw(raw_text)
+            } else {
+                raw_text.to_string()
+            };
+            if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
+                return;
+            }
+            if seen.insert(text.clone()) {
+                let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
+                scored.push((text, tier, base_score.saturating_add(user_boost), consumed));
+            }
+        };
+
+        // Helper: check whether a space-separated pinyin string satisfies locked_syls prefix & manual '\'' boundaries
+        let has_manual_sep = tail.contains('\'');
+        let locked_prefix_str = if locked_syls.is_empty() {
+            String::new()
+        } else {
+            locked_syls.join(" ")
+        };
+
+        // 3. Direct T9 word lookup (tier 6) when no conflicting manual separator in tail
+        if !has_manual_sep && !all_digits.is_empty() {
+            if let Some(entries) = t9.words_by_digits.get(&all_digits) {
+                for &(full_py, text, wt) in entries {
+                    let ok_locked = if locked_prefix_str.is_empty() {
+                        true
+                    } else {
+                        full_py == locked_prefix_str
+                            || (full_py.starts_with(&locked_prefix_str)
+                                && full_py.as_bytes().get(locked_prefix_str.len()) == Some(&b' '))
+                    };
+                    if ok_locked {
+                        push_cand(text, 6, wt as u64, full_len, false);
+                    }
+                }
+            }
+        }
+
+        // 4. Beam-6 DP segmentation of unlocked digit tail into Mandarin syllable sequences
+        let groups: Vec<&str> = tail.split('\'').filter(|g| !g.is_empty()).collect();
+        // Start beam with locked syllables
+        let mut beam: Vec<(Vec<String>, i64)> = vec![(
+            locked_syls.iter().map(|s| (*s).to_string()).collect(),
+            0,
+        )];
+        let mut fully_segmented = true;
+        for grp in &groups {
+            if grp.len() > 16 || !grp.bytes().all(|b| (b'2'..=b'9').contains(&b)) {
+                fully_segmented = false;
+                break;
+            }
+            let gn = grp.len();
+            let mut dp: Vec<Vec<(Vec<String>, i64)>> = vec![Vec::new(); gn + 1];
+            dp[0].push((Vec::new(), 0));
+            for i in 0..gn {
+                if dp[i].is_empty() {
+                    continue;
+                }
+                let prevs = dp[i].clone();
+                let max_l = (gn - i).min(6);
+                for len in 1..=max_l {
+                    if let Some(syls) = t9.syllables_by_digits.get(&grp[i..i + len]) {
+                        for &(syl, wt) in syls.iter().take(3) {
+                            let s_score = (((wt.max(1) as f64).ln() * 100.0) as i64)
+                                + (len as i64) * 140
+                                - 1800;
+                            let next_i = i + len;
+                            for (p_syls, p_score) in &prevs {
+                                let mut next_v = p_syls.clone();
+                                next_v.push(syl.to_string());
+                                dp[next_i].push((next_v, p_score + s_score));
+                            }
+                        }
+                        if dp[i + len].len() > 8 {
+                            dp[i + len].sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                            dp[i + len].truncate(6);
+                        }
+                    }
+                }
+            }
+            if dp[gn].is_empty() {
+                fully_segmented = false;
+                break;
+            }
+            dp[gn].sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            dp[gn].truncate(6);
+            let mut next_beam: Vec<(Vec<String>, i64)> = Vec::new();
+            for (b_syls, b_score) in &beam {
+                for (g_syls, g_score) in &dp[gn] {
+                    let mut combined = b_syls.clone();
+                    combined.extend(g_syls.iter().cloned());
+                    next_beam.push((combined, b_score + g_score));
+                }
+            }
+            next_beam.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            next_beam.truncate(6);
+            beam = next_beam;
+        }
+
+        let mut best_preedit = String::new();
+        if fully_segmented && !beam.is_empty() {
+            best_preedit = beam[0].0.join("'");
+            for (rank_i, (syls, _)) in beam.iter().enumerate() {
+                if syls.is_empty() {
+                    continue;
+                }
+                let key = syls.join(" ");
+                let rank_decay = (rank_i as u64) * 20_000;
+                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
+                    for (t, wt) in list.iter().take(12) {
+                        push_cand(t, 6, (*wt as u64).saturating_add(500).saturating_sub(rank_decay), full_len, false);
+                    }
+                }
+                if let Some(list) = lex.by_full_py.get(key.as_str()) {
+                    let cap = if rank_i == 0 { 48 } else { 12 };
+                    for (t, wt) in list.iter().take(cap) {
+                        push_cand(t, 6, (*wt as u64).saturating_sub(rank_decay), full_len, false);
+                    }
+                }
+                if syls.len() >= 2 && rank_i < 3 {
+                    let viterbi_sents = self.decode_viterbi_sentences(syls, lex);
+                    for (vi, sent) in viterbi_sents.into_iter().enumerate() {
+                        push_cand(
+                            &sent,
+                            5,
+                            1_500_000u64.saturating_sub(rank_decay).saturating_sub(vi as u64 * 150_000),
+                            full_len,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. T9 initial-abbreviation fallback (e.g. 7955 -> rwkk -> 让我看看, tier 3)
+        if locked_syls.is_empty() && !has_manual_sep && (2..=6).contains(&all_digits.len()) {
+            if let Some(list) = t9.initials_by_digits.get(&all_digits) {
+                for &(t, wt) in list {
+                    push_cand(t, 3, wt as u64, full_len, false);
+                }
+            }
+        }
+
+        // 6. Partial prefix candidates (locked syllables or 1st digit-prefix syllable) for word-by-word T9 commit
+        // T904: Emit 1st-syllable partial candidates even when tail is empty and locked_syls.len() >= 2!
+        if !locked_syls.is_empty() && !tail.is_empty() {
+            let locked_key = locked_syls.join(" ");
+            if let Some(list) = lex.by_full_py.get(locked_key.as_str()) {
+                for &(t, wt) in list.iter().take(10) {
+                    push_cand(t, 2, wt as u64, tail_offset, false);
+                }
+            }
+        }
+        if locked_syls.len() >= 2 {
+            if let Some(list) = lex.by_full_py.get(locked_syls[0]) {
+                let c0 = (locked_syls[0].len() + 1).min(full_len);
+                if c0 < full_len {
+                    for &(t, wt) in list.iter().take(6) {
+                        push_cand(t, 1, wt as u64, c0, false);
+                    }
+                }
+            }
+        } else if locked_syls.is_empty() && !first_digit_grp.is_empty() {
+            let leading_seps = tail.bytes().take_while(|&b| b == b'\'').count();
+            let raw_bytes = self.raw_buffer.as_bytes();
+            for syl in t9_syllables.iter().take(4) {
+                let mut consumed = (tail_offset + leading_seps + syl.len()).min(full_len);
+                while consumed < full_len && raw_bytes[consumed] == b'\'' {
+                    consumed += 1;
+                }
+                if consumed < full_len {
+                    if let Some(list) = lex.by_full_py.get(syl.as_str()) {
+                        for &(t, wt) in list.iter().take(4) {
+                            push_cand(t, 1, wt as u64, consumed, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_preedit.is_empty() {
+            if !locked_syls.is_empty() {
+                best_preedit = format!("{}'{}", locked_syls.join("'"), tail);
+            } else {
+                best_preedit = self.raw_buffer.clone();
+            }
+        }
+
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        let items: Vec<(CandidateItem, usize)> = scored
+            .into_iter()
+            .take(96)
+            .map(|(text, _, _, consumed)| {
+                (
+                    CandidateItem {
+                        text,
+                        comment: String::new(),
+                        kind: "native".into(),
+                        is_pinned: false,
+                    },
+                    consumed,
+                )
+            })
+            .collect();
+        (best_preedit, items, t9_syllables, None)
+    }
+
+    fn build_all_candidates(
+        &self,
+        settings: &XingYuSettings,
+    ) -> (String, Vec<(CandidateItem, usize)>, Vec<String>, Option<usize>) {
         if self.raw_buffer.is_empty() {
-            return (String::new(), Vec::new(), None);
+            return (String::new(), Vec::new(), Vec::new(), None);
         }
         let full_len = self.raw_buffer.len();
         let inp = &settings.input;
 
         if self.is_ja_mode {
-            // PERF01: Use independent lazy Japanese romaji index (0.05ms, <4KB) without touching Chinese lexicon!
-            let by_ja_word = ja_lexicon();
-            let lower = self.raw_buffer.to_ascii_lowercase();
-            let mut out: Vec<String> = Vec::with_capacity(16);
-            let mut seen_ja: HashSet<String> = HashSet::with_capacity(16);
-            let mut push_uniq = |s: String| {
-                if s.is_empty() {
-                    return;
-                }
-                // JP07: Apply emoji_enabled filter uniformly to Japanese candidates (e.g. 🇯🇵/🇹🇼)
-                if !inp.emoji_enabled && s.chars().any(|c| (c as u32) >= 0x1F000) {
-                    return;
-                }
-                if seen_ja.insert(s.clone()) {
-                    out.push(s);
-                }
-            };
-            let start = by_ja_word.partition_point(|e| e.0 < lower.as_str());
-            for &(k, vals) in &by_ja_word[start..] {
-                if k != lower.as_str() {
-                    break;
-                }
-                for &v in vals {
-                    push_uniq(v.to_string());
-                }
-            }
-            // JP02: Preedit keeps pending trailing 'n' visually live, while candidates finalize trailing 'n' -> 'ん'
-            let hira_preedit = romaji_to_hiragana_ex(&lower, false);
-            let hira_final = romaji_to_hiragana_ex(&lower, true);
-            let kata_final = hiragana_to_katakana(&hira_final);
-            push_uniq(hira_final);
-            push_uniq(kata_final);
-            if lower.len() >= 2 {
-                for &(k, vals) in &by_ja_word[start..] {
-                    if !k.starts_with(lower.as_str()) {
-                        break;
-                    }
-                    if k != lower.as_str() {
-                        for &v in vals {
-                            push_uniq(v.to_string());
-                        }
-                    }
-                }
-            }
-            push_uniq(self.raw_buffer.clone());
+            // PERF01: Delegate to independent lazy Japanese IME module (compound DP + predictive + frequency ranking)
+            let (hira_preedit, out) =
+                crate::ja_dict::build_ja_candidates(&self.raw_buffer, inp.emoji_enabled, &self.user_freq);
             let items = out
                 .into_iter()
-                .take(45)
                 .map(|text| {
                     (
                         CandidateItem {
@@ -1902,7 +3224,11 @@ impl BuiltinEngine {
                     )
                 })
                 .collect();
-            return (hira_preedit, items, None);
+            return (hira_preedit, items, Vec::new(), None);
+        }
+
+        if self.raw_is_t9 && self.is_t9_active(settings) {
+            return self.build_t9_candidates(settings);
         }
 
         let lex = lexicon();
@@ -1995,8 +3321,8 @@ impl BuiltinEngine {
         // NEVER outrank full-word matches (e.g. "德国" = 11M)!
         let mut scored: Vec<(String, u8, u64, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize| {
-            let text = if self.is_traditional {
+        let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize, preconverted: bool| {
+            let text = if self.is_traditional && !preconverted {
                 convert_s2tw(raw_text)
             } else {
                 raw_text.to_string()
@@ -2016,13 +3342,13 @@ impl BuiltinEngine {
                 if is_shuangpin && !t.chars().any(|c| c.is_ascii_alphabetic() || c == '@' || c == ':') {
                     continue;
                 }
-                push_cand(t, 6, *wt as u64, full_len);
+                push_cand(t, 6, *wt as u64, full_len, false);
             }
         }
         if !is_shuangpin {
             if let Some(list) = self.extra_by_joined.get(&lower) {
                 for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, (*wt as u64).saturating_add(500), full_len);
+                    push_cand(t, 6, (*wt as u64).saturating_add(500), full_len, false);
                 }
             }
         }
@@ -2034,7 +3360,7 @@ impl BuiltinEngine {
         if !full_key.is_empty() {
             if let Some(list) = self.extra_by_full_py.get(full_key.as_str()) {
                 for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, (*wt as u64).saturating_add(500), match_consume);
+                    push_cand(t, 6, (*wt as u64).saturating_add(500), match_consume, false);
                 }
             }
         }
@@ -2043,7 +3369,7 @@ impl BuiltinEngine {
         if !full_key.is_empty() {
             if let Some(list) = lex.by_full_py.get(full_key.as_str()) {
                 for (t, wt) in list.iter().take(96) {
-                    push_cand(t, 6, *wt as u64, match_consume);
+                    push_cand(t, 6, *wt as u64, match_consume, false);
                 }
             }
             if !is_shuangpin && inp.fuzzy.enabled && syllables.len() <= 3 {
@@ -2075,7 +3401,7 @@ impl BuiltinEngine {
                     }
                     if let Some(list) = lex.by_full_py.get(v.as_str()) {
                         for (t, wt) in list.iter().take(12) {
-                            push_cand(t, 5, *wt as u64, match_consume);
+                            push_cand(t, 5, *wt as u64, match_consume, false);
                         }
                     }
                 }
@@ -2104,39 +3430,27 @@ impl BuiltinEngine {
                     }
                     matches.sort_unstable_by(|a, b| b.1.cmp(&a.1));
                     for (t, wt) in matches.into_iter().take(12) {
-                        push_cand(t, 4, wt as u64, match_consume);
+                        push_cand(t, 4, wt as u64, match_consume, false);
                     }
                 }
             }
 
-            // 4. Greedy multi-word sentence composition for longer inputs (tier 5)
-            if syllables.len() >= 2 {
-                let mut sentence = String::new();
-                let mut pos = 0usize;
-                let mut ok_all = true;
-                while pos < syllables.len() {
-                    let mut picked = None;
-                    let max_span = (syllables.len() - pos).min(4);
-                    for span in (1..=max_span).rev() {
-                        let key = syllables[pos..pos + span].join(" ");
-                        if let Some(list) = lex.by_full_py.get(key.as_str()) {
-                            if let Some((t, _)) = list.first() {
-                                picked = Some((*t, span));
-                                break;
-                            }
-                        }
-                    }
-                    if let Some((t, span)) = picked {
-                        sentence.push_str(t);
-                        pos += span;
-                    } else {
-                        ok_all = false;
-                        break;
-                    }
-                }
-                if ok_all && !sentence.is_empty() {
-                    push_cand(&sentence, 5, 1_000_000, match_consume);
-                }
+            // 4. Offline Viterbi DP multi-word sentence decoder with unigram log-prob + bigram LM (tier 5)
+            // TW01: decode_viterbi_sentences already applies per-word S2TW; pass preconverted=true so
+            // cross-word pairs (e.g. 選手|表現) are NEVER double-converted into 選手錶現!
+            let viterbi_sents = if syllables.len() >= 2 {
+                self.decode_viterbi_sentences(&syllables, lex)
+            } else {
+                Vec::new()
+            };
+            for (vi, sent) in viterbi_sents.into_iter().enumerate() {
+                push_cand(
+                    &sent,
+                    5,
+                    1_500_000u64.saturating_sub(vi as u64 * 250_000),
+                    match_consume,
+                    self.is_traditional,
+                );
             }
         }
 
@@ -2144,7 +3458,7 @@ impl BuiltinEngine {
         if !is_shuangpin && inp.super_jianpin && lower.len() >= 2 && lower.chars().all(|c| c.is_ascii_alphabetic()) {
             if let Some(list) = lex.by_initials.get(&lower) {
                 for (t, wt) in list.iter().take(12) {
-                    push_cand(t, 3, *wt as u64, full_len);
+                    push_cand(t, 3, *wt as u64, full_len, false);
                 }
             }
         }
@@ -2156,7 +3470,7 @@ impl BuiltinEngine {
                 let consumed = prefix_raw_bytes(span);
                 if let Some(list) = lex.by_full_py.get(key.as_str()) {
                     for (t, wt) in list.iter().take(6) {
-                        push_cand(t, (span as u8).min(2), *wt as u64, consumed);
+                        push_cand(t, (span as u8).min(2), *wt as u64, consumed, false);
                     }
                 }
             }
@@ -2188,7 +3502,7 @@ impl BuiltinEngine {
                 for (k, chars) in common_initial {
                     if *k == s0.as_str() {
                         for (idx, c) in chars.iter().enumerate() {
-                            push_cand(c, 4, 1_000_000 - (idx as u64 * 1000), match_consume);
+                            push_cand(c, 4, 1_000_000 - (idx as u64 * 1000), match_consume, false);
                         }
                     }
                 }
@@ -2261,7 +3575,7 @@ impl BuiltinEngine {
                 full_len,
             ));
         }
-        (preedit, items, raw_fallback_idx)
+        (preedit, items, Vec::new(), raw_fallback_idx)
     }
 
     pub fn process_key(
@@ -2353,16 +3667,35 @@ impl BuiltinEngine {
                     return (true, None);
                 }
                 0xFF08 => {
-                    // Backspace
+                    // Backspace (in T9 mode, unlock a trailing locked syllable `ni'` back to its digits `64`!)
+                    if self.raw_is_t9 && self.is_t9_active(settings) && self.raw_buffer.ends_with('\'') {
+                        let without_sep = &self.raw_buffer[..self.raw_buffer.len() - 1];
+                        let seg_start = without_sep.rfind('\'').map(|i| i + 1).unwrap_or(0);
+                        let last_seg = &without_sep[seg_start..];
+                        if !last_seg.is_empty() && last_seg.bytes().all(|b| b.is_ascii_lowercase()) {
+                            let digits = pinyin_to_t9_digits(last_seg);
+                            self.raw_buffer.truncate(seg_start);
+                            self.raw_buffer.push_str(&digits);
+                            self.page_no = 0;
+                            self.highlighted_index = 0;
+                            return (true, None);
+                        }
+                    }
                     self.raw_buffer.pop();
+                    if self.raw_buffer.is_empty() {
+                        self.raw_is_t9 = false;
+                    }
                     self.page_no = 0;
                     self.highlighted_index = 0;
                     return (true, None);
                 }
                 0xFF0D => {
                     // Enter (default commit_raw; commit_first/clear handled in XingYuCore)
+                    // PR04: Raw ASCII commit breaks previous Chinese/Japanese prediction & bigram chain!
                     let raw = self.raw_buffer.clone();
                     self.clear();
+                    self.last_committed_word.clear();
+                    self.last_committed_learnable = false;
                     return (true, Some(raw));
                 }
                 0xFF51 | 0xFF52 => {
@@ -2442,6 +3775,35 @@ impl BuiltinEngine {
             }
         }
 
+        // T9 9-key Chinese digit input ('2'..'9' build syllables, '1' inserts manual separator '\'' while composing)
+        if self.is_t9_active(settings) {
+            if (b'2' as i32..=b'9' as i32).contains(&keycode) {
+                if !self.raw_buffer.is_empty() && !self.raw_is_t9 {
+                    return (true, None);
+                }
+                if self.raw_buffer.len() >= 48 {
+                    return (true, None);
+                }
+                self.raw_is_t9 = true;
+                self.raw_buffer.push((keycode as u8) as char);
+                self.page_no = 0;
+                self.highlighted_index = 0;
+                return (true, None);
+            }
+            if keycode == b'1' as i32 && self.raw_is_t9 && !self.raw_buffer.is_empty() {
+                if !self.raw_buffer.ends_with('\'') && self.raw_buffer.len() < 48 {
+                    self.raw_buffer.push('\'');
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                }
+                return (true, None);
+            }
+            // T902: Never mix raw ASCII letters into an active T9 composition buffer
+            if self.raw_is_t9 && (0x21..=0x7E).contains(&keycode) {
+                return (true, None);
+            }
+        }
+
         // SP08/JP08: Semicolon allowed ONLY in CN Shuangpin schemes that bind ';' (ms/sogou/ziguang)
         // AND ONLY when the trailing segment has an odd length whose last initial legally pairs with ';' (ing)!
         let is_sp_semi = !self.is_ja_mode
@@ -2487,33 +3849,58 @@ impl BuiltinEngine {
                 }
             }
 
-            // Chinese / Japanese punctuation when idle (PU01: separate single/double quotes; PU02: isolated JP punct)
+            // Chinese / Japanese punctuation when idle (PU01: separate single/double quotes; PU02: isolated JP punct; PR03: reset prediction context)
             if self.raw_buffer.is_empty() && !self.is_ascii_punct {
                 if self.is_ja_mode {
                     if let Some(p) = japanese_punctuation(ch) {
+                        self.last_committed_word.clear();
+                        self.last_committed_learnable = false;
                         return (true, Some(p.to_string()));
                     }
                     if self.is_full_shape {
+                        self.last_committed_word.clear();
+                        self.last_committed_learnable = false;
                         return (true, Some(to_full_width(ch).to_string()));
                     }
+                    // PR04: Any idle printable ASCII pass-through (digits, uppercase, punct) breaks prediction chain!
+                    self.last_committed_word.clear();
+                    self.last_committed_learnable = false;
                     return (false, None);
                 }
                 if ch == '"' {
                     self.double_quote_open = !self.double_quote_open;
+                    self.last_committed_word.clear();
+                    self.last_committed_learnable = false;
                     return (true, Some(if self.double_quote_open { "“" } else { "”" }.into()));
                 }
                 if ch == '\'' {
                     self.single_quote_open = !self.single_quote_open;
+                    self.last_committed_word.clear();
+                    self.last_committed_learnable = false;
                     return (true, Some(if self.single_quote_open { "‘" } else { "’" }.into()));
                 }
                 if let Some(p) = chinese_punctuation(ch) {
+                    self.last_committed_word.clear();
+                    self.last_committed_learnable = false;
                     return (true, Some(p.to_string()));
                 }
             }
             // PU03: Apply full-width conversion when idle + full_shape enabled
             if self.raw_buffer.is_empty() && self.is_full_shape {
+                self.last_committed_word.clear();
+                self.last_committed_learnable = false;
                 return (true, Some(to_full_width(ch).to_string()));
             }
+            // PR04: Any idle printable ASCII pass-through (digits, uppercase, half-width punct) resets prediction context!
+            if self.raw_buffer.is_empty() {
+                self.last_committed_word.clear();
+                self.last_committed_learnable = false;
+            }
+        }
+        if keycode == 0x20 && self.raw_buffer.is_empty() && self.is_full_shape {
+            self.last_committed_word.clear();
+            self.last_committed_learnable = false;
+            return (true, Some("\u{3000}".to_string()));
         }
 
         (false, None)
@@ -2534,11 +3921,11 @@ impl BuiltinEngine {
             return None;
         }
         // UI02: Direct validated absolute index from unified snapshot source mapping
-        let (_, all, _) = self.build_all_candidates(settings);
+        let (_, all, _, _) = self.build_all_candidates(settings);
         if let Some((chosen, consumed)) = all.get(index) {
             let out = chosen.text.clone();
             let consumed = (*consumed).min(self.raw_buffer.len());
-            self.record_freq(&out, settings.input.learn_freq);
+            self.record_external_commit(&out, settings.input.learn_freq, settings.input.learn_new_word);
             if consumed == 0 || consumed >= self.raw_buffer.len() {
                 self.clear();
             } else {
@@ -2572,9 +3959,9 @@ impl BuiltinEngine {
         prefs: &CandidatePrefStore,
         ai_candidates: &[CandidateItem],
         custom_phrases: &[(usize, CandidateItem)],
-    ) -> (String, Vec<CandidateItem>, Vec<CandidateSource>) {
+    ) -> (String, Vec<CandidateItem>, Vec<CandidateSource>, Vec<String>) {
         let schema_id = self.current_schema_id();
-        let (preedit, all, raw_fallback_idx) = self.build_all_candidates(settings);
+        let (preedit, all, t9_syllables, raw_fallback_idx) = self.build_all_candidates(settings);
 
         // UI02 / UI02B: Combine native candidates + custom phrases FIRST (binding custom phrases
         // to `CandidateSource::CustomPhrase` full-code consumption), THEN apply user pin/delete/reorder
@@ -2643,7 +4030,7 @@ impl BuiltinEngine {
                 }
             }
         }
-        (preedit, merged_cands, merged_sources)
+        (preedit, merged_cands, merged_sources, t9_syllables)
     }
 
     pub fn snapshot_with_sources(
@@ -2684,6 +4071,7 @@ impl BuiltinEngine {
                     is_composing: true,
                     is_ascii_mode: false,
                     is_ascii_punct: self.is_ascii_punct,
+                    is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
@@ -2700,6 +4088,8 @@ impl BuiltinEngine {
                     candidate_native_ranks: Vec::new(),
                     candidate_prev_words: Vec::new(),
                     candidate_next_words: Vec::new(),
+                    t9_syllables: Vec::new(),
+                    next_word_predictions: Vec::new(),
                 },
                 sources,
                 "123456789".to_string(),
@@ -2708,6 +4098,7 @@ impl BuiltinEngine {
 
         let page_size = settings.input.page_size.clamp(5, 9) as usize;
         if self.raw_buffer.is_empty() {
+            let next_word_predictions = self.next_word_predictions(settings);
             return (
                 CompositionSnapshot {
                     schema_id,
@@ -2715,6 +4106,7 @@ impl BuiltinEngine {
                     is_composing: false,
                     is_ascii_mode: self.is_ascii_mode,
                     is_ascii_punct: self.is_ascii_punct,
+                    is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
                     preedit: String::new(),
@@ -2731,13 +4123,15 @@ impl BuiltinEngine {
                     candidate_native_ranks: Vec::new(),
                     candidate_prev_words: Vec::new(),
                     candidate_next_words: Vec::new(),
+                    t9_syllables: Vec::new(),
+                    next_word_predictions,
                 },
                 Vec::new(),
                 "123456789".to_string(),
             );
         }
 
-        let (preedit, merged_cands, merged_sources) =
+        let (preedit, merged_cands, merged_sources, t9_syllables) =
             self.build_merged_candidates(settings, prefs, ai_candidates, custom_phrases);
 
         // UI01: Clamp page_no to valid last page whenever deletions shrink the candidate list!
@@ -2793,6 +4187,7 @@ impl BuiltinEngine {
                 is_composing: true,
                 is_ascii_mode: self.is_ascii_mode,
                 is_ascii_punct: self.is_ascii_punct,
+                is_full_shape: self.is_full_shape,
                 is_traditional: self.is_traditional,
                 is_ja_mode: self.is_ja_mode,
                 preedit: if preedit.is_empty() {
@@ -2813,6 +4208,8 @@ impl BuiltinEngine {
                 candidate_native_ranks,
                 candidate_prev_words,
                 candidate_next_words,
+                t9_syllables,
+                next_word_predictions: Vec::new(),
             },
             sources,
             "123456789".to_string(),
@@ -2962,9 +4359,9 @@ mod tests {
         }
 
         // TW01: Single-pass S2TW never double-converts phrase outputs and handles ambiguous defaults cleanly
-        assert_eq!(convert_s2tw("软件网络台湾输入法"), "軟體網路臺灣輸入法");
-        assert_eq!(convert_s2tw("皇后"), "皇后");
-        assert_eq!(convert_s2tw("代表发表理发发型见面"), "代表發表理髮髮型見面");
+        assert_eq!(convert_s2tw("网络软件鼠标视频默认台湾输入法"), "網絡軟件鼠標視頻默認臺灣輸入法");
+        assert_eq!(convert_s2tw("皇后皇太后后面以后"), "皇后皇太后後面以後");
+        assert_eq!(convert_s2tw("代表发表理发发型见面面条手表干净干活家里公里"), "代表發表理髮髮型見面麵條手錶乾淨幹活家裡公里");
     }
 
     #[test]
@@ -3067,8 +4464,57 @@ mod tests {
         let (slash_snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
         assert!(slash_snap.candidates.iter().any(|c| c.text == "是"), "ui/o missing 是");
 
-        // TW01: Complete S2TW conversion for 韩国/阅读/测试/组织
+        // TW01 + TW05 + TW06: Complete S2TW conversion with boundary protection & >24-syllable greedy whole-sentence pass!
         assert_eq!(convert_s2tw("韩国阅读测试组织"), "韓國閱讀測試組織");
+        assert_eq!(convert_s2tw("女生发消息"), "女生發消息");
+        assert_eq!(convert_s2tw("男生发微信"), "男生發微信");
+        assert_eq!(convert_s2tw("星期一只想睡觉"), "星期一只想睡覺");
+        assert_eq!(convert_s2tw("星期一只喝水"), "星期一只喝水");
+        assert_eq!(convert_s2tw("周一只喝水"), "周一只喝水");
+        assert_eq!(convert_s2tw("周一只手洗衣服"), "周一只手洗衣服");
+        assert_eq!(convert_s2tw("礼拜一只喝水"), "禮拜一只喝水");
+        assert_eq!(convert_s2tw("五一只放一天假"), "五一只放一天假");
+        assert_eq!(convert_s2tw("十一只休一天"), "十一只休一天");
+        assert_eq!(convert_s2tw("大一只想睡觉"), "大一只想睡覺");
+        assert_eq!(convert_s2tw("大一只花了一千元"), "大一只花了一千元");
+        assert_eq!(convert_s2tw("高一只想学习"), "高一只想學習");
+        assert_eq!(convert_s2tw("举高一只手"), "舉高一隻手");
+        assert_eq!(convert_s2tw("养大一只猫"), "養大一隻貓");
+        assert_eq!(convert_s2tw("养大一只松鼠"), "養大一隻松鼠");
+        assert_eq!(convert_s2tw("十一只猫"), "十一隻貓");
+        assert_eq!(convert_s2tw("十一只蝴蝶"), "十一隻蝴蝶");
+        assert_eq!(convert_s2tw("伸出一只手"), "伸出一隻手");
+        assert_eq!(convert_s2tw("星期一只有"), "星期一只有");
+        assert_eq!(convert_s2tw("一只猫"), "一隻貓");
+        assert_eq!(convert_s2tw("买了一只猫"), "買了一隻貓");
+        assert_eq!(convert_s2tw("生发液"), "生髮液");
+        assert_eq!(convert_s2tw("十一只穿山甲"), "十一隻穿山甲");
+        assert_eq!(convert_s2tw("养大一只穿山甲"), "養大一隻穿山甲");
+        assert_eq!(convert_s2tw("十一只穿一件衣服"), "十一只穿一件衣服");
+        assert_eq!(convert_s2tw("皇后的故事"), "皇后的故事");
+        assert_eq!(convert_s2tw("葡萄干的价格"), "葡萄乾的價格");
+        assert_eq!(convert_s2tw("牛肉面的味道"), "牛肉麵的味道");
+        {
+            let mut tw_s = XingYuSettings::default();
+            tw_s.input.schema_id = "wanxiang_pro_tw".into();
+            eng.apply_settings(&tw_s, Some(false));
+            // 27 syllables (>24 greedy path) ending with `niuroumian`
+            let long_syls: Vec<String> = [
+                "wo", "men", "jin", "tian", "zhong", "wu", "he", "peng", "you", "yi", "qi", "qu",
+                "fan", "dian", "chi", "le", "yi", "wan", "re", "hu", "hu", "de", "da", "wan",
+                "niu", "rou", "mian",
+            ]
+            .iter()
+            .map(|x| (*x).to_string())
+            .collect();
+            let long_res = eng.decode_viterbi_sentences(&long_syls, lexicon());
+            assert!(
+                long_res.first().map(|x| x.ends_with("牛肉麵")).unwrap_or(false),
+                "TW05 >24-syllable greedy path should convert 牛肉面 -> 牛肉麵: {:?}",
+                long_res
+            );
+            eng.apply_settings(&s, Some(false));
+        }
 
         // UI02B: Pinning `对` for `dui` ranks #1 ahead of custom phrase `✅`
         s.input.input_mode = "quanpin".into();

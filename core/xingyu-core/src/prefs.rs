@@ -85,6 +85,37 @@ impl CandidatePrefStore {
         }
     }
 
+    /// MIG03: Strictly load candidate preferences — ONLY `NotFound` yields empty store;
+    /// I/O errors or corrupt JSON propagate as `Err` so migrations never clobber or drop data!
+    pub fn load_strict(path: &Path) -> std::io::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                let list: Vec<PrefRecord> = serde_json::from_str(&raw).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("解析偏好文件 {} 失败: {e}", path.display()),
+                    )
+                })?;
+                let mut store = Self::default();
+                for rec in list {
+                    let sc = sanitize_pref_token(&rec.schema_id);
+                    let cd = sanitize_pref_token(&rec.code);
+                    let wd = sanitize_pref_token(&rec.word);
+                    if sc.is_empty() || cd.is_empty() || wd.is_empty() || !valid_op(&rec.op) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("偏好文件 {} 包含非法槽位或空字段记录", path.display()),
+                        ));
+                    }
+                    store.insert_lww(rec);
+                }
+                Ok(store)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -478,12 +509,21 @@ impl CandidatePrefStore {
             .collect()
     }
 
-    /// Migrates legacy Rime plain-text `user_pinned_words.txt` and `user_deleted_words.txt` into CRDT store.
-    pub fn import_legacy_rime_files(&mut self, rime_dir: &Path, device_id: &str) -> usize {
+    /// APP01-F: Strict legacy Rime import that reads both files before mutating and surfaces I/O errors
+    /// (treating missing files as empty, never silently returning partial success on read failure!).
+    pub fn import_legacy_rime_files_strict(&mut self, rime_dir: &Path, device_id: &str) -> Result<usize, String> {
+        let read_optional = |path: &Path| -> Result<Option<String>, String> {
+            match fs::read_to_string(path) {
+                Ok(s) => Ok(Some(s)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("读取 {} 失败: {e}", path.display())),
+            }
+        };
+        let pin_raw = read_optional(&rime_dir.join("user_pinned_words.txt"))?;
+        let del_raw = read_optional(&rime_dir.join("user_deleted_words.txt"))?;
         let mut imported = 0;
         let ts = now_ms();
-        let pin_path = rime_dir.join("user_pinned_words.txt");
-        if let Ok(raw) = fs::read_to_string(&pin_path) {
+        if let Some(raw) = pin_raw {
             for line in raw.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
                 let (sc, cd, pos_str, wd) = match parts.as_slice() {
@@ -507,8 +547,7 @@ impl CandidatePrefStore {
                 }
             }
         }
-        let del_path = rime_dir.join("user_deleted_words.txt");
-        if let Ok(raw) = fs::read_to_string(&del_path) {
+        if let Some(raw) = del_raw {
             for line in raw.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
                 let (sc, cd, wd) = match parts.as_slice() {
@@ -530,7 +569,12 @@ impl CandidatePrefStore {
                 }
             }
         }
-        imported
+        Ok(imported)
+    }
+
+    /// Migrates legacy Rime plain-text `user_pinned_words.txt` and `user_deleted_words.txt` into CRDT store.
+    pub fn import_legacy_rime_files(&mut self, rime_dir: &Path, device_id: &str) -> usize {
+        self.import_legacy_rime_files_strict(rime_dir, device_id).unwrap_or(0)
     }
 }
 

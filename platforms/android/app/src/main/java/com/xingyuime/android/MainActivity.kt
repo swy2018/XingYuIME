@@ -1,6 +1,5 @@
 package com.xingyuime.android
 
-import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -53,23 +52,27 @@ class MainActivity : AppCompatActivity() {
     private var nativeHandle: Long = 0L
     private var coreInitPending: Boolean = true
     private var settingsJson: JSONObject = JSONObject()
-    private var sessionJson: JSONObject = JSONObject()
-    private var settingsAccountKey: String = "local"
+    private var settingsAccountKey: String? = null
     private var settingsOpGen: Long = 0L
     private var builtinSkins: List<SkinPresetItem> = emptyList()
     private var extraDictsCache: JSONArray? = null
     private var extraDictsLoading: Boolean = false
     private var extraDictsContainer: LinearLayout? = null
     private var activeTab: Int = 0
-    // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/auth/sync/dict ops so Activity destroy never drops writes!
+    // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var activeDeleteDialog: AlertDialog? = null
-    private var authBusy: Boolean = false
-    private var cachedAppVersion: String = "1.0.2"
+    private var cachedAppVersion: String = "1.1.0"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
     private var switchImeBtn: Button? = null
+    private var migrateCardView: View? = null
+    private var migrateMergeBtn: TextView? = null
+    private var migrateDetachBtn: TextView? = null
+    private var migrateStatusTv: TextView? = null
+    private var myLegacyMigrateListener: ((LegacyMigrateOutcome) -> Unit)? = null
+    private var inFlightMigrateReloadSeq: Long = 0L
+    private var aiOpInFlight: Boolean = false
 
     private data class AndroidUpdateInfo(
         val currentVersion: String,
@@ -81,9 +84,22 @@ class MainActivity : AppCompatActivity() {
         val expectedSha256: String,
     )
 
+    private data class LegacyMigrateOutcome(
+        val seq: Long,
+        val merge: Boolean,
+        val ok: Boolean,
+        val errStr: String,
+    )
+
     companion object {
         // AND03: Process-wide lock prevents concurrent APK downloads across Activity recreation
         private val updateDownloadLock = Any()
+        // AND14a: Process-wide migration state + sequence-guarded pending result survive tab switches & Activity recreation
+        private val legacyMigrationLock = Any()
+        @Volatile private var legacyMigrationInFlight: Boolean = false
+        private var legacyMigrationSeq: Long = 0L
+        @Volatile private var pendingLegacyMigrateResult: LegacyMigrateOutcome? = null
+        @Volatile private var activeLegacyMigrateListener: ((LegacyMigrateOutcome) -> Unit)? = null
         // Public SHA-256 fingerprint of the official persistent Android release signing certificate
         private const val OFFICIAL_RELEASE_CERT_SHA256 =
             "6cc1079e4c45ebd68aeca20f211674e59cb802d797a297e3e7ffdfa6e39624bc"
@@ -191,25 +207,57 @@ class MainActivity : AppCompatActivity() {
         val appCtx = applicationContext
         val initTask = Runnable {
             val h = XingYuCoreHolder.ensureOpen(appCtx)
-            val sJson = if (h != 0L) {
-                runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
-            } else JSONObject()
-            val sessJson = if (h != 0L) {
-                runCatching { JSONObject(XingYuNative.getSessionJson(h)) }.getOrElse { JSONObject() }
-            } else JSONObject()
-            val acctKey = XingYuCoreHolder.accountSessionKey(h)
-            val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                nativeHandle = h
-                coreInitPending = false
-                settingsJson = sJson
-                sessionJson = sessJson
-                settingsAccountKey = acctKey
-                builtinSkins = skins
-                renderActiveTab()
-                refreshExtraDictsAsync()
+            var sJson = JSONObject()
+            var acctKey: String? = null
+            var consistent = (h == 0L)
+            if (h != 0L) {
+                // AND13b: Verify non-null session identity before AND after reading settings so a concurrent migration
+                // or unreadable session JSON can never pair old-account settings with "local"!
+                for (attempt in 0 until 3) {
+                    val acctBefore = XingYuCoreHolder.accountSessionKey(h)
+                    val readSettings = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
+                    val acctAfter = XingYuCoreHolder.accountSessionKey(h)
+                    if (acctBefore != null && acctBefore == acctAfter) {
+                        sJson = readSettings
+                        acctKey = acctAfter
+                        consistent = true
+                        break
+                    }
+                }
             }
+            fun finishInitOnUi(handle: Long, json: JSONObject, acct: String?, skins: List<SkinPresetItem>) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    nativeHandle = handle
+                    coreInitPending = false
+                    settingsJson = json
+                    settingsAccountKey = acct
+                    builtinSkins = skins
+                    // AND13b-1: Bind migration outcome listener on BOTH init branches independent of activeTab,
+                    // and replay any buffered success/account_changed outcome immediately on non-Tab-0 tabs
+                    // (while keeping failure outcomes buffered for Tab 0's migration card)!
+                    val pendingMigrate = ensureLegacyMigrateListenerRegistered()
+                    renderActiveTab()
+                    refreshExtraDictsAsync()
+                    if (activeTab != 0 && pendingMigrate != null &&
+                        (pendingMigrate.ok || pendingMigrate.errStr == "no_legacy_session" || pendingMigrate.errStr == "account_changed")
+                    ) {
+                        applyLegacyMigrateOutcomeOnUi(pendingMigrate)
+                    }
+                }
+            }
+            if (!consistent && h != 0L) {
+                // Fall back to serial coreIo to obtain an atomic post-migration snapshot
+                XingYuCoreHolder.coreIo.execute {
+                    val safeJson = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
+                    val safeAcct = XingYuCoreHolder.accountSessionKey(h)
+                    val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
+                    finishInitOnUi(h, safeJson, safeAcct, skins)
+                }
+                return@Runnable
+            }
+            val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
+            finishInitOnUi(h, sJson, acctKey, skins)
         }
         if (XingYuCoreHolder.existingHandle() != 0L) {
             Thread(initTask, "XingYuSettingsInit").start()
@@ -225,35 +273,57 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        runCatching { activeDeleteDialog?.dismiss() }
-        activeDeleteDialog = null
         extraDictsContainer = null
+        migrateCardView = null
+        migrateMergeBtn = null
+        migrateDetachBtn = null
+        migrateStatusTv = null
+        synchronized(legacyMigrationLock) {
+            // AND14a: Match listener identity before unregistering so an older dying Activity never clears a newer instance!
+            if (myLegacyMigrateListener != null && activeLegacyMigrateListener === myLegacyMigrateListener) {
+                activeLegacyMigrateListener = null
+            }
+        }
+        myLegacyMigrateListener = null
         // AND05: Do NOT shut down process-wide XingYuCoreHolder.coreIo so queued settings saves complete & notify IME!
         updateExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun reloadDataAsync(onDone: (() -> Unit)? = null) {
+    private fun reloadDataAsync(onDone: ((Boolean) -> Unit)? = null) {
         val h = nativeHandle
         if (h == 0L) {
-            onDone?.invoke()
+            onDone?.invoke(false)
             return
         }
         val reqGen = ++settingsOpGen
         XingYuCoreHolder.coreIo.execute {
-            val sJson = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
-            val sessJson = runCatching { JSONObject(XingYuNative.getSessionJson(h)) }.getOrElse { JSONObject() }
+            val sJson = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
             val acctKey = XingYuCoreHolder.accountSessionKey(h)
+            // AND14a: Capture legacyMigrationSeq on serial coreIo AFTER reading snapshot so a pre-migration
+            // reload callback can NEVER mistakenly consume a later migration outcome!
+            val observedMigrateSeq = synchronized(legacyMigrationLock) { legacyMigrationSeq }
             val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (reqGen == settingsOpGen) {
-                    settingsJson = sJson
-                    sessionJson = sessJson
+                val applied = (reqGen == settingsOpGen && sJson != null && acctKey != null)
+                if (applied) {
+                    settingsJson = sJson!!
                     settingsAccountKey = acctKey
                 }
                 builtinSkins = skins
-                onDone?.invoke()
+                onDone?.invoke(applied)
+                // AND14a: Only finalize a buffered successful migration outcome when this snapshot was read
+                // strictly AFTER that migration completed on coreIo!
+                if (applied) {
+                    val pending = synchronized(legacyMigrationLock) { pendingLegacyMigrateResult }
+                    if (pending != null &&
+                        observedMigrateSeq >= pending.seq &&
+                        (pending.ok || pending.errStr == "no_legacy_session" || pending.errStr == "account_changed")
+                    ) {
+                        finalizeAppliedLegacyMigrateSuccess(pending)
+                    }
+                }
             }
         }
     }
@@ -285,6 +355,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveSettingsPatch(
         toastMsg: String? = null,
         consentField: String? = null,
+        aiRevokeGenAtEnqueue: Long? = null,
         onDone: ((Boolean) -> Unit)? = null,
         patch: (JSONObject) -> Unit,
     ) {
@@ -294,17 +365,28 @@ class MainActivity : AppCompatActivity() {
             onDone?.invoke(false)
             return
         }
-        val opGen = ++settingsOpGen
         val expectedAcct = settingsAccountKey
+        if (expectedAcct == null) {
+            toast("账号状态未就绪，正在刷新配置")
+            reloadDataAsync { applied -> if (applied) renderActiveTab() }
+            onDone?.invoke(false)
+            return
+        }
+        val opGen = ++settingsOpGen
         val appCtx = applicationContext
         // Optimistically update local mirror for immediate UI feedback
         runCatching { patch(settingsJson) }
         XingYuCoreHolder.coreIo.execute {
             val liveAcct = XingYuCoreHolder.accountSessionKey(h)
-            if (liveAcct != expectedAcct) {
+            if (liveAcct == null || liveAcct != expectedAcct) {
+                // AND13b-1: ONLY release aiRevokedPending when liveAcct is CONFIRMED switched to another real account!
+                // When liveAcct == null (transient read error / unknown account state), keep fail-closed revocation active!
+                if (consentField == "ai.enabled" && liveAcct != null) {
+                    aiRevokeGenAtEnqueue?.let { XingYuCoreHolder.clearAiRevokedIfGenMatches(it) }
+                }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    reloadDataAsync { renderActiveTab() }
+                    reloadDataAsync { applied -> if (applied) renderActiveTab() }
                     onDone?.invoke(false)
                 }
                 return@execute
@@ -312,10 +394,14 @@ class MainActivity : AppCompatActivity() {
             val latest = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
             if (latest == null) {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.add(consentField)
+                val observedMigrateSeq = synchronized(legacyMigrationLock) { legacyMigrationSeq }
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         toast("读取最新配置失败")
-                        if (opGen == settingsOpGen) renderActiveTab()
+                        if (opGen == settingsOpGen) {
+                            renderActiveTab()
+                            dispatchPendingMigrateReloadIfObserved(observedMigrateSeq)
+                        }
                     }
                     onDone?.invoke(false)
                 }
@@ -326,7 +412,13 @@ class MainActivity : AppCompatActivity() {
             val authoritativeAfter = if (ok) {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.remove(consentField)
                 if (consentField == "ai.enabled") {
-                    XingYuCoreHolder.aiRevokedPending = !(latest.optJSONObject("ai")?.optBoolean("enabled", false) == true)
+                    val enabledNow = latest.optJSONObject("ai")?.optBoolean("enabled", false) == true
+                    if (enabledNow) {
+                        // AND13b: Only clear aiRevokedPending if no newer revocation occurred since this enable toggle!
+                        aiRevokeGenAtEnqueue?.let { XingYuCoreHolder.clearAiRevokedIfGenMatches(it) }
+                    } else {
+                        XingYuCoreHolder.aiRevokedPending = true
+                    }
                 }
                 // AND05: Always notify IME from process-wide coreIo regardless of Activity lifecycle!
                 XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
@@ -335,6 +427,7 @@ class MainActivity : AppCompatActivity() {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.add(consentField)
                 runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
             }
+            val observedMigrateSeq = synchronized(legacyMigrationLock) { legacyMigrationSeq }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (ok) {
@@ -349,8 +442,21 @@ class MainActivity : AppCompatActivity() {
                     }
                     toast("保存配置失败")
                 }
+                if (opGen == settingsOpGen) {
+                    dispatchPendingMigrateReloadIfObserved(observedMigrateSeq)
+                }
                 onDone?.invoke(ok)
             }
+        }
+    }
+
+    private fun dispatchPendingMigrateReloadIfObserved(observedMigrateSeq: Long) {
+        val pending = synchronized(legacyMigrationLock) { pendingLegacyMigrateResult }
+        if (pending != null &&
+            observedMigrateSeq >= pending.seq &&
+            (pending.ok || pending.errStr == "no_legacy_session" || pending.errStr == "account_changed")
+        ) {
+            applyLegacyMigrateOutcomeOnUi(pending)
         }
     }
 
@@ -384,7 +490,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderTabs() {
         tabRow.removeAllViews()
-        val titles = listOf("输入方案", "13套皮肤", "AI 混输", "云同步", "更新关于")
+        val titles = listOf("输入方案", "13套皮肤", "AI 混输", "更新关于")
         titles.forEachIndexed { idx, title ->
             val selected = idx == activeTab
             val tv = TextView(this).apply {
@@ -419,13 +525,13 @@ class MainActivity : AppCompatActivity() {
         switchImeBtn = null
         extraDictsContainer = null
         contentContainer.removeAllViews()
-        if (coreInitPending && activeTab != 4) {
+        if (coreInitPending && activeTab != 3) {
             val loadingCard = makeCard("星语输入法")
             loadingCard.addView(makeSubtitle("正在初始化本地核心引擎与词库配置…"))
             contentContainer.addView(loadingCard)
             return
         }
-        if (nativeHandle == 0L && activeTab != 4) {
+        if (nativeHandle == 0L && activeTab != 3) {
             val errCard = makeCard("⚠️ 核心引擎初始化异常")
             errCard.addView(makeSubtitle(
                 "未能加载原生拼音引擎 (libxingyu_ffi.so)：${XingYuCoreHolder.nativeLoadError ?: "架构不兼容或安装不完整"}。\n" +
@@ -438,12 +544,291 @@ class MainActivity : AppCompatActivity() {
             0 -> renderInputTab()
             1 -> renderSkinsTab()
             2 -> renderAiTab()
-            3 -> renderAccountTab()
             else -> renderPrivacyTab()
         }
     }
 
+    // AND13a/b: Strict literal IP / localhost / .local transport validation (zero DNS on UI thread, zero prefix spoofing,
+    // and disallow storing an API token without an explicit endpoint origin!).
+    private fun validateAiEndpointTransport(rawUrl: String, rawToken: String): String? {
+        val url = rawUrl.trim()
+        val token = rawToken.trim()
+        if (url.isEmpty()) {
+            return if (token.isNotEmpty()) "❌ 请先填写 AI 推理接口地址再保存 API Token" else null
+        }
+        val uri = runCatching { URI(url) }.getOrNull() ?: return "❌ AI 接口地址格式无效"
+        val scheme = uri.scheme?.lowercase() ?: ""
+        if (scheme != "http" && scheme != "https") return "❌ AI 接口仅支持 http:// 或 https:// 协议"
+        val hostRaw = uri.host?.trim()?.trimStart('[')?.trimEnd(']') ?: ""
+        if (hostRaw.isEmpty()) return "❌ AI 接口地址缺少主机名"
+        if (scheme == "http" && token.isNotEmpty()) {
+            val isLocalOrPrivate = isStrictPrivateOrLoopbackHost(hostRaw)
+            if (!isLocalOrPrivate) {
+                return "❌ 安全策略：公网地址禁止通过明文 HTTP 发送 API Token，请改用 HTTPS 或清空密钥"
+            }
+        }
+        return null
+    }
+
+    private fun isStrictPrivateOrLoopbackHost(hostRaw: String): Boolean {
+        val h = hostRaw.trimEnd('.').lowercase()
+        if (h == "localhost" || (h.length > 6 && h.endsWith(".local"))) return true
+        // AND13a: Strict canonical ASCII decimal IPv4 octets 0..255 (reject multi-digit leading zeros to match WHATWG URL spec!)
+        val v4Parts = h.split('.')
+        if (v4Parts.size == 4 && v4Parts.all { part ->
+                part.isNotEmpty() && part.length <= 3 &&
+                    part.all { it in '0'..'9' } &&
+                    (part.length == 1 || part[0] != '0')
+            }
+        ) {
+            val octets = v4Parts.map { it.toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            val a = octets[0]
+            val b = octets[1]
+            return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+        }
+        // Strict literal IPv6 parsing (only when colon-separated hex/dot literal — zero DNS resolution!)
+        if (h.contains(':') && h.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+            val addr = runCatching { java.net.InetAddress.getByName(h) }.getOrNull() ?: return false
+            val bytes = addr.address
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress) return true
+            if (bytes.size == 16) {
+                val first = bytes[0].toInt() and 0xFF
+                if ((first and 0xFE) == 0xFC) return true // IPv6 ULA fc00::/7
+            }
+            if (bytes.size == 4) {
+                val a = bytes[0].toInt() and 0xFF
+                val b = bytes[1].toInt() and 0xFF
+                return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+            }
+        }
+        return false
+    }
+
+    private fun updateMigrateCardUi(enabled: Boolean, statusText: String? = null) {
+        migrateMergeBtn?.let {
+            it.isEnabled = enabled
+            it.alpha = if (enabled) 1f else 0.5f
+        }
+        migrateDetachBtn?.let {
+            it.isEnabled = enabled
+            it.alpha = if (enabled) 1f else 0.5f
+        }
+        if (statusText != null) {
+            migrateStatusTv?.text = statusText
+        }
+    }
+
+    private fun finalizeAppliedLegacyMigrateSuccess(outcome: LegacyMigrateOutcome) {
+        if (isFinishing || isDestroyed) return
+        val claimed = synchronized(legacyMigrationLock) {
+            if (pendingLegacyMigrateResult?.seq == outcome.seq) {
+                pendingLegacyMigrateResult = null
+                true
+            } else {
+                false
+            }
+        }
+        if (!claimed) return
+        toast(
+            when {
+                outcome.errStr == "account_changed" -> "账号状态已变更，已取消旧会话操作并刷新配置"
+                outcome.errStr == "no_legacy_session" -> "旧会话已处理，无需重复操作"
+                outcome.merge -> "已合并旧账号词库至本机并解绑"
+                else -> "已解绑旧账号并切回原本地词库"
+            }
+        )
+        migrateCardView?.let { cardView ->
+            (cardView.parent as? ViewGroup)?.removeView(cardView)
+        }
+        migrateCardView = null
+        migrateMergeBtn = null
+        migrateDetachBtn = null
+        migrateStatusTv = null
+        // AND13b: Rebuild active tab cleanly on account_changed (re-renders migration card if another legacy
+        // session exists, or refreshes AI tab if user switched to Tab 2 during migration!)
+        if (outcome.errStr == "account_changed" || activeTab == 2) {
+            renderActiveTab()
+        }
+    }
+
+    private fun applyLegacyMigrateOutcomeOnUi(outcome: LegacyMigrateOutcome) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val stillPending = synchronized(legacyMigrationLock) {
+                pendingLegacyMigrateResult?.seq == outcome.seq
+            }
+            if (!stillPending) return@runOnUiThread
+            if (outcome.ok || outcome.errStr == "no_legacy_session" || outcome.errStr == "account_changed") {
+                if (inFlightMigrateReloadSeq == outcome.seq) return@runOnUiThread
+                inFlightMigrateReloadSeq = outcome.seq
+                reloadDataAsync { applied ->
+                    if (inFlightMigrateReloadSeq == outcome.seq) {
+                        inFlightMigrateReloadSeq = 0L
+                    }
+                    if (isFinishing || isDestroyed || !applied) return@reloadDataAsync
+                    // AND14a: Clear pending result ONLY AFTER reloadDataAsync actually applied authoritative state!
+                    finalizeAppliedLegacyMigrateSuccess(outcome)
+                }
+            } else {
+                // AND14a + AND13b-1: Consume failure ONLY when the migration card is actively visible on Tab 0;
+                // otherwise keep pendingLegacyMigrateResult buffered for Tab 0, AND re-render AI tab if active
+                // so Tab 2 immediately exits the disabled "迁移中" state!
+                val cardVisible = activeTab == 0 && migrateCardView != null && migrateCardView?.isAttachedToWindow == true
+                if (!cardVisible) {
+                    if (activeTab == 2) {
+                        renderActiveTab()
+                    }
+                    return@runOnUiThread
+                }
+                val claimed = synchronized(legacyMigrationLock) {
+                    if (pendingLegacyMigrateResult?.seq == outcome.seq) {
+                        pendingLegacyMigrateResult = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!claimed) return@runOnUiThread
+                updateMigrateCardUi(true, "❌ 处理旧会话失败：${outcome.errStr.ifBlank { "请重试" }}")
+            }
+        }
+    }
+
+    private fun ensureLegacyMigrateListenerRegistered(): LegacyMigrateOutcome? {
+        val listener = myLegacyMigrateListener ?: { outcome: LegacyMigrateOutcome ->
+            applyLegacyMigrateOutcomeOnUi(outcome)
+        }.also { myLegacyMigrateListener = it }
+        return synchronized(legacyMigrationLock) {
+            activeLegacyMigrateListener = listener
+            pendingLegacyMigrateResult
+        }
+    }
+
+    private fun renderLegacySessionMigrationCardIfNeeded() {
+        val h = nativeHandle
+        if (h == 0L) return
+        // AND14a + AND13b-1: Always ensure listener is bound & replay any buffered migration result BEFORE
+        // checking logged_in, because a completed migration during Activity recreation already cleared logged_in!
+        val replayResult = ensureLegacyMigrateListenerRegistered()
+        val cardAcctKey = XingYuCoreHolder.accountSessionKey(h)
+        val sess = runCatching { JSONObject(XingYuNative.getSessionJson(h)) }.getOrNull()
+        if (cardAcctKey == null || cardAcctKey == "local" || sess == null || sess.opt("logged_in") != true) {
+            replayResult?.let { applyLegacyMigrateOutcomeOnUi(it) }
+            return
+        }
+        val username = (sess.optJSONObject("user")?.opt("username") as? String)?.ifBlank { "旧账号" } ?: "旧账号"
+        val card = makeCard("检测到旧版云账号会话（$username）")
+        card.addView(makeSubtitle(
+            "v1.1.0 Android 版已切换为纯本地离线存储。您可将旧账号专属词库无损合并至本机，或仅解除绑定并切回原本地词库（原账号目录仍保留在设备中）。"
+        ))
+        val statusTv = makeSubtitle("")
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        fun runMigrate(merge: Boolean) {
+            val bufferedPending: LegacyMigrateOutcome?
+            synchronized(legacyMigrationLock) {
+                if (legacyMigrationInFlight) return
+                bufferedPending = pendingLegacyMigrateResult
+                if (bufferedPending == null) {
+                    if (settingsAccountKey == null || settingsAccountKey != cardAcctKey) {
+                        // Do not mark in-flight when account key is unknown or already changed
+                    } else {
+                        legacyMigrationInFlight = true
+                    }
+                }
+            }
+            if (bufferedPending != null) {
+                applyLegacyMigrateOutcomeOnUi(bufferedPending)
+                return
+            }
+            if (settingsAccountKey == null || settingsAccountKey != cardAcctKey) {
+                toast("账号状态未就绪或已变更，正在刷新配置")
+                reloadDataAsync { applied -> if (applied) renderActiveTab() }
+                return
+            }
+            updateMigrateCardUi(false, "正在处理旧会话...")
+            val appCtx = applicationContext
+            XingYuCoreHolder.coreIo.execute {
+                // AND13b: Re-verify non-null live account key matches the bound migration card BEFORE executing candidateAction!
+                // Route account-change cancellation through pendingLegacyMigrateResult + activeLegacyMigrateListener
+                // so even if Activity recreated mid-flight, the new Activity cleanly unlocks & refreshes!
+                val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+                if (liveAcct == null || liveAcct != cardAcctKey) {
+                    val cancelOutcome: LegacyMigrateOutcome
+                    val liveListener: ((LegacyMigrateOutcome) -> Unit)?
+                    synchronized(legacyMigrationLock) {
+                        legacyMigrationInFlight = false
+                        legacyMigrationSeq += 1L
+                        cancelOutcome = LegacyMigrateOutcome(legacyMigrationSeq, merge, false, "account_changed")
+                        pendingLegacyMigrateResult = cancelOutcome
+                        liveListener = activeLegacyMigrateListener
+                    }
+                    liveListener?.invoke(cancelOutcome)
+                    return@execute
+                }
+                val action = if (merge) "migrate_legacy_merge" else "migrate_legacy_detach"
+                val reply = runCatching {
+                    JSONObject(XingYuNative.candidateAction(h, action, "", "", "", 1, ""))
+                }.getOrNull()
+                val ok = reply?.optBoolean("ok", false) == true
+                val errStr = reply?.optString("error", "") ?: ""
+                if (ok) {
+                    XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                }
+                val outcome: LegacyMigrateOutcome
+                val liveListener: ((LegacyMigrateOutcome) -> Unit)?
+                synchronized(legacyMigrationLock) {
+                    legacyMigrationInFlight = false
+                    legacyMigrationSeq += 1L
+                    outcome = LegacyMigrateOutcome(legacyMigrationSeq, merge, ok, errStr)
+                    // AND14a: ALWAYS buffer outcome until a live Activity claims it on UI thread!
+                    pendingLegacyMigrateResult = outcome
+                    liveListener = activeLegacyMigrateListener
+                }
+                liveListener?.invoke(outcome)
+            }
+        }
+
+        val btnMerge = makeActionButton("合并词库并解绑", primary = true) { runMigrate(true) }
+        val btnDetach = makeActionButton("仅解绑", primary = false) { runMigrate(false) }
+        migrateCardView = card
+        migrateMergeBtn = btnMerge
+        migrateDetachBtn = btnDetach
+        migrateStatusTv = statusTv
+        if (legacyMigrationInFlight) {
+            updateMigrateCardUi(false, "正在处理旧会话...")
+        }
+        row.addView(btnMerge)
+        row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        row.addView(btnDetach)
+        card.addView(row)
+        card.addView(statusTv)
+        contentContainer.addView(card)
+        // AND13b-1: Exactly-once replay — if already attached, replay now; otherwise replay once on attach!
+        if (card.isAttachedToWindow) {
+            replayResult?.let { applyLegacyMigrateOutcomeOnUi(it) }
+        } else {
+            card.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    val pending = synchronized(legacyMigrationLock) { pendingLegacyMigrateResult }
+                    if (pending != null) {
+                        applyLegacyMigrateOutcomeOnUi(pending)
+                    }
+                }
+                override fun onViewDetachedFromWindow(v: View) {}
+            })
+        }
+    }
+
     private fun renderInputTab() {
+        // AND14: One-time migration or detachment card for upgraded v1.0.x users with legacy auth_session.json
+        renderLegacySessionMigrationCardIfNeeded()
+
         // 1. Setup Wizard Card
         val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
         val enabled = runCatching { imm.enabledInputMethodList.any { it.packageName == packageName } }.getOrDefault(false)
@@ -487,8 +872,103 @@ class MainActivity : AppCompatActivity() {
         })
         contentContainer.addView(setupCard)
 
-        // 2. Quanpin vs Shuangpin Card
+        // 1.5 Mobile Layout & Touch Feel Card (iOS / Gboard flagship essentials)
         val inputObj = settingsJson.optJSONObject("input") ?: JSONObject().also { settingsJson.put("input", it) }
+        val mobileLayout = inputObj.optString("mobile_layout", "qwerty")
+        val kbHeight = inputObj.optString("keyboard_height", "normal")
+        val oneHanded = inputObj.optString("one_handed_mode", "off")
+
+        val layoutCard = makeCard("键盘布局与触控手感（对标系统原生键盘）")
+        layoutCard.addView(makeSubtitle("中文输入布局（英语、日语与密码框自动保持 26 键，键盘工具栏亦可一键切换）："))
+        val layoutRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        layoutRow.addView(makeActionButton("26 键全键盘", primary = mobileLayout != "t9") {
+            saveSettingsPatch("已切换为 26 键全键盘") { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("mobile_layout", "qwerty")
+            }
+            renderActiveTab()
+        })
+        layoutRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        layoutRow.addView(makeActionButton("九宫格 (T9)", primary = mobileLayout == "t9") {
+            saveSettingsPatch("已切换为九宫格 T9 键盘") { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("mobile_layout", "t9")
+            }
+            renderActiveTab()
+        })
+        layoutCard.addView(layoutRow)
+
+        layoutCard.addView(makeSubtitle("键盘高度："))
+        val heightRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        listOf("compact" to "紧凑", "normal" to "标准", "tall" to "舒适").forEachIndexed { i, (id, lbl) ->
+            if (i > 0) heightRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            heightRow.addView(makeActionButton(lbl, primary = kbHeight == id) {
+                saveSettingsPatch("键盘高度已设为$lbl") { root ->
+                    (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                        .put("keyboard_height", id)
+                }
+                renderActiveTab()
+            })
+        }
+        layoutCard.addView(heightRow)
+
+        layoutCard.addView(makeSubtitle("竖屏单手模式："))
+        val handRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        listOf("off" to "关闭", "left" to "左手", "right" to "右手").forEachIndexed { i, (id, lbl) ->
+            if (i > 0) handRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            handRow.addView(makeActionButton(lbl, primary = oneHanded == id) {
+                saveSettingsPatch("单手模式：$lbl") { root ->
+                    (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                        .put("one_handed_mode", id)
+                }
+                renderActiveTab()
+            })
+        }
+        layoutCard.addView(handRow)
+
+        layoutCard.addView(makeSwitchRow("联想词预测（上屏后自动预测下一个字/词）", inputObj.optBoolean("next_word_prediction", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("next_word_prediction", v)
+            }
+        })
+        layoutCard.addView(makeSwitchRow("英文句首自动大写", inputObj.optBoolean("auto_capitalize", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("auto_capitalize", v)
+            }
+        })
+        layoutCard.addView(makeSwitchRow("英文连按两次空格输入句号", inputObj.optBoolean("double_space_period", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("double_space_period", v)
+            }
+        })
+        layoutCard.addView(makeSwitchRow("按键震动触感反馈", inputObj.optBoolean("haptic_feedback", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("haptic_feedback", v)
+            }
+        })
+        layoutCard.addView(makeSwitchRow("按键弹出放大预览", inputObj.optBoolean("key_popup_preview", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("key_popup_preview", v)
+            }
+        })
+        layoutCard.addView(makeSubtitle("提示：空闲时左右滑动空格键可精细移动光标；长按顶行字母 Q–P 可直接输入数字 1–0。"))
+        contentContainer.addView(layoutCard)
+
+        // 2. Quanpin vs Shuangpin Card
         val mode = inputObj.optString("input_mode", "quanpin")
         val scheme = inputObj.optString("shuangpin_scheme", "xiaohe")
 
@@ -616,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
         // 4. All 7 Official Wanxiang Optional Specialty Dictionaries (AND15 + AND28: isolated sub-container + master toggle)
         val dictObj = settingsJson.optJSONObject("dict") ?: JSONObject().also { settingsJson.put("dict", it) }
         val extraCard = makeCard("万象官方专业扩展词库（7 大领域按需自选）")
-        extraCard.addView(makeSubtitle("个人词库严格隔离：未登录仅存本机，登录后仅同步至本人账号，绝不共享。下方为开源官方专业词库，按需点击下载启用："))
+        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储（无需登录账号）。下方为开源官方专业词库，按需点击下载启用："))
         extraCard.addView(makeSwitchRow("启用扩展专业词库总开关", dictObj.optBoolean("use_extended_dicts", true)) { v ->
             saveSettingsPatch(if (v) "已开启专业扩展词库" else "已停用专业扩展词库", onDone = { ok ->
                 if (ok) {
@@ -849,11 +1329,36 @@ class MainActivity : AppCompatActivity() {
     private fun renderAiTab() {
         val aiObj = settingsJson.optJSONObject("ai") ?: JSONObject().also { settingsJson.put("ai", it) }
         val card = makeCard("中·英·日 AI 混输（按需显式触发）")
-        card.addView(makeSubtitle("平时打字绝不自动联网；仅在主动点击候选栏「✨AI」时，才将当前拼音串发送到您配置的自托管 NAS / Ollama / OpenAI 兼容接口。"))
+        card.addView(makeSubtitle("平时打字绝不自动联网；仅在主动点击候选栏「✨AI」时，才将当前拼音串发送到您配置的兼容星语转换协议（POST /v1/convert）的本机或私有 NAS 推理网关。"))
+
+        // AND13b-1: Gate BOTH the ai.enabled consent toggle AND the endpoint/token form behind a valid
+        // non-null settingsAccountKey AND idle migration state so toggling during migration or unknown state
+        // can never set global aiRevokedPending while the underlying settings write is rejected!
+        val formAccountKey = settingsAccountKey
+        val migrationBusy = synchronized(legacyMigrationLock) { legacyMigrationInFlight }
+        if (formAccountKey == null || migrationBusy) {
+            card.addView(makeSubtitle(
+                if (migrationBusy) "⏳ 旧账号会话正在迁移中，完成后将自动刷新配置。"
+                else "⏳ 正在校验当前配置归属，请稍候或点击下方刷新后再配置 AI 开关、节点与密钥。"
+            ))
+            card.addView(makeActionButton("刷新配置状态", primary = false) {
+                reloadDataAsync { applied -> if (applied) renderActiveTab() }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
+                    topMargin = dp(8)
+                }
+            })
+            contentContainer.addView(card)
+            return
+        }
 
         card.addView(makeSwitchRow("启用 AI 混输按钮", aiObj.optBoolean("enabled", false)) { v ->
-            if (!v) XingYuCoreHolder.aiRevokedPending = true
-            saveSettingsPatch(consentField = "ai.enabled") { root ->
+            val revokeGen = if (!v) {
+                XingYuCoreHolder.markAiRevoked()
+            } else {
+                XingYuCoreHolder.currentAiRevokeGen()
+            }
+            saveSettingsPatch(consentField = "ai.enabled", aiRevokeGenAtEnqueue = revokeGen) { root ->
                 (root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }).put("enabled", v)
             }
         })
@@ -867,400 +1372,186 @@ class MainActivity : AppCompatActivity() {
         card.addView(urlInput)
         card.addView(tokenInput)
 
-        // AND05: Never carry over an old endpoint's API token when the user switches to a different origin!
-        fun applyAiFieldsSafely(): Pair<String, String>? {
+        // AND13b: Serialize AI credential save & health test strictly via `aiOpInFlight` and re-verify origin/token
+        // ownership against LIVE persisted settings inside `coreIo` BEFORE committing or probing!
+        var saveBtnRef: TextView? = null
+        var testBtnRef: TextView? = null
+        fun setAiButtonsEnabled(enabled: Boolean) {
+            aiOpInFlight = !enabled
+            saveBtnRef?.isEnabled = enabled
+            saveBtnRef?.alpha = if (enabled) 1f else 0.5f
+            testBtnRef?.isEnabled = enabled
+            testBtnRef?.alpha = if (enabled) 1f else 0.5f
+        }
+
+        fun runSerializedAiSaveAndOptionalTest(runTest: Boolean) {
+            if (aiOpInFlight) return
+            val h = nativeHandle
+            if (h == 0L) {
+                statusTv.text = "❌ 核心引擎未加载"
+                return
+            }
+            if (settingsAccountKey == null || settingsAccountKey != formAccountKey) {
+                statusTv.text = "⚠️ 账号状态未就绪或已变更，正在刷新配置表单"
+                reloadDataAsync { applied -> if (applied) renderActiveTab() }
+                return
+            }
+            val expectedAcct: String = formAccountKey
+            val startRevokeGen = XingYuCoreHolder.currentAiRevokeGen()
             val newUrl = urlInput.text.toString().trim()
             val newOrigin = extractEndpointOrigin(newUrl)
-            val newToken = tokenInput.text.toString().trim()
-            val originChanged = savedOrigin.isNotEmpty() && newOrigin != savedOrigin
-            if (originChanged && savedToken.isNotEmpty() && newToken == savedToken) {
-                tokenInput.setText("")
-                savedOrigin = newOrigin
-                savedToken = ""
-                saveSettingsPatch { root ->
-                    val ai = root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }
-                    ai.put("endpoint_url", newUrl)
-                    ai.put("api_token", "")
-                }
-                statusTv.text = "⚠️ 检测到 AI 节点来源已变更，为防凭证泄露已清空旧 Token；如需鉴权请填写新节点 Token 后再操作"
-                return null
+            val rawToken = tokenInput.text.toString().trim()
+
+            // AND13b: Treat empty-to-non-empty origin (e.g. legacy originless token) as origin mismatch too!
+            val localOriginChanged = newOrigin != savedOrigin
+            val localMustClear = localOriginChanged && savedToken.isNotEmpty() && rawToken == savedToken
+            val candidateToken = if (localMustClear) "" else rawToken
+            validateAiEndpointTransport(newUrl, candidateToken)?.let { err ->
+                statusTv.text = err
+                return
             }
-            savedOrigin = newOrigin
-            savedToken = newToken
-            return newUrl to newToken
+            if (runTest && !localMustClear) {
+                val currentAiEnabled = settingsJson.optJSONObject("ai")?.optBoolean("enabled", false) == true
+                if (!currentAiEnabled || XingYuCoreHolder.aiRevokedPending) {
+                    statusTv.text = "⚠️ 请先开启上方「启用 AI 混输按钮」后再手动检测连通性"
+                    return
+                }
+                if (newUrl.isEmpty()) {
+                    statusTv.text = "⚠️ 请先填写 AI 推理接口地址"
+                    return
+                }
+            }
+
+            setAiButtonsEnabled(false)
+            val scheme = runCatching { URI(newUrl).scheme?.lowercase() }.getOrNull() ?: ""
+            statusTv.text = when {
+                localMustClear -> "正在清空跨来源旧 Token…"
+                runTest && scheme == "http" -> "正在保存并检测局域网明文 HTTP 接口连通性..."
+                runTest -> "正在保存并检测接口连通性..."
+                else -> "正在保存 AI 配置..."
+            }
+            val appCtx = applicationContext
+            XingYuCoreHolder.coreIo.execute {
+                // AND13b: Verify non-null bound account session BEFORE writing so a queued legacy-session migration never gets clobbered!
+                val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+                if (liveAcct == null || liveAcct != expectedAcct) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "⚠️ 账号状态已变更，已取消旧表单保存"
+                        reloadDataAsync { applied -> if (applied) renderActiveTab() }
+                    }
+                    return@execute
+                }
+                val liveSettings = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
+                if (liveSettings == null) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "❌ 读取最新配置失败，已中止操作"
+                    }
+                    return@execute
+                }
+                val liveAi = liveSettings.optJSONObject("ai") ?: JSONObject().also { liveSettings.put("ai", it) }
+                val diskOrigin = extractEndpointOrigin(liveAi.optString("endpoint_url", ""))
+                val diskToken = liveAi.optString("api_token", "").trim()
+                val liveOriginChanged = newOrigin != diskOrigin
+                val mustClearOldToken = localMustClear || (liveOriginChanged && diskToken.isNotEmpty() && rawToken == diskToken)
+                val effectiveToken = if (mustClearOldToken) "" else rawToken
+
+                validateAiEndpointTransport(newUrl, effectiveToken)?.let { err ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        setAiButtonsEnabled(true)
+                        statusTv.text = err
+                    }
+                    return@execute
+                }
+
+                liveAi.put("endpoint_url", newUrl)
+                liveAi.put("api_token", effectiveToken)
+                val savedOk = runCatching { XingYuNative.updateSettingsJson(h, liveSettings.toString()) == 1 }.getOrDefault(false)
+                if (!savedOk) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "❌ 保存配置失败，请重试"
+                    }
+                    return@execute
+                }
+                XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+
+                if (mustClearOldToken) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        settingsJson = liveSettings
+                        savedOrigin = newOrigin
+                        savedToken = ""
+                        tokenInput.setText("")
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "⚠️ 检测到 AI 节点来源已变更或存在无来源旧凭证，为防凭证泄露已清空旧 Token；如需鉴权请填写新节点 Token 后再操作"
+                    }
+                    return@execute
+                }
+
+                if (!runTest) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        settingsJson = liveSettings
+                        savedOrigin = newOrigin
+                        savedToken = effectiveToken
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "✅ 配置已保存"
+                        toast("AI 混输配置已保存")
+                    }
+                    return@execute
+                }
+
+                // AND13b: Re-verify account session, revoke generation, and live enabled flag BEFORE probing!
+                val stillValid = XingYuCoreHolder.accountSessionKey(h) == expectedAcct &&
+                    !XingYuCoreHolder.aiRevokedPending &&
+                    XingYuCoreHolder.currentAiRevokeGen() == startRevokeGen &&
+                    liveAi.optBoolean("enabled", false) &&
+                    newUrl.isNotEmpty() &&
+                    validateAiEndpointTransport(newUrl, effectiveToken) == null
+                if (!stillValid) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        settingsJson = liveSettings
+                        savedOrigin = newOrigin
+                        savedToken = effectiveToken
+                        setAiButtonsEnabled(true)
+                        statusTv.text = "⚠️ AI 配置已变更或开关已关闭，已取消本次检测"
+                    }
+                    return@execute
+                }
+                val res = runCatching { JSONObject(XingYuNative.aiHealth(h)) }.getOrNull()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    settingsJson = liveSettings
+                    savedOrigin = newOrigin
+                    savedToken = effectiveToken
+                    setAiButtonsEnabled(true)
+                    val ok = res?.optBoolean("reachable", false) == true
+                    val ms = res?.optLong("latency_ms", 0) ?: 0
+                    val detail = res?.optString("detail", "") ?: ""
+                    statusTv.text = if (ok) "✅ 接口在线 · 延迟 ${ms}ms" else "❌ 未连通：$detail"
+                }
+            }
         }
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, dp(4))
         }
-        btnRow.addView(makeActionButton("保存配置", primary = true) {
-            val (newUrl, newToken) = applyAiFieldsSafely() ?: return@makeActionButton
-            saveSettingsPatch("AI 混输配置已保存", onDone = { ok ->
-                if (ok) statusTv.text = "✅ 配置已保存"
-            }) { root ->
-                val ai = root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }
-                ai.put("endpoint_url", newUrl)
-                ai.put("api_token", newToken)
-            }
-        })
+        val saveBtn = makeActionButton("保存配置", primary = true) { runSerializedAiSaveAndOptionalTest(runTest = false) }
+        val testBtn = makeActionButton("检测连通性", primary = false) { runSerializedAiSaveAndOptionalTest(runTest = true) }
+        saveBtnRef = saveBtn
+        testBtnRef = testBtn
+        btnRow.addView(saveBtn)
         btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-        btnRow.addView(makeActionButton("检测连通性", primary = false) {
-            val (newUrl, newToken) = applyAiFieldsSafely() ?: return@makeActionButton
-            statusTv.text = "正在保存并检测接口连通性..."
-            val h = nativeHandle
-            saveSettingsPatch(onDone = { saved ->
-                if (!saved) {
-                    statusTv.text = "❌ 保存配置失败，已中止检测"
-                    return@saveSettingsPatch
-                }
-                XingYuCoreHolder.coreIo.execute {
-                    val res = runCatching { JSONObject(XingYuNative.aiHealth(h)) }.getOrNull()
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        val ok = res?.optBoolean("reachable", false) == true
-                        val ms = res?.optLong("latency_ms", 0) ?: 0
-                        val detail = res?.optString("detail", "") ?: ""
-                        statusTv.text = if (ok) "✅ 接口在线 · 延迟 ${ms}ms" else "❌ 未连通：$detail"
-                    }
-                }
-            }) { root ->
-                val ai = root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }
-                ai.put("endpoint_url", newUrl)
-                ai.put("api_token", newToken)
-            }
-        })
+        btnRow.addView(testBtn)
         card.addView(btnRow)
-        card.addView(statusTv)
-        contentContainer.addView(card)
-    }
-
-    private fun renderAccountTab() {
-        val syncObj = settingsJson.optJSONObject("sync") ?: JSONObject().also { settingsJson.put("sync", it) }
-        val sess = sessionJson
-        val loggedIn = sess.optBoolean("logged_in", false)
-
-        val card = makeCard("用户中心与五端无冲突云同步")
-        card.addView(makeSubtitle("支持自托管星语同步节点，在 Windows / macOS / Android / iOS / iPadOS 间漫游配置、皮肤与个人词库。\n🔒 隐私隔离：未登录仅存本机；登录后您的个人词库与置顶/删词仅按本人账号 ID 私有隔离同步，绝不共享给其他用户。"))
-
-        // SYNC07 / AND02 / AND17: Per-field consent toggles serialize strictly ahead of syncNow/auth on coreIo!
-        card.addView(makeSwitchRow("同步方案、皮肤与快捷键配置（自动剔除 AI 地址与 Token）", syncObj.optBoolean("sync_settings", true)) { v ->
-            saveSettingsPatch(consentField = "sync.sync_settings") { root ->
-                (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("sync_settings", v)
-            }
-        })
-        card.addView(makeSwitchRow("同步置顶 / 删词与自定义短语（CRDT）", syncObj.optBoolean("sync_prefs", true)) { v ->
-            saveSettingsPatch(consentField = "sync.sync_prefs") { root ->
-                (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("sync_prefs", v)
-            }
-        })
-        card.addView(makeSwitchRow("同步个人学习词频快照（仅本人账号私有）", syncObj.optBoolean("sync_userdb", true)) { v ->
-            saveSettingsPatch(consentField = "sync.sync_userdb") { root ->
-                (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("sync_userdb", v)
-            }
-        })
-        card.addView(makeSwitchRow("允许局域网自托管节点使用 HTTP 明文（默认强制 HTTPS）", syncObj.optBoolean("allow_lan_http", false)) { v ->
-            saveSettingsPatch(consentField = "sync.allow_lan_http") { root ->
-                (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("allow_lan_http", v)
-            }
-        })
-
-        val statusTv = makeSubtitle("")
-        if (loggedIn) {
-            val user = sess.optJSONObject("user") ?: JSONObject()
-            val boundAccountKey = settingsAccountKey
-            card.addView(makeSubtitle("已登录：${user.optString("username")} (${user.optString("email")})\n节点：${sess.optString("server_url")} · Rev.${sess.optLong("sync_rev", 0)}"))
-
-            val row1 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(10), 0, 0)
-            }
-            val appCtx = applicationContext
-            row1.addView(makeActionButton("立即五端同步", primary = true) {
-                statusTv.text = "正在同步..."
-                val h = nativeHandle
-                XingYuCoreHolder.coreIo.execute {
-                    // AND18: Verify live account session matches the UI account bound when the button was clicked!
-                    if (XingYuCoreHolder.accountSessionKey(h) != boundAccountKey) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            reloadDataAsync { renderActiveTab() }
-                        }
-                        return@execute
-                    }
-                    // AND02 + AND17: Abort if ANY sync.* consent toggle save failed earlier!
-                    if (XingYuCoreHolder.hasFailedSyncConsent()) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            statusTv.text = "❌ 同步授权开关上次保存失败，已中止同步，请重新确认授权开关"
-                        }
-                        return@execute
-                    }
-                    val res = runCatching { JSONObject(XingYuNative.syncNow(h)) }.getOrNull()
-                    val ok = res?.optBoolean("ok", false) == true
-                    if (ok) {
-                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
-                    }
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (ok) {
-                            // AND27: Invalidate extraDictsCache and refresh after syncNow pulls remote dict settings!
-                            extraDictsCache = null
-                            reloadDataAsync {
-                                statusTv.text = "✅ 同步完成"
-                                refreshExtraDictsAsync()
-                                if (activeTab == 3) renderActiveTab()
-                            }
-                        } else {
-                            statusTv.text = "❌ 同步失败：${res?.optString("error")}"
-                        }
-                    }
-                }
-            })
-            row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            row1.addView(makeActionButton("退出登录", primary = false) {
-                statusTv.text = "正在退出..."
-                val h = nativeHandle
-                XingYuCoreHolder.coreIo.execute {
-                    // AND18: Verify live account matches boundAccountKey before logging out!
-                    if (XingYuCoreHolder.accountSessionKey(h) != boundAccountKey) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            reloadDataAsync { renderActiveTab() }
-                        }
-                        return@execute
-                    }
-                    val ok = runCatching { XingYuNative.authLogout(h) == 1 }.getOrDefault(false)
-                    if (ok) {
-                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
-                    }
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (ok) {
-                            // AND01: Reload settingsJson & account session key immediately after logout!
-                            extraDictsCache = null
-                            reloadDataAsync {
-                                toast("已退出登录")
-                                if (activeTab == 3) renderActiveTab()
-                            }
-                        } else {
-                            statusTv.text = "❌ 退出登录失败，请稍后重试"
-                        }
-                    }
-                }
-            })
-            card.addView(row1)
-
-            val expectedUid = user.optString("user_id", "")
-            val expectedSrv = sess.optString("server_url", "")
-            card.addView(makeActionButton("永久注销并删除账号", primary = false, danger = true) {
-                runCatching { activeDeleteDialog?.dismiss() }
-                val dlg = AlertDialog.Builder(this)
-                    .setTitle("确认永久注销账号")
-                    .setMessage("此操作将立即从同步服务器永久删除您的账号（${user.optString("username")}）、设备绑定记录与云端词库偏好，且不可撤销。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("确认永久删除") { _, _ ->
-                        val h = nativeHandle
-                        XingYuCoreHolder.coreIo.execute {
-                            // AND31: Enforce allow_lan_http consent before sending deleteAccountFor to http:// servers!
-                            if (expectedSrv.lowercase().startsWith("http://")) {
-                                if (XingYuCoreHolder.hasFailedLanHttpConsent()) {
-                                    runOnUiThread {
-                                        if (!isFinishing && !isDestroyed) {
-                                            statusTv.text = "❌ 局域网 HTTP 授权开关上次保存失败，已中止注销，请重新确认开关"
-                                        }
-                                    }
-                                    return@execute
-                                }
-                                val allowHttp = runCatching {
-                                    JSONObject(XingYuNative.getSettingsJson(h)).optJSONObject("sync")?.optBoolean("allow_lan_http", false) == true
-                                }.getOrDefault(false)
-                                if (!allowHttp) {
-                                    runOnUiThread {
-                                        if (!isFinishing && !isDestroyed) {
-                                            statusTv.text = "❌ 当前未开启局域网 HTTP 授权，已阻止明文注销请求"
-                                        }
-                                    }
-                                    return@execute
-                                }
-                            }
-                            val res = runCatching {
-                                JSONObject(XingYuNative.deleteAccountFor(h, expectedUid, expectedSrv))
-                            }.getOrNull()
-                            val ok = res?.optBoolean("ok", false) == true
-                            if (ok) {
-                                XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
-                            }
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                if (ok) {
-                                    // AND01: Reload settingsJson & account session key immediately after account deletion!
-                                    extraDictsCache = null
-                                    reloadDataAsync {
-                                        toast("账号及云端数据已永久删除")
-                                        if (activeTab == 3) renderActiveTab()
-                                    }
-                                } else {
-                                    statusTv.text = "❌ 注销失败：${res?.optString("error")}"
-                                }
-                            }
-                        }
-                    }
-                    .create()
-                dlg.setOnDismissListener { if (activeDeleteDialog === dlg) activeDeleteDialog = null }
-                activeDeleteDialog = dlg
-                runCatching { dlg.show() }
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(42)
-                ).apply { topMargin = dp(10) }
-            })
-        } else {
-            val serverInput = makeFieldInput("同步服务器地址（如 https://sync.example.com）", syncObj.optString("server_url"))
-            val userInput = makeFieldInput("用户名（登录时可填用户名或邮箱）", "")
-            val emailInput = makeFieldInput("邮箱（仅注册新账号时填写）", "")
-            val passInput = makeFieldInput("密码（至少 6 位）", "", password = true)
-            val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-
-            card.addView(serverInput)
-            card.addView(userInput)
-            card.addView(emailInput)
-            card.addView(passInput)
-
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(10), 0, 0)
-            }
-            val appCtx = applicationContext
-            row.addView(makeActionButton("登录", primary = true) {
-                if (authBusy) return@makeActionButton
-                authBusy = true
-                statusTv.text = "正在登录..."
-                val u = serverInput.text.toString().trim()
-                val id = userInput.text.toString().trim()
-                val pw = passInput.text.toString()
-                val h = nativeHandle
-                XingYuCoreHolder.coreIo.execute {
-                    // AND34: Do not overwrite an already logged-in session if another auth request finished first!
-                    if (XingYuCoreHolder.accountSessionKey(h) != "local") {
-                        runOnUiThread {
-                            authBusy = false
-                            if (!isFinishing && !isDestroyed) reloadDataAsync { renderActiveTab() }
-                        }
-                        return@execute
-                    }
-                    // AND20: Block login if allow_lan_http consent toggle save failed, or verify live setting for http://
-                    if (XingYuCoreHolder.hasFailedLanHttpConsent()) {
-                        runOnUiThread {
-                            authBusy = false
-                            if (!isFinishing && !isDestroyed) {
-                                statusTv.text = "❌ 局域网 HTTP 授权开关上次保存失败，已中止登录，请重新确认开关"
-                            }
-                        }
-                        return@execute
-                    }
-                    if (u.lowercase().startsWith("http://")) {
-                        val allowHttp = runCatching {
-                            JSONObject(XingYuNative.getSettingsJson(h)).optJSONObject("sync")?.optBoolean("allow_lan_http", false) == true
-                        }.getOrDefault(false)
-                        if (!allowHttp) {
-                            runOnUiThread {
-                                authBusy = false
-                                if (!isFinishing && !isDestroyed) {
-                                    statusTv.text = "❌ 当前未开启局域网 HTTP 授权，已阻止明文登录"
-                                }
-                            }
-                            return@execute
-                        }
-                    }
-                    val res = runCatching { JSONObject(XingYuNative.authLogin(h, u, id, pw, devName)) }.getOrNull()
-                    val ok = res?.optBoolean("ok", false) == true
-                    if (ok) {
-                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
-                    }
-                    runOnUiThread {
-                        authBusy = false
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (ok) {
-                            extraDictsCache = null
-                            reloadDataAsync {
-                                toast("登录成功")
-                                refreshExtraDictsAsync()
-                                if (activeTab == 3) renderActiveTab()
-                            }
-                        } else {
-                            statusTv.text = "❌ 登录失败：${res?.optString("error")}"
-                        }
-                    }
-                }
-            })
-            row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            row.addView(makeActionButton("注册新账号", primary = false) {
-                if (authBusy) return@makeActionButton
-                authBusy = true
-                statusTv.text = "正在注册..."
-                val u = serverInput.text.toString().trim()
-                val un = userInput.text.toString().trim()
-                val em = emailInput.text.toString().trim()
-                val pw = passInput.text.toString()
-                val h = nativeHandle
-                XingYuCoreHolder.coreIo.execute {
-                    // AND34: Do not overwrite an already logged-in session if another auth request finished first!
-                    if (XingYuCoreHolder.accountSessionKey(h) != "local") {
-                        runOnUiThread {
-                            authBusy = false
-                            if (!isFinishing && !isDestroyed) reloadDataAsync { renderActiveTab() }
-                        }
-                        return@execute
-                    }
-                    // AND20: Block registration if allow_lan_http consent toggle save failed, or verify live setting for http://
-                    if (XingYuCoreHolder.hasFailedLanHttpConsent()) {
-                        runOnUiThread {
-                            authBusy = false
-                            if (!isFinishing && !isDestroyed) {
-                                statusTv.text = "❌ 局域网 HTTP 授权开关上次保存失败，已中止注册，请重新确认开关"
-                            }
-                        }
-                        return@execute
-                    }
-                    if (u.lowercase().startsWith("http://")) {
-                        val allowHttp = runCatching {
-                            JSONObject(XingYuNative.getSettingsJson(h)).optJSONObject("sync")?.optBoolean("allow_lan_http", false) == true
-                        }.getOrDefault(false)
-                        if (!allowHttp) {
-                            runOnUiThread {
-                                authBusy = false
-                                if (!isFinishing && !isDestroyed) {
-                                    statusTv.text = "❌ 当前未开启局域网 HTTP 授权，已阻止明文注册"
-                                }
-                            }
-                            return@execute
-                        }
-                    }
-                    val res = runCatching { JSONObject(XingYuNative.authRegister(h, u, un, em, pw, devName)) }.getOrNull()
-                    val ok = res?.optBoolean("ok", false) == true
-                    if (ok) {
-                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
-                    }
-                    runOnUiThread {
-                        authBusy = false
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (ok) {
-                            extraDictsCache = null
-                            reloadDataAsync {
-                                toast("注册并登录成功")
-                                refreshExtraDictsAsync()
-                                if (activeTab == 3) renderActiveTab()
-                            }
-                        } else {
-                            statusTv.text = "❌ 注册失败：${res?.optString("error")}"
-                        }
-                    }
-                }
-            })
-            card.addView(row)
-        }
         card.addView(statusTv)
         contentContainer.addView(card)
     }
@@ -1270,7 +1561,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.0.2"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.0"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -1583,7 +1874,7 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                 updateStatusMessage = "⚠️ SHA-256 已校验通过。请在系统设置中开启「允许安装星语更新」，返回后再次点击即可直接安装。"
-                if (activeTab == 4) renderActiveTab()
+                if (activeTab == 3) renderActiveTab()
                 startActivity(
                     Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                 )
@@ -1597,7 +1888,7 @@ class MainActivity : AppCompatActivity() {
             startActivity(installIntent)
         }.onFailure { err ->
             updateStatusMessage = "❌ 无法调起系统安装器：${err.message ?: "设备不支持应用内安装"}"
-            if (activeTab == 4) renderActiveTab()
+            if (activeTab == 3) renderActiveTab()
         }
     }
 
@@ -1652,7 +1943,7 @@ class MainActivity : AppCompatActivity() {
                         updateStatusMessage = "❌ 检查更新失败：${err.message ?: "网络异常"}"
                     }
                     // AND29: Rebuild ONLY if the user is still viewing the Updates/About tab!
-                    if (activeTab == 4) renderActiveTab()
+                    if (activeTab == 3) renderActiveTab()
                 }
             }
         })
@@ -1662,7 +1953,7 @@ class MainActivity : AppCompatActivity() {
                 if (updateBusy) return@makeActionButton
                 updateBusy = true
                 updateStatusMessage = "正在下载 v${info.latestVersion} 并执行流式 SHA-256 校验..."
-                if (activeTab == 4) renderActiveTab()
+                if (activeTab == 3) renderActiveTab()
                 updateExecutor.execute {
                     val result = runCatching { downloadVerifiedApk(info) }
                     runOnUiThread {
@@ -1670,11 +1961,11 @@ class MainActivity : AppCompatActivity() {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         result.onSuccess { apkFile ->
                             updateStatusMessage = "✅ SHA-256 校验通过，正在调起系统安装器..."
-                            if (activeTab == 4) renderActiveTab()
+                            if (activeTab == 3) renderActiveTab()
                             launchVerifiedApkInstall(apkFile)
                         }.onFailure { err ->
                             updateStatusMessage = "❌ 更新失败：${err.message ?: "下载或校验异常"}"
-                            if (activeTab == 4) renderActiveTab()
+                            if (activeTab == 3) renderActiveTab()
                         }
                     }
                 }
@@ -1688,7 +1979,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 }.onFailure {
                     updateStatusMessage = "❌ 无法打开浏览器，请手动访问 https://github.com/swy2018/XingYuIME/releases"
-                    if (activeTab == 4) renderActiveTab()
+                    if (activeTab == 3) renderActiveTab()
                 }
             })
         }
@@ -1698,11 +1989,10 @@ class MainActivity : AppCompatActivity() {
         // 2. Privacy & Open-Source Statement Card
         val card = makeCard("隐私保护与开源声明")
         card.addView(makeSubtitle(
-            "• 零遥测 / 零广告 / 零云端上报：星语输入法所有打字、全拼/双拼解码、日语假名转换、台湾繁体转换及个人词频记忆均在本地离线完成。\n\n" +
-                "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输。\n\n" +
-                "• 按需联网：仅当您主动配置并开启「AI 混输」、登录自托管「云同步」、下载专业扩展词库或手动「检查更新」时，才会发起加密网络请求；您的私密 AI Token 绝不会上传至同步服务器。\n\n" +
-                "• 账号注销权：登录云同步后，您可随时在「云同步」页一键永久删除服务器上的全部个人数据。\n\n" +
-                "• 许可与分发：Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"
+            "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、联想词预测、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
+                "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输，且自动切回 26 键安全直输。\n\n" +
+                "• 按需联网：仅当您主动配置并开启「AI 混输」（含手动点击「检测连通性」）、下载专业扩展词库或手动「检查更新」时，才会发起网络请求。AI 密钥仅存于本机不参与同步，公网接口强制要求 HTTPS 才发送密钥，局域网自定义 HTTP 接口请仅在可信内网中使用。\n\n" +
+                "• 许可与分发：Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断，支持 Apple 原生 iCloud 同步）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"
         ))
         contentContainer.addView(card)
     }

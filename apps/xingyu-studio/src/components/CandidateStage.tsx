@@ -496,7 +496,7 @@ export const CandidateStage: React.FC<CandidateStageProps> = ({
 
         {filter === "custom" && customSkins.length === 0 && (
           <div className="empty-skin-hint">
-            还没有保存的自定义皮肤。在下方「皮肤深度自定义工坊」调出你喜欢的配色后，点击「另存为我的皮肤」即可保存在这里并同步到五端。
+            还没有保存的自定义皮肤。在下方「皮肤深度自定义工坊」调出你喜欢的配色后，点击「另存为我的皮肤」即可保存在本机随时切换。
           </div>
         )}
       </div>

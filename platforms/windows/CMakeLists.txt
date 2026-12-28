@@ -19,6 +19,7 @@ add_executable(XingYuServer WIN32
     XingYuServer/src/candidate_window.cpp
     XingYuServer/src/floating_bar.cpp
     XingYuServer/src/pipe_server.cpp
+    XingYuServer/src/XingYuServer.rc
 )
 target_include_directories(XingYuServer PRIVATE
     "${XINGYU_FFI_INCLUDE}"

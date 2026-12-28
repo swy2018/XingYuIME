@@ -209,6 +209,9 @@ void FloatingBarWindow::ComputeLayout(int& out_w, int& out_h) {
     if (cfg_.show_punct_btn) {
         add_btn("toggle_punct", status_.is_ascii_punct ? L".," : L"。，", 30.0f, false);
     }
+    if (cfg_.show_shape_btn) {
+        add_btn("toggle_shape", status_.is_full_shape ? L"全" : L"半", 28.0f, status_.is_full_shape);
+    }
     if (cfg_.show_ai_badge_btn) {
         add_btn("ai", status_.ai_loading ? L"✦…" : L"✦AI", 40.0f, status_.ai_loading);
     }
@@ -558,6 +561,31 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             float y = GET_Y_LPARAM(lp) / scale;
             if (down_btn < static_cast<int>(buttons_.size()) && PtInF(buttons_[down_btn].rect, x, y)) {
                 if (on_action) on_action(buttons_[down_btn].id);
+            }
+        }
+        return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMENU menu = CreatePopupMenu();
+        if (menu) {
+            AppendMenuW(menu, MF_STRING, 1001, L"打开星语设置中心 (XingYu Studio)");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, 1002, L"隐藏悬浮状态栏");
+            // TrackPopupMenu requires foreground message routing so clicking outside dismisses cleanly.
+            SetForegroundWindow(hwnd_);
+            UINT cmd = TrackPopupMenuEx(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pt.x, pt.y, hwnd_, nullptr);
+            PostMessageW(hwnd_, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            if (cmd == 1001 && on_action) {
+                on_action("settings");
+            } else if (cmd == 1002 && on_action) {
+                on_action("hide_bar");
             }
         }
         return 0;

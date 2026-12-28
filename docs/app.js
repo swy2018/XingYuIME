@@ -93,20 +93,20 @@ const SCENARIOS = {
   },
   japanese: {
     editor: ['メッセージ：', 'Message: ', 'メッセージ：'],
-    preedit: 'yasashii / lla',
-    fullpy: '[やさしい / ぁ]',
+    preedit: 'hoshinoerika',
+    fullpy: '[ほしのえりか · F6–F10]',
     badge: 'あ',
     cands: [
-      { text: '優しい', comment: 'やさしい' },
-      { text: '易しい', comment: '' },
-      { text: 'ぁ', comment: 'lla' },
-      { text: 'ァ', comment: 'lla' },
-      { text: '繁體轉換', comment: 'Ctrl+Shift+F' },
+      { text: '星野絵里香', comment: '複合変換' },
+      { text: 'ほしのえりか', comment: 'F6 ひら' },
+      { text: 'ホシノエリカ', comment: 'F7 カタ' },
+      { text: 'ﾎｼﾉｴﾘｶ', comment: 'F8 半ｶﾀ' },
+      { text: 'hoshinoerika', comment: 'F10 半英' },
     ],
     hint: [
-      'Ctrl+Shift+J 秒切纯日语模式（支持 lla / xtsu 小假名与汉字转换），Ctrl+Shift+F 切换台湾正体。',
-      'Ctrl+Shift+J switches to full Japanese mode (with lla/xtsu small kana); Ctrl+Shift+F toggles Taiwan Traditional.',
-      'Ctrl+Shift+J で小仮名対応の日本語モードへ、Ctrl+Shift+F で台湾正体へ即時切替。',
+      'Ctrl+Shift+J 秒切专业日语模式，支持长复合罗马音分词、lla/xtsu 小假名及 F6–F10 假名/全半角英数转换；Ctrl+Shift+F 切换台湾正体。',
+      'Ctrl+Shift+J switches to pro Japanese mode with compound Romaji segmentation, lla/xtsu small kana, and F6–F10 script conversion; Ctrl+Shift+F toggles Taiwan Traditional.',
+      'Ctrl+Shift+J で複合語変換・小仮名・F6〜F10 文字種変換対応の日本語モードへ、Ctrl+Shift+F で台湾正体へ即時切替。',
     ],
   },
 };
@@ -143,39 +143,26 @@ const WORKFLOWS = {
     chrome: ['星语设置中心 · 专业词库与短语', 'XingYu Studio — Dictionaries & Phrases', 'XingYu Studio — 専門辞書'],
     title: ['七大可选专业词库与自定义短语', '7 optional specialty dicts & dynamic phrases', '7種の専門辞書とカスタム定型文'],
     desc: [
-      '内置 8 小时自动增量词库更新与自定义短语（支持 $year/$month/$day 动态日期宏），并支持一键按需安装化学、医学、药品、动植物、诗词、方言、台风七大专业扩展词库。',
-      'Automatic 8-hour dictionary refresh, dynamic custom phrases ($year/$month/$day), plus one-click install for all 7 official Wanxiang specialty dictionaries.',
-      '8時間ごとの自動更新、動的日付マクロ対応の定型文、7種の専門拡張辞書をワンクリックで導入できます。',
+      '支持自定义短语（含 $year/$month/$day 动态日期宏）与本机置顶/删词记忆，并提供化学、医学、药品、动植物、诗词、方言、台风七大万象官方专业扩展词库按需一键下载安装与随时卸载（绝不后台自动拉取）。',
+      'Dynamic custom phrases ($year/$month/$day), local pin/delete memory, plus on-demand one-click install & removal for all 7 official Wanxiang specialty dictionaries (zero automatic background downloads).',
+      '動的日付マクロ対応の定型文、ローカル固定/非表示管理に加え、7種の専門拡張辞書を必要な時だけワンクリックで導入・削除できます（バックグラウンド自動取得なし）。',
     ],
-    spec1: ['未登录时个人词频与置顶记忆 100% 仅保存在本机', 'Personal frequency & pins stay 100% local when signed out', '未ログイン時は個人辞書・学習頻度を100%ローカル保存'],
-    spec2: ['公开仓库与安装包零个人词库残留，彻底隔离', 'Public repo & installers ship zero personal dictionaries', '公開リポジトリ・インストーラーに個人辞書は一切不含'],
-    spec3: ['支持导入已有外部置顶与删词记忆，无缝延续习惯', 'Import existing pin/delete memories seamlessly', '既存のピン留め・削除記憶のインポートに対応'],
+    spec1: ['Windows / macOS / Android 个人词频与置顶 100% 纯本地离线保存', 'Personal frequency & pins stay 100% local on desktop & Android', 'デスクトップ・Android は個人辞書・学習頻度を100%ローカル保存'],
+    spec2: ['iPhone / iPad 需登录系统 Apple 账户（iCloud），通过 Apple 原生 iCloud 键值同步（无需星语账号）', 'iPhone & iPad sync via native Apple iCloud KVS (Apple Account required; no XingYu account)', 'iPhone・iPad は Apple 純正 iCloud KVS 同期（Apple アカウント必要・星語アカウント不要）'],
+    spec3: ['公开仓库与安装包零个人词库残留，支持离线二元上下文联想', 'Zero personal dicts in public repo; offline bigram next-word prediction', '公開パッケージに個人辞書は一切不含、オフライン次語予測を内蔵'],
   },
   ai: {
     img: 'studio-ai',
     chrome: ['星语设置中心 · 私有 AI 混输', 'XingYu Studio — Private AI Transliteration', 'XingYu Studio — AI 変換'],
     title: ['私有本地 / NAS AI 混输，长句一次成文', 'Private local/NAS AI for long mixed sentences', 'プライベート AI による日中英長文一括変換'],
     desc: [
-      '可接入本机或家庭 NAS 运行的 UnimeType 3.0 2B 模型，支持自动、混合与 Tab 主动触发三种策略。AI 不可用或关闭时 100% 无感回退本地离线引擎。',
-      'Optionally connect a local or home-NAS UnimeType 3.0 2B endpoint with Auto, Hybrid, or Tab-only trigger modes. Falls back seamlessly to local offline decoding with zero stutter.',
-      'ローカル PC や自宅 NAS の UnimeType 3.0 2B に接続可能。自動・ハイブリッド・Tab 手動の3モードを備え、オフライン時は遅延なくローカル変換へ戻ります。',
+      '默认关闭，日常打字绝不联网；按需接入兼容星语转换协议（POST /v1/convert）的本机或家庭 NAS 推理网关（如 UnimeType 3.0 2B），仅在显式按下 Tab / ✨AI 时触发异步混输。AI 关闭或不可用时 100% 无感回退本地离线引擎。',
+      'Disabled by default for 100% offline typing. Optionally connect a self-hosted local or home-NAS gateway speaking XingYu’s /v1/convert JSON protocol (e.g. UnimeType 3.0 2B)—invoked strictly on explicit Tab / ✨AI trigger, with instant offline fallback.',
+      '初期状態は無効で常時オフライン動作。星語変換プロトコル（POST /v1/convert）対応のローカル／自宅 NAS ゲートウェイ（UnimeType 3.0 2B 等）へ接続した場合も、Tab / ✨AI の明示操作時のみ非同期変換し、未接続時はローカル変換へ即座にフォールバックします。',
     ],
     spec1: ['UnimeType 3.0 2B 仅占约 1.9 GB 内存，响应敏捷', 'UnimeType 3.0 2B runs in ~1.9 GB RAM with fast response', 'UnimeType 3.0 2B は約 1.9GB RAM で軽快動作'],
     spec2: ['密码框自动阻断一切 AI 发送，支持私有 Bearer 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
-    spec3: ['支持使用个人语料进行本地轻量 LoRA 个性化微调', 'Supports local QLoRA personalization on consumer GPUs', 'ローカル GPU での軽量 LoRA 個別調整にも対応'],
-  },
-  account: {
-    img: 'studio-account',
-    chrome: ['星语设置中心 · 多端私有同步', 'XingYu Studio — Private Multi-Device Sync', 'XingYu Studio — 多端末同期'],
-    title: ['自托管多端私有同步，随时一键注销', 'Self-hosted private sync with one-click deletion', '自ホスト多端末同期とワンクリック完全削除'],
-    desc: [
-      '配套开源 Rust 轻量同步服务（支持 Docker 一键部署），可分项控制「外观与设置」「置顶与短语」「个人词频」三类同步开关，切换账号事务隔离防串写。',
-      'Pair with the open-source Rust sync server (Docker ready) with granular toggles for Settings, Pins/Phrases, and User Frequency. Account switches are strictly isolated.',
-      'オープンソースの Rust 同期サーバー（Docker 対応）で設定・固定/定型文・学習頻度を個別に同期。アカウント切替時の混在を防ぎます。',
-    ],
-    spec1: ['默认强制 HTTPS 加密传输，内网直连须手动显式开启', 'HTTPS/TLS enforced by default; LAN HTTP requires explicit opt-in', 'HTTPS/TLS を標準強制、LAN HTTP は明示オプトイン'],
-    spec2: ['多设备并发改词基于时间戳自动无冲突合并', 'Conflict-free timestamp merge across all five platforms', 'タイムスタンプベースで5端末間を無衝突マージ'],
-    spec3: ['应用内支持随时永久注销账号并清空云端数据', 'Built-in permanent account & cloud data erasure', 'クラウドデータ含むアカウント完全削除をアプリ内に実装'],
+    spec3: ['离线内置 Beam-3 Viterbi 整句引擎与二元联想，断网照样精准', 'Built-in offline Beam-3 Viterbi & bigram LM stay accurate offline', 'オフライン時も Beam-3 Viterbi と 2-gram 予測で高精度変換'],
   },
 };
 
@@ -186,7 +173,7 @@ let lang = 'zh';
 let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.0.2';
+let hydratedTag = 'v1.1.0';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -469,7 +456,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.0.2';
+      : 'v1.1.0';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

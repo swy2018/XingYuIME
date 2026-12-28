@@ -24,7 +24,7 @@ const SCHEMAS = [
   {
     id: "wanxiang_pro_tw",
     title: "台湾正体中文",
-    desc: "快捷键 Ctrl+Shift+F 无感切换，完整支持台湾用词与正体字形",
+    desc: "快捷键 Ctrl+Shift+F 无感切换，纯正体字形转换（不替换大陆用词）",
   },
   {
     id: "jaroomaji",
@@ -295,7 +295,7 @@ export const CommonPage: React.FC<CommonPageProps> = ({
         <div className="switch-list">
           <SwitchRow
             title="自动调频（记住常用词顺序）"
-            description="常选词条自动提前，与 CRDT 手动置顶完美配合"
+            description="常选词条自动提前，与本机手动置顶完美配合"
             checked={inp.learn_freq}
             onChange={(v) => onPatchInput({ learn_freq: v })}
           />

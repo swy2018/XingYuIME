@@ -65,12 +65,14 @@ enum class MsgType : uint32_t {
     ShowDemo = 9,
     SetUiPolicy = 10,     // header.ui_policy = ServerDraw | HostDraw; payload = uint32_t target_revision
     GetSnapshot = 11,     // returns latest atomic state_revision + state_flags + snapshot_bytes
-    ToggleMode = 12,      // payload: uint32_t (0=cn/en, 1=tw, 2=ja, 3=punct, 4=accent)
+    ToggleMode = 12,      // payload: uint32_t (0=cn/en, 1=tw, 2=ja, 3=punct, 4=accent, 5=full_shape)
     ShiftTap = 13,        // dedicated Shift tap CN/EN toggle (respects shift_commit_ascii)
     CancelComposition = 14,
     DrainPendingCommit = 15, // W12: owner TSF pulls mouse-selected commit into its ITfContext
     RegisterNotifyHwnd = 16, // W12: payload = uint64_t HWND for instant commit wake
     OpenSettings = 17,       // Opens XingYu Studio settings UI on desktop IL
+    FlushUserFreq = 18,      // APP01-B: Synchronously flush unflushed user_freq & bigrams to disk
+    GracefulShutdown = 19,   // WIN02-E: Flush user_freq & bigrams synchronously and request clean server exit
 };
 
 enum class UiPolicy : uint32_t {
@@ -96,6 +98,8 @@ inline constexpr uint32_t kRespFlagShiftLeft = 1u << 7;
 inline constexpr uint32_t kRespFlagShiftRight = 1u << 8;
 inline constexpr uint32_t kRespFlagIsOwner = 1u << 9;
 inline constexpr uint32_t kRespFlagCtrlSwitch = 1u << 10;
+inline constexpr uint32_t kRespFlagFullShape = 1u << 11;
+inline constexpr uint32_t kRespFlagCapGracefulFlush = 1u << 12; // WIN02-E: Ping advertises atomic FlushUserFreq+GracefulShutdown support
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode
