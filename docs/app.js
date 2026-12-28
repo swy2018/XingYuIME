@@ -186,7 +186,7 @@ let lang = 'zh';
 let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.0.1';
+let hydratedTag = 'v1.0.2';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -267,10 +267,10 @@ function renderReleaseLine() {
   if (macMeta) {
     const sz = hydratedSizes.mac ? ` · ${hydratedSizes.mac}` : '';
     macMeta.textContent = lang === 'en'
-      ? `${tag}${sz} · Apple Silicon & Intel Universal2`
+      ? `${tag}${sz} · Apple Silicon & Intel · Built-in Verified Auto-Update`
       : lang === 'ja'
-        ? `${tag}${sz} · Apple Silicon & Intel Universal2`
-        : `${tag}${sz} · Apple Silicon & Intel 原生通用`;
+        ? `${tag}${sz} · Apple Silicon & Intel · 検証済自動更新内蔵`
+        : `${tag}${sz} · Apple Silicon & Intel · 内置校验自更新`;
   }
 }
 
@@ -284,10 +284,10 @@ const langIdx = () => (lang === 'en' ? 1 : lang === 'ja' ? 2 : 0);
 function applyLanguage() {
   document.documentElement.lang = lang === 'en' ? 'en' : lang === 'ja' ? 'ja' : 'zh-CN';
   document.title = lang === 'en'
-    ? 'XingYu IME — Open-Source Trilingual (CN/EN/JP) Input Method'
+    ? 'XingYu IME — Native Trilingual (CN/EN/JP) Input Method'
     : lang === 'ja'
-      ? '星語入力 · XingYu IME — 日中英3言語対応オープンソース入力メソッド'
-      : '星语输入法 · XingYu IME — 开源中英日三语五端输入法';
+      ? '星語入力 · XingYu IME — 日中英3言語対応ネイティブ入力メソッド'
+      : '星语输入法 · XingYu IME — 中英日三语五端输入法';
 
   const btn = $('#language');
   if (btn) btn.textContent = LANG_LABEL[lang];
@@ -469,7 +469,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.0.1';
+      : 'v1.0.2';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

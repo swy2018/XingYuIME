@@ -1,4 +1,4 @@
-name: XingYu IME 5-Platform CI
+name: XingYu IME Open-Source CI
 
 on:
   push:
@@ -69,14 +69,15 @@ jobs:
 
       - name: Assemble unified runtime & build Windows Inno Setup installer
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version "1.0.0"
+          $ver = (Get-Content apps/xingyu-studio/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
           foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows runtime file: $f" }
           }
           $parentServer = Join-Path (Split-Path (Resolve-Path "dist-win\x86\XingYuTSF.dll") -Parent) "..\XingYuServer.exe"
           if (-not (Test-Path $parentServer)) { throw "x86 TSF cannot locate ..\XingYuServer.exe" }
-          if (-not (Test-Path "dist-installer\XingYuIME-1.0.0-Setup-x64.exe")) { throw "Missing Inno Setup installer" }
-          if (-not (Test-Path "dist-installer\XingYuIME-1.0.0-Setup-x64.exe.sha256")) { throw "Missing installer SHA256" }
+          if (-not (Test-Path "dist-installer\XingYuIME-$ver-Setup-x64.exe")) { throw "Missing Inno Setup installer" }
+          if (-not (Test-Path "dist-installer\XingYuIME-$ver-Setup-x64.exe.sha256")) { throw "Missing installer SHA256" }
 
       - name: Upload Windows Setup Installer & unified binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -189,7 +190,8 @@ jobs:
             build
           APP="platforms/apple/build/macos/Build/Products/Release/XingYuIME.app"
           lipo -info "${APP}/Contents/MacOS/XingYuIME"
-          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64 x86_64
+          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64
+          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch x86_64
           test -f "${APP}/Contents/Resources/LICENSE"
           test -f "${APP}/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -f "${APP}/Contents/Resources/PRIVACY.md"
@@ -201,89 +203,3 @@ jobs:
           name: xingyu-macos-universal2
           if-no-files-found: error
           path: platforms/apple/build/macos/Build/Products/Release/XingYuIME-macOS-Universal2-unsigned.zip
-
-  ios-ipados-xcode16:
-    name: iOS & iPadOS Universal (Xcode 16 Compat)
-    runs-on: macos-15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust Apple targets & XcodeGen
-        run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-          brew install xcodegen
-
-      - name: Build 3-Slice Apple XCFramework & iOS/iPadOS Device + Simulator Apps
-        run: |
-          set -euo pipefail
-          chmod +x platforms/apple/scripts/build_xcframework.sh
-          ./platforms/apple/scripts/build_xcframework.sh all
-          (cd platforms/apple && xcodegen generate)
-          xcodebuild \
-            -project platforms/apple/XingYuIME.xcodeproj \
-            -scheme XingYuIME_iOS \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath platforms/apple/build/ios-device \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          test -f "platforms/apple/build/ios-device/Build/Products/Release-iphoneos/XingYuIME.app/THIRD_PARTY_NOTICES.md"
-          xcodebuild \
-            -project platforms/apple/XingYuIME.xcodeproj \
-            -scheme XingYuIME_iOS \
-            -configuration Release \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath platforms/apple/build/ios-sim \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          mkdir -p dist-xcframework
-          cp -R platforms/apple/Frameworks/XingYuCore.xcframework dist-xcframework/
-          cp LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md dist-xcframework/
-          test -f dist-xcframework/LICENSE
-          test -f dist-xcframework/THIRD_PARTY_NOTICES.md
-          test -f dist-xcframework/PRIVACY.md
-
-      - name: Upload iOS/iPadOS XCFramework with Legal Notices
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: xingyu-apple-ios-xcframework
-          if-no-files-found: error
-          path: dist-xcframework/
-
-  ios-ipados-xcode26-archive:
-    name: iOS & iPadOS App Store SDK (Xcode 26 Archive Check)
-    runs-on: macos-26
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust Apple targets & XcodeGen
-        run: |
-          xcodebuild -version
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-          brew install xcodegen
-
-      - name: Verify Xcode 26 / iOS 26 SDK Archive Build
-        run: |
-          set -euo pipefail
-          chmod +x platforms/apple/scripts/build_xcframework.sh
-          ./platforms/apple/scripts/build_xcframework.sh all
-          (cd platforms/apple && xcodegen generate)
-          xcodebuild \
-            -project platforms/apple/XingYuIME.xcodeproj \
-            -scheme XingYuIME_iOS \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath platforms/apple/build/XingYuIME_iOS.xcarchive \
-            CODE_SIGNING_ALLOWED=NO \
-            archive
-          test -f "platforms/apple/build/XingYuIME_iOS.xcarchive/Products/Applications/XingYuIME.app/THIRD_PARTY_NOTICES.md"
-          test -f "platforms/apple/build/XingYuIME_iOS.xcarchive/Products/Applications/XingYuIME.app/LICENSE"
-          test -f "platforms/apple/build/XingYuIME_iOS.xcarchive/Products/Applications/XingYuIME.app/PRIVACY.md"

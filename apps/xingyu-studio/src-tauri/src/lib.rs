@@ -1123,7 +1123,7 @@ pub fn run() {
             let data_dir = resolve_data_dir(app);
             let core = XingYuCore::open(&data_dir)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-            let ai = core.ai.clone();
+            let ai = core.ai_client();
             app.manage(AppState {
                 core: Arc::new(Mutex::new(core)),
                 ai,

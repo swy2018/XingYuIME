@@ -10,8 +10,8 @@ android {
         applicationId = "com.xingyuime.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1000199
-        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.1"
+        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1000299
+        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -20,7 +20,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -40,6 +40,8 @@ struct MacSettingsView: View {
     @State private var extraDicts: [[String: Any]] = []
     @State private var dictBusyId: String? = nil
     @State private var dictStatus: String = ""
+    @State private var isLoading: Bool = false
+    @StateObject private var updater = MacUpdater()
 
     private let skins: [SkinPresetItem] = XingYuEngine.builtinSkins()
     private let shuangpinOptions: [(String, String)] = [
@@ -65,7 +67,7 @@ struct MacSettingsView: View {
                 .tabItem { Label("云同步账号", systemImage: "icloud") }
                 .tag(4)
             privacyTab
-                .tabItem { Label("隐私与关于", systemImage: "hand.raised") }
+                .tabItem { Label("更新与关于", systemImage: "arrow.triangle.2.circlepath.circle") }
                 .tag(5)
         }
         .padding(16)
@@ -186,7 +188,11 @@ struct MacSettingsView: View {
                 extraDicts = updated
                 if (res["ok"] as? Bool) == true {
                     dictStatus = install ? "✅ 词库安装完成并已即时生效" : "✅ 词库已移除"
-                    NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil)
+                    NotificationCenter.default.post(
+                        name: .xingYuSettingsDidChange,
+                        object: nil,
+                        userInfo: ["needsDiskReload": true]
+                    )
                 } else {
                     dictStatus = "❌ \((res["error"] as? String) ?? "操作失败")"
                 }
@@ -322,7 +328,11 @@ struct MacSettingsView: View {
                                     authBusy = false
                                     if (res["ok"] as? Bool) == true {
                                         loadFromEngine()
-                                        NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil)
+                                        NotificationCenter.default.post(
+                                            name: .xingYuSettingsDidChange,
+                                            object: nil,
+                                            userInfo: ["needsDiskReload": true]
+                                        )
                                         syncStatus = "✅ 同步完成"
                                     } else {
                                         syncStatus = "❌ 同步失败：\((res["error"] as? String) ?? "")"
@@ -363,7 +373,8 @@ struct MacSettingsView: View {
                             _ = persistSettings()
                             authBusy = true
                             syncStatus = "登录中..."
-                            let dev = Host.current().localizedName ?? "Mac"
+                            // AP-22: ProcessInfo.hostName never blocks main thread on mDNS/reverse-DNS lookup.
+                            let dev = ProcessInfo.processInfo.hostName
                             let srv = syncServerUrl
                             let u = username
                             let pw = password
@@ -395,7 +406,7 @@ struct MacSettingsView: View {
                             _ = persistSettings()
                             authBusy = true
                             syncStatus = "注册中..."
-                            let dev = Host.current().localizedName ?? "Mac"
+                            let dev = ProcessInfo.processInfo.hostName
                             let srv = syncServerUrl
                             let u = username
                             let em = email
@@ -458,20 +469,71 @@ struct MacSettingsView: View {
     }
 
     private var privacyTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("星语输入法 · macOS Universal2 (Intel & Apple Silicon)")
-                    .font(.title3.bold())
-                Text("• 零遥测、零广告、完全离线优先：全拼、8 套双拼、完整日语、台湾繁体、欧洲变音字母和本地词频记忆 100% 本地完成。\n• 个人词库隐私隔离：未登录仅存本机，登录后仅本人账号私有同步，绝不共享给其他用户。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• 开源协议：Apache-2.0（详见仓库 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
+        Form {
+            Section("版本与应用内安全自更新") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("星语输入法 · macOS Universal2 (Apple Silicon & Intel)")
+                            .font(.headline)
+                        Text("当前版本：v\(updater.currentVersion) · 更新前强制校验 SHA-256 与 Apple Developer ID 签名")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(updater.isBusy ? "处理中…" : "检查更新") {
+                        updater.checkForUpdates()
+                    }
+                    .disabled(updater.isBusy)
+                }
+
+                if let info = updater.updateInfo, info.hasUpdate {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Text("新版本 v\(info.latestVersion)")
+                                .font(.subheadline.bold())
+                            Button("校验并一键安装更新") {
+                                updater.downloadAndInstallUpdate()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(updater.isBusy)
+                            if let url = URL(string: info.releaseUrl) {
+                                Link("查看发布说明", destination: url)
+                                    .font(.caption)
+                            }
+                        }
+                        if !info.releaseNotes.isEmpty {
+                            Text(info.releaseNotes)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(5)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                if let progress = updater.downloadProgress {
+                    ProgressView(value: progress)
+                }
+
+                if !updater.statusText.isEmpty {
+                    Text(updater.statusText)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Section("隐私保护与开源许可") {
+                Text("• 零遥测、零广告、完全离线优先：全拼、8 套双拼、完整日语、台湾繁体、欧洲变音字母和本地词频记忆 100% 本地完成。\n• 个人词库隐私隔离：未登录仅存本机，登录后仅本人账号私有同步，绝不共享给其他用户。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• 分发与许可：macOS / Windows / Android 端以 Apache-2.0 协议永久免费开源；iPhone / iPad 版请前往 Apple App Store 购买下载（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
                     .font(.body)
                     .foregroundColor(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
         }
+        .formStyle(.grouped)
     }
 
     private func loadFromEngine() {
+        // AP-17: Suppress .onChange feedback storm while populating SwiftUI @State from engine.
+        isLoading = true
         let s = engine.settingsDict()
         if let inp = s["input"] as? [String: Any] {
             inputMode = (inp["input_mode"] as? String) ?? "quanpin"
@@ -516,7 +578,15 @@ struct MacSettingsView: View {
             loggedInUserId = ""
             loggedInServerUrl = ""
         }
-        extraDicts = engine.listExtraDicts()
+        DispatchQueue.main.async {
+            isLoading = false
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = engine.listExtraDicts()
+            DispatchQueue.main.async {
+                extraDicts = list
+            }
+        }
     }
 
     private static func endpointOrigin(_ raw: String) -> String {
@@ -567,6 +637,7 @@ struct MacSettingsView: View {
 
     @discardableResult
     private func persistSettings() -> Bool {
+        if isLoading { return true }
         var s = engine.settingsDict()
         var inp = (s["input"] as? [String: Any]) ?? [:]
         inp["input_mode"] = inputMode
@@ -618,7 +689,11 @@ struct MacSettingsView: View {
         s["sync"] = sy
 
         if engine.updateSettingsDict(s) {
-            NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil)
+            NotificationCenter.default.post(
+                name: .xingYuSettingsDidChange,
+                object: nil,
+                userInfo: ["needsDiskReload": false]
+            )
             return true
         }
         return false

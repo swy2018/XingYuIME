@@ -30,8 +30,8 @@ const PLATFORMS = [
   },
   {
     name: "iPhone & iPad",
-    stack: "iOS / iPadOS 16+ · 原生键盘扩展 · 随 App Store 自动更新",
-    status: "App Store",
+    stack: "iOS / iPadOS 16+ · 原生键盘扩展 · 前往 App Store 买断下载（$0.99，随系统自动更新）",
+    status: "App Store · $0.99",
     ready: true,
   },
   {
@@ -71,7 +71,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
         <div>
           <h1 className="page-title">五端生态与版本更新</h1>
           <p className="page-desc">
-            一套 Rust 核心贯通桌面与移动五端，开源免费、零广告、零遥测，个人词库严格隔离。
+            一套 Rust 核心贯通桌面与移动五端：Windows / macOS / Android 免费开源，iPhone / iPad 前往 App Store 买断下载，全端零广告零遥测。
           </p>
         </div>
       </div>
@@ -199,10 +199,10 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
           >
             <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650 }}>
               <Smartphone size={15} style={{ color: "var(--accent)" }} />
-              开源免费与第三方署名
+              许可协议与第三方署名
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              星语输入法以 Apache-2.0 协议永久免费开源，严格保留万象词库（CC-BY-4.0）及所有第三方依赖许可声明（详见 THIRD_PARTY_NOTICES.md）。
+              Windows / macOS / Android 与核心引擎以 Apache-2.0 协议永久免费开源，iOS / iPadOS 版在 App Store 以 $0.99 一次性买断分发；全端严格保留万象词库（CC-BY-4.0）及全部第三方许可声明。
             </p>
           </div>
         </div>

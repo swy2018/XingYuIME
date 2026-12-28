@@ -595,6 +595,68 @@ fn cache_dir_for_hash(user_dir: &Path, hash: &str) -> std::path::PathBuf {
     user_dir.join("prism_cache").join(hash)
 }
 
+fn parse_cache_manifest(manifest_txt: &str) -> Option<Vec<(&str, &str)>> {
+    let lines: Vec<&str> = manifest_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 || lines.first().copied() != Some("# XINGYU_MANIFEST_V2") {
+        return None;
+    }
+    let footer_count = lines
+        .last()
+        .and_then(|l| l.strip_prefix("# END_MANIFEST "))
+        .and_then(|n| n.parse::<usize>().ok())?;
+    let mut items: Vec<(&str, &str)> = Vec::with_capacity(lines.len().saturating_sub(2));
+    for line in &lines[1..lines.len() - 1] {
+        let (digest, name) = line.split_once("  ")?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if !is_safe_single_filename(name) {
+            return None;
+        }
+        items.push((name, digest));
+    }
+    if items.len() != footer_count
+        || items.is_empty()
+        || !items.iter().any(|(n, _)| *n == "wanxiang_pro.prism.bin")
+    {
+        return None;
+    }
+    Some(items)
+}
+
+pub fn has_cached_build(user_dir: &Path, hash: &str) -> bool {
+    if !is_safe_single_filename(hash) {
+        return false;
+    }
+    let cache_dir = cache_dir_for_hash(user_dir, hash);
+    let manifest_path = cache_dir.join(".cache_manifest.txt");
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(txt) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Some(items) = parse_cache_manifest(&txt) else {
+        return false;
+    };
+    for (name, _) in items {
+        let Ok(fmeta) = std::fs::symlink_metadata(cache_dir.join(name)) else {
+            return false;
+        };
+        if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
 /// W24: Always write an independent file copy (never hardlink) so in-place Rime rebuilds
 /// can NEVER mutate or contaminate historical prism cache snapshots!
 fn copy_isolated_file(src: &Path, dst: &Path) -> std::io::Result<String> {
@@ -693,36 +755,9 @@ pub fn restore_cached_build(user_dir: &Path, hash: &str) -> bool {
     let Ok(manifest_txt) = std::fs::read_to_string(&manifest_path) else {
         return false;
     };
-    let lines: Vec<&str> = manifest_txt.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lines.len() < 3 || lines.first().copied() != Some("# XINGYU_MANIFEST_V2") {
-        return false;
-    }
-    let Some(footer_count) = lines
-        .last()
-        .and_then(|l| l.strip_prefix("# END_MANIFEST "))
-        .and_then(|n| n.parse::<usize>().ok())
-    else {
+    let Some(items) = parse_cache_manifest(&manifest_txt) else {
         return false;
     };
-    let mut items: Vec<(&str, &str)> = Vec::new();
-    for line in &lines[1..lines.len() - 1] {
-        let Some((digest, name)) = line.split_once("  ") else {
-            return false;
-        };
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
-        }
-        if !is_safe_single_filename(name) {
-            return false;
-        }
-        items.push((name, digest));
-    }
-    if items.len() != footer_count
-        || items.is_empty()
-        || !items.iter().any(|(n, _)| *n == "wanxiang_pro.prism.bin")
-    {
-        return false;
-    }
 
     let stage_dir = user_dir.join(format!(".build_stage_{}", uuid::Uuid::new_v4()));
     if std::fs::create_dir_all(&stage_dir).is_err() {
@@ -878,6 +913,38 @@ mod tests {
         assert!(std::fs::read_to_string(dir.join("wanxiang_pro.custom.yaml"))
             .unwrap()
             .contains("wanxiang_algebra:/pro/全拼"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_cached_build_validates_manifest_and_prism_presence() {
+        let dir = std::env::temp_dir().join(format!("xingyu_cache_check_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build").join("wanxiang_pro.prism.bin"), b"prism-bytes").unwrap();
+        std::fs::write(dir.join("build").join("wanxiang_pro.table.bin"), b"table-bytes").unwrap();
+
+        let hash = "abcdef0123456789";
+        assert!(!has_cached_build(&dir, hash));
+        assert!(!has_cached_build(&dir, "../escape"));
+
+        save_cached_build(&dir, hash).unwrap();
+        assert!(has_cached_build(&dir, hash));
+
+        // Removing any listed cache file must invalidate has_cached_build (CACHE01)
+        std::fs::remove_file(dir.join("prism_cache").join(hash).join("wanxiang_pro.table.bin")).unwrap();
+        assert!(!has_cached_build(&dir, hash));
+        save_cached_build(&dir, hash).unwrap();
+        assert!(has_cached_build(&dir, hash));
+
+        // Corrupting manifest must return false so attach_rime refreshes the cache
+        std::fs::write(
+            dir.join("prism_cache").join(hash).join(".cache_manifest.txt"),
+            "# CORRUPT\n",
+        )
+        .unwrap();
+        assert!(!has_cached_build(&dir, hash));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

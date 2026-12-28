@@ -20,8 +20,26 @@ inline std::wstring GetSessionPipeName() {
 inline std::wstring GetSessionStateShmName() {
     DWORD sid = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    return L"Local\\XingYuIME_State_v3_S" + std::to_wstring(sid);
+}
+
+// Legacy v2 shared state page mirrored by XingYuServer so in-memory pre-upgrade XingYuTSF.dll
+// instances inside already-running apps stay synchronized without requiring app restarts/reboot.
+inline std::wstring GetLegacySessionStateShmName() {
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
     return L"Local\\XingYuIME_State_v2_S" + std::to_wstring(sid);
 }
+
+struct SharedImeStateV2 {
+    uint32_t version;
+    volatile LONG seqlock;          // even = stable, odd = write in progress (IPC02 seqlock)
+    volatile LONG state_flags;      // kRespFlag*
+    volatile LONG is_composing;
+    volatile LONG state_revision;
+    volatile LONG owner_session_id; // isolates composing state strictly to active owner TIP
+};
+static_assert(sizeof(SharedImeStateV2) == 24, "SharedImeStateV2 ABI must remain 24 bytes for legacy DLLs");
 
 struct SharedImeState {
     uint32_t version;
@@ -30,8 +48,10 @@ struct SharedImeState {
     volatile LONG is_composing;
     volatile LONG state_revision;
     volatile LONG owner_session_id; // isolates composing state strictly to active owner TIP
+    volatile LONG owner_pid;        // W04D: pairs with owner_session_id to eliminate cross-PID hash collisions
+    volatile LONG ui_interact_seq;  // SHIFT05: bumped on FloatingBar/CandidateWindow mouse interaction
 };
-static_assert(sizeof(SharedImeState) == 24, "SharedImeState ABI must match identically across x86 and x64");
+static_assert(sizeof(SharedImeState) == 32, "SharedImeState ABI must match identically across x86 and x64");
 
 enum class MsgType : uint32_t {
     KeyDown = 1,
@@ -50,6 +70,7 @@ enum class MsgType : uint32_t {
     CancelComposition = 14,
     DrainPendingCommit = 15, // W12: owner TSF pulls mouse-selected commit into its ITfContext
     RegisterNotifyHwnd = 16, // W12: payload = uint64_t HWND for instant commit wake
+    OpenSettings = 17,       // Opens XingYu Studio settings UI on desktop IL
 };
 
 enum class UiPolicy : uint32_t {
@@ -62,6 +83,7 @@ inline constexpr uint32_t kReqFlagSensitive = 1u << 0;
 inline constexpr uint32_t kReqFlagWantSnapshot = 1u << 1;
 inline constexpr uint32_t kReqFlagForegroundThread = 1u << 2;
 inline constexpr uint32_t kReqFlagUnverifiedAiBlocked = 1u << 3;
+inline constexpr uint32_t kReqFlagFgAware = 1u << 4; // Client explicitly probed foreground-thread status (distinguishes non-focused thread from pre-W01 DLLs)
 
 inline constexpr uint32_t kRespFlagAsciiMode = 1u << 0;
 inline constexpr uint32_t kRespFlagAiLoading = 1u << 1;
@@ -70,6 +92,10 @@ inline constexpr uint32_t kRespFlagModeJa = 1u << 3;
 inline constexpr uint32_t kRespFlagAsciiPunct = 1u << 4;
 inline constexpr uint32_t kRespFlagShiftSwitch = 1u << 5;
 inline constexpr uint32_t kRespFlagPendingCommit = 1u << 6;
+inline constexpr uint32_t kRespFlagShiftLeft = 1u << 7;
+inline constexpr uint32_t kRespFlagShiftRight = 1u << 8;
+inline constexpr uint32_t kRespFlagIsOwner = 1u << 9;
+inline constexpr uint32_t kRespFlagCtrlSwitch = 1u << 10;
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode

@@ -28,8 +28,9 @@ constexpr UINT WM_XINGYU_AI_WAKE = WM_APP + 5;
 constexpr UINT WM_XINGYU_UPDATE_BAR = WM_APP + 6;
 constexpr UINT WM_XINGYU_ARM_GRACE = WM_APP + 7;
 constexpr UINT WM_XINGYU_DISARM_GRACE = WM_APP + 8;
-constexpr UINT_PTR kGameWatchTimerId = 501;
+constexpr UINT WM_XINGYU_OPEN_SETTINGS = WM_APP + 9;
 constexpr UINT_PTR kDisconnectGraceTimerId = 502;
+constexpr UINT_PTR kUiRetryTimerId = 503;
 constexpr ULONGLONG kReconnectGraceMs = 1500;
 const UINT g_wm_drain_commit = RegisterWindowMessageW(L"XingYuIME_DrainPendingCommit_v1");
 
@@ -56,6 +57,7 @@ struct FfiApi {
     decltype(&xingyu_candidate_action) candidate_action = nullptr;
     decltype(&xingyu_get_settings_json) get_settings_json = nullptr;
     decltype(&xingyu_get_resolved_skin_json) get_resolved_skin_json = nullptr;
+    decltype(&xingyu_get_resolved_skin_for_mode_json) get_resolved_skin_for_mode_json = nullptr;
     decltype(&xingyu_sync_now) sync_now = nullptr;
 
     bool Load(const std::wstring& dll_path) {
@@ -81,10 +83,46 @@ struct FfiApi {
         candidate_action = reinterpret_cast<decltype(candidate_action)>(GetProcAddress(mod, "xingyu_candidate_action"));
         get_settings_json = reinterpret_cast<decltype(get_settings_json)>(GetProcAddress(mod, "xingyu_get_settings_json"));
         get_resolved_skin_json = reinterpret_cast<decltype(get_resolved_skin_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_json"));
+        get_resolved_skin_for_mode_json = reinterpret_cast<decltype(get_resolved_skin_for_mode_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_for_mode_json"));
         sync_now = reinterpret_cast<decltype(sync_now)>(GetProcAddress(mod, "xingyu_sync_now"));
         return free_string && open && close && process_key && candidate_action;
     }
 };
+
+bool IsWindowsAppsDarkTheme() {
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &val,
+            &sz) == ERROR_SUCCESS) {
+        return val == 0;
+    }
+    return false;
+}
+
+std::wstring GetCurrentUserSidString() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return {};
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    std::vector<uint8_t> buf(needed);
+    std::wstring owner_sid;
+    if (needed > 0 && GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
+        auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+        LPWSTR raw = nullptr;
+        if (ConvertSidToStringSidW(tu->User.Sid, &raw) && raw) {
+            owner_sid.assign(raw);
+            LocalFree(raw);
+        }
+    }
+    CloseHandle(tok);
+    return owner_sid;
+}
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -495,53 +533,96 @@ xingyu::ui::RenderSettings ParseResolvedSkin(const std::string& json) {
     return rs;
 }
 
-void InjectUnicodeCommitToForeground(const std::string& utf8) {
-    std::wstring wide = Utf8ToWide(utf8);
-    if (wide.empty()) return;
-    std::vector<INPUT> inputs;
-    inputs.reserve(wide.size() * 2);
-    for (wchar_t ch : wide) {
-        INPUT down{};
-        down.type = INPUT_KEYBOARD;
-        down.ki.wScan = ch;
-        down.ki.dwFlags = KEYEVENTF_UNICODE;
-        inputs.push_back(down);
-
-        INPUT up = down;
-        up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        inputs.push_back(up);
-    }
-    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-}
-
-// Extract raw JSON value substring for top-level `"snapshot"` directly from a single atomic FFI response (zero second FFI lock)
-std::string ExtractTopLevelJsonFieldRaw(const std::string& json, const char* key) {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return {};
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (pos >= json.size() || json[pos] != '{') return {};
-    size_t start = pos;
-    int depth = 0;
-    bool in_str = false;
-    bool esc = false;
-    for (size_t i = start; i < json.size(); ++i) {
+// P1-08: Exact depth-1 RFC 8259 field extractor (skips strings, escapes, and nested objects/arrays)
+std::string ExtractTopLevelJsonFieldRaw(const std::string& json, const char* target_key) {
+    size_t n = json.size();
+    size_t i = 0;
+    auto skip_ws = [&]() {
+        while (i < n && std::isspace(static_cast<unsigned char>(json[i]))) ++i;
+    };
+    auto skip_string = [&]() -> bool {
+        if (i >= n || json[i] != '"') return false;
+        ++i;
+        while (i < n) {
+            char c = json[i++];
+            if (c == '\\') {
+                if (i >= n) return false;
+                ++i;
+            } else if (c == '"') {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto skip_value = [&](int depth) -> bool {
+        if (depth > 32) return false;
+        skip_ws();
+        if (i >= n) return false;
         char c = json[i];
-        if (in_str) {
-            if (esc) esc = false;
-            else if (c == '\\') esc = true;
-            else if (c == '"') in_str = false;
-            continue;
+        if (c == '"') return skip_string();
+        if (c == '{' || c == '[') {
+            char open_ch = c;
+            char close_ch = (c == '{') ? '}' : ']';
+            int d = 0;
+            while (i < n) {
+                char ch = json[i];
+                if (ch == '"') {
+                    if (!skip_string()) return false;
+                    continue;
+                }
+                ++i;
+                if (ch == open_ch) ++d;
+                else if (ch == close_ch) {
+                    if (--d == 0) return true;
+                }
+            }
+            return false;
         }
-        if (c == '"') in_str = true;
-        else if (c == '{') ++depth;
-        else if (c == '}') {
-            --depth;
-            if (depth == 0) return json.substr(start, i - start + 1);
+        while (i < n && json[i] != ',' && json[i] != '}' && json[i] != ']' &&
+               !std::isspace(static_cast<unsigned char>(json[i]))) {
+            ++i;
         }
+        return true;
+    };
+
+    skip_ws();
+    if (i >= n || json[i] != '{') return {};
+    ++i;
+    const size_t key_len = std::strlen(target_key);
+    while (i < n) {
+        skip_ws();
+        if (i >= n || json[i] == '}') return {};
+        if (json[i] != '"') return {};
+        size_t kstart = i + 1;
+        if (!skip_string()) return {};
+        size_t kend = i - 1;
+        // WIN20: Support escaped JSON keys (e.g. `snap\u0073hot`) while keeping zero-alloc fast path for normal keys
+        bool matched = false;
+        const char* kptr = json.data() + kstart;
+        const size_t raw_klen = kend - kstart;
+        if (std::memchr(kptr, '\\', raw_klen) == nullptr) {
+            matched = (raw_klen == key_len) && (json.compare(kstart, key_len, target_key) == 0);
+        } else {
+            JsonValue parsed_key;
+            if (JsonParser(json.substr(kstart - 1, raw_klen + 2)).Parse(parsed_key) && std::holds_alternative<std::string>(parsed_key.data)) {
+                matched = (parsed_key.AsString() == target_key);
+            }
+        }
+        skip_ws();
+        if (i >= n || json[i] != ':') return {};
+        ++i;
+        skip_ws();
+        size_t vstart = i;
+        if (matched) {
+            if (i >= n || json[i] != '{') return {};
+            if (!skip_value(0)) return {};
+            return json.substr(vstart, i - vstart);
+        }
+        if (!skip_value(0)) return {};
+        skip_ws();
+        if (i < n && json[i] == ',') { ++i; continue; }
+        if (i < n && json[i] == '}') return {};
+        return {};
     }
     return {};
 }
@@ -551,21 +632,7 @@ public:
     ~SharedStatePublisher() { Close(); }
 
     void Open() {
-        HANDLE tok = nullptr;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
-        DWORD needed = 0;
-        GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
-        std::vector<uint8_t> buf(needed);
-        std::wstring owner_sid;
-        if (needed > 0 && GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
-            auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-            LPWSTR raw = nullptr;
-            if (ConvertSidToStringSidW(tu->User.Sid, &raw) && raw) {
-                owner_sid.assign(raw);
-                LocalFree(raw);
-            }
-        }
-        CloseHandle(tok);
+        std::wstring owner_sid = GetCurrentUserSidString();
         if (owner_sid.empty()) return;
 
         // Owner full access; AppContainer & Low-IL read-only (zero tamper risk from sandboxed apps)
@@ -575,42 +642,87 @@ public:
         SECURITY_ATTRIBUTES sa{ sizeof(sa), sd, FALSE };
         std::wstring name = xingyu::ipc::GetSessionStateShmName();
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedImeState), name.c_str());
+        std::wstring legacy_name = xingyu::ipc::GetLegacySessionStateShmName();
+        legacy_mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedImeStateV2), legacy_name.c_str());
         LocalFree(sd);
-        if (!mapping_) return;
-        view_ = static_cast<xingyu::ipc::SharedImeState*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedImeState)));
-        if (view_) {
-            view_->version = xingyu::ipc::kProtocolVersion;
-            view_->state_flags = static_cast<LONG>(xingyu::ipc::kRespFlagShiftSwitch);
-            view_->is_composing = 0;
-            view_->state_revision = 0;
-            view_->owner_session_id = 0;
-            MemoryBarrier();
-            // Even sequence marks stable initial snapshot (IPC02 seqlock)
-            InterlockedExchange(&view_->seqlock, 2);
+        if (mapping_) {
+            view_ = static_cast<xingyu::ipc::SharedImeState*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedImeState)));
+            if (view_) {
+                // Monotonically advance seqlock even when reopening an existing mapping across server restart
+                if ((ReadAcquire(&view_->seqlock) & 1) == 0) {
+                    InterlockedIncrement(&view_->seqlock); // odd = writing
+                }
+                MemoryBarrier();
+                view_->version = xingyu::ipc::kProtocolVersion;
+                view_->state_flags = static_cast<LONG>(xingyu::ipc::kRespFlagShiftSwitch);
+                view_->is_composing = 0;
+                view_->state_revision = 0;
+                view_->owner_session_id = 0;
+                view_->owner_pid = 0;
+                MemoryBarrier();
+                InterlockedIncrement(&view_->seqlock); // next even = stable
+            }
+        }
+        if (legacy_mapping_) {
+            legacy_view_ = static_cast<xingyu::ipc::SharedImeStateV2*>(MapViewOfFile(legacy_mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedImeStateV2)));
+            if (legacy_view_) {
+                if ((ReadAcquire(&legacy_view_->seqlock) & 1) == 0) {
+                    InterlockedIncrement(&legacy_view_->seqlock); // odd = writing
+                }
+                MemoryBarrier();
+                legacy_view_->version = xingyu::ipc::kProtocolVersion;
+                legacy_view_->state_flags = static_cast<LONG>(xingyu::ipc::kRespFlagShiftSwitch);
+                legacy_view_->is_composing = 0;
+                legacy_view_->state_revision = 0;
+                legacy_view_->owner_session_id = 0;
+                MemoryBarrier();
+                InterlockedIncrement(&legacy_view_->seqlock); // next even = stable
+            }
         }
     }
 
-    // Must be called strictly under AppContext::tx_mu (single writer!)
-    void Publish(uint32_t state_flags, bool is_composing, uint32_t state_revision, uint32_t owner_session_id) {
+    void BumpUiInteract() {
         if (!view_) return;
-        InterlockedIncrement(&view_->seqlock); // odd = writing
-        MemoryBarrier();
-        view_->state_flags = static_cast<LONG>(state_flags);
-        view_->is_composing = is_composing ? 1 : 0;
-        view_->state_revision = static_cast<LONG>(state_revision);
-        view_->owner_session_id = static_cast<LONG>(owner_session_id);
-        MemoryBarrier();
-        InterlockedIncrement(&view_->seqlock); // even = stable
+        InterlockedIncrement(&view_->ui_interact_seq);
+    }
+
+    // Must be called strictly under AppContext::tx_mu (single writer!)
+    void Publish(uint32_t state_flags, bool is_composing, uint32_t state_revision, uint32_t owner_session_id, DWORD owner_pid) {
+        if (view_) {
+            InterlockedIncrement(&view_->seqlock); // odd = writing
+            MemoryBarrier();
+            view_->state_flags = static_cast<LONG>(state_flags);
+            view_->is_composing = is_composing ? 1 : 0;
+            view_->state_revision = static_cast<LONG>(state_revision);
+            view_->owner_session_id = static_cast<LONG>(owner_session_id);
+            view_->owner_pid = static_cast<LONG>(owner_pid);
+            MemoryBarrier();
+            InterlockedIncrement(&view_->seqlock); // even = stable
+        }
+        if (legacy_view_) {
+            InterlockedIncrement(&legacy_view_->seqlock); // odd = writing
+            MemoryBarrier();
+            legacy_view_->state_flags = static_cast<LONG>(state_flags);
+            legacy_view_->is_composing = is_composing ? 1 : 0;
+            legacy_view_->state_revision = static_cast<LONG>(state_revision);
+            legacy_view_->owner_session_id = static_cast<LONG>(owner_session_id);
+            MemoryBarrier();
+            InterlockedIncrement(&legacy_view_->seqlock); // even = stable
+        }
     }
 
     void Close() {
         if (view_) { UnmapViewOfFile(view_); view_ = nullptr; }
         if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
+        if (legacy_view_) { UnmapViewOfFile(legacy_view_); legacy_view_ = nullptr; }
+        if (legacy_mapping_) { CloseHandle(legacy_mapping_); legacy_mapping_ = nullptr; }
     }
 
 private:
     HANDLE mapping_ = nullptr;
     xingyu::ipc::SharedImeState* view_ = nullptr;
+    HANDLE legacy_mapping_ = nullptr;
+    xingyu::ipc::SharedImeStateV2* legacy_view_ = nullptr;
 };
 
 struct AppContext {
@@ -625,13 +737,14 @@ struct AppContext {
     bool float_bar_ready = false;
     xingyu::ipc::PipeServer pipe;
     SharedStatePublisher shared_state;
-    HWND host_hwnd = nullptr;
+    std::atomic<HWND> host_hwnd{ nullptr };
     std::wstring exe_dir;
     xingyu::ui::RenderState pending_state;
     xingyu::ui::FloatingBarStatus pending_bar_status;
     xingyu::ipc::UiPolicy active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
     uint64_t active_owner_conn_id = 0;
     DWORD active_owner_pid = 0;
+    DWORD last_focused_pid = 0;
     uint32_t active_owner_session_id = 0;
     uint32_t active_owner_epoch = 0;
     HWND active_owner_notify_hwnd = nullptr;
@@ -645,10 +758,12 @@ struct AppContext {
     uint64_t grace_gen = 0;
     uint64_t armed_grace_gen = 0;
     ULONGLONG grace_deadline_tick = 0;
-    // W04: Request dedup cursor per (session_id, epoch)
+    // W04 / W04B: Request dedup cursor & cached reply per (pid, session_id, epoch, seq)
+    DWORD last_req_pid = 0;
     uint32_t last_req_session_id = 0;
     uint32_t last_req_epoch = 0;
     uint32_t last_req_seq = 0;
+    xingyu::ipc::DispatchResult last_req_result;
     // W12: Sequenced mouse-click commit queue cleared ONLY after TSF acknowledges receipt
     struct PendingMouseCommit {
         uint64_t seq = 0;
@@ -657,16 +772,26 @@ struct AppContext {
         std::string utf8;
     };
     std::deque<PendingMouseCommit> pending_mouse_commits;
-    uint64_t next_mouse_commit_seq = 1;
+    // P0-08: Seed mouse commit seq with boot-tick high bits so server restarts never collide with open TSF ack cursors
+    uint64_t next_mouse_commit_seq = ((GetTickCount64() & 0xFFFFFFFFULL) << 32) | 1ULL;
     uint32_t last_policy_rev = 0;
     uint32_t last_published_rev = 0;
     uint32_t pending_state_rev = 0;
+    uint32_t last_rendered_rev = 0;
+    xingyu::ipc::UiPolicy last_rendered_pol = xingyu::ipc::UiPolicy::Unknown;
+    bool last_rendered_visible = false;
+    int ui_render_retry_count = 0;
+    bool ui_render_retry_armed = false;
     RECT pending_rect{ 360, 360, 362, 386 };
     bool has_pending_rect = false;
     bool demo_mode = false;
+    HWND last_suppress_fg_hwnd = nullptr;
+    bool cached_fullscreen_fg = false;
+    bool cached_fullscreen_valid = false;
     std::vector<std::string> game_whitelist;
-    std::atomic<bool> sync_in_flight{ false };
     std::atomic<bool> wake_pending{ false };
+    std::atomic<bool> open_settings_pending{ false };
+    ULONGLONG last_studio_launch_tick = 0;
 
     static std::string ToLowerAscii(std::string s) {
         for (char& c : s) {
@@ -692,14 +817,12 @@ struct AppContext {
         return out;
     }
 
-    static std::string GetWindowProcessBasenameLower(HWND hwnd) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
+    static std::string GetPidProcessBasenameLower(DWORD pid) {
         if (pid == 0) return {};
         HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!proc) return {};
-        wchar_t path[MAX_PATH]{};
-        DWORD len = MAX_PATH;
+        wchar_t path[1024]{};
+        DWORD len = static_cast<DWORD>(std::size(path));
         std::string out;
         if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
             std::wstring full(path, len);
@@ -709,6 +832,149 @@ struct AppContext {
         }
         CloseHandle(proc);
         return out;
+    }
+
+    static std::string GetWindowProcessBasenameLower(HWND hwnd) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        return GetPidProcessBasenameLower(pid);
+    }
+
+    // SEC02: Verify exact canonical Windows system image path, Terminal Services session, AND
+    // TokenStatistics AuthenticationId (matching either our token OR its UAC split TokenLinkedToken
+    // so elevated XingYuServer accepts same-logon Medium-IL explorer/ctfmon/TextInputHost while
+    // rejecting any foreign logon session).
+    static bool IsTrustedWindowsShellHost(DWORD pid) {
+        if (pid == 0) return false;
+        DWORD my_sid = 0, peer_sid = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &my_sid) ||
+            !ProcessIdToSessionId(pid, &peer_sid) || my_sid != peer_sid) {
+            return false;
+        }
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!proc) return false;
+        HANDLE my_tok = nullptr;
+        HANDLE peer_tok = nullptr;
+        bool auth_match = false;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &my_tok) &&
+            OpenProcessToken(proc, TOKEN_QUERY, &peer_tok)) {
+            TOKEN_STATISTICS my_stats{};
+            TOKEN_STATISTICS peer_stats{};
+            DWORD len1 = 0, len2 = 0;
+            if (GetTokenInformation(my_tok, TokenStatistics, &my_stats, sizeof(my_stats), &len1) &&
+                GetTokenInformation(peer_tok, TokenStatistics, &peer_stats, sizeof(peer_stats), &len2)) {
+                auto same_luid = [](const LUID& a, const LUID& b) {
+                    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+                };
+                if (same_luid(my_stats.AuthenticationId, peer_stats.AuthenticationId)) {
+                    auth_match = true;
+                } else {
+                    TOKEN_LINKED_TOKEN linked{};
+                    DWORD len_l = 0;
+                    if (GetTokenInformation(my_tok, TokenLinkedToken, &linked, sizeof(linked), &len_l) && linked.LinkedToken) {
+                        TOKEN_STATISTICS linked_stats{};
+                        DWORD len_ls = 0;
+                        if (GetTokenInformation(linked.LinkedToken, TokenStatistics, &linked_stats, sizeof(linked_stats), &len_ls)) {
+                            auth_match = same_luid(linked_stats.AuthenticationId, peer_stats.AuthenticationId);
+                        }
+                        CloseHandle(linked.LinkedToken);
+                    }
+                }
+            }
+        }
+        if (peer_tok) CloseHandle(peer_tok);
+        if (my_tok) CloseHandle(my_tok);
+        if (!auth_match) {
+            CloseHandle(proc);
+            return false;
+        }
+
+        wchar_t path[1024]{};
+        DWORD len = static_cast<DWORD>(std::size(path));
+        bool ok = (QueryFullProcessImageNameW(proc, 0, path, &len) != FALSE) && len > 0;
+        CloseHandle(proc);
+        if (!ok) return false;
+
+        wchar_t win_dir[MAX_PATH]{};
+        wchar_t sys_dir[MAX_PATH]{};
+        UINT wlen = GetSystemWindowsDirectoryW(win_dir, MAX_PATH);
+        UINT slen = GetSystemDirectoryW(sys_dir, MAX_PATH);
+        if (wlen == 0 || slen == 0) return false;
+
+        std::wstring img(path, len);
+        std::wstring win(win_dir, wlen);
+        std::wstring sys(sys_dir, slen);
+        const std::wstring trusted[] = {
+            win + L"\\explorer.exe",
+            sys + L"\\ctfmon.exe",
+            win + L"\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\TextInputHost.exe",
+            win + L"\\SystemApps\\ShellExperienceHost_cw5n1h2txyewy\\ShellExperienceHost.exe",
+        };
+        for (const auto& t : trusted) {
+            if (_wcsicmp(img.c_str(), t.c_str()) == 0) return true;
+        }
+        return false;
+    }
+
+    static bool IsPidInForegroundTree(DWORD client_pid) {
+        if (client_pid == 0) return false;
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg) {
+            GetWindowThreadProcessId(fg, &fg_pid);
+        }
+        wchar_t fg_cls[64]{};
+        bool is_app_frame = (fg && GetClassNameW(fg, fg_cls, 64) > 0 && wcscmp(fg_cls, L"ApplicationFrameWindow") == 0);
+        GUITHREADINFO gti{ sizeof(gti) };
+        bool has_gti = (GetGUIThreadInfo(0, &gti) != FALSE);
+        DWORD focus_pid = 0;
+        if (has_gti && gti.hwndFocus) {
+            GetWindowThreadProcessId(gti.hwndFocus, &focus_pid);
+            if (focus_pid == client_pid) {
+                return true;
+            }
+            // W01D: When foreground GUI thread holds an explicit hwndFocus PID, strictly require
+            // matching that PID! Only allow UWP ApplicationFrameWindow -> CoreWindow fallback when
+            // ApplicationFrameWindow itself owns gti.hwndFocus.
+            if (focus_pid != 0 && !(is_app_frame && gti.hwndFocus == fg)) {
+                return false;
+            }
+        }
+        if (has_gti && gti.hwndActive && !(has_gti && gti.hwndFocus && focus_pid != 0)) {
+            DWORD active_pid = 0;
+            if (GetWindowThreadProcessId(gti.hwndActive, &active_pid) && active_pid == client_pid) {
+                return true;
+            }
+        }
+        if (!fg) return false;
+        if (fg_pid != 0 && fg_pid == client_pid && !(has_gti && gti.hwndFocus && focus_pid != 0 && focus_pid != client_pid)) {
+            return true;
+        }
+        // W01 / W01D: Only fall back to child-window check when hwndFocus was unavailable (or UWP ApplicationFrameWindow
+        // itself held hwndFocus), and verify cgti.hwndFocus is strictly inside the child window (NOT root owner)!
+        struct ChildMatch { DWORD target_pid; bool is_app_frame; bool found; } ctx{ client_pid, is_app_frame, false };
+        EnumChildWindows(fg, [](HWND child, LPARAM lp) -> BOOL {
+            auto* m = reinterpret_cast<ChildMatch*>(lp);
+            if (!IsWindowVisible(child) || !IsWindowEnabled(child)) return TRUE;
+            DWORD cpid = 0;
+            DWORD ctid = GetWindowThreadProcessId(child, &cpid);
+            if (cpid != m->target_pid || ctid == 0) return TRUE;
+            if (m->is_app_frame) {
+                wchar_t ccls[64]{};
+                if (GetClassNameW(child, ccls, 64) == 0 || wcscmp(ccls, L"Windows.UI.Core.CoreWindow") != 0) {
+                    return TRUE;
+                }
+            }
+            GUITHREADINFO cgti{ sizeof(cgti) };
+            if (GetGUIThreadInfo(ctid, &cgti) && cgti.hwndFocus != nullptr) {
+                if (cgti.hwndFocus == child || IsChild(child, cgti.hwndFocus)) {
+                    m->found = true;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return ctx.found;
     }
 
     // Detects exclusive fullscreen DX/Vulkan games, borderless fullscreen games/videos, and whitelisted games
@@ -721,7 +987,8 @@ struct AppContext {
             }
         }
         HWND fg = GetForegroundWindow();
-        if (!fg || fg == host_hwnd || fg == cand_win.hwnd() || fg == float_bar.hwnd() || IsIconic(fg)) {
+        HWND h_host = host_hwnd.load(std::memory_order_acquire);
+        if (!fg || fg == h_host || fg == cand_win.hwnd() || fg == float_bar.hwnd() || IsIconic(fg)) {
             return false;
         }
         wchar_t cls[64]{};
@@ -766,14 +1033,45 @@ struct AppContext {
         return false;
     }
 
-    bool ShouldSuppressFloatingBar(xingyu::ipc::UiPolicy pol, bool is_demo) const {
+    bool ShouldSuppressFloatingBar(xingyu::ipc::UiPolicy pol, bool is_demo, bool force_recheck = false) {
         if (is_demo) return false;
         if (pol == xingyu::ipc::UiPolicy::HostDraw) return true;
-        return IsFullscreenOrGameForeground();
+        HWND fg = GetForegroundWindow();
+        if (force_recheck || !cached_fullscreen_valid || fg != last_suppress_fg_hwnd) {
+            last_suppress_fg_hwnd = fg;
+            cached_fullscreen_fg = IsFullscreenOrGameForeground();
+            cached_fullscreen_valid = true;
+        }
+        return cached_fullscreen_fg;
     }
 
-    static uint32_t ComputeStateFlags(const JsonValue* snap, bool shift_switch) {
-        uint32_t flags = shift_switch ? xingyu::ipc::kRespFlagShiftSwitch : 0u;
+    void RefreshFloatingBarSuppressionOnUiThread(bool force_recheck) {
+        if (!float_bar_ready) return;
+        xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
+        bool is_demo = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            pol = active_ui_policy;
+            is_demo = demo_mode;
+        }
+        float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo, force_recheck));
+    }
+
+    static uint32_t ComputeStateFlags(const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}) {
+        uint32_t flags = 0u;
+        if (!cn_en_switch.empty()) {
+            if (cn_en_switch == "shift") {
+                flags |= xingyu::ipc::kRespFlagShiftSwitch | xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight;
+            } else if (cn_en_switch == "lshift") {
+                flags |= xingyu::ipc::kRespFlagShiftSwitch | xingyu::ipc::kRespFlagShiftLeft;
+            } else if (cn_en_switch == "rshift") {
+                flags |= xingyu::ipc::kRespFlagShiftSwitch | xingyu::ipc::kRespFlagShiftRight;
+            } else if (cn_en_switch == "ctrl") {
+                flags |= xingyu::ipc::kRespFlagCtrlSwitch;
+            }
+        } else if (shift_switch) {
+            flags |= xingyu::ipc::kRespFlagShiftSwitch | xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight;
+        }
         if (!snap || !snap->IsObject()) return flags;
         if (auto* v = snap->Get("is_ascii_mode"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagAsciiMode;
         if (auto* v = snap->Get("ai_loading"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagAiLoading;
@@ -815,10 +1113,13 @@ struct AppContext {
 
     // Must be called strictly on the UI thread!
     void ApplyRenderSettingsOnUiThread() {
-        if (!core || !ffi.get_resolved_skin_json) return;
+        if (!core || (!ffi.get_resolved_skin_for_mode_json && !ffi.get_resolved_skin_json)) return;
         xingyu::ui::RenderSettings rs;
         bool has_rs = false;
-        if (char* js = ffi.get_resolved_skin_json(core)) {
+        char* js = ffi.get_resolved_skin_for_mode_json
+            ? ffi.get_resolved_skin_for_mode_json(core, IsWindowsAppsDarkTheme() ? 1 : 0)
+            : ffi.get_resolved_skin_json(core);
+        if (js) {
             rs = ParseResolvedSkin(std::string(js));
             ffi.free_string(js);
             has_rs = true;
@@ -836,22 +1137,49 @@ struct AppContext {
                 }
                 auto fb_cfg = ParseFloatingBarConfig(settings_str);
                 game_whitelist = ParseGameWhitelist(settings_str);
+                cached_fullscreen_valid = false;
                 if (float_bar_ready) {
                     float_bar.ApplyStyle(fb_cfg, rs.theme, rs.panel_opacity);
-                    // W22: Read active_ui_policy and demo_mode under state_mu before invoking suppression check
-                    xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
-                    bool is_demo = false;
-                    {
-                        std::lock_guard<std::mutex> lk(state_mu);
-                        pol = active_ui_policy;
-                        is_demo = demo_mode;
-                    }
-                    float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo));
+                    RefreshFloatingBarSuppressionOnUiThread(true);
                 }
             }
         }
         if (has_rs) {
             cand_win.SetSettings(rs);
+        }
+    }
+
+    void ScheduleUiRenderRetryLockedOnUiThread() {
+        last_rendered_rev = 0;
+        last_rendered_visible = false;
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (!h || ui_render_retry_armed || ui_render_retry_count >= 3) return;
+        ++ui_render_retry_count;
+        ui_render_retry_armed = (SetTimer(h, kUiRetryTimerId, 120, nullptr) != 0);
+    }
+
+    void ClearUiRenderRetryOnUiThread() {
+        ui_render_retry_count = 0;
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (ui_render_retry_armed && h) {
+            KillTimer(h, kUiRetryTimerId);
+        }
+        ui_render_retry_armed = false;
+    }
+
+    void ShutdownCoreSafely() {
+        XingYuHandle* to_close = nullptr;
+        {
+            std::lock_guard<std::mutex> tx(tx_mu);
+            to_close = core;
+            core = nullptr;
+            if (to_close && ffi.set_wake_callback) {
+                ffi.set_wake_callback(to_close, nullptr, nullptr);
+            }
+        }
+        pipe.Stop();
+        if (to_close && ffi.close) {
+            ffi.close(to_close);
         }
     }
 
@@ -871,14 +1199,15 @@ struct AppContext {
                     if (!snap_val || !snap_val->IsObject()) snap_val = &root;
                     uint32_t rev = root.Get("revision") ? static_cast<uint32_t>(root.Get("revision")->AsNumber(0)) : 0;
                     bool shift_sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
+                    std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
                     snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     bar = ParseBarStatus(snap_val);
-                    uint32_t flags = ComputeStateFlags(snap_val, shift_sw);
+                    uint32_t flags = ComputeStateFlags(snap_val, shift_sw, cn_en);
                     // IPC07: Monotonic revision guard prevents out-of-order overwrites
                     if (rev == 0 || rev >= last_published_rev) {
                         if (rev > 0) last_published_rev = rev;
-                        shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id);
+                        shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id, active_owner_pid);
                         std::lock_guard<std::mutex> lk(state_mu);
                         pending_state = snap;
                         pending_state_rev = rev;
@@ -892,24 +1221,47 @@ struct AppContext {
             }
         }
         if (!applied) return;
-        if (float_bar_ready) {
-            float_bar.UpdateStatus(bar);
-            float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo));
-        }
-        // W14: Wait for UiPolicy resolution (Unknown -> ServerDraw) so HostDraw games never get a 1-frame flash
+        // W14: Render candidate window FIRST (lowest latency to screen), then update floating bar
         if (!is_demo && (pol == xingyu::ipc::UiPolicy::HostDraw ||
             (pol == xingyu::ipc::UiPolicy::Unknown && snap.is_composing))) {
             cand_win.Hide();
+            last_rendered_visible = false;
+            last_rendered_rev = snap.revision;
+            last_rendered_pol = pol;
+            ClearUiRenderRetryOnUiThread();
         } else {
+            bool want_vis = snap.is_composing && (!snap.candidates.empty() || !snap.preedit.empty());
             cand_win.UpdateState(snap);
+            bool actual_vis = cand_win.IsVisible();
+            if (actual_vis == want_vis) {
+                last_rendered_visible = actual_vis;
+                last_rendered_rev = snap.revision;
+                last_rendered_pol = pol;
+                ClearUiRenderRetryOnUiThread();
+            } else if (want_vis) {
+                ScheduleUiRenderRetryLockedOnUiThread();
+            } else {
+                last_rendered_rev = 0;
+                last_rendered_visible = false;
+            }
+        }
+        if (float_bar_ready) {
+            float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo));
+            float_bar.UpdateStatus(bar);
         }
     }
 
     void OpenStudioSettings() {
+        open_settings_pending.store(false);
         // Bring existing Studio window to front instead of spawning duplicates
         if (HWND existing = FindWindowW(nullptr, L"星语输入法 · XingYu Studio")) {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
+            return;
+        }
+        // SEC02: Coalesce & rate-limit cold launches so burst clicks/IPC cannot spawn duplicate Studio instances
+        ULONGLONG now = GetTickCount64();
+        if (last_studio_launch_tick != 0 && (now - last_studio_launch_tick) < 2500) {
             return;
         }
         std::wstring studio = ResolveBundledFile(exe_dir, {
@@ -918,30 +1270,12 @@ struct AppContext {
             L"apps\\xingyu-studio\\src-tauri\\target\\debug\\xingyu-studio.exe",
         });
         if (!studio.empty()) {
+            last_studio_launch_tick = now;
             // Launch via desktop explorer.exe so Studio ALWAYS runs at normal Medium-IL (de-elevated)
             // even when XingYuServer.exe runs elevated via Task Scheduler!
             std::wstring quoted = L"\"" + studio + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
         }
-    }
-
-    void TriggerBackgroundSync() {
-        if (!core || !ffi.sync_now || sync_in_flight.exchange(true)) return;
-        std::thread([this]() {
-            if (char* r = ffi.sync_now(core)) {
-                ffi.free_string(r);
-            }
-            bool ok = true;
-            {
-                std::lock_guard<std::mutex> tx(tx_mu);
-                if (ffi.reload_settings) ok = (ffi.reload_settings(core) != 0);
-            }
-            if (ok) {
-                PostMessageW(host_hwnd, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
-                PostMessageW(host_hwnd, WM_XINGYU_AI_WAKE, 0, 0);
-            }
-            sync_in_flight.store(false);
-        }).detach();
     }
 
     void ShowInteractiveDemo() {
@@ -1002,17 +1336,43 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->has_pending_rect = false;
             }
         }
-        if (app->float_bar_ready) {
-            app->float_bar.UpdateStatus(bar);
-            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo));
-        }
-        // W14: Wait for UiPolicy negotiation before showing server candidate window
+        // P0-02 / W14: Render candidate window FIRST (lowest latency to pixels), then diff-update floating bar!
         if (!is_demo && (pol == xingyu::ipc::UiPolicy::HostDraw ||
             (pol == xingyu::ipc::UiPolicy::Unknown && st.is_composing))) {
             app->cand_win.Hide();
+            app->last_rendered_visible = false;
+            app->last_rendered_rev = st.revision;
+            app->last_rendered_pol = pol;
+            app->ClearUiRenderRetryOnUiThread();
         } else {
-            if (move) app->cand_win.MoveNearCaret(rc);
-            app->cand_win.UpdateState(st);
+            bool want_vis = st.is_composing && (!st.candidates.empty() || !st.preedit.empty());
+            // UI02: Verify actual live window visibility matches cached visibility before coalescing!
+            bool coalesced = !is_demo && !move && st.revision > 0 &&
+                st.revision == app->last_rendered_rev &&
+                pol == app->last_rendered_pol &&
+                want_vis == app->last_rendered_visible &&
+                app->cand_win.IsVisible() == app->last_rendered_visible;
+            if (!coalesced) {
+                if (move) app->cand_win.MoveNearCaret(rc);
+                app->cand_win.UpdateState(st);
+                bool actual_vis = app->cand_win.IsVisible();
+                if (actual_vis == want_vis) {
+                    app->last_rendered_rev = st.revision;
+                    app->last_rendered_pol = pol;
+                    app->last_rendered_visible = actual_vis;
+                    app->ClearUiRenderRetryOnUiThread();
+                } else if (want_vis) {
+                    // UI02: Render/swapchain failure hid window — invalidate cache and schedule bounded recovery retry!
+                    app->ScheduleUiRenderRetryLockedOnUiThread();
+                } else {
+                    app->last_rendered_rev = 0;
+                    app->last_rendered_visible = false;
+                }
+            }
+        }
+        if (app->float_bar_ready) {
+            app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo));
+            app->float_bar.UpdateStatus(bar);
         }
         return 0;
     }
@@ -1064,17 +1424,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kDisconnectGraceTimerId);
         return 0;
     case WM_TIMER:
-        if (wp == kGameWatchTimerId) {
-            if (app->float_bar_ready) {
-                xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
-                bool is_demo = false;
-                {
-                    std::lock_guard<std::mutex> lk(app->state_mu);
-                    pol = app->active_ui_policy;
-                    is_demo = app->demo_mode;
-                }
-                app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo));
-            }
+        if (wp == kUiRetryTimerId) {
+            KillTimer(hwnd, kUiRetryTimerId);
+            app->ui_render_retry_armed = false;
+            PostMessageW(hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
             return 0;
         }
         if (wp == kDisconnectGraceTimerId) {
@@ -1103,6 +1456,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->active_owner_notify_hwnd = nullptr;
                     app->owner_ai_allowed = true;
                     app->pending_mouse_commits.clear();
+                    app->last_req_pid = 0;
+                    app->last_req_session_id = 0;
+                    app->last_req_epoch = 0;
+                    app->last_req_seq = 0;
+                    app->last_req_result = {};
                     if (app->core && app->ffi.clear_composition) {
                         app->ffi.clear_composition(app->core);
                     }
@@ -1121,25 +1479,69 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_XINGYU_RELOAD_SETTINGS:
+        app->last_rendered_rev = 0;
         app->ApplyRenderSettingsOnUiThread();
         return 0;
     case WM_XINGYU_SHOW_DEMO:
+        app->last_rendered_rev = 0;
         app->ShowInteractiveDemo();
         return 0;
+    case WM_XINGYU_OPEN_SETTINGS:
+        // SEC03: Execute IPC-triggered OpenSettings ONLY when an authorized pending flag is armed!
+        if (app->open_settings_pending.exchange(false)) {
+            app->OpenStudioSettings();
+        }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        app->RefreshFloatingBarSuppressionOnUiThread(true);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (lp != 0 && _wcsicmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+            app->last_rendered_rev = 0;
+            app->ApplyRenderSettingsOnUiThread();
+        }
+        return 0;
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp != 0) {
+            app->ShutdownCoreSafely();
+            PostQuitMessage(0);
+        }
+        return 0;
     case WM_DESTROY:
-        KillTimer(hwnd, kGameWatchTimerId);
         KillTimer(hwnd, kDisconnectGraceTimerId);
+        KillTimer(hwnd, kUiRetryTimerId);
+        app->host_hwnd.store(nullptr, std::memory_order_release);
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+AppContext* g_win_event_app = nullptr;
+
+VOID CALLBACK OnForegroundOrMoveWinEvent(
+    HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
+    if (!g_win_event_app) return;
+    // WIN16: For EVENT_OBJECT_LOCATIONCHANGE, filter strictly to the current foreground top-level window
+    // so programmatic fullscreen toggles (F11 / games / video players) update FloatingBar with zero churn!
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+        if (hwnd != GetForegroundWindow()) return;
+    }
+    g_win_event_app->RefreshFloatingBarSuppressionOnUiThread(true);
+}
+
 void OnCoreWake(void* userdata, uint64_t) {
     auto* app = static_cast<AppContext*>(userdata);
-    if (!app || !app->host_hwnd) return;
+    if (!app) return;
+    HWND h = app->host_hwnd.load(std::memory_order_acquire);
+    if (!h) return;
     if (!app->wake_pending.exchange(true)) {
-        PostMessageW(app->host_hwnd, WM_XINGYU_AI_WAKE, 0, 0);
+        if (!PostMessageW(h, WM_XINGYU_AI_WAKE, 0, 0)) {
+            app->wake_pending.store(false);
+        }
     }
 }
 
@@ -1148,17 +1550,36 @@ void OnCoreWake(void* userdata, uint64_t) {
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Enforce single instance per user session; forward --demo to existing server cleanly
-    HANDLE single_mutex = CreateMutexW(nullptr, FALSE, L"Local\\XingYuIME_Server_v1");
-    if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (cmdline && wcsstr(cmdline, L"--demo") != nullptr) {
-            SendPipeSignalToExistingInstance(xingyu::ipc::MsgType::ShowDemo);
+    // P0-03: Enforce single instance across Medium-IL and elevated instances using owner-SID + Low-IL DACL
+    // AND fail closed when ERROR_ACCESS_DENIED indicates an elevated instance already holds the mutex!
+    HANDLE single_mutex = nullptr;
+    {
+        std::wstring owner_sid = GetCurrentUserSidString();
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        SECURITY_ATTRIBUTES sa{};
+        SECURITY_ATTRIBUTES* psa = nullptr;
+        if (!owner_sid.empty()) {
+            std::wstring sddl = L"D:(A;;GA;;;" + owner_sid + L")S:(ML;;NW;;;LW)";
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                sa = { sizeof(sa), sd, FALSE };
+                psa = &sa;
+            }
         }
-        CloseHandle(single_mutex);
-        return 0;
+        single_mutex = CreateMutexW(psa, FALSE, L"Local\\XingYuIME_Server_v1");
+        DWORD err = GetLastError();
+        if (sd) LocalFree(sd);
+        if ((single_mutex && err == ERROR_ALREADY_EXISTS) ||
+            (!single_mutex && err == ERROR_ACCESS_DENIED)) {
+            if (cmdline && wcsstr(cmdline, L"--demo") != nullptr) {
+                SendPipeSignalToExistingInstance(xingyu::ipc::MsgType::ShowDemo);
+            }
+            if (single_mutex) CloseHandle(single_mutex);
+            return 0;
+        }
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    int exit_code = 0;
     {
     AppContext app;
     app.exe_dir = GetExeDir();
@@ -1199,24 +1620,42 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     }
 
-    // Create hidden message host window (no extra notification tray icon — user accesses Settings via FloatingBar / LangBar / Start Menu)
+    // Hidden top-level host window (receives WM_DISPLAYCHANGE / WM_SETTINGCHANGE / WM_ENDSESSION cleanly, zero tray/taskbar UI)
     WNDCLASSEXW hwc{ sizeof(hwc) };
     hwc.lpfnWndProc = HostWndProc;
     hwc.hInstance = hinst;
     hwc.lpszClassName = L"XingYuServerHostV1";
     RegisterClassExW(&hwc);
-    app.host_hwnd = CreateWindowExW(0, L"XingYuServerHostV1", L"XingYuServer", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, &app);
+    HWND host_w = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"XingYuServerHostV1", L"XingYuServer",
+        WS_POPUP,
+        0, 0, 0, 0,
+        nullptr, nullptr, hinst, &app);
+    app.host_hwnd.store(host_w, std::memory_order_release);
 
     app.shared_state.Open();
-    // W09: Track candidate & floating bar initialization state cleanly; never dereference partially initialized DComp resources
+    // W09 + R2-13: Distinguish HWND creation from transient D3D/DComp device readiness so recovery timer stays active!
     app.cand_ready = app.cand_win.Create(hinst);
     if (!app.cand_ready) {
         app.cand_win.Hide();
     }
-    app.float_bar_ready = app.float_bar.Create(hinst);
+    app.float_bar.Create(hinst);
+    app.float_bar_ready = (app.float_bar.hwnd() != nullptr);
     app.ApplyRenderSettingsOnUiThread();
     app.RefreshFromCoreOnUiThread();
-    SetTimer(app.host_hwnd, kGameWatchTimerId, 250, nullptr);
+
+    // P1-06 + WIN16: Event-driven foreground, move/size-end & foreground location-change hooks replace 250ms polling
+    g_win_event_app = &app;
+    HWINEVENTHOOK fg_hook = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+        OnForegroundOrMoveWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK move_hook = SetWinEventHook(
+        EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr,
+        OnForegroundOrMoveWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK loc_hook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+        OnForegroundOrMoveWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     if (app.core && app.ffi.set_wake_callback) {
         app.ffi.set_wake_callback(app.core, &OnCoreWake, &app);
@@ -1224,6 +1663,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
 
     // Wire Floating Status Bar interactive actions directly into xingyu-core (serialized under tx_mu)
     app.float_bar.on_action = [&](const std::string& action) {
+        app.shared_state.BumpUiInteract();
         if (action == "settings") {
             app.OpenStudioSettings();
             return;
@@ -1300,8 +1740,19 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         app.RefreshFromCoreOnUiThread();
     };
 
-    // Wire Sogou-style hover micro-toolbar clicks straight into xingyu-core CRDT store!
+    app.cand_win.on_open_settings = [&]() {
+        app.shared_state.BumpUiInteract();
+        app.OpenStudioSettings();
+    };
+
+    app.cand_win.on_render_failed = [&]() {
+        // UI02: Invalidate coalescing cache and trigger bounded deduplicated recovery retry
+        app.ScheduleUiRenderRetryLockedOnUiThread();
+    };
+
+    // Wire hover micro-toolbar clicks straight into xingyu-core CRDT store!
     app.cand_win.on_hover_action = [&](const xingyu::ui::HoverActionEvent& ev) {
+        app.shared_state.BumpUiInteract();
         bool is_demo = false;
         {
             std::lock_guard<std::mutex> lk(app.state_mu);
@@ -1349,13 +1800,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     const JsonValue* snap_val = root.Get("snapshot");
                     uint32_t rev = root.Get("revision") ? static_cast<uint32_t>(root.Get("revision")->AsNumber(0)) : 0;
                     bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
+                    std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw);
+                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en);
                     if (rev >= app.last_published_rev) {
                         if (rev > 0) app.last_published_rev = rev;
-                        app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id);
+                        app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id, app.active_owner_pid);
                         std::lock_guard<std::mutex> lk(app.state_mu);
                         app.pending_state = std::move(snap);
                         app.pending_state_rev = rev;
@@ -1363,12 +1815,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     }
                 }
                 app.ffi.free_string(js);
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
             }
         }
     };
 
     app.cand_win.on_select_candidate = [&](int idx, uint32_t rendered_rev) {
+        app.shared_state.BumpUiInteract();
         bool is_demo = false;
         {
             std::lock_guard<std::mutex> lk(app.state_mu);
@@ -1376,6 +1831,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
         if (is_demo) {
             app.cand_win.Hide();
+            app.last_rendered_rev = 0;
+            app.last_rendered_visible = false;
             return;
         }
         if (!app.core || (!app.ffi.select_candidate_rev && !app.ffi.select_candidate)) return;
@@ -1389,17 +1846,24 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (app.active_owner_conn_id == 0 || app.active_owner_session_id == 0 ||
                 app.active_owner_pid == 0 || !app.active_owner_notify_hwnd || !IsWindow(app.active_owner_notify_hwnd)) {
                 app.cand_win.Hide();
+                app.last_rendered_rev = 0;
+                app.last_rendered_visible = false;
                 return;
             }
-            HWND fg = GetForegroundWindow();
-            DWORD fg_pid = 0;
-            if (!fg || !GetWindowThreadProcessId(fg, &fg_pid) || fg_pid != app.active_owner_pid) {
+            if (!AppContext::IsPidInForegroundTree(app.active_owner_pid)) {
                 app.cand_win.Hide();
+                app.last_rendered_rev = 0;
+                app.last_rendered_visible = false;
                 return;
             }
             owner_sid = app.active_owner_session_id;
             owner_epoch = app.active_owner_epoch;
             notify_hwnd = app.active_owner_notify_hwnd;
+            // R2-12: Backpressure before calling FFI select_candidate so unacknowledged mouse commits are NEVER evicted!
+            if (app.pending_mouse_commits.size() >= 16) {
+                PostMessageW(notify_hwnd, g_wm_drain_commit, owner_sid, owner_epoch);
+                return;
+            }
             char* js = app.ffi.select_candidate_rev
                 ? app.ffi.select_candidate_rev(app.core, idx, rendered_rev)
                 : app.ffi.select_candidate(app.core, idx);
@@ -1412,14 +1876,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     const JsonValue* snap_val = root.Get("snapshot");
                     uint32_t rev = root.Get("revision") ? static_cast<uint32_t>(root.Get("revision")->AsNumber(0)) : 0;
                     bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
+                    std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw);
+                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en);
                     if (!commit.empty()) {
-                        if (app.pending_mouse_commits.size() >= 16) {
-                            app.pending_mouse_commits.pop_front();
-                        }
                         app.pending_mouse_commits.push_back({
                             app.next_mouse_commit_seq++,
                             owner_sid,
@@ -1430,12 +1892,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     }
                     if (rev >= app.last_published_rev) {
                         if (rev > 0) app.last_published_rev = rev;
-                        app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id);
+                        app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id, app.active_owner_pid);
                         std::lock_guard<std::mutex> lk(app.state_mu);
                         app.pending_state = std::move(snap);
                         app.pending_state_rev = rev;
                         app.pending_bar_status = bar;
-                        if (!app.pending_state.is_composing) {
+                        if (!app.pending_state.is_composing && app.active_ui_policy == xingyu::ipc::UiPolicy::HostDraw) {
                             app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
                         }
                     }
@@ -1446,15 +1908,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (!commit.empty() && notify_hwnd && IsWindow(notify_hwnd)) {
             PostMessageW(notify_hwnd, g_wm_drain_commit, owner_sid, owner_epoch);
         }
-        PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+        if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+            PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+        }
     };
 
     // ALL helpers below MUST be called while holding app.tx_mu (IPC01/IPC01B/IPC05/IPC06/IPC07)!
-    auto is_valid_grace_reconnect_locked = [&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr) -> bool {
+    auto is_valid_grace_reconnect_locked = [&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr, bool allow_higher_epoch = false) -> bool {
+        bool epoch_ok = allow_higher_epoch
+            ? (hdr.context_epoch >= app.grace_epoch)
+            : (hdr.context_epoch == app.grace_epoch);
         return app.active_owner_conn_id == 0 &&
             app.grace_session_id != 0 &&
             app.grace_session_id == hdr.session_id &&
-            app.grace_epoch == hdr.context_epoch &&
+            epoch_ok &&
             app.grace_pid != 0 &&
             app.grace_pid == client_pid &&
             conn_id > app.grace_min_conn_id &&
@@ -1468,29 +1935,48 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         app.grace_min_conn_id = 0;
         app.grace_deadline_tick = 0;
         ++app.grace_gen;
-        if (app.host_hwnd) {
-            PostMessageW(app.host_hwnd, WM_XINGYU_DISARM_GRACE, 0, 0);
+        if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+            PostMessageW(h, WM_XINGYU_DISARM_GRACE, 0, 0);
         }
+    };
+
+    auto clear_last_req_locked = [&]() {
+        app.last_req_pid = 0;
+        app.last_req_session_id = 0;
+        app.last_req_epoch = 0;
+        app.last_req_seq = 0;
+        app.last_req_result = {};
     };
 
     auto is_verified_foreground_locked = [&](DWORD client_pid, const xingyu::ipc::RequestHeader& hdr) -> bool {
         if (client_pid == 0) return false;
-        if ((hdr.flags & xingyu::ipc::kReqFlagForegroundThread) == 0) return false;
-        HWND fg = GetForegroundWindow();
-        DWORD fg_pid = 0;
-        return fg && GetWindowThreadProcessId(fg, &fg_pid) && fg_pid == client_pid;
+        // W01 / Upgrade compat: Always require kernel-verified foreground PID/tree!
+        // Enforce client-side foreground-thread bit strictly when client advertises kReqFlagFgAware;
+        // legacy in-memory pre-upgrade XingYuTSF.dlls omit kReqFlagFgAware and rely on kernel PID verification.
+        if ((hdr.flags & xingyu::ipc::kReqFlagFgAware) != 0 &&
+            (hdr.flags & xingyu::ipc::kReqFlagForegroundThread) == 0) {
+            return false;
+        }
+        return AppContext::IsPidInForegroundTree(client_pid);
     };
 
-    // IPC05 / W03: Bind ownership strictly to (conn_id, pid, session_id, context_epoch); verify grace reconnect identity & deadline!
-    auto is_owner_locked = [&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr) -> bool {
+    // IPC05 / W03 / W04C: Bind ownership strictly to (pid, session_id, exact context_epoch) and conn_id >= active_owner_conn_id
+    // (atomically migrating active_owner_conn_id when a fresh retry pipe arrives before old disconnect callback fires!);
+    // only FocusOut/CancelComposition allow higher epoch (including across grace reconnect)!
+    auto is_owner_locked = [&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr, bool allow_higher_epoch = false) -> bool {
         if (conn_id == 0 || hdr.session_id == 0) return false;
-        if (app.active_owner_conn_id == conn_id &&
+        bool epoch_ok = allow_higher_epoch
+            ? (hdr.context_epoch >= app.active_owner_epoch)
+            : (hdr.context_epoch == app.active_owner_epoch);
+        if (app.active_owner_conn_id != 0 &&
+            conn_id >= app.active_owner_conn_id &&
             app.active_owner_pid == client_pid &&
             app.active_owner_session_id == hdr.session_id &&
-            hdr.context_epoch >= app.active_owner_epoch) {
+            epoch_ok) {
+            app.active_owner_conn_id = conn_id;
             return true;
         }
-        if (is_valid_grace_reconnect_locked(conn_id, client_pid, hdr)) {
+        if (is_valid_grace_reconnect_locked(conn_id, client_pid, hdr, allow_higher_epoch)) {
             app.active_owner_conn_id = conn_id;
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
@@ -1503,11 +1989,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
 
     auto can_mutate_locked = [&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr) -> bool {
         if (conn_id == 0 || hdr.session_id == 0) return false;
-        // W03: Reject stale replaced conn_id or older epoch for the active/grace session BEFORE any foreground check!
-        if (app.active_owner_session_id == hdr.session_id &&
-            (hdr.context_epoch < app.active_owner_epoch ||
-             (app.active_owner_conn_id != 0 && conn_id < app.active_owner_conn_id) ||
-             (app.active_owner_conn_id == 0 && conn_id <= app.grace_min_conn_id))) {
+        // W03 / W04D: Reject stale replaced conn_id or older epoch ONLY for the SAME (pid, session_id)!
+        bool same_active_identity = (app.active_owner_pid == client_pid && app.active_owner_session_id == hdr.session_id);
+        bool same_grace_identity = (app.grace_pid == client_pid && app.grace_session_id == hdr.session_id);
+        if ((same_active_identity &&
+             (hdr.context_epoch < app.active_owner_epoch ||
+              (app.active_owner_conn_id != 0 && conn_id < app.active_owner_conn_id))) ||
+            (app.active_owner_conn_id == 0 && same_grace_identity &&
+             (hdr.context_epoch < app.grace_epoch || conn_id <= app.grace_min_conn_id))) {
             return false;
         }
         if (app.active_owner_conn_id == 0) {
@@ -1519,15 +2008,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 clear_grace_locked();
                 return true;
             }
-            // W01: If an unexpired grace composition exists, non-grace takeover MUST pass foreground PID + thread check!
-            bool grace_alive = (app.grace_session_id != 0 && GetTickCount64() <= app.grace_deadline_tick);
-            if (grace_alive && !is_verified_foreground_locked(client_pid, hdr)) {
+            // W01: Require verified foreground for any non-grace ownership claim (blocks background process hijack!)
+            if (!is_verified_foreground_locked(client_pid, hdr)) {
                 return false;
             }
             if (app.grace_session_id != 0 && app.core && app.ffi.clear_composition) {
                 app.ffi.clear_composition(app.core);
             }
             clear_grace_locked();
+            clear_last_req_locked();
             app.pending_mouse_commits.clear();
             app.active_owner_notify_hwnd = nullptr;
             app.owner_ai_allowed = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) == 0;
@@ -1535,6 +2024,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            if (client_pid != app.last_focused_pid) {
+                std::string proc_name = AppContext::GetPidProcessBasenameLower(client_pid);
+                if (app.core && app.ffi.focus_app && !proc_name.empty()) {
+                    if (char* fjs = app.ffi.focus_app(app.core, proc_name.c_str())) {
+                        app.ffi.free_string(fjs);
+                    }
+                }
+                app.last_focused_pid = client_pid;
+            }
             return true;
         }
         if (app.active_owner_session_id == hdr.session_id &&
@@ -1546,6 +2044,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 if (app.core && app.ffi.clear_composition) {
                     app.ffi.clear_composition(app.core);
                 }
+                clear_last_req_locked();
                 app.pending_mouse_commits.clear();
                 app.owner_ai_allowed = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) == 0;
             }
@@ -1556,11 +2055,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
         // W01: Kernel-verified foreground PID + foreground thread auto-takeover!
         if (is_verified_foreground_locked(client_pid, hdr)) {
-            bool switching_session = (app.active_owner_session_id != hdr.session_id);
+            bool switching_session = (app.active_owner_pid != client_pid || app.active_owner_session_id != hdr.session_id);
             bool switching_app = (app.active_owner_pid != 0 && app.active_owner_pid != client_pid);
             if (switching_session && app.core && app.ffi.clear_composition) {
                 app.ffi.clear_composition(app.core);
             }
+            clear_last_req_locked();
             app.pending_mouse_commits.clear();
             app.active_owner_notify_hwnd = nullptr;
             app.owner_ai_allowed = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) == 0;
@@ -1573,14 +2073,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 app.last_policy_rev = 0;
                 app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
             }
-            if (switching_app) {
-                HWND fg = GetForegroundWindow();
-                std::string proc_name = fg ? AppContext::GetWindowProcessBasenameLower(fg) : std::string();
+            if (switching_app || client_pid != app.last_focused_pid) {
+                std::string proc_name = AppContext::GetPidProcessBasenameLower(client_pid);
                 if (app.core && app.ffi.focus_app && !proc_name.empty()) {
                     if (char* fjs = app.ffi.focus_app(app.core, proc_name.c_str())) {
                         app.ffi.free_string(fjs);
                     }
                 }
+                app.last_focused_pid = client_pid;
             }
             return true;
         }
@@ -1593,7 +2093,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             JsonValue root;
             if (JsonParser(js).Parse(root) && root.IsObject()) {
                 bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
-                out.state_flags = AppContext::ComputeStateFlags(root.Get("snapshot"), sw);
+                std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
+                out.state_flags = AppContext::ComputeStateFlags(root.Get("snapshot"), sw, cn_en);
                 if (auto* rv = root.Get("revision")) out.state_revision = static_cast<uint32_t>(rv->AsNumber(0));
             }
             app.ffi.free_string(js);
@@ -1609,12 +2110,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (auto* cv = root.Get("commit"); cv && !cv->IsNull()) out.commit_utf8 = cv->AsString();
         if (auto* rv = root.Get("revision")) out.state_revision = static_cast<uint32_t>(rv->AsNumber(0));
         bool shift_sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
+        std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
         const JsonValue* snap_val = root.Get("snapshot");
         auto snap = ParseSnapshotObj(snap_val);
         snap.revision = out.state_revision;
         auto bar = AppContext::ParseBarStatus(snap_val);
         out.is_composing = snap.is_composing;
-        out.state_flags = AppContext::ComputeStateFlags(snap_val, shift_sw);
+        out.state_flags = AppContext::ComputeStateFlags(snap_val, shift_sw, cn_en);
         if (snap_val && snap_val->IsObject()) {
             if (auto* pv = snap_val->Get("preedit")) out.preedit_utf8 = pv->AsString();
         }
@@ -1628,12 +2130,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         // IPC07: Monotonic publication under tx_mu guarantees zero out-of-order overwrites!
         if (force_publish || out.state_revision == 0 || out.state_revision >= app.last_published_rev) {
             if (out.state_revision > 0) app.last_published_rev = out.state_revision;
-            app.shared_state.Publish(out.state_flags, out.is_composing, out.state_revision, app.active_owner_session_id);
+            app.shared_state.Publish(out.state_flags, out.is_composing, out.state_revision, app.active_owner_session_id, app.active_owner_pid);
             std::lock_guard<std::mutex> lk(app.state_mu);
             app.demo_mode = false;
             if (!out.is_composing) {
-                // UI01: Reset HostDraw policy when composition ends so idle floating bar restores & next composition renegotiates
-                app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                // P0-05: Reset HostDraw -> Unknown so idle floating bar restores, but keep ServerDraw sticky across words!
+                if (app.active_ui_policy == xingyu::ipc::UiPolicy::HostDraw) {
+                    app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                }
             } else if (update_policy) {
                 app.active_ui_policy = pol;
             }
@@ -1643,8 +2147,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     };
 
-    // Start Named Pipe IPC v2 server for XingYuTSF.dll & XingYu Studio
-    app.pipe.Start([&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr, const std::vector<uint8_t>& payload) -> xingyu::ipc::DispatchResult {
+    // P0-03: Start Named Pipe IPC v2 server and fail closed if another instance already owns the pipe!
+    bool pipe_ok = app.pipe.Start([&](uint64_t conn_id, DWORD client_pid, const xingyu::ipc::RequestHeader& hdr, const std::vector<uint8_t>& payload) -> xingyu::ipc::DispatchResult {
         xingyu::ipc::DispatchResult out{};
         auto type = static_cast<xingyu::ipc::MsgType>(hdr.type);
         // Admin/Studio control messages permitted with session_id == 0
@@ -1657,7 +2161,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return out;
         }
         if (type == xingyu::ipc::MsgType::ShowDemo) {
-            PostMessageW(app.host_hwnd, WM_XINGYU_SHOW_DEMO, 0, 0);
+            if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                PostMessageW(h, WM_XINGYU_SHOW_DEMO, 0, 0);
+            }
             out.handled = true;
             return out;
         }
@@ -1670,14 +2176,40 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 }
             }
             if (ok) {
-                PostMessageW(app.host_hwnd, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
-                PostMessageW(app.host_hwnd, WM_XINGYU_AI_WAKE, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
+                    PostMessageW(h, WM_XINGYU_AI_WAKE, 0, 0);
+                }
             }
             out.handled = ok;
             return out;
         }
 
         std::lock_guard<std::mutex> tx(app.tx_mu);
+
+        if (type == xingyu::ipc::MsgType::OpenSettings) {
+            // SEC02: Require active IME owner, verified foreground PID, or canonical Windows system LangBar host
+            // and coalesce burst requests to prevent unauthorized background launches or process DoS.
+            bool authorized = is_owner_locked(conn_id, client_pid, hdr) ||
+                (client_pid != 0 && app.active_owner_pid != 0 && client_pid == app.active_owner_pid) ||
+                is_verified_foreground_locked(client_pid, hdr) ||
+                AppContext::IsTrustedWindowsShellHost(client_pid);
+            if (!authorized) {
+                out.handled = false;
+                return out;
+            }
+            if (!app.open_settings_pending.exchange(true)) {
+                // IPC01: Roll back pending flag & return handled=false if PostMessageW fails!
+                HWND h = app.host_hwnd.load(std::memory_order_acquire);
+                if (!h || !PostMessageW(h, WM_XINGYU_OPEN_SETTINGS, 0, 0)) {
+                    app.open_settings_pending.store(false);
+                    out.handled = false;
+                    return out;
+                }
+            }
+            out.handled = true;
+            return out;
+        }
 
         if (type == xingyu::ipc::MsgType::UpdateCaretRect && payload.size() == sizeof(xingyu::ipc::RectPayload)) {
             if (!is_owner_locked(conn_id, client_pid, hdr)) { out.handled = false; return out; }
@@ -1696,7 +2228,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     should_redraw = app.pending_state.is_composing && changed;
                 }
                 if (should_redraw) {
-                    PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                    }
                 }
             }
             out.handled = true;
@@ -1762,11 +2296,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 out.handled = false;
                 return out;
             }
-            // W03: Reject stale FocusIn from same session with older epoch or older replaced conn_id
-            if (app.active_owner_session_id == hdr.session_id &&
-                (hdr.context_epoch < app.active_owner_epoch ||
-                 (app.active_owner_conn_id != 0 && conn_id < app.active_owner_conn_id) ||
-                 (app.active_owner_conn_id == 0 && conn_id <= app.grace_min_conn_id))) {
+            // W03 / W04D: Reject stale FocusIn ONLY for the SAME (pid, session_id) with older epoch or older replaced conn_id
+            bool same_active_identity = (app.active_owner_pid == client_pid && app.active_owner_session_id == hdr.session_id);
+            bool same_grace_identity = (app.grace_pid == client_pid && app.grace_session_id == hdr.session_id);
+            if ((same_active_identity &&
+                 (hdr.context_epoch < app.active_owner_epoch ||
+                  (app.active_owner_conn_id != 0 && conn_id < app.active_owner_conn_id))) ||
+                (app.active_owner_conn_id == 0 && same_grace_identity &&
+                 (hdr.context_epoch < app.grace_epoch || conn_id <= app.grace_min_conn_id))) {
                 fill_authentic_flags_locked(out);
                 out.handled = false;
                 return out;
@@ -1778,17 +2315,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             bool grace_reconnect = is_valid_grace_reconnect_locked(conn_id, client_pid, hdr);
             bool is_reconnect = active_same_refresh || grace_reconnect;
 
-            // W01: Enforce foreground PID + foreground thread BOTH when an active owner is composing
-            // AND during an unexpired disconnect grace window!
-            bool owner_composing = false;
-            {
-                std::lock_guard<std::mutex> lk(app.state_mu);
-                owner_composing = app.pending_state.is_composing;
+            // W01: Block ANY non-foreground background window from stealing ownership or clobbering
+            // global ascii_mode via FocusIn (both while composing AND when idle!).
+            if (!is_reconnect && !is_verified_foreground_locked(client_pid, hdr)) {
+                fill_authentic_flags_locked(out);
+                out.handled = false;
+                return out;
             }
-            bool has_live_owner = (app.active_owner_conn_id != 0) ||
-                (app.grace_session_id != 0 && GetTickCount64() <= app.grace_deadline_tick);
-            if (!is_reconnect && owner_composing && has_live_owner) {
-                if (!is_verified_foreground_locked(client_pid, hdr)) {
+            // FG01: While an active composition or unacked mouse commit exists in the SAME PID,
+            // reject legacy FocusIn (lacking kReqFlagForegroundThread proof) from a different session
+            // so a background STA thread cannot wipe the focused thread's composition; real KeyDown still takes over!
+            if (!is_reconnect && (hdr.flags & xingyu::ipc::kReqFlagForegroundThread) == 0) {
+                bool owner_busy = !app.pending_mouse_commits.empty();
+                if (!owner_busy) {
+                    std::lock_guard<std::mutex> lk(app.state_mu);
+                    owner_busy = app.pending_state.is_composing;
+                }
+                bool same_pid_other_active = (app.active_owner_conn_id != 0 &&
+                    app.active_owner_pid == client_pid &&
+                    app.active_owner_session_id != hdr.session_id);
+                bool same_pid_other_grace = (app.active_owner_conn_id == 0 &&
+                    app.grace_session_id != 0 &&
+                    GetTickCount64() <= app.grace_deadline_tick &&
+                    app.grace_pid == client_pid &&
+                    app.grace_session_id != hdr.session_id);
+                if (owner_busy && (same_pid_other_active || same_pid_other_grace)) {
                     fill_authentic_flags_locked(out);
                     out.handled = false;
                     return out;
@@ -1799,6 +2350,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 if (app.core && app.ffi.clear_composition) {
                     app.ffi.clear_composition(app.core);
                 }
+                clear_last_req_locked();
                 app.pending_mouse_commits.clear();
                 app.active_owner_notify_hwnd = nullptr;
                 app.owner_ai_allowed = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) == 0;
@@ -1813,6 +2365,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
             if (!is_reconnect) {
+                app.last_focused_pid = client_pid;
                 std::string proc_name(reinterpret_cast<const char*>(payload.data()), payload.size());
                 if (app.core && app.ffi.focus_app) {
                     if (char* js = app.ffi.focus_app(app.core, proc_name.c_str())) {
@@ -1826,13 +2379,18 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.ffi.free_string(js);
                 }
             }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             out.handled = true;
-            PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+            if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+            }
             return out;
         }
         if (type == xingyu::ipc::MsgType::FocusOut || type == xingyu::ipc::MsgType::CancelComposition) {
-            // IPC01B: Ownership verification, clear, and shared-state publish execute in ONE atomic tx_mu transaction
-            if (is_owner_locked(conn_id, client_pid, hdr)) {
+            // IPC01B / W03 / FG02 / FG07: Capture pre-reconnect epoch BEFORE is_owner_locked so grace-period
+            // higher-epoch CancelComposition ALWAYS detects epoch advance and resets owner_ai_allowed cleanly!
+            uint32_t prev_epoch = (app.active_owner_conn_id != 0) ? app.active_owner_epoch : app.grace_epoch;
+            if (is_owner_locked(conn_id, client_pid, hdr, true)) {
                 if (app.core && app.ffi.clear_composition) {
                     app.ffi.clear_composition(app.core);
                 }
@@ -1841,13 +2399,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
                     app.last_policy_rev = 0;
                 }
-                if (app.core && app.ffi.get_snapshot_json) {
-                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
-                        publish_from_ffi_locked(hdr, js, out, false, false, true);
-                        app.ffi.free_string(js);
-                    }
+                clear_last_req_locked();
+                // R3-14: Only discard pending mouse commits on FocusOut or real epoch advance (not same-epoch CancelComposition!)
+                if (type == xingyu::ipc::MsgType::FocusOut || hdr.context_epoch > prev_epoch) {
+                    app.pending_mouse_commits.clear();
                 }
                 if (type == xingyu::ipc::MsgType::FocusOut) {
+                    // FG02: Clear owner identity BEFORE publish_from_ffi_locked so SHM publishes owner_session_id=0!
                     clear_grace_locked();
                     app.active_owner_conn_id = 0;
                     app.active_owner_pid = 0;
@@ -1855,9 +2413,28 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.active_owner_epoch = 0;
                     app.active_owner_notify_hwnd = nullptr;
                     app.owner_ai_allowed = true;
-                    app.pending_mouse_commits.clear();
+                } else {
+                    // W03 / FG07: Atomically advance active_owner_epoch and reset AI policy on higher-epoch CancelComposition
+                    bool blocked = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) != 0;
+                    if (hdr.context_epoch > prev_epoch) {
+                        app.active_owner_epoch = hdr.context_epoch;
+                        app.owner_ai_allowed = !blocked;
+                    } else if (blocked) {
+                        app.owner_ai_allowed = false;
+                    }
                 }
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (app.core && app.ffi.get_snapshot_json) {
+                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
+                        publish_from_ffi_locked(hdr, js, out, false, false, true);
+                        app.ffi.free_string(js);
+                    }
+                }
+                if (type == xingyu::ipc::MsgType::CancelComposition) {
+                    out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                }
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
                 out.handled = true;
             } else {
                 fill_authentic_flags_locked(out);
@@ -1886,7 +2463,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 }
             }
             if (accepted && need_redraw) {
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
             }
             out.handled = accepted;
             return out;
@@ -1909,7 +2488,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (type == xingyu::ipc::MsgType::SelectCandidate &&
             (payload.size() == sizeof(xingyu::ipc::SelectCandidatePayload) || payload.size() == sizeof(int32_t)) &&
             app.core && (app.ffi.select_candidate_rev || app.ffi.select_candidate)) {
-            if (!can_mutate_locked(conn_id, client_pid, hdr)) {
+            // W01F: SelectCandidate is ONLY valid for the exact current owner (or valid grace reconnect);
+            // never allow a stale host Finalize callback from another thread to hijack ownership and wipe composition!
+            if (!is_owner_locked(conn_id, client_pid, hdr)) {
                 fill_authentic_flags_locked(out);
                 out.handled = false;
                 return out;
@@ -1930,8 +2511,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (js) {
                 publish_from_ffi_locked(hdr, js, out, false, true, false);
                 app.ffi.free_string(js);
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
             }
+            if (!app.pending_mouse_commits.empty()) {
+                out.state_flags |= xingyu::ipc::kRespFlagPendingCommit;
+            }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             return out;
         }
         if (type == xingyu::ipc::MsgType::ShiftTap && app.core && app.ffi.shift_tap) {
@@ -1943,8 +2530,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (char* js = app.ffi.shift_tap(app.core)) {
                 publish_from_ffi_locked(hdr, js, out, false, true, false);
                 app.ffi.free_string(js);
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
             }
+            if (!app.pending_mouse_commits.empty()) {
+                out.state_flags |= xingyu::ipc::kRespFlagPendingCommit;
+            }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             return out;
         }
         if (type == xingyu::ipc::MsgType::ToggleMode && payload.size() == sizeof(uint32_t) &&
@@ -1959,26 +2552,54 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (char* js = app.ffi.toggle_mode(app.core, cmd)) {
                 publish_from_ffi_locked(hdr, js, out, false, true, false);
                 app.ffi.free_string(js);
-                PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
             }
+            if (!app.pending_mouse_commits.empty()) {
+                out.state_flags |= xingyu::ipc::kRespFlagPendingCommit;
+            }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             return out;
         }
         if ((type == xingyu::ipc::MsgType::KeyDown || type == xingyu::ipc::MsgType::KeyUp) &&
             payload.size() == sizeof(xingyu::ipc::KeyPayload) && app.core) {
+            // W04B / W04C: Replay cached DispatchResult ONLY for the exact active owner (same pid/session/epoch
+            // with conn_id >= active_owner_conn_id) or a valid grace reconnect, atomically migrating
+            // active_owner_conn_id to the new pipe before returning so old disconnect callbacks cannot arm grace!
+            bool eligible_for_replay =
+                (app.active_owner_conn_id != 0 &&
+                 app.active_owner_pid == client_pid &&
+                 app.active_owner_session_id == hdr.session_id &&
+                 app.active_owner_epoch == hdr.context_epoch &&
+                 conn_id >= app.active_owner_conn_id) ||
+                is_valid_grace_reconnect_locked(conn_id, client_pid, hdr);
+            if (eligible_for_replay &&
+                hdr.seq != 0 &&
+                app.last_req_pid == client_pid &&
+                app.last_req_session_id == hdr.session_id &&
+                app.last_req_epoch == hdr.context_epoch) {
+                if (hdr.seq < app.last_req_seq) {
+                    fill_authentic_flags_locked(out);
+                    out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                    out.handled = false;
+                    return out;
+                }
+                if (hdr.seq == app.last_req_seq) {
+                    app.active_owner_conn_id = conn_id;
+                    app.active_owner_pid = client_pid;
+                    app.active_owner_session_id = hdr.session_id;
+                    app.active_owner_epoch = hdr.context_epoch;
+                    clear_grace_locked();
+                    return app.last_req_result;
+                }
+            }
             if (!can_mutate_locked(conn_id, client_pid, hdr)) {
                 fill_authentic_flags_locked(out);
                 out.handled = false;
                 return out;
             }
-            // W04: Deduplicate already-processed seq for same (session_id, epoch)
-            if (hdr.seq != 0 &&
-                app.last_req_session_id == hdr.session_id &&
-                app.last_req_epoch == hdr.context_epoch &&
-                hdr.seq <= app.last_req_seq) {
-                fill_authentic_flags_locked(out);
-                out.handled = false;
-                return out;
-            }
+            app.last_req_pid = client_pid;
             app.last_req_session_id = hdr.session_id;
             app.last_req_epoch = hdr.context_epoch;
             app.last_req_seq = hdr.seq;
@@ -1989,10 +2610,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (sensitive || (hdr.flags & xingyu::ipc::kReqFlagUnverifiedAiBlocked) != 0) {
                 app.owner_ai_allowed = false;
             }
-            // W06: Block Tab AI if context sensitivity was unverified/sensitive at any point during this epoch!
+            // W06: Block Tab AI if context sensitivity was unverified/sensitive at any point during this epoch,
+            // returning authentic is_composing/preedit/snapshot (NOT default is_composing=false!) while handled=false!
             if (kp.keycode == 0xFF09 && !app.owner_ai_allowed) {
-                fill_authentic_flags_locked(out);
+                if (app.ffi.get_snapshot_json) {
+                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
+                        publish_from_ffi_locked(hdr, js, out, false, false, false);
+                        app.ffi.free_string(js);
+                    }
+                } else {
+                    fill_authentic_flags_locked(out);
+                }
                 out.handled = false;
+                out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                app.last_req_result = out;
                 return out;
             }
             char* js = app.ffi.process_key_ex
@@ -2002,12 +2633,19 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 publish_from_ffi_locked(hdr, js, out, false, true, false);
                 app.ffi.free_string(js);
                 auto pol = static_cast<xingyu::ipc::UiPolicy>(hdr.ui_policy);
-                if (pol != xingyu::ipc::UiPolicy::HostDraw || !out.is_composing) {
-                    PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
-                } else {
-                    PostMessageW(app.host_hwnd, WM_XINGYU_UPDATE_BAR, 0, 0);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    if (pol != xingyu::ipc::UiPolicy::HostDraw || !out.is_composing) {
+                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                    } else {
+                        PostMessageW(h, WM_XINGYU_UPDATE_BAR, 0, 0);
+                    }
                 }
             }
+            if (!app.pending_mouse_commits.empty()) {
+                out.state_flags |= xingyu::ipc::kRespFlagPendingCommit;
+            }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+            app.last_req_result = out;
             return out;
         }
         return out;
@@ -2027,33 +2665,56 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 app.active_owner_conn_id = 0;
             }
         }
-        if (armed_gen != 0 && app.host_hwnd) {
-            PostMessageW(app.host_hwnd, WM_XINGYU_ARM_GRACE, static_cast<WPARAM>(armed_gen), 0);
+        if (armed_gen != 0) {
+            if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                PostMessageW(h, WM_XINGYU_ARM_GRACE, static_cast<WPARAM>(armed_gen), 0);
+            }
         }
     });
 
-    if (cmdline && wcsstr(cmdline, L"--demo") != nullptr) {
-        app.ShowInteractiveDemo();
+    if (!pipe_ok) {
+        exit_code = 1;
+    } else {
+        if (cmdline && wcsstr(cmdline, L"--demo") != nullptr) {
+            app.ShowInteractiveDemo();
+        }
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            // SHIFT05: Immediately record ANY mouse press/drag-start/wheel on FloatingBar or CandidateWindow
+            // so cross-process server UI clicks/drags never falsely trigger Shift/Ctrl tap switching!
+            switch (msg.message) {
+            case WM_LBUTTONDOWN:
+            case WM_RBUTTONDOWN:
+            case WM_MBUTTONDOWN:
+            case WM_XBUTTONDOWN:
+            case WM_NCLBUTTONDOWN:
+            case WM_NCRBUTTONDOWN:
+            case WM_NCMBUTTONDOWN:
+            case WM_NCXBUTTONDOWN:
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+                app.shared_state.BumpUiInteract();
+                break;
+            default:
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    if (app.core && app.ffi.set_wake_callback) {
-        app.ffi.set_wake_callback(app.core, nullptr, nullptr);
-    }
-    app.pipe.Stop();
-    while (app.sync_in_flight.load()) {
-        Sleep(20);
-    }
-    if (app.core && app.ffi.close) {
-        app.ffi.close(app.core);
+    // WIN17: Unified cleanup ensures AppContext & all COM D2D/D3D/DComp resources destruct BEFORE CoUninitialize!
+    if (fg_hook) UnhookWinEvent(fg_hook);
+    if (move_hook) UnhookWinEvent(move_hook);
+    if (loc_hook) UnhookWinEvent(loc_hook);
+    g_win_event_app = nullptr;
+    app.ShutdownCoreSafely();
+    if (HWND h = app.host_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
+        DestroyWindow(h);
     }
     } // AppContext & all COM D2D/D3D/DComp resources destroyed BEFORE CoUninitialize!
     CoUninitialize();
     if (single_mutex) CloseHandle(single_mutex);
-    return 0;
+    return exit_code;
 }

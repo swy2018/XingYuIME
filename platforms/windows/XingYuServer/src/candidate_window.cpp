@@ -122,6 +122,9 @@ bool CandidateWindow::Create(HINSTANCE hinst) {
 
 void CandidateWindow::ReleaseDeviceResources() {
     if (d2d_ctx_) d2d_ctx_->SetTarget(nullptr);
+    brush_.Reset();
+    preedit_layout_.Reset();
+    cand_layouts_.clear();
     swap_chain_.Reset();
     dcomp_visual_.Reset();
     dcomp_target_.Reset();
@@ -179,6 +182,8 @@ bool CandidateWindow::InitDeviceResources() {
 }
 
 void CandidateWindow::RebuildFonts() {
+    preedit_layout_.Reset();
+    cand_layouts_.clear();
     if (!dwrite_ || !d2d_ctx_) return;
 
     // Build custom DirectWrite RenderingParams with enhanced contrast so DengXian looks crisp & full on light themes!
@@ -369,11 +374,19 @@ void CandidateWindow::SetSettings(const RenderSettings& s) {
     // W15: Never resurrect a hidden candidate window when settings/skin reload!
     if (visible_ && state_.is_composing) {
         UpdateState(state_);
+        if (!visible_ && !render_failed_notified_ && on_render_failed) {
+            render_failed_notified_ = true;
+            on_render_failed();
+        }
     }
 }
 
 bool CandidateWindow::RebuildSwapChain(int w, int h) {
     if (!dxgi_dev_ || !d2d_ctx_ || !dcomp_visual_ || !dcomp_dev_ || w <= 0 || h <= 0) return false;
+    if (d3d_dev_ && d3d_dev_->GetDeviceRemovedReason() != S_OK) {
+        ReleaseDeviceResources();
+        return false;
+    }
     win_w_ = w;
     win_h_ = h;
     // W10: Always refresh D2D DPI even when reusing a bucketed swap-chain!
@@ -395,8 +408,11 @@ bool CandidateWindow::RebuildSwapChain(int w, int h) {
 
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
-    if (FAILED(dxgi_dev_->GetAdapter(&adapter))) return false;
-    if (FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), &factory))) return false;
+    if (FAILED(dxgi_dev_->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), &factory))) {
+        ReleaseDeviceResources();
+        return false;
+    }
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = static_cast<UINT>(new_cap_w);
@@ -408,10 +424,13 @@ bool CandidateWindow::RebuildSwapChain(int w, int h) {
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    if (FAILED(factory->CreateSwapChainForComposition(dxgi_dev_.Get(), &desc, nullptr, &swap_chain_))) return false;
+    if (FAILED(factory->CreateSwapChainForComposition(dxgi_dev_.Get(), &desc, nullptr, &swap_chain_))) {
+        ReleaseDeviceResources();
+        return false;
+    }
     ComPtr<IDXGISurface> surface;
     if (FAILED(swap_chain_->GetBuffer(0, __uuidof(IDXGISurface), &surface))) {
-        swap_chain_.Reset();
+        ReleaseDeviceResources();
         return false;
     }
 
@@ -421,18 +440,15 @@ bool CandidateWindow::RebuildSwapChain(int w, int h) {
         static_cast<float>(dpi_), static_cast<float>(dpi_));
     ComPtr<ID2D1Bitmap1> bmp;
     if (FAILED(d2d_ctx_->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &bmp))) {
-        swap_chain_.Reset();
+        ReleaseDeviceResources();
         return false;
     }
     d2d_ctx_->SetTarget(bmp.Get());
     d2d_ctx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
 
-    // W11: Verify SetContent succeeds; roll back swap chain & target on failure so pixels never mismatch hit targets!
+    // W11: Verify SetContent succeeds; roll back ALL device resources on failure so dead devices recover cleanly!
     if (FAILED(dcomp_visual_->SetContent(swap_chain_.Get()))) {
-        d2d_ctx_->SetTarget(nullptr);
-        swap_chain_.Reset();
-        cap_w_ = 0;
-        cap_h_ = 0;
+        ReleaseDeviceResources();
         return false;
     }
     dcomp_dirty_ = true;
@@ -442,13 +458,21 @@ bool CandidateWindow::RebuildSwapChain(int w, int h) {
 }
 
 void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
-    auto measure = [&](const std::wstring& s, IDWriteTextFormat* fmt) -> D2D1_SIZE_F {
+    auto measure_layout = [&](const std::wstring& s, IDWriteTextFormat* fmt, ComPtr<IDWriteTextLayout>& out_lay) -> D2D1_SIZE_F {
+        out_lay.Reset();
         if (s.empty() || !fmt || !dwrite_) return { 0.0f, 0.0f };
-        ComPtr<IDWriteTextLayout> layout = CreateStyledLayout(s, fmt, 2000.0f, 200.0f);
-        if (!layout) return { 0.0f, 0.0f };
+        out_lay = CreateStyledLayout(s, fmt, 2000.0f, 200.0f);
+        if (!out_lay) return { 0.0f, 0.0f };
+        // UI01: Override inherited CENTER paragraph alignment on 200 DIP measurement box so glyphs sit at top=0
+        // and Render()'s explicit vertical centering places preedit & candidates inside their exact row rects!
+        out_lay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         DWRITE_TEXT_METRICS m{};
-        layout->GetMetrics(&m);
+        out_lay->GetMetrics(&m);
         return { std::ceil(m.widthIncludingTrailingWhitespace), std::ceil(m.height) };
+    };
+    auto measure = [&](const std::wstring& s, IDWriteTextFormat* fmt) -> D2D1_SIZE_F {
+        ComPtr<IDWriteTextLayout> tmp;
+        return measure_layout(s, fmt, tmp);
     };
 
     // Reserve top space for hover micro-toolbar pill so it pops cleanly above the hovered candidate!
@@ -457,14 +481,17 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
     float pad_y = std::clamp(settings_.padding_y, 4.0f, 20.0f);
     float row_gap = settings_.divider_visible ? 10.0f : 8.0f;
 
-    D2D1_SIZE_F pre_sz = measure(state_.preedit, fmt_text_.Get());
+    D2D1_SIZE_F pre_sz = measure_layout(state_.preedit, fmt_text_.Get(), preedit_layout_);
     float pre_row_h = std::max(22.0f, pre_sz.height);
-    float badge_w = 34.0f;
+    // Reserve right-side space for [mode badge] + [settings gear button]
+    float badge_w = 62.0f;
 
     float cand_start_x = kOuterPad + pad_x;
     float cand_start_y = kOuterPad + top_reserve + pad_y + pre_row_h + row_gap;
     divider_y_ = kOuterPad + top_reserve + pad_y + pre_row_h + row_gap * 0.5f;
     cand_rects_.clear();
+    cand_layouts_.clear();
+    cand_layouts_.reserve(state_.candidates.size());
 
     float content_w = std::max(240.0f, pre_sz.width + badge_w + 18.0f + (state_.ai_loading ? 110.0f : 0.0f));
     float cands_bottom = cand_start_y + 26.0f;
@@ -475,11 +502,17 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         for (size_t i = 0; i < state_.candidates.size(); ++i) {
             const auto& c = state_.candidates[i];
             std::wstring lbl = std::to_wstring(i + 1) + L".";
-            D2D1_SIZE_F lsz = measure(lbl, fmt_label_.Get());
-            D2D1_SIZE_F tsz = measure(c.text, fmt_text_.Get());
-            D2D1_SIZE_F csz = (settings_.show_comment_badges || c.is_ai || c.is_pinned)
-                ? measure(c.is_pinned ? (L"📌" + c.comment) : c.comment, fmt_comment_.Get())
-                : D2D1_SIZE_F{ 0.0f, 0.0f };
+            CachedCandLayout cl{};
+            D2D1_SIZE_F lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
+            cl.label_w = lsz.width;
+            D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
+            cl.text_w = tsz.width;
+            D2D1_SIZE_F csz{ 0.0f, 0.0f };
+            if (settings_.show_comment_badges || c.is_ai || c.is_pinned) {
+                std::wstring cmt = c.is_pinned ? (L"📌" + c.comment) : c.comment;
+                csz = measure_layout(cmt, fmt_comment_.Get(), cl.comment);
+            }
+            cand_layouts_.push_back(std::move(cl));
 
             float item_w = 10.0f + lsz.width + settings_.label_spacing + tsz.width
                 + (csz.width > 0.0f ? (6.0f + csz.width) : 0.0f) + 10.0f;
@@ -501,11 +534,17 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         for (size_t i = 0; i < state_.candidates.size(); ++i) {
             const auto& c = state_.candidates[i];
             std::wstring lbl = std::to_wstring(i + 1) + L".";
-            D2D1_SIZE_F lsz = measure(lbl, fmt_label_.Get());
-            D2D1_SIZE_F tsz = measure(c.text, fmt_text_.Get());
-            D2D1_SIZE_F csz = (settings_.show_comment_badges || c.is_ai || c.is_pinned)
-                ? measure(c.is_pinned ? (L"📌" + c.comment) : c.comment, fmt_comment_.Get())
-                : D2D1_SIZE_F{ 0.0f, 0.0f };
+            CachedCandLayout cl{};
+            D2D1_SIZE_F lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
+            cl.label_w = lsz.width;
+            D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
+            cl.text_w = tsz.width;
+            D2D1_SIZE_F csz{ 0.0f, 0.0f };
+            if (settings_.show_comment_badges || c.is_ai || c.is_pinned) {
+                std::wstring cmt = c.is_pinned ? (L"📌" + c.comment) : c.comment;
+                csz = measure_layout(cmt, fmt_comment_.Get(), cl.comment);
+            }
+            cand_layouts_.push_back(std::move(cl));
 
             float item_w = 8.0f + lsz.width + settings_.label_spacing + tsz.width
                 + (csz.width > 0.0f ? (4.0f + csz.width) : 0.0f) + 8.0f;
@@ -526,7 +565,14 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         kOuterPad + pad_x * 2.0f + content_w,
         cands_bottom + pad_y);
 
-    // Compute Sogou-style floating hover action micro-pill directly above hovered candidate!
+    // Top-right Settings button (accessible even when floating status bar is hidden)
+    settings_btn_rect_ = D2D1::RectF(
+        panel_rect_.right - 30.0f,
+        panel_rect_.top + pad_y,
+        panel_rect_.right - 8.0f,
+        panel_rect_.top + pad_y + 22.0f);
+
+    // Compute floating hover action micro-pill directly above hovered candidate!
     pill_buttons_.clear();
     hover_pill_rect_ = {};
     if (settings_.hover_toolbar_enabled && hover_toolbar_cand_ >= 0 &&
@@ -579,11 +625,13 @@ bool CandidateWindow::Render() {
     d2d_ctx_->BeginDraw();
     d2d_ctx_->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(d2d_ctx_->CreateSolidColorBrush(th.panel_bg, &brush)) || !brush) {
-        d2d_ctx_->EndDraw();
-        return false;
+    if (!brush_) {
+        if (FAILED(d2d_ctx_->CreateSolidColorBrush(th.panel_bg, &brush_)) || !brush_) {
+            d2d_ctx_->EndDraw();
+            return false;
+        }
     }
+    ID2D1SolidColorBrush* brush = brush_.Get();
 
     // Layered soft drop shadow scaled cleanly by shadow_strength
     if (settings_.shadow_strength > 0.01f) {
@@ -592,13 +640,13 @@ bool CandidateWindow::Render() {
             D2D1::RectF(panel_rect_.left - 1.5f, panel_rect_.top + 2.5f, panel_rect_.right + 1.5f, panel_rect_.bottom + 5.5f),
             settings_.corner_radius + 1.5f, settings_.corner_radius + 1.5f);
         brush->SetColor(D2D1::ColorF(0.04f, 0.08f, 0.16f, s * 0.22f));
-        d2d_ctx_->FillRoundedRectangle(outer_sh, brush.Get());
+        d2d_ctx_->FillRoundedRectangle(outer_sh, brush);
 
         D2D1_ROUNDED_RECT inner_sh = D2D1::RoundedRect(
             D2D1::RectF(panel_rect_.left, panel_rect_.top + 1.5f, panel_rect_.right, panel_rect_.bottom + 3.0f),
             settings_.corner_radius, settings_.corner_radius);
         brush->SetColor(D2D1::ColorF(0.04f, 0.08f, 0.16f, s * 0.34f));
-        d2d_ctx_->FillRoundedRectangle(inner_sh, brush.Get());
+        d2d_ctx_->FillRoundedRectangle(inner_sh, brush);
     }
 
     // Main panel card (solid OR CSS-angle-matched linear gradient)
@@ -635,38 +683,72 @@ bool CandidateWindow::Render() {
     }
     if (!drew_gradient) {
         brush->SetColor(WithAlpha(th.panel_bg, panel_alpha));
-        d2d_ctx_->FillRoundedRectangle(panel_rr, brush.Get());
+        d2d_ctx_->FillRoundedRectangle(panel_rr, brush);
     }
     if (settings_.border_width > 0.05f) {
         brush->SetColor(th.panel_border);
-        d2d_ctx_->DrawRoundedRectangle(panel_rr, brush.Get(), std::clamp(settings_.border_width, 0.0f, 3.0f));
+        d2d_ctx_->DrawRoundedRectangle(panel_rr, brush, std::clamp(settings_.border_width, 0.0f, 3.0f));
     }
 
-    // Row 1: Preedit + Mode badge + Optional divider hairline
+    // Row 1: Preedit + Mode badge + Settings gear button + Optional divider hairline
     float pad_x = std::clamp(settings_.padding_x, 6.0f, 26.0f);
     float pad_y = std::clamp(settings_.padding_y, 4.0f, 20.0f);
-    D2D1_RECT_F pre_rect = D2D1::RectF(panel_rect_.left + pad_x, panel_rect_.top + pad_y, panel_rect_.right - 48.0f, panel_rect_.top + pad_y + 24.0f);
     brush->SetColor(th.preedit_text);
-    if (!state_.preedit.empty() && fmt_text_) {
-        d2d_ctx_->DrawText(state_.preedit.c_str(), static_cast<UINT32>(state_.preedit.size()), fmt_text_.Get(), pre_rect, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    if (preedit_layout_) {
+        DWRITE_TEXT_METRICS pm{};
+        preedit_layout_->GetMetrics(&pm);
+        float pre_y = panel_rect_.top + pad_y + std::max(0.0f, (22.0f - pm.height) * 0.5f);
+        float pre_clip_right = std::max(
+            panel_rect_.left + pad_x,
+            panel_rect_.right - (state_.ai_loading ? 178.0f : 64.0f));
+        d2d_ctx_->PushAxisAlignedClip(
+            D2D1::RectF(panel_rect_.left + pad_x, panel_rect_.top + pad_y - 2.0f, pre_clip_right, divider_y_),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+        d2d_ctx_->DrawTextLayout(
+            D2D1::Point2F(panel_rect_.left + pad_x, pre_y),
+            preedit_layout_.Get(),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        d2d_ctx_->PopAxisAlignedClip();
     }
 
-    // Subtle right-side mode pill
-    D2D1_RECT_F badge_rect = D2D1::RectF(panel_rect_.right - 34.0f, panel_rect_.top + pad_y, panel_rect_.right - 10.0f, panel_rect_.top + pad_y + 22.0f);
+    // Subtle right-side mode pill (shifted left to sit cleanly beside the settings gear button)
+    D2D1_RECT_F badge_rect = D2D1::RectF(panel_rect_.right - 58.0f, panel_rect_.top + pad_y, panel_rect_.right - 34.0f, panel_rect_.top + pad_y + 22.0f);
     brush->SetColor(WithAlpha(th.accent_color, 0.14f));
-    d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 5.0f, 5.0f), brush.Get());
+    d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 5.0f, 5.0f), brush);
     brush->SetColor(th.accent_color);
     if (fmt_pill_) {
         fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        d2d_ctx_->DrawText(state_.mode_badge.c_str(), static_cast<UINT32>(state_.mode_badge.size()), fmt_pill_.Get(), badge_rect, brush.Get());
+        d2d_ctx_->DrawText(state_.mode_badge.c_str(), static_cast<UINT32>(state_.mode_badge.size()), fmt_pill_.Get(), badge_rect, brush);
         fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    // Crisp vector gear button to open XingYu Studio Settings directly from candidate box
+    if (settings_btn_rect_.right > settings_btn_rect_.left) {
+        if (hovered_settings_btn_) {
+            brush->SetColor(th.pill_hover_bg);
+            d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(settings_btn_rect_, 5.0f, 5.0f), brush);
+        }
+        float gx = (settings_btn_rect_.left + settings_btn_rect_.right) * 0.5f;
+        float gy = (settings_btn_rect_.top + settings_btn_rect_.bottom) * 0.5f;
+        brush->SetColor(hovered_settings_btn_ ? th.accent_color : th.label_color);
+        d2d_ctx_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), 4.0f, 4.0f), brush, 1.4f);
+        d2d_ctx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), 1.3f, 1.3f), brush);
+        for (int k = 0; k < 6; ++k) {
+            float a = k * (kPi / 3.0f);
+            float cs = std::cos(a), sn = std::sin(a);
+            d2d_ctx_->DrawLine(
+                D2D1::Point2F(gx + cs * 4.2f, gy + sn * 4.2f),
+                D2D1::Point2F(gx + cs * 6.2f, gy + sn * 6.2f),
+                brush, 1.5f);
+        }
     }
 
     if (state_.ai_loading && fmt_comment_) {
         std::wstring ai_lbl = state_.ai_status.empty() ? L"✨ AI 思考中..." : state_.ai_status;
-        D2D1_RECT_F ai_rect = D2D1::RectF(panel_rect_.right - 150.0f, panel_rect_.top + pad_y, panel_rect_.right - 40.0f, panel_rect_.top + pad_y + 22.0f);
+        D2D1_RECT_F ai_rect = D2D1::RectF(panel_rect_.right - 174.0f, panel_rect_.top + pad_y, panel_rect_.right - 64.0f, panel_rect_.top + pad_y + 22.0f);
         brush->SetColor(th.accent_color);
-        d2d_ctx_->DrawText(ai_lbl.c_str(), static_cast<UINT32>(ai_lbl.size()), fmt_comment_.Get(), ai_rect, brush.Get());
+        d2d_ctx_->DrawText(ai_lbl.c_str(), static_cast<UINT32>(ai_lbl.size()), fmt_comment_.Get(), ai_rect, brush);
     }
 
     if (settings_.divider_visible) {
@@ -674,10 +756,10 @@ bool CandidateWindow::Render() {
         d2d_ctx_->DrawLine(
             D2D1::Point2F(panel_rect_.left + pad_x, divider_y_),
             D2D1::Point2F(panel_rect_.right - pad_x, divider_y_),
-            brush.Get(), 1.0f);
+            brush, 1.0f);
     }
 
-    // Row 2: Candidates with all 5 native highlight styles (bar / pill / underline / outline / block)
+    // Row 2: Candidates with all 5 native highlight styles (reusing cached DirectWrite layouts!)
     const float hr = std::clamp(settings_.highlight_radius, 0.0f, 16.0f);
     for (size_t i = 0; i < state_.candidates.size() && i < cand_rects_.size(); ++i) {
         const auto& c = state_.candidates[i];
@@ -688,71 +770,65 @@ bool CandidateWindow::Render() {
             D2D1_ROUNDED_RECT hrr = D2D1::RoundedRect(r, hr, hr);
             if (settings_.highlight_style == "underline") {
                 brush->SetColor(WithAlpha(th.hilite_bg, 0.45f));
-                d2d_ctx_->FillRoundedRectangle(hrr, brush.Get());
+                d2d_ctx_->FillRoundedRectangle(hrr, brush);
                 brush->SetColor(th.accent_color);
                 d2d_ctx_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(r.left + 6.0f, r.bottom - 2.6f, r.right - 6.0f, r.bottom - 0.4f), 1.1f, 1.1f),
-                    brush.Get());
+                    brush);
             } else if (settings_.highlight_style == "outline") {
                 brush->SetColor(WithAlpha(th.hilite_bg, 0.85f));
-                d2d_ctx_->FillRoundedRectangle(hrr, brush.Get());
+                d2d_ctx_->FillRoundedRectangle(hrr, brush);
                 brush->SetColor(th.hilite_border);
-                d2d_ctx_->DrawRoundedRectangle(hrr, brush.Get(), 1.5f);
+                d2d_ctx_->DrawRoundedRectangle(hrr, brush, 1.5f);
             } else if (settings_.highlight_style == "pill" || settings_.highlight_style == "block") {
                 brush->SetColor(th.hilite_bg);
-                d2d_ctx_->FillRoundedRectangle(hrr, brush.Get());
+                d2d_ctx_->FillRoundedRectangle(hrr, brush);
                 if (settings_.highlight_style == "pill") {
                     brush->SetColor(th.hilite_border);
-                    d2d_ctx_->DrawRoundedRectangle(hrr, brush.Get(), 0.9f);
+                    d2d_ctx_->DrawRoundedRectangle(hrr, brush, 0.9f);
                 }
             } else {
                 // "bar": subtle tint + crisp left accent bar
                 brush->SetColor(th.hilite_bg);
-                d2d_ctx_->FillRoundedRectangle(hrr, brush.Get());
+                d2d_ctx_->FillRoundedRectangle(hrr, brush);
                 brush->SetColor(th.hilite_border);
-                d2d_ctx_->DrawRoundedRectangle(hrr, brush.Get(), 1.0f);
+                d2d_ctx_->DrawRoundedRectangle(hrr, brush, 1.0f);
                 brush->SetColor(th.accent_color);
                 d2d_ctx_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(r.left + 1.5f, r.top + 5.0f, r.left + 4.5f, r.bottom - 5.0f), 1.5f, 1.5f),
-                    brush.Get());
+                    brush);
             }
         }
 
-        std::wstring lbl = std::to_wstring(i + 1) + L".";
         float x = r.left + 8.0f;
-        ComPtr<IDWriteTextLayout> l_lay;
-        if (fmt_label_ && SUCCEEDED(dwrite_->CreateTextLayout(lbl.c_str(), static_cast<UINT32>(lbl.size()), fmt_label_.Get(), 100.0f, 100.0f, &l_lay))) {
-            DWRITE_TEXT_METRICS lm{};
-            l_lay->GetMetrics(&lm);
-            brush->SetColor(is_hi ? th.hilite_label : th.label_color);
-            d2d_ctx_->DrawText(lbl.c_str(), static_cast<UINT32>(lbl.size()), fmt_label_.Get(),
-                D2D1::RectF(x, r.top, r.right, r.bottom), brush.Get());
-            x += std::ceil(lm.widthIncludingTrailingWhitespace) + settings_.label_spacing;
-        }
-
-        ComPtr<IDWriteTextLayout> t_lay = CreateStyledLayout(c.text, fmt_text_.Get(), std::max(10.0f, r.right - x), r.bottom - r.top);
-        if (t_lay) {
-            DWRITE_TEXT_METRICS tm{};
-            t_lay->GetMetrics(&tm);
-            brush->SetColor(is_hi ? th.hilite_text : th.text_color);
-            d2d_ctx_->DrawTextLayout(
-                D2D1::Point2F(x, r.top),
-                t_lay.Get(),
-                brush.Get(),
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            x += std::ceil(tm.widthIncludingTrailingWhitespace) + 4.0f;
-        }
-
-        std::wstring cmt = c.is_pinned ? (L"📌" + c.comment) : c.comment;
-        if ((settings_.show_comment_badges || c.is_ai || c.is_pinned) && !cmt.empty() && fmt_comment_) {
-            ComPtr<IDWriteTextLayout> c_lay = CreateStyledLayout(cmt, fmt_comment_.Get(), std::max(10.0f, r.right - x), r.bottom - r.top);
-            if (c_lay) {
+        float row_h = r.bottom - r.top;
+        if (i < cand_layouts_.size()) {
+            const auto& cl = cand_layouts_[i];
+            if (cl.label) {
+                DWRITE_TEXT_METRICS lm{};
+                cl.label->GetMetrics(&lm);
+                brush->SetColor(is_hi ? th.hilite_label : th.label_color);
+                d2d_ctx_->DrawTextLayout(
+                    D2D1::Point2F(x, r.top + std::max(0.0f, (row_h - lm.height) * 0.5f)),
+                    cl.label.Get(), brush);
+                x += cl.label_w + settings_.label_spacing;
+            }
+            if (cl.text) {
+                DWRITE_TEXT_METRICS tm{};
+                cl.text->GetMetrics(&tm);
+                brush->SetColor(is_hi ? th.hilite_text : th.text_color);
+                d2d_ctx_->DrawTextLayout(
+                    D2D1::Point2F(x, r.top + std::max(0.0f, (row_h - tm.height) * 0.5f)),
+                    cl.text.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                x += cl.text_w + 4.0f;
+            }
+            if (cl.comment) {
+                DWRITE_TEXT_METRICS cm{};
+                cl.comment->GetMetrics(&cm);
                 brush->SetColor(c.is_ai ? th.accent_color : th.comment_color);
                 d2d_ctx_->DrawTextLayout(
-                    D2D1::Point2F(x, r.top),
-                    c_lay.Get(),
-                    brush.Get(),
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    D2D1::Point2F(x, r.top + std::max(0.0f, (row_h - cm.height) * 0.5f)),
+                    cl.comment.Get(), brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
     }
@@ -769,32 +845,32 @@ bool CandidateWindow::Render() {
             panel_rect_.right - pad_x,
             panel_rect_.bottom - pad_y);
         brush->SetColor(th.comment_color);
-        d2d_ctx_->DrawText(hint.c_str(), static_cast<UINT32>(hint.size()), fmt_comment_.Get(), hint_rect, brush.Get(),
+        d2d_ctx_->DrawText(hint.c_str(), static_cast<UINT32>(hint.size()), fmt_comment_.Get(), hint_rect, brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
 
-    // Floating Sogou-style Hover Action Micro-Toolbar (`📌置顶 | 🗑️删词 | ⬅️ | ➡️ | ↩️`)
+    // Floating Hover Action Micro-Toolbar (`📌置顶 | 🗑️删词 | ⬅️ | ➡️ | ↩️`)
     if (!pill_buttons_.empty()) {
         D2D1_ROUNDED_RECT prr = D2D1::RoundedRect(hover_pill_rect_, 8.0f, 8.0f);
         brush->SetColor(D2D1::ColorF(0.05f, 0.1f, 0.2f, 0.14f));
         d2d_ctx_->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(hover_pill_rect_.left, hover_pill_rect_.top + 1.5f, hover_pill_rect_.right, hover_pill_rect_.bottom + 2.0f), 8.0f, 8.0f),
-            brush.Get());
+            brush);
         brush->SetColor(th.pill_bg);
-        d2d_ctx_->FillRoundedRectangle(prr, brush.Get());
+        d2d_ctx_->FillRoundedRectangle(prr, brush);
         brush->SetColor(th.pill_border);
-        d2d_ctx_->DrawRoundedRectangle(prr, brush.Get(), 1.0f);
+        d2d_ctx_->DrawRoundedRectangle(prr, brush, 1.0f);
 
         for (size_t i = 0; i < pill_buttons_.size(); ++i) {
             const auto& b = pill_buttons_[i];
             if (static_cast<int>(i) == hovered_pill_btn_) {
                 brush->SetColor(th.pill_hover_bg);
-                d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 5.0f, 5.0f), brush.Get());
+                d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(b.rect, 5.0f, 5.0f), brush);
             }
             brush->SetColor(th.text_color);
             if (fmt_pill_) {
                 fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                d2d_ctx_->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_pill_.Get(), b.rect, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                d2d_ctx_->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_pill_.Get(), b.rect, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
@@ -811,8 +887,11 @@ bool CandidateWindow::Render() {
         }
     }
     if (hr_end == D2DERR_RECREATE_TARGET ||
+        hr_end == DXGI_ERROR_DEVICE_REMOVED ||
+        hr_end == DXGI_ERROR_DEVICE_RESET ||
         hr_pres == DXGI_ERROR_DEVICE_REMOVED ||
         hr_pres == DXGI_ERROR_DEVICE_RESET ||
+        hr_pres == DXGI_ERROR_DEVICE_HUNG ||
         hr_commit == DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED ||
         FAILED(hr_commit)) {
         static thread_local bool recovering = false;
@@ -821,11 +900,12 @@ bool CandidateWindow::Render() {
             ReleaseDeviceResources();
             bool ok = false;
             if (InitDeviceResources() && state_.is_composing) {
+                last_render_ok_ = true;
                 int w = 0, h = 0;
                 ComputeLayout(w, h);
                 if (RebuildSwapChain(w, h) && Render()) {
                     MoveNearCaret(caret_rect_);
-                    ok = true;
+                    ok = last_render_ok_;
                 }
             }
             recovering = false;
@@ -857,9 +937,13 @@ void CandidateWindow::UpdateState(const RenderState& state) {
         hovered_pill_btn_ = -1;
         press_kind_ = PressKind::None;
     }
-    // W09: Retry full device initialization if previous startup/device-loss left D2D uninitialized
+    // W09 / UI02: Initialize render-ok flag BEFORE rendering so nested WM_DPICHANGED failure
+    // inside device recovery or MoveNearCaret propagates cleanly and is never overwritten!
+    last_render_ok_ = true;
+    render_failed_notified_ = false;
     if (!d2d_ctx_ || !dcomp_visual_ || !dcomp_dev_) {
         if (!hwnd_ || !InitDeviceResources()) {
+            last_render_ok_ = false;
             Hide();
             return;
         }
@@ -867,7 +951,8 @@ void CandidateWindow::UpdateState(const RenderState& state) {
     int w = 0, h = 0;
     ComputeLayout(w, h);
     // W11: Only publish visible interactive state AFTER swap-chain & Present/Commit succeed!
-    if (!RebuildSwapChain(w, h) || !Render()) {
+    if (!RebuildSwapChain(w, h) || !Render() || !last_render_ok_) {
+        last_render_ok_ = false;
         cand_rects_.clear();
         pill_buttons_.clear();
         if (visible_ && hwnd_) {
@@ -876,9 +961,34 @@ void CandidateWindow::UpdateState(const RenderState& state) {
         }
         return;
     }
+    rendered_dpi_ = dpi_;
     MoveNearCaret(caret_rect_);
+    // WIN14: If MoveNearCaret moved onto a different-DPI monitor while hidden (WM_DPICHANGED updated dpi_
+    // without re-rendering while hidden), rebuild layout & render at the new DPI BEFORE ShowWindow!
+    if (dpi_ != rendered_dpi_) {
+        ComputeLayout(w, h);
+        if (!RebuildSwapChain(w, h) || !Render() || !last_render_ok_) {
+            last_render_ok_ = false;
+            cand_rects_.clear();
+            pill_buttons_.clear();
+            if (visible_ && hwnd_) {
+                ShowWindow(hwnd_, SW_HIDE);
+                visible_ = false;
+            }
+            return;
+        }
+        rendered_dpi_ = dpi_;
+        last_pos_x_ = INT_MIN;
+        MoveNearCaret(caret_rect_);
+    }
+    // UI02: If MoveNearCaret synchronously triggered WM_DPICHANGED and its render failed,
+    // NEVER resurrect visible_=true or cancel the scheduled recovery retry!
+    if (!last_render_ok_) {
+        return;
+    }
     if (!visible_) {
-        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
         visible_ = true;
     }
 }
@@ -921,10 +1031,14 @@ void CandidateWindow::Hide() {
     state_.is_composing = false;
     state_.candidates.clear();
     cand_rects_.clear();
+    cand_layouts_.clear();
+    preedit_layout_.Reset();
     pill_buttons_.clear();
+    settings_btn_rect_ = {};
     hovered_cand_ = -1;
     hover_toolbar_cand_ = -1;
     hovered_pill_btn_ = -1;
+    hovered_settings_btn_ = false;
     press_kind_ = PressKind::None;
     visible_ = false;
     last_pos_x_ = INT_MIN;
@@ -935,6 +1049,21 @@ void CandidateWindow::Hide() {
         KillTimer(hwnd_, kHoverTimerId);
         KillTimer(hwnd_, kHidePillTimerId);
         ShowWindow(hwnd_, SW_HIDE);
+    }
+    // P2-01 + WIN15 + R2-15: Detach from DirectComposition visual and Commit() BEFORE releasing oversized swap-chain (>1024x512);
+    // if either COM call fails, tear down device resources completely so DComp never retains the large surface!
+    if (swap_chain_ && static_cast<int64_t>(cap_w_) * static_cast<int64_t>(cap_h_) > (1024LL * 512LL)) {
+        HRESULT hr_unbind = dcomp_visual_ ? dcomp_visual_->SetContent(nullptr) : S_OK;
+        HRESULT hr_commit = dcomp_dev_ ? dcomp_dev_->Commit() : S_OK;
+        if (FAILED(hr_unbind) || FAILED(hr_commit)) {
+            ReleaseDeviceResources();
+        } else {
+            if (d2d_ctx_) d2d_ctx_->SetTarget(nullptr);
+            swap_chain_.Reset();
+            cap_w_ = 0;
+            cap_h_ = 0;
+            dcomp_dirty_ = true;
+        }
     }
 }
 
@@ -957,13 +1086,42 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
 
+    case WM_NCHITTEST: {
+        // P1-05: Pass clicks through transparent outer padding & top hover-pill reserve strip to host app!
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd_, &pt);
+        float x = pt.x / scale;
+        float y = pt.y / scale;
+        if (PtInRectF(panel_rect_, x, y) ||
+            (!pill_buttons_.empty() && PtInRectF(hover_pill_rect_, x, y))) {
+            return HTCLIENT;
+        }
+        return HTTRANSPARENT;
+    }
+
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        press_kind_ = PressKind::None;
+        return 0;
+
     case WM_DPICHANGED: {
-        dpi_ = HIWORD(wp);
-        RebuildFonts();
+        UINT new_dpi = HIWORD(wp);
+        if (new_dpi == 0) new_dpi = 96;
+        dpi_ = new_dpi;
+        if (d2d_ctx_) {
+            d2d_ctx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+        }
+        if (in_dpi_change_ || !visible_ || !state_.is_composing) {
+            last_pos_x_ = INT_MIN;
+            return 0;
+        }
+        in_dpi_change_ = true;
         int w = 0, h = 0;
         ComputeLayout(w, h);
         // W11: Only keep interactive hit targets if swap-chain rebuild & Present/Commit succeed!
         if (!RebuildSwapChain(w, h) || !Render()) {
+            bool was_composing = state_.is_composing;
+            last_render_ok_ = false;
             cand_rects_.clear();
             pill_buttons_.clear();
             press_kind_ = PressKind::None;
@@ -971,9 +1129,17 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 ShowWindow(hwnd_, SW_HIDE);
                 visible_ = false;
             }
+            in_dpi_change_ = false;
+            if (was_composing && on_render_failed) {
+                render_failed_notified_ = true;
+                on_render_failed();
+            }
             return 0;
         }
+        rendered_dpi_ = dpi_;
+        last_pos_x_ = INT_MIN;
         MoveNearCaret(caret_rect_);
+        in_dpi_change_ = false;
         return 0;
     }
 
@@ -1000,10 +1166,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (new_pill_btn != hovered_pill_btn_) {
                 hovered_pill_btn_ = new_pill_btn;
                 if (!Render()) {
+                    bool was_composing = state_.is_composing;
                     cand_rects_.clear();
                     pill_buttons_.clear();
                     press_kind_ = PressKind::None;
                     Hide();
+                    if (was_composing && on_render_failed) on_render_failed();
                 }
             }
             return 0;
@@ -1011,10 +1179,27 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (hovered_pill_btn_ != -1) {
             hovered_pill_btn_ = -1;
             if (!Render()) {
+                bool was_composing = state_.is_composing;
                 cand_rects_.clear();
                 pill_buttons_.clear();
                 press_kind_ = PressKind::None;
                 Hide();
+                if (was_composing && on_render_failed) on_render_failed();
+            }
+        }
+
+        // 1.5 Check top-right Settings gear button
+        bool in_settings = (settings_btn_rect_.right > settings_btn_rect_.left) && PtInRectF(settings_btn_rect_, x, y);
+        if (in_settings != hovered_settings_btn_) {
+            hovered_settings_btn_ = in_settings;
+            if (!Render()) {
+                bool was_composing = state_.is_composing;
+                cand_rects_.clear();
+                pill_buttons_.clear();
+                press_kind_ = PressKind::None;
+                Hide();
+                if (was_composing && on_render_failed) on_render_failed();
+                return 0;
             }
         }
 
@@ -1036,10 +1221,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 SetTimer(hwnd_, kHidePillTimerId, 260, nullptr);
             }
             if (!Render()) {
+                bool was_composing = state_.is_composing;
                 cand_rects_.clear();
                 pill_buttons_.clear();
                 press_kind_ = PressKind::None;
                 Hide();
+                if (was_composing && on_render_failed) on_render_failed();
             }
         }
         return 0;
@@ -1059,10 +1246,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 int w = 0, h = 0;
                 ComputeLayout(w, h);
                 if (!RebuildSwapChain(w, h) || !Render()) {
+                    bool was_composing = state_.is_composing;
                     cand_rects_.clear();
                     pill_buttons_.clear();
                     press_kind_ = PressKind::None;
                     Hide();
+                    if (was_composing && on_render_failed) on_render_failed();
                 } else {
                     MoveNearCaret(caret_rect_);
                 }
@@ -1077,10 +1266,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 int w = 0, h = 0;
                 ComputeLayout(w, h);
                 if (!RebuildSwapChain(w, h) || !Render()) {
+                    bool was_composing = state_.is_composing;
                     cand_rects_.clear();
                     pill_buttons_.clear();
                     press_kind_ = PressKind::None;
                     Hide();
+                    if (was_composing && on_render_failed) on_render_failed();
                 } else {
                     MoveNearCaret(caret_rect_);
                 }
@@ -1092,10 +1283,15 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         tracking_mouse_ = false;
         hovered_cand_ = -1;
         hovered_pill_btn_ = -1;
+        hovered_settings_btn_ = false;
+        press_kind_ = PressKind::None;
         if (hover_toolbar_cand_ >= 0) {
             SetTimer(hwnd_, kHidePillTimerId, 200, nullptr);
         }
-        Render();
+        if (visible_ && !Render() && state_.is_composing) {
+            Hide();
+            if (on_render_failed) on_render_failed();
+        }
         return 0;
 
     case WM_LBUTTONDOWN: {
@@ -1123,6 +1319,10 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+        }
+        if (settings_btn_rect_.right > settings_btn_rect_.left && PtInRectF(settings_btn_rect_, x, y)) {
+            press_kind_ = PressKind::SettingsBtn;
+            return 0;
         }
         for (size_t i = 0; i < cand_rects_.size() && i < state_.candidates.size(); ++i) {
             if (PtInRectF(cand_rects_[i], x, y)) {
@@ -1163,6 +1363,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     return 0;
                 }
+            }
+            return 0;
+        }
+        if (kind == PressKind::SettingsBtn) {
+            if (settings_btn_rect_.right > settings_btn_rect_.left && PtInRectF(settings_btn_rect_, x, y)) {
+                if (on_open_settings) on_open_settings();
             }
             return 0;
         }

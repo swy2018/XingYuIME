@@ -10,12 +10,71 @@ namespace xingyu::tsf {
 
 namespace {
 
-constexpr DWORD kPipeTimeoutMs = 2500;
-constexpr DWORD kPipePollTimeoutMs = 1200;
+constexpr DWORD kPipeTimeoutMs = 250;
+constexpr DWORD kPipePollTimeoutMs = 100;
+constexpr DWORD kPipeQuickTimeoutMs = 100;
+constexpr ULONGLONG kPipeBackoffMs = 1500;
+constexpr ULONGLONG kPipeLaunchBackoffMs = 350;
 constexpr uint32_t kMaxIpcStringBytes = xingyu::ipc::kMaxIpcPayloadBytes;
 constexpr UINT_PTR kAiPollTimerId = 301;
-constexpr ULONGLONG kMaxShiftTapMs = 450;
+constexpr UINT_PTR kOpenSettingsRetryTimerId = 302;
+constexpr UINT_PTR kCommitRetryTimerId = 303;
+constexpr ULONGLONG kMaxShiftTapMs = 300;
+constexpr int64_t kSensHandoffWindowUs = 15000; // 15ms QPC window immune to 15.6ms GetTickCount64 tick boundaries
 constexpr const wchar_t* kPollWndClass = L"XingYuTsfAiPollV2";
+
+int64_t NowMicros() {
+    static const LARGE_INTEGER freq = []() {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (freq.QuadPart <= 0) {
+        return static_cast<int64_t>(GetTickCount64()) * 1000LL;
+    }
+    return (now.QuadPart / freq.QuadPart) * 1000000LL +
+           ((now.QuadPart % freq.QuadPart) * 1000000LL) / freq.QuadPart;
+}
+
+struct LaunchServerTask {
+    HMODULE pinned_mod = nullptr;
+    std::wstring dll_path;
+};
+
+DWORD WINAPI LaunchServerThreadProc(LPVOID param) {
+    std::unique_ptr<LaunchServerTask> task(static_cast<LaunchServerTask*>(param));
+    HMODULE mod = task ? task->pinned_mod : nullptr;
+    if (task) {
+        std::wstring dir = std::move(task->dll_path);
+        auto slash = dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            dir.resize(slash);
+            std::wstring exe = dir + L"\\XingYuServer.exe";
+            if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                auto parent_slash = dir.find_last_of(L"\\/");
+                if (parent_slash != std::wstring::npos) {
+                    exe = dir.substr(0, parent_slash) + L"\\XingYuServer.exe";
+                }
+            }
+            if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                STARTUPINFOW si{ sizeof(si) };
+                PROCESS_INFORMATION pi{};
+                if (CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
+                                   DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+        }
+        task.reset();
+    }
+    if (mod) {
+        FreeLibraryAndExitThread(mod, 0);
+    }
+    return 0;
+}
 const UINT g_wm_drain_commit = RegisterWindowMessageW(L"XingYuIME_DrainPendingCommit_v1");
 // Official Windows SDK GUID_PROP_INPUTSCOPE (InputScope.h)
 constexpr GUID kGuidPropInputScope = {
@@ -23,6 +82,30 @@ constexpr GUID kGuidPropInputScope = {
 };
 
 std::atomic<uint32_t> g_session_seed{ 1 };
+thread_local HHOOK g_tls_mouse_hook = nullptr;
+thread_local bool g_tls_mouse_activity = false;
+
+LRESULT CALLBACK ModTapMouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode >= 0) {
+        switch (wParam) {
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_XBUTTONDOWN:
+        case WM_NCLBUTTONDOWN:
+        case WM_NCRBUTTONDOWN:
+        case WM_NCMBUTTONDOWN:
+        case WM_NCXBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+            g_tls_mouse_activity = true;
+            break;
+        default:
+            break;
+        }
+    }
+    return CallNextHookEx(g_tls_mouse_hook, nCode, wParam, lParam);
+}
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -43,9 +126,9 @@ std::string WideToUtf8(const std::wstring& s) {
 }
 
 std::string DetectCurrentProcessBasenameUtf8() {
-    wchar_t path[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return {};
+    wchar_t path[1024]{};
+    DWORD len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return {};
     std::wstring full(path, len);
     auto pos = full.find_last_of(L"\\/");
     std::wstring base = (pos == std::wstring::npos) ? full : full.substr(pos + 1);
@@ -60,6 +143,67 @@ UINT NormalizeShiftVk(UINT vk, LPARAM lParam) {
         return (mapped == VK_RSHIFT) ? VK_RSHIFT : VK_LSHIFT;
     }
     return 0;
+}
+
+UINT NormalizeCtrlVk(UINT vk, LPARAM lParam) {
+    if (vk == VK_LCONTROL || vk == VK_RCONTROL) return vk;
+    if (vk == VK_CONTROL) {
+        bool extended = (lParam & (1LL << 24)) != 0;
+        return extended ? VK_RCONTROL : VK_LCONTROL;
+    }
+    return 0;
+}
+
+bool IsAnyMouseButtonDown() {
+    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0;
+}
+
+// Accurate foreground thread detection covering standard Win32, Chromium/Electron, UWP CoreWindow
+// inside ApplicationFrameWindow, hosted WebView2, multi-thread child focus, and AppContainer sandboxes.
+bool IsCurrentThreadForeground(bool allow_same_process_key_event) {
+    DWORD cur_tid = GetCurrentThreadId();
+    GUITHREADINFO gti{ sizeof(gti) };
+    if (GetGUIThreadInfo(0, &gti)) {
+        if (gti.hwndFocus) {
+            DWORD focus_tid = GetWindowThreadProcessId(gti.hwndFocus, nullptr);
+            if (focus_tid == cur_tid) return true;
+            // W01E: When an explicit foreground hwndFocus thread exists, NEVER allow a non-focused
+            // thread in the same process (e.g. parent thread owning hwndActive) to steal FocusIn!
+            if (!allow_same_process_key_event && focus_tid != 0) {
+                return false;
+            }
+        }
+        if (!gti.hwndFocus && gti.hwndActive &&
+            GetWindowThreadProcessId(gti.hwndActive, nullptr) == cur_tid) {
+            return true;
+        }
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD fg_pid = 0;
+        DWORD fg_tid = GetWindowThreadProcessId(fg, &fg_pid);
+        if (fg_tid != 0 && fg_tid == cur_tid) return true;
+        // For live keyboard/user actions inside a multi-thread foreground process (e.g. DX games/Qt/child thread),
+        // confirm the foreground window belongs to our own PID. Never use this weaker check for background FocusIn!
+        if (allow_same_process_key_event && fg_pid != 0 && fg_pid == GetCurrentProcessId()) {
+            return true;
+        }
+    }
+    // FG01: Hosted UWP CoreWindow / WebView2 / AppContainer fallback:
+    // check calling thread's own GUI focus and verify host relationship when fg is visible to this sandbox.
+    GUITHREADINFO self_gti{ sizeof(self_gti) };
+    if (GetGUIThreadInfo(cur_tid, &self_gti) && self_gti.hwndFocus != nullptr) {
+        if (!fg) return true; // Strict AppContainer where GetForegroundWindow() returns NULL
+        if (self_gti.hwndFocus == fg || IsChild(fg, self_gti.hwndFocus) ||
+            GetAncestor(self_gti.hwndFocus, GA_ROOTOWNER) == fg) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int32_t VkToX11Keycode(UINT vk, LPARAM lParam, const BYTE key_state[256], int32_t& out_mask, bool is_up) {
@@ -149,8 +293,8 @@ enum class ScopeQueryResult {
 
 class CheckInputScopeEditSession final : public ITfEditSession {
 public:
-    CheckInputScopeEditSession(ITfContext* ctx, ScopeQueryResult& out_res)
-        : ctx_(ctx), out_res_(out_res) {
+    explicit CheckInputScopeEditSession(ITfContext* ctx)
+        : ctx_(ctx) {
         ++g_dll_ref_count;
         if (ctx_) ctx_->AddRef();
     }
@@ -158,6 +302,7 @@ public:
         if (ctx_) ctx_->Release();
         --g_dll_ref_count;
     }
+    ScopeQueryResult Result() const { return res_; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_INVALIDARG;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession)) {
@@ -175,19 +320,19 @@ public:
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-        if (!ctx_) { out_res_ = ScopeQueryResult::Failed; return S_OK; }
+        if (!ctx_) { res_ = ScopeQueryResult::Failed; return S_OK; }
         TF_SELECTION sel{};
         ULONG fetched = 0;
         HRESULT hr_sel = ctx_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched);
         if (FAILED(hr_sel) || fetched != 1 || !sel.range) {
-            out_res_ = ScopeQueryResult::Failed;
+            res_ = ScopeQueryResult::Failed;
             return S_OK;
         }
         ITfReadOnlyProperty* prop = nullptr;
         HRESULT hr_prop = ctx_->GetAppProperty(kGuidPropInputScope, &prop);
         // W06: Missing or unsupported InputScope -> Failed (maps to ContextSensitivity::Unverified, blocking Tab AI!)
         if (FAILED(hr_prop) || hr_prop == S_FALSE || !prop) {
-            out_res_ = ScopeQueryResult::Failed;
+            res_ = ScopeQueryResult::Failed;
             sel.range->Release();
             return S_OK;
         }
@@ -212,17 +357,17 @@ public:
                         }
                     }
                     if (scopes) CoTaskMemFree(scopes);
-                    out_res_ = is_sens ? ScopeQueryResult::Sensitive : ScopeQueryResult::NonSensitive;
+                    res_ = is_sens ? ScopeQueryResult::Sensitive : ScopeQueryResult::NonSensitive;
                 } else {
                     if (scopes) CoTaskMemFree(scopes);
-                    out_res_ = ScopeQueryResult::Failed;
+                    res_ = ScopeQueryResult::Failed;
                 }
                 scope->Release();
             } else {
-                out_res_ = ScopeQueryResult::Failed;
+                res_ = ScopeQueryResult::Failed;
             }
         } else {
-            out_res_ = ScopeQueryResult::Failed;
+            res_ = ScopeQueryResult::Failed;
         }
         VariantClear(&var);
         prop->Release();
@@ -233,7 +378,7 @@ public:
 private:
     std::atomic<ULONG> ref_{ 1 };
     ITfContext* ctx_ = nullptr;
-    ScopeQueryResult& out_res_;
+    ScopeQueryResult res_ = ScopeQueryResult::Failed;
 };
 
 // TSF03: Terminates a SPECIFIC AddRef'd ITfComposition regardless of subsequent epoch increments
@@ -244,10 +389,11 @@ public:
         XingYuTextService* svc, ITfContext* ctx, ITfComposition* target_comp,
         uint32_t expected_epoch, std::wstring text, bool skip_set_text = false,
         std::shared_ptr<bool> out_executed = nullptr, bool is_async = false, uint64_t async_id = 0,
-        bool resume_pump_on_end = false)
+        bool resume_pump_on_end = false, std::shared_ptr<bool> out_comp_ended = nullptr)
         : svc_(svc), ctx_(ctx), target_comp_(target_comp), expected_epoch_(expected_epoch),
           text_(std::move(text)), skip_set_text_(skip_set_text),
-          out_executed_(std::move(out_executed)), is_async_(is_async), async_id_(async_id),
+          out_executed_(std::move(out_executed)), out_comp_ended_(std::move(out_comp_ended)),
+          is_async_(is_async), async_id_(async_id),
           resume_pump_on_end_(resume_pump_on_end) {
         ++g_dll_ref_count;
         if (svc_) svc_->AddRef();
@@ -255,11 +401,12 @@ public:
         if (target_comp_) target_comp_->AddRef();
     }
     ~EndSpecificCompositionEditSession() {
-        // W07/W08-A: If TSF destroyed the context without invoking DoEditSession, unblock inflight queue!
+        // W07/W08-A/R2-03: If TSF destroyed/dropped the async session without invoking DoEditSession,
+        // re-enqueue the pending commit cleanly on matching (active_ctx_, doc_epoch_) and unblock FIFO pump!
         if (resume_pump_on_end_ && async_id_ != 0 && !completed_ && svc_) {
             svc_->OnAsyncPendingEndAbandoned(target_comp_, async_id_);
         } else if (is_async_ && async_id_ != 0 && !completed_ && svc_) {
-            svc_->OnAsyncCommitAbandoned(async_id_);
+            svc_->OnAsyncCommitAbandoned(ctx_, expected_epoch_, async_id_, text_, target_comp_, ctx_);
         }
         if (target_comp_) target_comp_->Release();
         if (ctx_) ctx_->Release();
@@ -285,16 +432,10 @@ public:
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
         if (!svc_ || !ctx_ || !target_comp_) return E_INVALIDARG;
-        // W07: Dedicated path for pending-end cleanup (`skip_set_text_ == true`).
-        // Ignore stale callbacks whose composition is already cleared so a late failure NEVER re-registers it!
+        // W07 + WIN05: Dedicated path for pending-end cleanup (`skip_set_text_ == true`).
+        // Always terminate the session's AddRef'd `target_comp_` even if Deactivate cleared pending_end_comp_!
         if (skip_set_text_) {
-            if (!svc_->IsPendingEndComposition(target_comp_)) {
-                if (resume_pump_on_end_) {
-                    completed_ = true;
-                    svc_->OnAsyncPendingEndCompleted(target_comp_, async_id_, true);
-                }
-                return S_OK;
-            }
+            bool was_tracked = svc_->IsPendingEndComposition(target_comp_);
             HRESULT hr_end = target_comp_->EndComposition(ec);
             if (SUCCEEDED(hr_end)) {
                 svc_->ClearCompositionRef(target_comp_);
@@ -302,7 +443,7 @@ public:
             }
             if (resume_pump_on_end_) {
                 completed_ = true;
-                svc_->OnAsyncPendingEndCompleted(target_comp_, async_id_, SUCCEEDED(hr_end));
+                svc_->OnAsyncPendingEndCompleted(target_comp_, async_id_, SUCCEEDED(hr_end) || !was_tracked);
             }
             return hr_end;
         }
@@ -312,6 +453,7 @@ public:
         bool stale_async = is_async_ && !svc_->IsEpochCurrent(expected_epoch_);
         HRESULT hr_text = S_OK;
         bool stale_cleared = true;
+        bool failed_raw_cleared = false;
         if (stale_async) {
             stale_cleared = false;
             ITfRange* range = nullptr;
@@ -333,6 +475,9 @@ public:
                     sel.style.ase = TF_AE_NONE;
                     sel.style.fInterimChar = FALSE;
                     ctx_->SetSelection(ec, 1, &sel);
+                } else if (!text_.empty()) {
+                    // P1-02 + R3-01: Clear raw preedit on failed commit SetText; ONLY end composition if clearing succeeded!
+                    failed_raw_cleared = SUCCEEDED(range->SetText(ec, 0, L"", 0));
                 }
                 range->Release();
             } else {
@@ -340,21 +485,32 @@ public:
             }
         }
         HRESULT hr_end = E_FAIL;
-        if (!stale_async || stale_cleared) {
+        bool can_end_comp = stale_async ? stale_cleared : (SUCCEEDED(hr_text) || failed_raw_cleared || text_.empty());
+        if (can_end_comp) {
             hr_end = target_comp_->EndComposition(ec);
         }
+        bool ok = !stale_async && SUCCEEDED(hr_text);
+        ITfComposition* retry_comp = nullptr;
+        ITfContext* retry_comp_ctx = nullptr;
         if (SUCCEEDED(hr_end)) {
+            if (out_comp_ended_) *out_comp_ended_ = true;
             svc_->ClearCompositionRef(target_comp_);
             svc_->ClearPendingEndComposition(target_comp_);
-        } else if (SUCCEEDED(hr_text) && !text_.empty()) {
+        } else {
             svc_->ClearCompositionRef(target_comp_);
-            svc_->SetPendingEndComposition(target_comp_, ctx_);
+            // WIN02: Only mark pure-end cleanup when SetText actually wrote the text (or on stale/empty cleanup);
+            // if SetText failed, keep target_comp_ bound to the retried commit instead of ending it separately!
+            if (ok || stale_async || text_.empty()) {
+                svc_->SetPendingEndComposition(target_comp_, ctx_);
+            } else {
+                retry_comp = target_comp_;
+                retry_comp_ctx = ctx_;
+            }
         }
-        bool ok = !stale_async && SUCCEEDED(hr_text);
         if (out_executed_) *out_executed_ = ok;
         if (is_async_ && !text_.empty()) {
             completed_ = true;
-            svc_->OnAsyncCommitCompleted(ctx_, expected_epoch_, async_id_, ok, text_);
+            svc_->OnAsyncCommitCompleted(ctx_, expected_epoch_, async_id_, ok, text_, retry_comp, retry_comp_ctx);
         }
         return FAILED(hr_text) ? hr_text : hr_end;
     }
@@ -368,6 +524,7 @@ private:
     std::wstring text_;
     bool skip_set_text_ = false;
     std::shared_ptr<bool> out_executed_;
+    std::shared_ptr<bool> out_comp_ended_;
     bool is_async_ = false;
     uint64_t async_id_ = 0;
     bool resume_pump_on_end_ = false;
@@ -390,7 +547,7 @@ public:
     }
     ~DirectCommitEditSession() {
         if (is_async_ && async_id_ != 0 && !completed_ && svc_) {
-            svc_->OnAsyncCommitAbandoned(async_id_);
+            svc_->OnAsyncCommitAbandoned(ctx_, expected_epoch_, async_id_, text_, nullptr, nullptr);
         }
         if (ctx_) ctx_->Release();
         if (svc_) svc_->Release();
@@ -597,7 +754,7 @@ private:
 
 class CaretRectEditSession final : public ITfEditSession {
 public:
-    CaretRectEditSession(ITfContext* ctx, RECT& out_rc) : ctx_(ctx), out_rc_(out_rc) {
+    explicit CaretRectEditSession(ITfContext* ctx) : ctx_(ctx) {
         ++g_dll_ref_count;
         if (ctx_) ctx_->AddRef();
     }
@@ -605,6 +762,7 @@ public:
         if (ctx_) ctx_->Release();
         --g_dll_ref_count;
     }
+    RECT Rect() const { return rc_; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_INVALIDARG;
         if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession)) {
@@ -629,7 +787,7 @@ public:
             ITfContextView* view = nullptr;
             if (SUCCEEDED(ctx_->GetActiveView(&view)) && view) {
                 BOOL clipped = FALSE;
-                view->GetTextExt(ec, sel.range, &out_rc_, &clipped);
+                view->GetTextExt(ec, sel.range, &rc_, &clipped);
                 view->Release();
             }
             sel.range->Release();
@@ -640,20 +798,25 @@ public:
 private:
     std::atomic<ULONG> ref_{ 1 };
     ITfContext* ctx_ = nullptr;
-    RECT& out_rc_;
+    RECT rc_{};
 };
 
 } // namespace
 
 XingYuTextService::XingYuTextService() {
     ++g_dll_ref_count;
-    session_id_ = (GetCurrentProcessId() << 8) ^ (g_session_seed.fetch_add(1) & 0xFFu);
+    // W04B: 18-bit per-process monotonic sequence (262,144 unique instances without wrap) mixed with
+    // 14-bit PID hash for SHM cross-process separation (server also kernel-verifies client_pid via pipe).
+    uint32_t seq = g_session_seed.fetch_add(1);
+    uint32_t pid_mix = (GetCurrentProcessId() * 2654435761u) & 0xFFFC0000u;
+    session_id_ = pid_mix | (seq & 0x0003FFFFu);
     if (session_id_ == 0) session_id_ = 1;
     io_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     proc_basename_utf8_ = DetectCurrentProcessBasenameUtf8();
 }
 
 XingYuTextService::~XingYuTextService() {
+    DisarmMouseTapGuard();
     if (cand_elem_) cand_elem_->ClearCallbacks();
     if (langbar_btn_) langbar_btn_->ClearCallbacks();
     DestroyPollWindow();
@@ -665,9 +828,17 @@ XingYuTextService::~XingYuTextService() {
     if (pending_end_comp_) { pending_end_comp_->Release(); pending_end_comp_ = nullptr; }
     if (pending_end_ctx_) { pending_end_ctx_->Release(); pending_end_ctx_ = nullptr; }
     for (auto& pc : pending_commits_) {
+        if (pc.bound_comp) pc.bound_comp->Release();
+        if (pc.bound_comp_ctx) pc.bound_comp_ctx->Release();
         if (pc.ctx) pc.ctx->Release();
     }
     pending_commits_.clear();
+    for (auto& dc : deferred_post_drain_commits_) {
+        if (dc.bound_comp) dc.bound_comp->Release();
+        if (dc.bound_comp_ctx) dc.bound_comp_ctx->Release();
+        if (dc.ctx) dc.ctx->Release();
+    }
+    deferred_post_drain_commits_.clear();
     if (active_ctx_) { active_ctx_->Release(); active_ctx_ = nullptr; }
     if (active_doc_mgr_) { active_doc_mgr_->Release(); active_doc_mgr_ = nullptr; }
     if (cand_elem_) { cand_elem_->Release(); cand_elem_ = nullptr; }
@@ -755,7 +926,7 @@ bool XingYuTextService::TryClearPendingEndComposition() {
     ITfContext* pec = pending_end_ctx_;
     pe->AddRef();
     pec->AddRef();
-    auto* end_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, pec, pe, context_epoch_, L"", true);
+    auto* end_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, pec, pe, doc_epoch_, L"", true);
     if (end_ses) {
         HRESULT hr_ses = S_OK;
         pec->RequestEditSession(client_id_, end_ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
@@ -775,7 +946,7 @@ bool XingYuTextService::TryClearPendingEndComposition() {
     }
     uint64_t pid = ++next_commit_async_id_;
     auto* async_end = new (std::nothrow) EndSpecificCompositionEditSession(
-        this, pec, pe, context_epoch_, L"", true, nullptr, false, pid, true);
+        this, pec, pe, doc_epoch_, L"", true, nullptr, false, pid, true);
     HRESULT hr_a = E_OUTOFMEMORY;
     HRESULT hr_ses = S_OK;
     if (async_end) {
@@ -830,47 +1001,122 @@ bool XingYuTextService::DetachActiveComposition(
 }
 
 void XingYuTextService::DropPendingCommitsForOtherContext() {
+    auto end_detached_comp = [&](ITfComposition* comp, ITfContext* comp_ctx) {
+        if (!comp || !comp_ctx) return;
+        // R3-02: Terminate detached bound composition on its original context before releasing so raw preedit never lingers!
+        auto* ses = new (std::nothrow) EndSpecificCompositionEditSession(this, comp_ctx, comp, doc_epoch_, L"", false);
+        if (ses) {
+            HRESULT hr_ses = S_OK;
+            HRESULT hr = comp_ctx->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
+            if (hr == TS_E_SYNCHRONOUS || hr_ses == TS_E_SYNCHRONOUS) {
+                comp_ctx->RequestEditSession(client_id_, ses, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr_ses);
+            }
+            ses->Release();
+        }
+    };
     while (!pending_commits_.empty()) {
         auto& f = pending_commits_.front();
-        if (f.ctx != active_ctx_ || f.epoch != context_epoch_) {
-            if (f.ctx) f.ctx->Release();
+        if (f.ctx != active_ctx_ || f.epoch != doc_epoch_) {
+            ITfComposition* bc = f.bound_comp;
+            ITfContext* bcc = f.bound_comp_ctx;
+            ITfContext* fc = f.ctx;
             pending_commits_.pop_front();
+            end_detached_comp(bc, bcc);
+            if (bc) bc->Release();
+            if (bcc) bcc->Release();
+            if (fc) fc->Release();
+        } else {
+            break;
+        }
+    }
+    while (!deferred_post_drain_commits_.empty()) {
+        auto& d = deferred_post_drain_commits_.front();
+        if (d.ctx != active_ctx_ || d.epoch != doc_epoch_) {
+            ITfComposition* bc = d.bound_comp;
+            ITfContext* bcc = d.bound_comp_ctx;
+            ITfContext* dc = d.ctx;
+            deferred_post_drain_commits_.pop_front();
+            end_detached_comp(bc, bcc);
+            if (bc) bc->Release();
+            if (bcc) bcc->Release();
+            if (dc) dc->Release();
         } else {
             break;
         }
     }
 }
 
-void XingYuTextService::OnAsyncCommitAbandoned(uint64_t commit_id) {
+void XingYuTextService::OnAsyncCommitAbandoned(
+    ITfContext* ctx, uint32_t epoch, uint64_t commit_id, const std::wstring& text,
+    ITfComposition* retry_comp, ITfContext* retry_comp_ctx) {
     if (commit_async_inflight_ && commit_async_id_ == commit_id) {
         commit_async_inflight_ = false;
         commit_async_ctx_ = nullptr;
         commit_async_epoch_ = 0;
         commit_async_id_ = 0;
+        // R2-03 + R2-04: Preserve commit on matching (active_ctx_, doc_epoch_) using reserve retry headroom (< 32)
+        if (!text.empty() && ctx && ctx == active_ctx_ && epoch == doc_epoch_ && pending_commits_.size() < 32) {
+            ctx->AddRef();
+            if (retry_comp) retry_comp->AddRef();
+            if (retry_comp_ctx) retry_comp_ctx->AddRef();
+            pending_commits_.push_front({ ctx, epoch, text, retry_comp, retry_comp_ctx });
+            ScheduleCommitRetry();
+            return;
+        }
         PumpPendingCommits();
     }
 }
 
 void XingYuTextService::OnAsyncCommitCompleted(
-    ITfContext* ctx, uint32_t epoch, uint64_t commit_id, bool succeeded, const std::wstring& text) {
+    ITfContext* ctx, uint32_t epoch, uint64_t commit_id, bool succeeded, const std::wstring& text,
+    ITfComposition* retry_comp, ITfContext* retry_comp_ctx) {
     if (commit_async_inflight_ && commit_async_id_ == commit_id) {
         commit_async_inflight_ = false;
         commit_async_ctx_ = nullptr;
         commit_async_epoch_ = 0;
         commit_async_id_ = 0;
     }
-    if (!succeeded && !text.empty() && ctx && ctx == active_ctx_ && epoch == context_epoch_ && pending_commits_.size() < 16) {
+    if (!succeeded && !text.empty() && ctx && ctx == active_ctx_ && epoch == doc_epoch_ && pending_commits_.size() < 32) {
         ctx->AddRef();
-        pending_commits_.push_front({ ctx, epoch, text });
+        if (retry_comp) retry_comp->AddRef();
+        if (retry_comp_ctx) retry_comp_ctx->AddRef();
+        pending_commits_.push_front({ ctx, epoch, text, retry_comp, retry_comp_ctx });
+        ScheduleCommitRetry();
         return;
     }
+    if (succeeded) {
+        ClearCommitRetry();
+    }
     PumpPendingCommits();
+    if (!deferred_post_drain_commits_.empty()) {
+        ScheduleCommitRetry();
+    }
+}
+
+void XingYuTextService::ScheduleCommitRetry() {
+    if (commit_retry_armed_ || commit_retry_count_ >= 3 ||
+        (pending_commits_.empty() && deferred_post_drain_commits_.empty() && !pending_mouse_drain_)) return;
+    EnsurePollWindow();
+    if (poll_hwnd_ && SetTimer(poll_hwnd_, kCommitRetryTimerId, 30, nullptr) != 0) {
+        commit_retry_armed_ = true;
+        ++commit_retry_count_;
+    }
+}
+
+void XingYuTextService::ClearCommitRetry() {
+    if (commit_retry_armed_ && poll_hwnd_) {
+        KillTimer(poll_hwnd_, kCommitRetryTimerId);
+    }
+    commit_retry_armed_ = false;
+    commit_retry_count_ = 0;
 }
 
 void XingYuTextService::PumpPendingCommits() {
+    // WIN03: Guard against synchronous re-entry from TryClearPendingEndComposition / RequestEditSession
+    if (pumping_commits_) return;
     // W08-A: Never let an orphaned async session from a previous/destroyed context block a new context!
     if (commit_async_inflight_) {
-        if (commit_async_ctx_ == active_ctx_ && commit_async_epoch_ == context_epoch_) {
+        if (commit_async_ctx_ == active_ctx_ && commit_async_epoch_ == doc_epoch_) {
             return;
         }
         commit_async_inflight_ = false;
@@ -878,86 +1124,118 @@ void XingYuTextService::PumpPendingCommits() {
         commit_async_epoch_ = 0;
         commit_async_id_ = 0;
     }
+    pumping_commits_ = true;
+    struct PumpGuard {
+        bool& flag;
+        ~PumpGuard() { flag = false; }
+    } guard{ pumping_commits_ };
+
     while (!pending_commits_.empty()) {
         auto& front = pending_commits_.front();
-        if (!front.ctx || front.ctx != active_ctx_ || front.epoch != context_epoch_ || front.text.empty()) {
+        if (!front.ctx || front.ctx != active_ctx_ || front.epoch != doc_epoch_ || front.text.empty()) {
+            if (front.bound_comp) front.bound_comp->Release();
+            if (front.bound_comp_ctx) front.bound_comp_ctx->Release();
             if (front.ctx) front.ctx->Release();
             pending_commits_.pop_front();
             continue;
         }
         // W07: Finish any pending committed-but-unended composition BEFORE popping the next queued commit;
-        // deduplicated async end session is guaranteed to call PumpPendingCommits() on completion or abandon.
+        // WIN03: Re-validate queue, active_ctx_, and doc_epoch_ AFTER synchronous TryClearPendingEndComposition!
         if (!TryClearPendingEndComposition()) {
             return;
         }
-        auto item = pending_commits_.front();
+        if (pending_commits_.empty()) break;
+        {
+            auto& recheck = pending_commits_.front();
+            if (!recheck.ctx || recheck.ctx != active_ctx_ || recheck.epoch != doc_epoch_ || recheck.text.empty()) {
+                continue;
+            }
+        }
+        auto item = std::move(pending_commits_.front());
         pending_commits_.pop_front();
         ITfContext* pic = item.ctx;
         uint32_t ep = item.epoch;
         std::wstring wide = std::move(item.text);
 
-        ITfComposition* owned_comp = nullptr;
-        ITfContext* owned_ctx = nullptr;
-        if (DetachActiveComposition(pic, &owned_comp, &owned_ctx)) {
+        // WIN02 + WIN04: Use ONLY the composition originally bound when this commit was enqueued;
+        // retries NEVER hijack a newly created composition in the same editor!
+        ITfComposition* owned_comp = item.bound_comp;
+        ITfContext* owned_ctx = item.bound_comp_ctx;
+        if (owned_comp && owned_ctx) {
             auto exec_ok = std::make_shared<bool>(false);
-            auto* ses = new (std::nothrow) EndSpecificCompositionEditSession(this, owned_ctx, owned_comp, ep, wide, false, exec_ok, false);
-            if (ses) {
-                HRESULT hr_ses = S_OK;
-                HRESULT hr = owned_ctx->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
-                if (hr == TS_E_SYNCHRONOUS || hr_ses == TS_E_SYNCHRONOUS) {
-                    uint64_t cid = ++next_commit_async_id_;
-                    auto* async_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, owned_ctx, owned_comp, ep, wide, false, nullptr, true, cid);
-                    HRESULT hr_a = E_OUTOFMEMORY;
+            auto comp_ended = std::make_shared<bool>(false);
+            auto* ses = new (std::nothrow) EndSpecificCompositionEditSession(
+                this, owned_ctx, owned_comp, ep, wide, false, exec_ok, false, 0, false, comp_ended);
+            if (!ses) {
+                pending_commits_.push_front({ pic, ep, std::move(wide), owned_comp, owned_ctx });
+                ScheduleCommitRetry();
+                return;
+            }
+            HRESULT hr_ses = S_OK;
+            HRESULT hr = owned_ctx->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
+            if (hr == TS_E_SYNCHRONOUS || hr_ses == TS_E_SYNCHRONOUS) {
+                uint64_t cid = ++next_commit_async_id_;
+                auto* async_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, owned_ctx, owned_comp, ep, wide, false, nullptr, true, cid);
+                HRESULT hr_a = E_OUTOFMEMORY;
+                if (async_ses) {
+                    commit_async_inflight_ = true;
+                    commit_async_ctx_ = pic;
+                    commit_async_epoch_ = ep;
+                    commit_async_id_ = cid;
+                    hr_a = owned_ctx->RequestEditSession(client_id_, async_ses, TF_ES_ASYNC | TF_ES_READWRITE, &hr_ses);
+                }
+                if (FAILED(hr_a) || FAILED(hr_ses)) {
+                    // W08-A + WIN02: Keep owned_comp bound to the retried commit; do NOT move to pending_end_comp_!
                     if (async_ses) {
-                        commit_async_inflight_ = true;
-                        commit_async_ctx_ = pic;
-                        commit_async_epoch_ = ep;
-                        commit_async_id_ = cid;
-                        hr_a = owned_ctx->RequestEditSession(client_id_, async_ses, TF_ES_ASYNC | TF_ES_READWRITE, &hr_ses);
+                        async_ses->MarkCancelled();
+                        async_ses->Release();
                     }
-                    if (FAILED(hr_a) || FAILED(hr_ses)) {
-                        // W08-A: Cancel BEFORE Release() so destructor never re-enters PumpPendingCommits out of FIFO order!
-                        if (async_ses) {
-                            async_ses->MarkCancelled();
-                            async_ses->Release();
-                        }
-                        if (commit_async_id_ == cid) {
-                            commit_async_inflight_ = false;
-                            commit_async_ctx_ = nullptr;
-                            commit_async_epoch_ = 0;
-                            commit_async_id_ = 0;
-                        }
-                        pending_commits_.push_front({ pic, ep, wide }); // pic still AddRef'd
-                        ses->Release();
-                        owned_comp->Release();
-                        owned_ctx->Release();
-                        return;
+                    if (commit_async_id_ == cid) {
+                        commit_async_inflight_ = false;
+                        commit_async_ctx_ = nullptr;
+                        commit_async_epoch_ = 0;
+                        commit_async_id_ = 0;
                     }
-                    if (async_ses) async_ses->Release();
+                    pending_commits_.push_front({ pic, ep, std::move(wide), owned_comp, owned_ctx });
+                    ScheduleCommitRetry();
                     ses->Release();
-                    owned_comp->Release();
-                    owned_ctx->Release();
-                    pic->Release();
-                    return; // Wait for async callback to pump next queued item in strict FIFO order!
-                } else if (!(*exec_ok) && (FAILED(hr) || FAILED(hr_ses))) {
-                    pending_commits_.push_front({ pic, ep, wide });
-                    ses->Release();
-                    owned_comp->Release();
-                    owned_ctx->Release();
                     return;
                 }
+                if (async_ses) async_ses->Release();
                 ses->Release();
+                owned_comp->Release();
+                owned_ctx->Release();
+                pic->Release();
+                return; // Wait for async callback to pump next queued item in strict FIFO order!
+            } else if (!(*exec_ok)) {
+                // R2-02: If sync SetText failed AFTER EndComposition already succeeded, release the terminated
+                // composition and retry as an unbound DirectCommitEditSession instead of failing forever!
+                if (*comp_ended) {
+                    owned_comp->Release();
+                    owned_ctx->Release();
+                    owned_comp = nullptr;
+                    owned_ctx = nullptr;
+                }
+                pending_commits_.push_front({ pic, ep, std::move(wide), owned_comp, owned_ctx });
+                ScheduleCommitRetry();
+                ses->Release();
+                return;
             }
+            ses->Release();
+            ClearCommitRetry();
             owned_comp->Release();
             owned_ctx->Release();
             pic->Release();
             continue;
         }
+        if (owned_comp) owned_comp->Release();
+        if (owned_ctx) owned_ctx->Release();
 
         auto exec_ok = std::make_shared<bool>(false);
         auto* ses = new (std::nothrow) DirectCommitEditSession(this, pic, ep, wide, exec_ok, false);
         if (!ses) {
-            pending_commits_.push_front({ pic, ep, wide });
+            pending_commits_.push_front({ pic, ep, std::move(wide), nullptr, nullptr });
+            ScheduleCommitRetry();
             return;
         }
         HRESULT hr_ses = S_OK;
@@ -985,17 +1263,20 @@ void XingYuTextService::PumpPendingCommits() {
                     commit_async_epoch_ = 0;
                     commit_async_id_ = 0;
                 }
-                pending_commits_.push_front({ pic, ep, wide });
+                pending_commits_.push_front({ pic, ep, std::move(wide), nullptr, nullptr });
+                ScheduleCommitRetry();
                 return;
             }
             if (async_ses) async_ses->Release();
             pic->Release();
             return; // Wait for async callback to pump next item in strict FIFO order!
-        } else if (!(*exec_ok) && (FAILED(hr) || FAILED(hr_ses))) {
+        } else if (!(*exec_ok)) {
             ses->Release();
-            pending_commits_.push_front({ pic, ep, wide });
+            pending_commits_.push_front({ pic, ep, std::move(wide), nullptr, nullptr });
+            ScheduleCommitRetry();
             return;
         }
+        ClearCommitRetry();
         ses->Release();
         pic->Release();
     }
@@ -1065,9 +1346,76 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
         cand_elem_->on_finalize = [this](UINT idx, uint32_t rev) { SelectCandidateFromHost(idx, rev); };
         cand_elem_->on_abort = [this]() { AbortCompositionFromHost(); };
         cand_elem_->on_host_show = [this](BOOL bShow) {
-            ui_policy_ = bShow ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
-            SendUiPolicy(ui_policy_, last_revision_);
+            // R3-12: Prevent infinite recursion if host re-invokes Show(FALSE) inside UpdateUIElement!
+            if (in_host_show_) return;
+            auto prev_policy = ui_policy_;
+            auto next_policy = bShow ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
+            in_host_show_ = true;
+            struct ShowGuard { bool& f; ~ShowGuard() { f = false; } } sg{ in_host_show_ };
+            AddRef();
+            ui_policy_ = next_policy;
+            if (next_policy != prev_policy) {
+                SendUiPolicy(ui_policy_, last_revision_);
+            }
+            // R2-10 + R3-11: Pin original context & doc_epoch across external COM calls; only pull snapshot on transition to HostDraw!
+            if (!bShow && next_policy != prev_policy && cached_composing_ && active_ctx_) {
+                ITfContext* orig_ctx = active_ctx_;
+                orig_ctx->AddRef();
+                uint32_t orig_epoch = doc_epoch_;
+                auto sr = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
+                UiLessSnapshot fetched{};
+                if (sr.ok && sr.handled && doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx &&
+                    ParseUiLessSnapshotJson(sr.snapshot_json, fetched)) {
+                    uint32_t rev = (sr.state_revision > 0) ? sr.state_revision : last_revision_;
+                    ApplyStateFlags(sr.state_flags, sr.is_composing, rev);
+                    if (sr.is_composing && doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx) {
+                        if (cand_elem_) cand_elem_->UpdateSnapshot(fetched, rev);
+                        std::wstring pre = !fetched.preedit.empty() ? fetched.preedit : Utf8ToWide(sr.preedit_utf8);
+                        if (reading_elem_) reading_elem_->UpdatePreedit(pre);
+                        if (ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID) {
+                            ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                            DWORD cid = cand_elem_id_;
+                            local_mgr->AddRef();
+                            local_mgr->UpdateUIElement(cid);
+                            local_mgr->Release();
+                        }
+                        if (doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx && ui_elem_mgr_ && reading_elem_) {
+                            if (reading_elem_id_ == TF_INVALID_UIELEMENTID) {
+                                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                                XingYuReadingUIElement* local_reading = reading_elem_;
+                                local_mgr->AddRef();
+                                local_reading->AddRef();
+                                BOOL rshow = FALSE;
+                                DWORD new_rid = TF_INVALID_UIELEMENTID;
+                                if (SUCCEEDED(local_mgr->BeginUIElement(local_reading, &rshow, &new_rid))) {
+                                    if (thread_mgr_ && doc_epoch_ == orig_epoch &&
+                                        ui_elem_mgr_ == local_mgr && reading_elem_ == local_reading) {
+                                        reading_elem_id_ = new_rid;
+                                        local_reading->SetShown(rshow);
+                                    } else {
+                                        local_mgr->EndUIElement(new_rid);
+                                    }
+                                }
+                                local_reading->Release();
+                                local_mgr->Release();
+                            } else {
+                                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                                DWORD rid = reading_elem_id_;
+                                local_mgr->AddRef();
+                                local_mgr->UpdateUIElement(rid);
+                                local_mgr->Release();
+                            }
+                        }
+                        if (doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx) {
+                            UpdateCompositionText(orig_ctx, pre);
+                            if (rev > 0) last_ui_revision_ = rev;
+                        }
+                    }
+                }
+                orig_ctx->Release();
+            }
             UpdateAiPollTimer();
+            Release();
         };
     }
     reading_elem_ = new (std::nothrow) XingYuReadingUIElement();
@@ -1076,6 +1424,7 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
         langbar_btn_ = new (std::nothrow) XingYuLangBarButton(CLSID_XingYuTextService);
         if (langbar_btn_) {
             langbar_btn_->on_click = [this]() { ToggleModeFromLangBar(); };
+            langbar_btn_->on_right_click = [this]() { OpenSettingsFromLangBar(); };
             langbar_mgr_->AddItem(langbar_btn_);
         }
     }
@@ -1083,23 +1432,51 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
     EnsureSharedState();
     SyncSharedState();
 
+    // FG03: Always bind local focus DocumentMgr/Context in ActivateEx so cand_elem_->GetDocumentMgr()
+    // never returns E_FAIL when foreground ownership is later acquired via KeyDown auto-takeover!
+    // Only announce FocusIn to server when this thread is actually foreground.
     ITfDocumentMgr* focus_dim = nullptr;
     if (SUCCEEDED(thread_mgr_->GetFocus(&focus_dim)) && focus_dim) {
-        SendFocusIn(focus_dim);
+        BindLocalFocusDoc(focus_dim);
+        if (IsCurrentThreadForeground(false)) {
+            SendFocusIn(focus_dim);
+        }
         focus_dim->Release();
     }
     return S_OK;
 }
 
 STDMETHODIMP XingYuTextService::Deactivate() {
+    DisarmMouseTapGuard();
     // TSF01: Sever all callbacks FIRST so lingering host COM refs can never touch `this` after Deactivate
     if (cand_elem_) cand_elem_->ClearCallbacks();
     if (langbar_btn_) langbar_btn_->ClearCallbacks();
 
     DestroyPollWindow();
     EndUiElements();
+    ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     EndActiveComposition();
+    ClearPendingEndComposition(nullptr);
+    ClearCompositionRef(nullptr);
+    for (auto& pc : pending_commits_) {
+        if (pc.bound_comp) pc.bound_comp->Release();
+        if (pc.bound_comp_ctx) pc.bound_comp_ctx->Release();
+        if (pc.ctx) pc.ctx->Release();
+    }
+    pending_commits_.clear();
+    for (auto& dc : deferred_post_drain_commits_) {
+        if (dc.bound_comp) dc.bound_comp->Release();
+        if (dc.bound_comp_ctx) dc.bound_comp_ctx->Release();
+        if (dc.ctx) dc.ctx->Release();
+    }
+    deferred_post_drain_commits_.clear();
+    commit_async_inflight_ = false;
+    commit_async_ctx_ = nullptr;
+    commit_async_epoch_ = 0;
+    commit_async_id_ = 0;
+    pending_mouse_drain_ = false;
     SendFocusOut();
+    InvalidateSensCache();
     CloseSharedState();
     ClosePipe();
 
@@ -1133,6 +1510,36 @@ STDMETHODIMP XingYuTextService::Deactivate() {
     }
     client_id_ = TF_CLIENTID_NULL;
     return S_OK;
+}
+
+void XingYuTextService::ArmMouseTapGuard() {
+    g_tls_mouse_activity = false;
+    mod_tap_ui_seq_ = ReadServerUiInteractSeq();
+    if (!g_tls_mouse_hook) {
+        g_tls_mouse_hook = SetWindowsHookExW(WH_MOUSE, ModTapMouseHookProc, nullptr, GetCurrentThreadId());
+    }
+}
+
+LONG XingYuTextService::ReadServerUiInteractSeq() {
+    if (!shm_view_) EnsureSharedState();
+    if (!shm_view_ || shm_view_->version != xingyu::ipc::kProtocolVersion) return 0;
+    return ReadAcquire(&shm_view_->ui_interact_seq);
+}
+
+void XingYuTextService::DisarmMouseTapGuard() {
+    if (g_tls_mouse_hook) {
+        UnhookWindowsHookEx(g_tls_mouse_hook);
+        g_tls_mouse_hook = nullptr;
+    }
+    g_tls_mouse_activity = false;
+}
+
+void XingYuTextService::CancelPendingModifierTaps() {
+    shift_tap_vk_ = 0;
+    shift_cancelled_ = false;
+    ctrl_tap_vk_ = 0;
+    ctrl_cancelled_ = false;
+    DisarmMouseTapGuard();
 }
 
 void XingYuTextService::EnsureSharedState() {
@@ -1169,12 +1576,23 @@ void XingYuTextService::SyncSharedState() {
         bool raw_comp = ReadNoFence(&shm_view_->is_composing) != 0;
         uint32_t rev = static_cast<uint32_t>(ReadNoFence(&shm_view_->state_revision));
         LONG owner_sid = ReadNoFence(&shm_view_->owner_session_id);
+        LONG owner_pid = ReadNoFence(&shm_view_->owner_pid);
         MemoryBarrier();
         LONG s2 = ReadAcquire(&shm_view_->seqlock);
         if (s1 == s2) {
             last_shm_seq_ = s1;
-            // Only the active owner TIP inherits composing state (prevents cross-window Space/Backspace leak!)
-            bool comp = raw_comp && (owner_sid == static_cast<LONG>(session_id_));
+            // W04D: Require BOTH owner_pid and owner_session_id match to eliminate cross-PID hash collisions!
+            bool is_owner = (owner_pid == static_cast<LONG>(GetCurrentProcessId()) &&
+                             owner_sid == static_cast<LONG>(session_id_));
+            // FG02 / FG04: Never promote focus_synced_ via SHM; when ownership is lost also invalidate
+            // notify_hwnd_registered_ & has_sent_caret_ so re-acquiring ownership always re-registers!
+            if (!is_owner) {
+                focus_synced_ = false;
+                notify_hwnd_registered_ = false;
+                has_sent_caret_ = false;
+            }
+            // FG02: Require focus_synced_ so stale-epoch SHM never resurrects cached_composing_ after IPC recovery!
+            bool comp = raw_comp && is_owner && focus_synced_;
             ApplyStateFlags(flags, comp, rev);
             return;
         }
@@ -1195,47 +1613,70 @@ void XingYuTextService::TryLaunchServerThrottled() {
         if (in_ac) return;
     }
 
-    wchar_t dll_path[MAX_PATH]{};
-    DWORD n = GetModuleFileNameW(g_hinst, dll_path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return;
-    std::wstring dir(dll_path, n);
-    auto slash = dir.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) return;
-    dir.resize(slash);
+    wchar_t dll_path[1024]{};
+    DWORD n = GetModuleFileNameW(g_hinst, dll_path, static_cast<DWORD>(std::size(dll_path)));
+    if (n == 0 || n >= std::size(dll_path)) return;
 
-    std::wstring exe = dir + L"\\XingYuServer.exe";
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        auto parent_slash = dir.find_last_of(L"\\/");
-        if (parent_slash != std::wstring::npos) {
-            exe = dir.substr(0, parent_slash) + L"\\XingYuServer.exe";
-        }
+    // P0-04: Offload CreateProcessW + filesystem probes off the host UI thread with DLL lifetime pinning!
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&LaunchServerThreadProc),
+            &pinned)) {
+        return;
     }
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-
-    STARTUPINFOW si{ sizeof(si) };
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE,
-                       DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    auto* task = new (std::nothrow) LaunchServerTask{ pinned, std::wstring(dll_path, n) };
+    if (!task) {
+        FreeLibrary(pinned);
+        return;
     }
+    HANDLE th = CreateThread(nullptr, 0, LaunchServerThreadProc, task, 0, nullptr);
+    if (!th) {
+        delete task;
+        FreeLibrary(pinned);
+        return;
+    }
+    CloseHandle(th);
 }
 
 bool XingYuTextService::EnsurePipe() {
     if (pipe_ != INVALID_HANDLE_VALUE) return true;
     if (!io_event_) return false;
+    ULONGLONG now = GetTickCount64();
+    if (pipe_backoff_until_ != 0 && now < pipe_backoff_until_) {
+        return false;
+    }
     std::wstring pipe_name = xingyu::ipc::GetSessionPipeName();
-    pipe_ = CreateFileW(
-        pipe_name.c_str(),
-        FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
-        0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-        nullptr);
-    if (pipe_ == INVALID_HANDLE_VALUE) {
-        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+    for (int tries = 0; tries < 2; ++tries) {
+        pipe_ = CreateFileW(
+            pipe_name.c_str(),
+            FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+            0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            nullptr);
+        if (pipe_ != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY && tries == 0) {
+            WaitNamedPipeW(pipe_name.c_str(), 20);
+            continue;
+        }
+        if (err == ERROR_FILE_NOT_FOUND) {
             TryLaunchServerThrottled();
+            pipe_backoff_until_ = now + kPipeLaunchBackoffMs;
+        } else {
+            pipe_backoff_until_ = now + kPipeBackoffMs;
         }
         return false;
+    }
+    pipe_backoff_until_ = 0;
+    // R2-07: Only reset last_acked_commit_seq_ when the named pipe connects to a DIFFERENT server PID
+    // (server restart); preserve ack cursor across transient pipe reconnects to the SAME server!
+    DWORD srv_pid = 0;
+    if (GetNamedPipeServerProcessId(pipe_, &srv_pid) && srv_pid != 0) {
+        if (last_pipe_server_pid_ != 0 && last_pipe_server_pid_ != srv_pid) {
+            last_acked_commit_seq_ = 0;
+        }
+        last_pipe_server_pid_ = srv_pid;
     }
     DWORD mode = PIPE_READMODE_BYTE;
     SetNamedPipeHandleState(pipe_, &mode, nullptr, nullptr);
@@ -1253,10 +1694,13 @@ void XingYuTextService::ClosePipe() {
     notify_hwnd_registered_ = false;
 }
 
-bool XingYuTextService::PipeWriteExact(const void* buf, size_t len, DWORD timeout_ms) {
+bool XingYuTextService::PipeWriteExact(const void* buf, size_t len, ULONGLONG deadline_tick) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t done = 0;
     while (done < len) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline_tick) { ClosePipe(); return false; }
+        DWORD wait_ms = static_cast<DWORD>(deadline_tick - now);
         OVERLAPPED ov{};
         ov.hEvent = io_event_;
         ResetEvent(io_event_);
@@ -1264,7 +1708,7 @@ bool XingYuTextService::PipeWriteExact(const void* buf, size_t len, DWORD timeou
         BOOL ok = WriteFile(pipe_, p + done, static_cast<DWORD>(len - done), &written, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) { ClosePipe(); return false; }
-            if (WaitForSingleObject(io_event_, timeout_ms) != WAIT_OBJECT_0) {
+            if (WaitForSingleObject(io_event_, wait_ms) != WAIT_OBJECT_0) {
                 CancelIoEx(pipe_, &ov);
                 DWORD dummy = 0;
                 GetOverlappedResult(pipe_, &ov, &dummy, TRUE);
@@ -1279,10 +1723,13 @@ bool XingYuTextService::PipeWriteExact(const void* buf, size_t len, DWORD timeou
     return true;
 }
 
-bool XingYuTextService::PipeReadExact(void* buf, size_t len, DWORD timeout_ms) {
+bool XingYuTextService::PipeReadExact(void* buf, size_t len, ULONGLONG deadline_tick) {
     auto* p = static_cast<uint8_t*>(buf);
     size_t done = 0;
     while (done < len) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline_tick) { ClosePipe(); return false; }
+        DWORD wait_ms = static_cast<DWORD>(deadline_tick - now);
         OVERLAPPED ov{};
         ov.hEvent = io_event_;
         ResetEvent(io_event_);
@@ -1290,7 +1737,7 @@ bool XingYuTextService::PipeReadExact(void* buf, size_t len, DWORD timeout_ms) {
         BOOL ok = ReadFile(pipe_, p + done, static_cast<DWORD>(len - done), &rd, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) { ClosePipe(); return false; }
-            if (WaitForSingleObject(io_event_, timeout_ms) != WAIT_OBJECT_0) {
+            if (WaitForSingleObject(io_event_, wait_ms) != WAIT_OBJECT_0) {
                 CancelIoEx(pipe_, &ov);
                 DWORD dummy = 0;
                 GetOverlappedResult(pipe_, &ov, &dummy, TRUE);
@@ -1308,7 +1755,8 @@ bool XingYuTextService::PipeReadExact(void* buf, size_t len, DWORD timeout_ms) {
 XingYuTextService::IpcReply XingYuTextService::RoundTrip(
     xingyu::ipc::MsgType type, const void* payload, uint32_t payload_len, uint32_t extra_flags) {
     IpcReply reply{};
-    if (!EnsurePipe()) return reply;
+    bool had_existing_pipe = (pipe_ != INVALID_HANDLE_VALUE);
+    bool any_write_sent = false;
 
     xingyu::ipc::RequestHeader hdr{};
     hdr.version = xingyu::ipc::kProtocolVersion;
@@ -1325,52 +1773,118 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
     if (payload && payload_len > 0) {
         std::memcpy(out.data() + sizeof(hdr), payload, payload_len);
     }
-    DWORD total_timeout_ms = (type == xingyu::ipc::MsgType::GetSnapshot || type == xingyu::ipc::MsgType::UpdateCaretRect)
+    DWORD total_timeout_ms = (type == xingyu::ipc::MsgType::OpenSettings ||
+                              type == xingyu::ipc::MsgType::FocusIn ||
+                              type == xingyu::ipc::MsgType::FocusOut ||
+                              type == xingyu::ipc::MsgType::UpdateCaretRect ||
+                              type == xingyu::ipc::MsgType::GetSnapshot)
         ? kPipePollTimeoutMs
         : kPipeTimeoutMs;
     ULONGLONG deadline = GetTickCount64() + total_timeout_ms;
-    auto remaining_ms = [&]() -> DWORD {
-        ULONGLONG now = GetTickCount64();
-        return (now >= deadline) ? 0u : static_cast<DWORD>(deadline - now);
+    auto has_time_left = [&]() -> bool {
+        return GetTickCount64() < deadline;
+    };
+    auto make_failed = [&]() -> IpcReply {
+        IpcReply f{};
+        f.write_sent = any_write_sent;
+        return f;
     };
 
-    DWORD rem = remaining_ms();
-    if (rem == 0 || !PipeWriteExact(out.data(), out.size(), rem)) { ClosePipe(); return reply; }
+    // W04: Allow 1 fresh-pipe retry with the SAME hdr.seq within remaining deadline on:
+    // - Write failure on a previously-open handle, OR
+    // - Read failure (header/body) on server-deduped / idempotent requests so committed text is never lost!
+    bool can_retry_on_read_fail =
+        type == xingyu::ipc::MsgType::KeyDown ||
+        type == xingyu::ipc::MsgType::KeyUp ||
+        type == xingyu::ipc::MsgType::GetSnapshot ||
+        type == xingyu::ipc::MsgType::UpdateCaretRect ||
+        type == xingyu::ipc::MsgType::RegisterNotifyHwnd ||
+        type == xingyu::ipc::MsgType::SetUiPolicy ||
+        type == xingyu::ipc::MsgType::CancelComposition ||
+        type == xingyu::ipc::MsgType::FocusOut;
 
-    xingyu::ipc::ResponseHeader rh{};
-    rem = remaining_ms();
-    if (rem == 0 || !PipeReadExact(&rh, sizeof(rh), rem)) { ClosePipe(); return reply; }
-    if (rh.version != xingyu::ipc::kProtocolVersion ||
-        rh.commit_bytes > kMaxIpcStringBytes ||
-        rh.preedit_bytes > kMaxIpcStringBytes ||
-        rh.snapshot_bytes > kMaxIpcStringBytes) {
-        ClosePipe();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        reply = {};
+        if (!EnsurePipe()) return make_failed();
+        if (!has_time_left()) {
+            ClosePipe();
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            return make_failed();
+        }
+        if (!PipeWriteExact(out.data(), out.size(), deadline)) {
+            ClosePipe();
+            if (attempt == 0 && had_existing_pipe && has_time_left()) {
+                had_existing_pipe = false;
+                continue;
+            }
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            return make_failed();
+        }
+        any_write_sent = true;
+        reply.write_sent = true;
+
+        xingyu::ipc::ResponseHeader rh{};
+        if (!has_time_left() || !PipeReadExact(&rh, sizeof(rh), deadline)) {
+            ClosePipe();
+            if (attempt == 0 && can_retry_on_read_fail && has_time_left()) {
+                had_existing_pipe = false;
+                continue;
+            }
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            return make_failed();
+        }
+        if (rh.version != xingyu::ipc::kProtocolVersion ||
+            rh.commit_bytes > kMaxIpcStringBytes ||
+            rh.preedit_bytes > kMaxIpcStringBytes ||
+            rh.snapshot_bytes > kMaxIpcStringBytes) {
+            ClosePipe();
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            return make_failed();
+        }
+
+        reply.handled = (rh.handled != 0);
+        reply.is_composing = (rh.is_composing != 0);
+        reply.state_flags = rh.state_flags;
+        reply.state_revision = rh.state_revision;
+
+        // W04 + R2-11: Unconditionally ClosePipe() on ANY timeout or partial read; share absolute deadline across chunks!
+        bool body_ok = true;
+        if (rh.commit_bytes > 0) {
+            reply.commit_utf8.resize(rh.commit_bytes);
+            if (!has_time_left() || !PipeReadExact(reply.commit_utf8.data(), rh.commit_bytes, deadline)) body_ok = false;
+        }
+        if (body_ok && rh.preedit_bytes > 0) {
+            reply.preedit_utf8.resize(rh.preedit_bytes);
+            if (!has_time_left() || !PipeReadExact(reply.preedit_utf8.data(), rh.preedit_bytes, deadline)) body_ok = false;
+        }
+        if (body_ok && rh.snapshot_bytes > 0) {
+            reply.snapshot_json.resize(rh.snapshot_bytes);
+            if (!has_time_left() || !PipeReadExact(reply.snapshot_json.data(), rh.snapshot_bytes, deadline)) body_ok = false;
+        }
+        if (!body_ok) {
+            ClosePipe();
+            if (attempt == 0 && can_retry_on_read_fail && has_time_left()) {
+                had_existing_pipe = false;
+                continue;
+            }
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            return make_failed();
+        }
+        pipe_backoff_until_ = 0;
+        reply.ok = true;
         return reply;
     }
+    return make_failed();
+}
 
-    reply.handled = (rh.handled != 0);
-    reply.is_composing = (rh.is_composing != 0);
-    reply.state_flags = rh.state_flags;
-    reply.state_revision = rh.state_revision;
-
-    // W04: Unconditionally ClosePipe() on ANY timeout or partial read so unread bytes never desync the next RoundTrip!
-    if (rh.commit_bytes > 0) {
-        reply.commit_utf8.resize(rh.commit_bytes);
-        rem = remaining_ms();
-        if (rem == 0 || !PipeReadExact(reply.commit_utf8.data(), rh.commit_bytes, rem)) { ClosePipe(); return {}; }
-    }
-    if (rh.preedit_bytes > 0) {
-        reply.preedit_utf8.resize(rh.preedit_bytes);
-        rem = remaining_ms();
-        if (rem == 0 || !PipeReadExact(reply.preedit_utf8.data(), rh.preedit_bytes, rem)) { ClosePipe(); return {}; }
-    }
-    if (rh.snapshot_bytes > 0) {
-        reply.snapshot_json.resize(rh.snapshot_bytes);
-        rem = remaining_ms();
-        if (rem == 0 || !PipeReadExact(reply.snapshot_json.data(), rh.snapshot_bytes, rem)) { ClosePipe(); return {}; }
-    }
-    reply.ok = true;
-    return reply;
+void XingYuTextService::InvalidateSensCache() {
+    sens_handoff_valid_ = false;
+    sens_handoff_ctx_ = nullptr;
+    sens_handoff_doc_epoch_ = 0;
+    sens_handoff_wp_ = 0;
+    sens_handoff_lp_ = 0;
+    sens_handoff_us_ = 0;
+    sens_handoff_val_ = ContextSensitivity::Unverified;
 }
 
 XingYuTextService::ContextSensitivity XingYuTextService::QueryContextSensitivity(ITfContext* pic) {
@@ -1396,14 +1910,14 @@ XingYuTextService::ContextSensitivity XingYuTextService::QueryContextSensitivity
         cm->Release();
     }
     if (disabled) return ContextSensitivity::PasswordOrDisabled;
-
     // Separate confirmed PasswordOrDisabled (blocks IME) from busy/Unverified (blocks AI upload ONLY, never drops local typing!)
     ScopeQueryResult qres = ScopeQueryResult::Failed;
-    auto* ses = new (std::nothrow) CheckInputScopeEditSession(pic, qres);
+    auto* ses = new (std::nothrow) CheckInputScopeEditSession(pic);
     HRESULT hr = E_OUTOFMEMORY;
     HRESULT hr_ses = E_FAIL;
     if (ses) {
         hr = pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr_ses);
+        qres = ses->Result();
         ses->Release();
     }
     if (SUCCEEDED(hr) && SUCCEEDED(hr_ses)) {
@@ -1428,9 +1942,28 @@ bool XingYuTextService::IsContextInFocusedDoc(ITfContext* pic) const {
     return match;
 }
 
-bool XingYuTextService::ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, const BYTE ks[256], ContextSensitivity* out_sens) {
+bool XingYuTextService::ShouldEatKeyDown(
+    ITfContext* pic, WPARAM wParam, LPARAM lParam, const BYTE ks[256], bool is_test_phase, ContextSensitivity* out_sens) {
     SyncSharedState();
-    auto sens = QueryContextSensitivity(pic);
+    ContextSensitivity sens = ContextSensitivity::Unverified;
+    if (!is_test_phase) {
+        // SEC01 / P0-05: Single-use intra-keystroke handoff using high-res QPC (15ms window) for exact tuple!
+        int64_t now_us = NowMicros();
+        bool hit = sens_handoff_valid_ &&
+            sens_handoff_ctx_ == pic &&
+            sens_handoff_doc_epoch_ == doc_epoch_ &&
+            sens_handoff_wp_ == wParam &&
+            sens_handoff_lp_ == lParam &&
+            sens_handoff_val_ != ContextSensitivity::Unverified &&
+            (now_us - sens_handoff_us_) >= 0 &&
+            (now_us - sens_handoff_us_) <= kSensHandoffWindowUs;
+        ContextSensitivity handed = sens_handoff_val_;
+        InvalidateSensCache();
+        sens = hit ? handed : QueryContextSensitivity(pic);
+    } else {
+        InvalidateSensCache();
+        sens = QueryContextSensitivity(pic);
+    }
     if (out_sens) *out_sens = sens;
     if (sens == ContextSensitivity::PasswordOrDisabled) return false;
     UINT vk = static_cast<UINT>(wParam);
@@ -1444,15 +1977,28 @@ bool XingYuTextService::ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, const B
     if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return false;
     if (vk == VK_CAPITAL) return false;
 
+    auto finish = [&](bool eat) -> bool {
+        if (is_test_phase && eat && sens != ContextSensitivity::Unverified) {
+            sens_handoff_valid_ = true;
+            sens_handoff_ctx_ = pic;
+            sens_handoff_doc_epoch_ = doc_epoch_;
+            sens_handoff_wp_ = wParam;
+            sens_handoff_lp_ = lParam;
+            sens_handoff_us_ = NowMicros();
+            sens_handoff_val_ = sens;
+        }
+        return eat;
+    };
+
     // Global XingYu mode hotkeys (Ctrl+Shift+F / J / ' / E)
     if (ctrl && shift) {
-        if (vk == 'F' || vk == 'J' || vk == VK_OEM_7 || vk == 'E') return true;
+        if (vk == 'F' || vk == 'J' || vk == VK_OEM_7 || vk == 'E') return finish(true);
         return false;
     }
 
     if (cached_composing_) {
-        if (ctrl) return (vk == 'C');
-        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return true;
+        if (ctrl) return finish(vk == 'C');
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return finish(true);
         switch (vk) {
         case VK_SPACE: case VK_RETURN: case VK_BACK: case VK_ESCAPE: case VK_TAB:
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
@@ -1461,17 +2007,22 @@ bool XingYuTextService::ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, const B
         case VK_OEM_1: case VK_OEM_2: case VK_OEM_3: case VK_OEM_4: case VK_OEM_5:
         case VK_OEM_6: case VK_OEM_7: case VK_OEM_COMMA: case VK_OEM_PERIOD:
         case VK_OEM_MINUS: case VK_OEM_PLUS:
-            return true;
+            return finish(true);
         default:
             return false;
         }
     }
 
-    if (ctrl || cached_ascii_mode_) return false;
-    // Sogou parity: Caps Lock ON -> instant uppercase English pass-through when idle!
+    if (ctrl) return false;
+    // Caps Lock ON -> instant uppercase English pass-through when idle!
     if ((ks[VK_CAPITAL] & 0x01) != 0) return false;
-    if (!shift && vk >= 'A' && vk <= 'Z') return true;
-    if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return true;
+    // FG02: If FocusIn has not yet synced ownership for this window, let the first lowercase letter
+    // enter OnKeyDown so server auto-takeover runs focus_app(this_app) instead of inheriting another app's ASCII mode!
+    if (cached_ascii_mode_) {
+        return finish(!focus_synced_ && !shift && vk >= 'A' && vk <= 'Z');
+    }
+    if (!shift && vk >= 'A' && vk <= 'Z') return finish(true);
+    if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return finish(true);
     return false;
 }
 
@@ -1480,50 +2031,122 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
     cached_ascii_mode_ = (flags & xingyu::ipc::kRespFlagAsciiMode) != 0;
     cached_ascii_punct_ = (flags & xingyu::ipc::kRespFlagAsciiPunct) != 0;
     cached_shift_switch_ = (flags & xingyu::ipc::kRespFlagShiftSwitch) != 0;
+    bool has_side_bits = (flags & (xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight)) != 0;
+    cached_lshift_switch_ = has_side_bits
+        ? ((flags & xingyu::ipc::kRespFlagShiftLeft) != 0)
+        : cached_shift_switch_;
+    cached_rshift_switch_ = has_side_bits
+        ? ((flags & xingyu::ipc::kRespFlagShiftRight) != 0)
+        : cached_shift_switch_;
+    cached_ctrl_switch_ = (flags & xingyu::ipc::kRespFlagCtrlSwitch) != 0;
     cached_ai_loading_ = (flags & xingyu::ipc::kRespFlagAiLoading) != 0;
     if (revision > 0) last_revision_ = revision;
 
     if (langbar_btn_) {
         if (cached_ascii_mode_) {
-            langbar_btn_->SetModeBadge(L'英', L"星语输入法（英文）");
+            langbar_btn_->SetModeBadge(L'英', L"星语输入法（英文 · 左键切换 / 右键设置）");
         } else if (flags & xingyu::ipc::kRespFlagModeJa) {
-            langbar_btn_->SetModeBadge(L'あ', L"星语输入法（日语）");
+            langbar_btn_->SetModeBadge(L'あ', L"星语输入法（日语 · 左键切换 / 右键设置）");
         } else if (flags & xingyu::ipc::kRespFlagModeTw) {
-            langbar_btn_->SetModeBadge(L'繁', L"星语输入法（台湾正体）");
+            langbar_btn_->SetModeBadge(L'繁', L"星语输入法（台湾正体 · 左键切换 / 右键设置）");
         } else {
-            langbar_btn_->SetModeBadge(L'中', L"星语输入法（中文）");
+            langbar_btn_->SetModeBadge(L'中', L"星语输入法（中文 · 左键切换 / 右键设置）");
         }
+    }
+}
+
+void XingYuTextService::BindLocalFocusDoc(ITfDocumentMgr* pdim) {
+    InvalidateSensCache();
+    if (active_doc_mgr_ != pdim) {
+        if (active_doc_mgr_) { active_doc_mgr_->Release(); active_doc_mgr_ = nullptr; }
+        if (pdim) {
+            active_doc_mgr_ = pdim;
+            active_doc_mgr_->AddRef();
+        }
+    }
+    if (active_ctx_) { active_ctx_->Release(); active_ctx_ = nullptr; }
+    if (active_doc_mgr_) {
+        active_doc_mgr_->GetTop(&active_ctx_);
+    }
+    if (cand_elem_) cand_elem_->SetDocumentMgr(active_doc_mgr_);
+    if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+}
+
+void XingYuTextService::BindLocalContext(ITfContext* pic) {
+    if (!pic) return;
+    if (pic != active_ctx_) {
+        InvalidateSensCache();
+        // FG03 / FG07: Advance epochs BEFORE sending CancelComposition so server advances active_owner_epoch
+        // atomically and preserves synced ownership for the new context!
+        if (active_ctx_ != nullptr) {
+            EndUiElements();
+            ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
+            EndActiveComposition();
+            ++context_epoch_;
+            ++doc_epoch_;
+            last_acked_commit_seq_ = 0;
+            pending_mouse_drain_ = false;
+            cached_composing_ = false;
+            cached_ai_loading_ = false;
+            bool was_synced = focus_synced_ || pipe_ != INVALID_HANDLE_VALUE;
+            focus_synced_ = false;
+            has_sent_caret_ = false;
+            CancelPendingModifierTaps();
+            UpdateAiPollTimer();
+            if (was_synced) {
+                uint32_t cancel_flags = 0u;
+                auto next_sens = QueryContextSensitivity(pic);
+                if (next_sens == ContextSensitivity::PasswordOrDisabled) {
+                    cancel_flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                } else if (next_sens == ContextSensitivity::Unverified) {
+                    cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                }
+                auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
+                if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
+                    focus_synced_ = true;
+                    ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+                }
+            }
+        } else if (composition_ctx_ && composition_ctx_ != pic) {
+            EndActiveComposition();
+        }
+        if (active_ctx_) active_ctx_->Release();
+        active_ctx_ = pic;
+        active_ctx_->AddRef();
+        DropPendingCommitsForOtherContext();
+        if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+    }
+    ITfDocumentMgr* dm = nullptr;
+    if (SUCCEEDED(pic->GetDocumentMgr(&dm)) && dm) {
+        if (active_doc_mgr_ != dm) {
+            if (active_doc_mgr_) active_doc_mgr_->Release();
+            active_doc_mgr_ = dm;
+            active_doc_mgr_->AddRef();
+        }
+        if (cand_elem_) cand_elem_->SetDocumentMgr(active_doc_mgr_);
+        dm->Release();
     }
 }
 
 void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
     ++context_epoch_;
+    ++doc_epoch_;
     ++comp_gen_;
+    last_acked_commit_seq_ = 0;
+    pending_mouse_drain_ = false;
     ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     last_ui_revision_ = 0;
     has_sent_caret_ = false;
     notify_hwnd_registered_ = false;
-    shift_tap_vk_ = 0;
-    shift_cancelled_ = false;
+    CancelPendingModifierTaps();
     poll_fail_streak_ = 0;
+    focus_synced_ = false;
 
-    if (active_doc_mgr_) { active_doc_mgr_->Release(); active_doc_mgr_ = nullptr; }
-    if (active_ctx_) { active_ctx_->Release(); active_ctx_ = nullptr; }
-    if (pdim) {
-        active_doc_mgr_ = pdim;
-        active_doc_mgr_->AddRef();
-        pdim->GetTop(&active_ctx_);
-    }
-    if (cand_elem_) cand_elem_->SetDocumentMgr(active_doc_mgr_);
-    if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+    BindLocalFocusDoc(pdim);
 
     // W01 / W06: Tell server both foreground-thread verification AND initial context sensitivity!
-    HWND fg = GetForegroundWindow();
-    DWORD fg_pid = 0;
-    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, &fg_pid) : 0;
-    uint32_t focus_flags = (fg_tid != 0 && fg_tid == GetCurrentThreadId())
-        ? xingyu::ipc::kReqFlagForegroundThread
-        : 0u;
+    uint32_t focus_flags = xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(false) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
     if (active_ctx_) {
         auto sens = QueryContextSensitivity(active_ctx_);
         if (sens == ContextSensitivity::PasswordOrDisabled) {
@@ -1538,42 +2161,55 @@ void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
         proc_basename_utf8_.data(),
         static_cast<uint32_t>(proc_basename_utf8_.size()),
         focus_flags);
-    if (reply.ok) {
+    // FG02: Only adopt server state flags when FocusIn actually acquired ownership (handled == true);
+    // never overwrite local cached_ascii_mode_ with another app's state when rejected!
+    if (reply.ok && reply.handled) {
+        focus_synced_ = true;
         ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
         UpdateAiPollTimer();
         // W12: Register STA message window with server for instant native-TSF mouse-click commits
-        if (reply.handled) {
-            EnsurePollWindow();
-            if (poll_hwnd_) {
-                uint64_t raw_h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(poll_hwnd_));
-                auto nr = RoundTrip(xingyu::ipc::MsgType::RegisterNotifyHwnd, &raw_h, sizeof(raw_h));
-                if (nr.ok && nr.handled) notify_hwnd_registered_ = true;
-            }
+        EnsurePollWindow();
+        if (poll_hwnd_) {
+            uint64_t raw_h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(poll_hwnd_));
+            auto nr = RoundTrip(xingyu::ipc::MsgType::RegisterNotifyHwnd, &raw_h, sizeof(raw_h));
+            if (nr.ok && nr.handled) notify_hwnd_registered_ = true;
         }
     }
 }
 
 void XingYuTextService::SendFocusOut() {
+    InvalidateSensCache();
+    bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
     EndUiElements();
+    ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     EndActiveComposition();
     ++context_epoch_;
+    ++doc_epoch_;
+    last_acked_commit_seq_ = 0;
+    pending_mouse_drain_ = false;
+    ClearCommitRetry();
     DropPendingCommitsForOtherContext();
     last_ui_revision_ = 0;
     cached_composing_ = false;
     cached_ai_loading_ = false;
-    shift_tap_vk_ = 0;
-    shift_cancelled_ = false;
+    focus_synced_ = false;
+    CancelPendingModifierTaps();
     UpdateAiPollTimer();
-    RoundTrip(xingyu::ipc::MsgType::FocusOut, nullptr, 0);
+    if (need_ipc) {
+        RoundTrip(xingyu::ipc::MsgType::FocusOut, nullptr, 0);
+    }
+    // P0-01: Release pipe handle on FocusOut so background desktop apps never exhaust server client slots!
+    ClosePipe();
 }
 
 void XingYuTextService::SendCaretRect(ITfContext* pic) {
     if (!pic || ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) return;
     RECT rc{};
-    auto* ses = new (std::nothrow) CaretRectEditSession(pic, rc);
+    auto* ses = new (std::nothrow) CaretRectEditSession(pic);
     if (!ses) return;
     HRESULT hr_ses = S_OK;
     pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr_ses);
+    rc = ses->Rect();
     ses->Release();
     if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) {
         GUITHREADINFO gti{ sizeof(gti) };
@@ -1607,23 +2243,34 @@ void XingYuTextService::SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revi
     RoundTrip(xingyu::ipc::MsgType::SetUiPolicy, &rev_payload, sizeof(rev_payload));
 }
 
-void XingYuTextService::CommitText(ITfContext* pic, const std::string& utf8) {
-    if (!pic) return;
+bool XingYuTextService::CommitText(ITfContext* pic, const std::string& utf8, bool allow_overflow_reserve) {
+    if (!pic) return false;
     std::wstring wide = Utf8ToWide(utf8);
-    if (wide.empty() && pending_commits_.empty()) return;
-    ++comp_gen_; // TSF03B: Invalidate any queued async preedit before committing
-    if (!wide.empty() && pending_commits_.size() < 16) {
-        pic->AddRef();
-        pending_commits_.push_back({ pic, context_epoch_, std::move(wide) });
+    if (wide.empty()) {
+        if (!pending_commits_.empty()) PumpPendingCommits();
+        return true;
     }
+    const size_t cap = allow_overflow_reserve ? 32 : 16;
+    if (TotalPendingCommitCount() >= cap) {
+        PumpPendingCommits();
+        if (TotalPendingCommitCount() >= cap) return false;
+    }
+    ++comp_gen_; // TSF03B: Invalidate any queued async preedit before committing
+    // WIN02 + WIN04: Detach active composition at enqueue time so retries keep exact binding
+    ITfComposition* bound_comp = nullptr;
+    ITfContext* bound_comp_ctx = nullptr;
+    DetachActiveComposition(pic, &bound_comp, &bound_comp_ctx);
+    pic->AddRef();
+    pending_commits_.push_back({ pic, doc_epoch_, std::move(wide), bound_comp, bound_comp_ctx });
     PumpPendingCommits();
+    return true;
 }
 
 void XingYuTextService::UpdateCompositionText(ITfContext* pic, const std::wstring& text) {
     if (!pic) return;
     // W18: Bump monotonic preedit_seq_ so an earlier queued async session can NEVER overwrite a newer sync preedit!
     uint64_t seq = ++preedit_seq_;
-    auto* ses = new (std::nothrow) UpdateCompositionEditSession(this, pic, context_epoch_, comp_gen_, seq, text);
+    auto* ses = new (std::nothrow) UpdateCompositionEditSession(this, pic, doc_epoch_, comp_gen_, seq, text);
     if (!ses) return;
     HRESULT hr_ses = S_OK;
     HRESULT hr = pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
@@ -1641,7 +2288,7 @@ void XingYuTextService::EndActiveComposition() {
     ITfComposition* owned_comp = nullptr;
     ITfContext* owned_ctx = nullptr;
     if (!DetachActiveComposition(nullptr, &owned_comp, &owned_ctx)) return;
-    auto* ses = new (std::nothrow) EndSpecificCompositionEditSession(this, owned_ctx, owned_comp, context_epoch_, L"", false);
+    auto* ses = new (std::nothrow) EndSpecificCompositionEditSession(this, owned_ctx, owned_comp, doc_epoch_, L"", false);
     if (ses) {
         HRESULT hr_ses = S_OK;
         HRESULT hr = owned_ctx->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
@@ -1663,14 +2310,8 @@ void XingYuTextService::SyncUiElements(
         return;
     }
 
-    if (pic != active_ctx_) {
-        if (composition_ctx_ && composition_ctx_ != pic) {
-            EndActiveComposition();
-        }
-        if (active_ctx_) active_ctx_->Release();
-        active_ctx_ = pic;
-        if (active_ctx_) active_ctx_->AddRef();
-        if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+    if (pic && (pic != active_ctx_ || !active_doc_mgr_)) {
+        BindLocalContext(pic);
     }
 
     UiLessSnapshot snap{};
@@ -1685,18 +2326,56 @@ void XingYuTextService::SyncUiElements(
         reading_elem_->UpdatePreedit(has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
     }
 
+    uint32_t ui_ep_before = doc_epoch_;
     if (ui_elem_mgr_ && cand_elem_) {
         if (cand_elem_id_ == TF_INVALID_UIELEMENTID) {
+            // R2-08: Pin AddRef'd COM refs across re-entrant BeginUIElement and validate post-call ownership/epoch!
+            ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+            XingYuCandidateUIElement* local_cand = cand_elem_;
+            local_mgr->AddRef();
+            local_cand->AddRef();
             BOOL show = TRUE;
-            if (SUCCEEDED(ui_elem_mgr_->BeginUIElement(cand_elem_, &show, &cand_elem_id_))) {
-                cand_elem_->SetShown(show);
+            DWORD new_cid = TF_INVALID_UIELEMENTID;
+            HRESULT hr_begin = local_mgr->BeginUIElement(local_cand, &show, &new_cid);
+            bool still_valid = (thread_mgr_ != nullptr && doc_epoch_ == ui_ep_before &&
+                                ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
+            if (SUCCEEDED(hr_begin)) {
+                if (!still_valid) {
+                    local_mgr->EndUIElement(new_cid);
+                    local_cand->Release();
+                    local_mgr->Release();
+                    return;
+                }
+                cand_elem_id_ = new_cid;
+                local_cand->SetShown(show);
                 auto next_policy = show ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
                 if (ui_policy_ != next_policy) {
                     SendUiPolicy(next_policy, revision);
                 }
-            } else if (ui_policy_ == xingyu::ipc::UiPolicy::Unknown) {
+                // WIN08: If host dynamically chose HostDraw on a new word when sticky ServerDraw skipped snapshot,
+                // pull the initial candidate snapshot immediately so frame 1 is never blank!
+                if (next_policy == xingyu::ipc::UiPolicy::HostDraw && !has_snap) {
+                    auto sr = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
+                    UiLessSnapshot fetched{};
+                    if (sr.ok && sr.handled && ParseUiLessSnapshotJson(sr.snapshot_json, fetched)) {
+                        snap = std::move(fetched);
+                        has_snap = true;
+                        if (sr.state_revision > 0) revision = sr.state_revision;
+                        if (cand_elem_ == local_cand && ui_elem_mgr_ == local_mgr && cand_elem_id_ == new_cid) {
+                            local_cand->UpdateSnapshot(snap, revision);
+                            if (reading_elem_ && !snap.preedit.empty()) {
+                                reading_elem_->UpdatePreedit(snap.preedit);
+                            }
+                            local_mgr->UpdateUIElement(new_cid);
+                        }
+                    }
+                }
+            } else if (still_valid && ui_policy_ == xingyu::ipc::UiPolicy::Unknown) {
                 SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, revision);
             }
+            local_cand->Release();
+            local_mgr->Release();
+            if (!still_valid) return;
         } else {
             ui_elem_mgr_->UpdateUIElement(cand_elem_id_);
         }
@@ -1704,43 +2383,88 @@ void XingYuTextService::SyncUiElements(
         SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, revision);
     }
 
+    if (doc_epoch_ != ui_ep_before || !thread_mgr_) return;
     if (ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
         if (ui_elem_mgr_ && reading_elem_) {
             if (reading_elem_id_ == TF_INVALID_UIELEMENTID) {
+                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                XingYuReadingUIElement* local_reading = reading_elem_;
+                local_mgr->AddRef();
+                local_reading->AddRef();
                 BOOL rshow = FALSE;
-                if (SUCCEEDED(ui_elem_mgr_->BeginUIElement(reading_elem_, &rshow, &reading_elem_id_))) {
-                    reading_elem_->SetShown(rshow);
+                DWORD new_rid = TF_INVALID_UIELEMENTID;
+                HRESULT hr_rb = local_mgr->BeginUIElement(local_reading, &rshow, &new_rid);
+                bool still_valid = (thread_mgr_ != nullptr && doc_epoch_ == ui_ep_before &&
+                                    ui_elem_mgr_ == local_mgr && reading_elem_ == local_reading);
+                if (SUCCEEDED(hr_rb)) {
+                    if (!still_valid) {
+                        local_mgr->EndUIElement(new_rid);
+                        local_reading->Release();
+                        local_mgr->Release();
+                        return;
+                    }
+                    reading_elem_id_ = new_rid;
+                    local_reading->SetShown(rshow);
                 }
+                local_reading->Release();
+                local_mgr->Release();
+                if (!still_valid) return;
             } else {
                 ui_elem_mgr_->UpdateUIElement(reading_elem_id_);
             }
         }
-        UpdateCompositionText(pic, has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
+        if (doc_epoch_ == ui_ep_before && active_ctx_ == pic) {
+            UpdateCompositionText(pic, has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
+        }
     }
     // IPC06: Advance last_ui_revision_ ONLY after UI elements actually consumed this snapshot!
     if (revision > 0) last_ui_revision_ = revision;
 }
 
 void XingYuTextService::EndUiElements() {
+    // R3-13: Detach IDs & AddRef local_mgr BEFORE calling EndUIElement so synchronous re-entrancy cannot double-end!
     if (ui_elem_mgr_) {
-        if (cand_elem_id_ != TF_INVALID_UIELEMENTID) {
-            ui_elem_mgr_->EndUIElement(cand_elem_id_);
-            cand_elem_id_ = TF_INVALID_UIELEMENTID;
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        DWORD cid = cand_elem_id_;
+        DWORD rid = reading_elem_id_;
+        cand_elem_id_ = TF_INVALID_UIELEMENTID;
+        reading_elem_id_ = TF_INVALID_UIELEMENTID;
+        if (cid != TF_INVALID_UIELEMENTID || rid != TF_INVALID_UIELEMENTID) {
+            local_mgr->AddRef();
+            if (cid != TF_INVALID_UIELEMENTID) {
+                local_mgr->EndUIElement(cid);
+            }
+            if (rid != TF_INVALID_UIELEMENTID) {
+                local_mgr->EndUIElement(rid);
+            }
+            local_mgr->Release();
         }
-        if (reading_elem_id_ != TF_INVALID_UIELEMENTID) {
-            ui_elem_mgr_->EndUIElement(reading_elem_id_);
-            reading_elem_id_ = TF_INVALID_UIELEMENTID;
-        }
+    } else {
+        cand_elem_id_ = TF_INVALID_UIELEMENTID;
+        reading_elem_id_ = TF_INVALID_UIELEMENTID;
     }
-    // IPC03: Clear stale snapshot and reset UI ownership so next composition negotiates cleanly!
+    // IPC03 / P0-05: Clear stale snapshot; reset HostDraw -> Unknown so next word renegotiates,
+    // while keeping ServerDraw sticky across consecutive words in the same editor (eliminates SetUiPolicy RTT per word!)
     if (cand_elem_) cand_elem_->ClearSnapshot();
     if (reading_elem_) reading_elem_->UpdatePreedit(L"");
-    ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
+    if (ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+        ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
+    }
     last_ui_revision_ = 0;
 }
 
-void XingYuTextService::HandleServerReply(ITfContext* pic, const IpcReply& reply) {
-    if (!reply.ok) return;
+bool XingYuTextService::HandleServerReply(
+    ITfContext* pic, const IpcReply& reply, bool allow_commit_reserve, bool is_mouse_drain_reply) {
+    if (!reply.ok) return false;
+    // P0-07: Pin COM lifetimes of `this` and `pic` across synchronous edit sessions that can re-enter OnSetFocus/OnPopContext!
+    AddRef();
+    if (pic) pic->AddRef();
+    uint32_t epoch_before = doc_epoch_;
+
+    // FG06: Unify ownership confirmation across KeyDown, ShiftTap, ToggleMode, and SelectCandidate!
+    if ((reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
+        focus_synced_ = true;
+    }
     if (reply.is_composing && !notify_hwnd_registered_) {
         EnsurePollWindow();
         if (poll_hwnd_) {
@@ -1749,21 +2473,58 @@ void XingYuTextService::HandleServerReply(ITfContext* pic, const IpcReply& reply
             if (nr.ok && nr.handled) notify_hwnd_registered_ = true;
         }
     }
-    ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
-    if (!reply.commit_utf8.empty()) {
-        CommitText(pic, reply.commit_utf8);
+    // WIN06 + R2-06 + R3-07: Explicitly distinguish mouse-drain replies from ordinary replies so re-entrant
+    // keyboard commits during DrainServerMouseCommit STILL defer behind earlier mouse commits!
+    bool must_defer_commit = false;
+    if (!is_mouse_drain_reply) {
+        if (draining_mouse_commits_) {
+            must_defer_commit = true;
+        } else {
+            bool has_pending_flag = (reply.state_flags & xingyu::ipc::kRespFlagPendingCommit) != 0;
+            if (doc_epoch_ == epoch_before &&
+                (has_pending_flag || pending_mouse_drain_ || !deferred_post_drain_commits_.empty())) {
+                bool drained_all = DrainServerMouseCommit();
+                must_defer_commit = !drained_all || !deferred_post_drain_commits_.empty();
+            } else {
+                must_defer_commit = !deferred_post_drain_commits_.empty();
+            }
+        }
     }
-    SyncUiElements(pic, reply.is_composing, Utf8ToWide(reply.preedit_utf8), reply.snapshot_json, reply.state_revision);
+    ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+    bool commit_accepted = true;
+    if (doc_epoch_ == epoch_before && !reply.commit_utf8.empty()) {
+        if (must_defer_commit) {
+            if (pic && TotalPendingCommitCount() < 32) {
+                // R3-08: Preserve original composition binding at defer time so flushing never hijacks a later preedit!
+                ITfComposition* bound_comp = nullptr;
+                ITfContext* bound_comp_ctx = nullptr;
+                DetachActiveComposition(pic, &bound_comp, &bound_comp_ctx);
+                pic->AddRef();
+                deferred_post_drain_commits_.push_back({ pic, doc_epoch_, reply.commit_utf8, bound_comp, bound_comp_ctx });
+                ScheduleCommitRetry();
+                commit_accepted = true;
+            } else {
+                commit_accepted = false;
+            }
+        } else {
+            commit_accepted = CommitText(pic, reply.commit_utf8, allow_commit_reserve);
+        }
+    }
+    if (doc_epoch_ == epoch_before) {
+        SyncUiElements(pic, reply.is_composing, Utf8ToWide(reply.preedit_utf8), reply.snapshot_json, reply.state_revision);
+    }
     // IPC06: Re-evaluate AI poll timer AFTER UI policy negotiation has settled
     UpdateAiPollTimer();
+
+    if (pic) pic->Release();
+    Release();
+    return commit_accepted;
 }
 
 void XingYuTextService::SelectCandidateFromHost(UINT index, uint32_t expected_revision) {
     xingyu::ipc::SelectCandidatePayload sp{ static_cast<int32_t>(index), expected_revision };
-    HWND fg = GetForegroundWindow();
-    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    uint32_t fl = xingyu::ipc::kReqFlagWantSnapshot |
-        ((fg_tid != 0 && fg_tid == GetCurrentThreadId()) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+    uint32_t fl = xingyu::ipc::kReqFlagWantSnapshot | xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
     auto reply = RoundTrip(xingyu::ipc::MsgType::SelectCandidate, &sp, sizeof(sp), fl);
     HandleServerReply(active_ctx_, reply);
 }
@@ -1775,61 +2536,179 @@ void XingYuTextService::AbortCompositionFromHost() {
 
 void XingYuTextService::ToggleModeFromLangBar() {
     uint32_t mode_cmd = 0;
-    HWND fg = GetForegroundWindow();
-    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    uint32_t fl = (fg_tid != 0 && fg_tid == GetCurrentThreadId()) ? xingyu::ipc::kReqFlagForegroundThread : 0u;
+    uint32_t fl = xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
     auto reply = RoundTrip(xingyu::ipc::MsgType::ToggleMode, &mode_cmd, sizeof(mode_cmd), fl);
     HandleServerReply(active_ctx_, reply);
 }
 
+bool XingYuTextService::TrySendOpenSettings() {
+    uint32_t fl = xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+    auto reply = RoundTrip(xingyu::ipc::MsgType::OpenSettings, nullptr, 0, fl);
+    // Stop retrying once server replied (accepted OR intentionally rejected); retry ONLY on transport failure (!ok)
+    return reply.ok;
+}
+
+void XingYuTextService::OpenSettingsFromLangBar() {
+    // IPC01 + WIN11: Schedule first retry AFTER pipe_backoff_until_ expires so retries actually attempt connection!
+    if (TrySendOpenSettings()) {
+        open_settings_retries_ = 0;
+        if (poll_hwnd_) KillTimer(poll_hwnd_, kOpenSettingsRetryTimerId);
+        return;
+    }
+    EnsurePollWindow();
+    if (poll_hwnd_) {
+        open_settings_retries_ = 4;
+        ULONGLONG now = GetTickCount64();
+        UINT delay_ms = 600;
+        if (pipe_backoff_until_ > now) {
+            ULONGLONG wait_until = (pipe_backoff_until_ - now) + 50;
+            delay_ms = static_cast<UINT>(std::min<ULONGLONG>(std::max<ULONGLONG>(600, wait_until), 2500));
+        }
+        SetTimer(poll_hwnd_, kOpenSettingsRetryTimerId, delay_ms, nullptr);
+    }
+}
+
+namespace {
+SRWLOCK g_poll_class_lock = SRWLOCK_INIT;
+int g_poll_wnd_live_count = 0;
+} // namespace
+
 void XingYuTextService::EnsurePollWindow() {
     if (poll_hwnd_) return;
-    WNDCLASSEXW wc{ sizeof(wc) };
-    wc.lpfnWndProc = PollWndProc;
-    wc.hInstance = g_hinst;
-    wc.lpszClassName = kPollWndClass;
-    RegisterClassExW(&wc);
-    poll_hwnd_ = CreateWindowExW(0, kPollWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, this);
-    if (poll_hwnd_ && g_wm_drain_commit != 0) {
+    // R2-09: Hold g_poll_class_lock ONLY to register class & reserve live count; release BEFORE CreateWindowExW!
+    AcquireSRWLockExclusive(&g_poll_class_lock);
+    if (g_poll_wnd_live_count == 0) {
+        WNDCLASSEXW wc{ sizeof(wc) };
+        wc.lpfnWndProc = PollWndProc;
+        wc.hInstance = g_hinst;
+        wc.lpszClassName = kPollWndClass;
+        RegisterClassExW(&wc);
+    }
+    ++g_poll_wnd_live_count;
+    ReleaseSRWLockExclusive(&g_poll_class_lock);
+
+    HWND created = CreateWindowExW(0, kPollWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, this);
+    if (!created) {
+        AcquireSRWLockExclusive(&g_poll_class_lock);
+        if (g_poll_wnd_live_count > 0 && --g_poll_wnd_live_count == 0) {
+            UnregisterClassW(kPollWndClass, g_hinst);
+        }
+        ReleaseSRWLockExclusive(&g_poll_class_lock);
+        return;
+    }
+    poll_hwnd_ = created;
+    if (g_wm_drain_commit != 0) {
         ChangeWindowMessageFilterEx(poll_hwnd_, g_wm_drain_commit, MSGFLT_ALLOW, nullptr);
     }
 }
 
-void XingYuTextService::DrainServerMouseCommit() {
-    if (!active_ctx_) return;
-    // W12: Pull queued mouse commits with explicit seq dedup & acknowledgment so timeouts never drop or duplicate commits!
-    for (int guard = 0; guard < 16; ++guard) {
+void XingYuTextService::FlushDeferredPostDrainCommits() {
+    while (!deferred_post_drain_commits_.empty()) {
+        auto& front = deferred_post_drain_commits_.front();
+        if (!front.ctx || front.ctx != active_ctx_ || front.epoch != doc_epoch_) {
+            if (front.bound_comp) front.bound_comp->Release();
+            if (front.bound_comp_ctx) front.bound_comp_ctx->Release();
+            if (front.ctx) front.ctx->Release();
+            deferred_post_drain_commits_.pop_front();
+            continue;
+        }
+        auto item = std::move(front);
+        deferred_post_drain_commits_.pop_front();
+        std::wstring wide = Utf8ToWide(item.utf8);
+        if (wide.empty()) {
+            if (item.bound_comp) item.bound_comp->Release();
+            if (item.bound_comp_ctx) item.bound_comp_ctx->Release();
+            item.ctx->Release();
+            continue;
+        }
+        if (TotalPendingCommitCount() >= 32) {
+            deferred_post_drain_commits_.push_front(std::move(item));
+            ScheduleCommitRetry();
+            return;
+        }
+        // R3-08: Enqueue directly with its original saved composition binding (never detach a newer preedit)!
+        pending_commits_.push_back({ item.ctx, item.epoch, std::move(wide), item.bound_comp, item.bound_comp_ctx });
+        PumpPendingCommits();
+    }
+}
+
+bool XingYuTextService::DrainServerMouseCommit() {
+    if (!active_ctx_ || draining_mouse_commits_) return false;
+    draining_mouse_commits_ = true;
+    AddRef();
+    bool drained_all = false;
+    // W12 + WIN07 + R2-06 + R3-06: Track pending_mouse_drain_ explicitly so timer retries resume pure mouse drains too!
+    for (int guard = 0; guard < 18 && active_ctx_; ++guard) {
         xingyu::ipc::DrainCommitPayload dp{ last_acked_commit_seq_ };
         auto reply = RoundTrip(xingyu::ipc::MsgType::DrainPendingCommit, &dp, sizeof(dp));
-        if (!reply.ok || !reply.handled) break;
+        if (!reply.ok || !active_ctx_) break;
+        if (!reply.handled) {
+            drained_all = true;
+            break;
+        }
         uint64_t seq = 0;
         auto pos = reply.snapshot_json.find("\"commit_seq\":");
         if (pos != std::string::npos) {
             seq = std::strtoull(reply.snapshot_json.c_str() + pos + 13, nullptr, 10);
         }
         if (seq > 0 && seq <= last_acked_commit_seq_) {
-            // Already committed locally; send one more ack to ensure server pops it
+            // Already committed locally; send one more ack to ensure server pops it and check if empty
             xingyu::ipc::DrainCommitPayload ack{ last_acked_commit_seq_ };
-            RoundTrip(xingyu::ipc::MsgType::DrainPendingCommit, &ack, sizeof(ack));
+            auto ack_rep = RoundTrip(xingyu::ipc::MsgType::DrainPendingCommit, &ack, sizeof(ack));
+            if (ack_rep.ok && !ack_rep.handled) drained_all = true;
             break;
         }
-        HandleServerReply(active_ctx_, reply);
+        ITfContext* ctx = active_ctx_;
+        ctx->AddRef();
+        bool accepted = HandleServerReply(ctx, reply, /*allow_commit_reserve=*/false, /*is_mouse_drain_reply=*/true);
+        ctx->Release();
+        if (!accepted) {
+            pending_mouse_drain_ = true;
+            ScheduleCommitRetry();
+            break;
+        }
         if (seq > last_acked_commit_seq_) {
             last_acked_commit_seq_ = seq;
         } else {
             break;
         }
     }
+    draining_mouse_commits_ = false;
+    if (drained_all) {
+        pending_mouse_drain_ = false;
+        if (!deferred_post_drain_commits_.empty()) {
+            FlushDeferredPostDrainCommits();
+        }
+    } else if (active_ctx_) {
+        pending_mouse_drain_ = true;
+        ScheduleCommitRetry();
+    }
+    Release();
+    return drained_all && deferred_post_drain_commits_.empty();
 }
 
 void XingYuTextService::DestroyPollWindow() {
     if (poll_hwnd_) {
         KillTimer(poll_hwnd_, kAiPollTimerId);
+        KillTimer(poll_hwnd_, kOpenSettingsRetryTimerId);
+        KillTimer(poll_hwnd_, kCommitRetryTimerId);
         DestroyWindow(poll_hwnd_);
         poll_hwnd_ = nullptr;
+        // WIN12: Synchronously unregister window class outside DllMain once the last poll window is destroyed!
+        AcquireSRWLockExclusive(&g_poll_class_lock);
+        if (g_poll_wnd_live_count > 0 && --g_poll_wnd_live_count == 0) {
+            UnregisterClassW(kPollWndClass, g_hinst);
+        }
+        ReleaseSRWLockExclusive(&g_poll_class_lock);
     }
     ai_poll_running_ = false;
     poll_fail_streak_ = 0;
+    shm_skip_streak_ = 0;
+    open_settings_retries_ = 0;
+    commit_retry_armed_ = false;
+    commit_retry_count_ = 0;
 }
 
 void XingYuTextService::UpdateAiPollTimer() {
@@ -1839,11 +2718,13 @@ void XingYuTextService::UpdateAiPollTimer() {
         if (poll_hwnd_ && SetTimer(poll_hwnd_, kAiPollTimerId, 45, nullptr) != 0) {
             ai_poll_running_ = true;
             poll_fail_streak_ = 0;
+            shm_skip_streak_ = 0;
         }
     } else if (!want_poll && ai_poll_running_) {
         if (poll_hwnd_) KillTimer(poll_hwnd_, kAiPollTimerId);
         ai_poll_running_ = false;
         poll_fail_streak_ = 0;
+        shm_skip_streak_ = 0;
     }
 }
 
@@ -1852,6 +2733,13 @@ void XingYuTextService::PollUiLessSnapshot() {
         UpdateAiPollTimer();
         return;
     }
+    // P1-07 + WIN10: Skip redundant GetSnapshot pipe RTT while SHM revision is unchanged,
+    // but periodically probe server liveness (every 12 ticks ~540ms) so a dead server never pins polling forever!
+    SyncSharedState();
+    if (shm_view_ && last_revision_ == last_ui_revision_ && cached_ai_loading_ && ++shm_skip_streak_ < 12) {
+        return;
+    }
+    shm_skip_streak_ = 0;
     auto reply = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
     // W05: Require reply.ok && reply.handled (ownership confirmed) before accepting poll snapshot
     if (!reply.ok || !reply.handled) {
@@ -1878,15 +2766,47 @@ LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
     }
-    if (self && msg == WM_TIMER && wp == kAiPollTimerId) {
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_TIMER && wp == kAiPollTimerId) {
+        self->AddRef();
         self->PollUiLessSnapshot();
+        self->Release();
         return 0;
     }
-    if (self && g_wm_drain_commit != 0 && msg == g_wm_drain_commit) {
+    if (msg == WM_TIMER && wp == kOpenSettingsRetryTimerId) {
+        self->AddRef();
+        if (self->open_settings_retries_ <= 0 || self->TrySendOpenSettings() || --self->open_settings_retries_ <= 0) {
+            KillTimer(hwnd, kOpenSettingsRetryTimerId);
+            self->open_settings_retries_ = 0;
+        } else {
+            ULONGLONG now = GetTickCount64();
+            UINT next_ms = 600;
+            if (self->pipe_backoff_until_ > now) {
+                next_ms = static_cast<UINT>(std::min<ULONGLONG>(std::max<ULONGLONG>(600, (self->pipe_backoff_until_ - now) + 50), 2500));
+            }
+            SetTimer(hwnd, kOpenSettingsRetryTimerId, next_ms, nullptr);
+        }
+        self->Release();
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kCommitRetryTimerId) {
+        KillTimer(hwnd, kCommitRetryTimerId);
+        self->commit_retry_armed_ = false;
+        self->AddRef();
+        self->PumpPendingCommits();
+        if ((self->pending_mouse_drain_ || !self->deferred_post_drain_commits_.empty()) && self->TotalPendingCommitCount() < 16) {
+            self->DrainServerMouseCommit();
+        }
+        self->Release();
+        return 0;
+    }
+    if (g_wm_drain_commit != 0 && msg == g_wm_drain_commit) {
+        self->AddRef();
         if (static_cast<uint32_t>(wp) == self->session_id_ &&
             static_cast<uint32_t>(lp) == self->context_epoch_) {
             self->DrainServerMouseCommit();
         }
+        self->Release();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1912,28 +2832,58 @@ STDMETHODIMP XingYuTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumen
     if (pdimFocus != pdimPrevFocus) {
         SendFocusOut();
         if (pdimFocus) {
-            SendFocusIn(pdimFocus);
+            BindLocalFocusDoc(pdimFocus);
+            // P0-01: Only open server IPC pipe on focus when this thread is actually foreground!
+            if (IsCurrentThreadForeground(false)) {
+                SendFocusIn(pdimFocus);
+            }
         }
     }
     return S_OK;
 }
 
 STDMETHODIMP XingYuTextService::OnPushContext(ITfContext* pic) {
-    // TSF04: Verify context belongs to focused document manager & cancel server composition cleanly
+    // TSF04 / FG07: Advance epochs BEFORE CancelComposition so server advances active_owner_epoch
+    // cleanly and preserves ownership sync for subsequent FloatingBar actions!
     if (!pic || !IsContextInFocusedDoc(pic)) return S_OK;
     if (pic != active_ctx_) {
-        RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0);
+        InvalidateSensCache();
+        bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
         EndUiElements();
+        ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
         EndActiveComposition();
         ++context_epoch_;
+        ++doc_epoch_;
+        last_acked_commit_seq_ = 0;
+        pending_mouse_drain_ = false;
+        ClearCommitRetry();
         DropPendingCommitsForOtherContext();
         cached_composing_ = false;
         cached_ai_loading_ = false;
+        focus_synced_ = false;
+        has_sent_caret_ = false;
+        CancelPendingModifierTaps();
         UpdateAiPollTimer();
         if (active_ctx_) active_ctx_->Release();
         active_ctx_ = pic;
         active_ctx_->AddRef();
         if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+        if (need_ipc) {
+            uint32_t cancel_flags = 0u;
+            if (active_ctx_) {
+                auto next_sens = QueryContextSensitivity(active_ctx_);
+                if (next_sens == ContextSensitivity::PasswordOrDisabled) {
+                    cancel_flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                } else if (next_sens == ContextSensitivity::Unverified) {
+                    cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                }
+            }
+            auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
+            if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
+                focus_synced_ = true;
+                ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+            }
+        }
     }
     return S_OK;
 }
@@ -1941,19 +2891,44 @@ STDMETHODIMP XingYuTextService::OnPushContext(ITfContext* pic) {
 STDMETHODIMP XingYuTextService::OnPopContext(ITfContext* pic) {
     if (!pic) return S_OK;
     if (pic == composition_ctx_ || pic == active_ctx_ || IsContextInFocusedDoc(pic)) {
-        RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0);
+        InvalidateSensCache();
+        bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
         EndUiElements();
+        ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
         EndActiveComposition();
         ++context_epoch_;
+        ++doc_epoch_;
+        last_acked_commit_seq_ = 0;
+        pending_mouse_drain_ = false;
+        ClearCommitRetry();
         DropPendingCommitsForOtherContext();
         cached_composing_ = false;
         cached_ai_loading_ = false;
+        focus_synced_ = false;
+        has_sent_caret_ = false;
+        CancelPendingModifierTaps();
         UpdateAiPollTimer();
         if (active_ctx_ == pic) {
             active_ctx_->Release();
             active_ctx_ = nullptr;
             if (active_doc_mgr_) active_doc_mgr_->GetTop(&active_ctx_);
             if (reading_elem_) reading_elem_->SetContext(active_ctx_);
+        }
+        if (need_ipc) {
+            uint32_t cancel_flags = 0u;
+            if (active_ctx_) {
+                auto next_sens = QueryContextSensitivity(active_ctx_);
+                if (next_sens == ContextSensitivity::PasswordOrDisabled) {
+                    cancel_flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                } else if (next_sens == ContextSensitivity::Unverified) {
+                    cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+                }
+            }
+            auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
+            if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
+                focus_synced_ = true;
+                ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+            }
         }
     }
     return S_OK;
@@ -1969,8 +2944,16 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
     EndUiElements();
     cached_composing_ = false;
     cached_ai_loading_ = false;
+    focus_synced_ = false;
+    CancelPendingModifierTaps();
     UpdateAiPollTimer();
-    RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0);
+    auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0);
+    // FG05: If server confirmed ownership is still active on CancelComposition, restore focus_synced_
+    // so subsequent FloatingBar actions (e.g. opening accent picker) receive synced SHM composing state!
+    if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
+        focus_synced_ = true;
+        ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+    }
     return S_OK;
 }
 
@@ -1978,22 +2961,37 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
 
 STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
+    InvalidateSensCache();
     UINT vk = static_cast<UINT>(wParam);
     BYTE ks[256]{};
     GetKeyboardState(ks);
 
-    // KEY02: Track Shift press cleanly; for ANY non-Shift key while Shift tap is armed, cancel the tap
-    // right here WITHOUT returning *pfEaten=TRUE unless ShouldEatKeyDown agrees (never swallow Shift+R/W/! chord keys!)
+    // KEY02 / SHIFT03: Track Shift/Ctrl press cleanly; ANY cancel branch must disarm the thread-local mouse hook!
     UINT sh = NormalizeShiftVk(vk, lParam);
     if (sh != 0) {
+        if (ctrl_tap_vk_ != 0 && !ctrl_cancelled_) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+        }
         *pfEaten = TRUE;
         return S_OK;
     }
-    if (shift_tap_vk_ != 0 && !shift_cancelled_) {
-        shift_cancelled_ = true;
-        shift_tap_vk_ = 0;
+    UINT ct = NormalizeCtrlVk(vk, lParam);
+    if (ct != 0) {
+        if (shift_tap_vk_ != 0 && !shift_cancelled_) {
+            CancelPendingModifierTaps();
+            shift_cancelled_ = true;
+        }
+        SyncSharedState();
+        *pfEaten = cached_ctrl_switch_ ? TRUE : FALSE;
+        return S_OK;
     }
-    *pfEaten = ShouldEatKeyDown(pic, wParam, ks) ? TRUE : FALSE;
+    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+        ctrl_cancelled_ = true;
+    }
+    *pfEaten = ShouldEatKeyDown(pic, wParam, lParam, ks, true) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -2003,18 +3001,7 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     BYTE ks[256]{};
     GetKeyboardState(ks);
 
-    // KEY02: Independent Left/Right Shift press tracking; ALWAYS return FALSE so host/games stay balanced!
-    UINT sh = NormalizeShiftVk(vk, lParam);
-    if (sh != 0) {
-        *pfEaten = FALSE;
-        bool is_repeat = (lParam & (1LL << 30)) != 0;
-        bool other_mod = (ks[VK_CONTROL] & 0x80) || (ks[VK_MENU] & 0x80) ||
-                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool other_shift = (sh == VK_LSHIFT && (ks[VK_RSHIFT] & 0x80)) ||
-                           (sh == VK_RSHIFT && (ks[VK_LSHIFT] & 0x80));
-        bool mouse_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
-        // W19: Cancel ShiftTap immediately if ANY non-modifier key (e.g. 'W' in games) is already held down!
-        bool non_mod_held = false;
+    auto any_non_mod_held = [&]() -> bool {
         for (UINT k = 0x08; k <= 0xFE; ++k) {
             if (k == VK_SHIFT || k == VK_LSHIFT || k == VK_RSHIFT ||
                 k == VK_CONTROL || k == VK_LCONTROL || k == VK_RCONTROL ||
@@ -2023,32 +3010,102 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
                 k == VK_CAPITAL || k == VK_NUMLOCK || k == VK_SCROLL) {
                 continue;
             }
-            if ((ks[k] & 0x80) != 0) {
-                non_mod_held = true;
-                break;
+            if ((ks[k] & 0x80) != 0) return true;
+        }
+        return false;
+    };
+
+    // KEY02: Independent Left/Right Shift press tracking; ALWAYS return FALSE so host/games stay balanced!
+    UINT sh = NormalizeShiftVk(vk, lParam);
+    if (sh != 0) {
+        InvalidateSensCache();
+        *pfEaten = FALSE;
+        if (ctrl_tap_vk_ != 0) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+        } else {
+            ctrl_cancelled_ = true;
+        }
+        bool is_repeat = (lParam & (1LL << 30)) != 0;
+        bool other_mod = (ks[VK_CONTROL] & 0x80) || (ks[VK_MENU] & 0x80) ||
+                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
+        bool other_shift = (sh == VK_LSHIFT && (ks[VK_RSHIFT] & 0x80)) ||
+                           (sh == VK_RSHIFT && (ks[VK_LSHIFT] & 0x80));
+        bool mouse_down = IsAnyMouseButtonDown();
+        bool non_mod_held = any_non_mod_held();
+        SyncSharedState();
+        bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
+        // SHIFT01 / SHIFT03: Never arm the disabled Shift side; cancel & disarm hook if another side was armed!
+        if (!shift_side_allowed) {
+            if (shift_tap_vk_ != 0) {
+                CancelPendingModifierTaps();
+                shift_cancelled_ = true;
             }
+            return S_OK;
         }
         if (is_repeat || other_mod || other_shift || mouse_down || non_mod_held ||
             QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+            CancelPendingModifierTaps();
             shift_cancelled_ = true;
-            shift_tap_vk_ = 0;
         } else if (shift_tap_vk_ == 0) {
             shift_tap_vk_ = sh;
             shift_press_tick_ = GetTickCount64();
             shift_cancelled_ = false;
+            ArmMouseTapGuard();
         } else if (shift_tap_vk_ != sh) {
+            CancelPendingModifierTaps();
             shift_cancelled_ = true;
-            shift_tap_vk_ = 0;
         }
         return S_OK;
     }
 
-    // Any other key pressed cancels Shift tap
+    // SHIFT01: Independent standalone Ctrl tap tracking when cn_en_switch == "ctrl"; ALWAYS return FALSE!
+    UINT ct = NormalizeCtrlVk(vk, lParam);
+    if (ct != 0) {
+        InvalidateSensCache();
+        *pfEaten = FALSE;
+        if (shift_tap_vk_ != 0) {
+            CancelPendingModifierTaps();
+            shift_cancelled_ = true;
+        } else {
+            shift_cancelled_ = true;
+        }
+        SyncSharedState();
+        if (!cached_ctrl_switch_) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+            return S_OK;
+        }
+        bool is_repeat = (lParam & (1LL << 30)) != 0;
+        bool other_mod = (ks[VK_SHIFT] & 0x80) || (ks[VK_MENU] & 0x80) ||
+                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
+        bool other_ctrl = (ct == VK_LCONTROL && (ks[VK_RCONTROL] & 0x80)) ||
+                          (ct == VK_RCONTROL && (ks[VK_LCONTROL] & 0x80));
+        bool mouse_down = IsAnyMouseButtonDown();
+        bool non_mod_held = any_non_mod_held();
+        if (is_repeat || other_mod || other_ctrl || mouse_down || non_mod_held ||
+            QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+        } else if (ctrl_tap_vk_ == 0) {
+            ctrl_tap_vk_ = ct;
+            ctrl_press_tick_ = GetTickCount64();
+            ctrl_cancelled_ = false;
+            ArmMouseTapGuard();
+        } else if (ctrl_tap_vk_ != ct) {
+            CancelPendingModifierTaps();
+            ctrl_cancelled_ = true;
+        }
+        return S_OK;
+    }
+
+    // Any other key pressed cancels Shift & Ctrl taps and disarms mouse hook
+    CancelPendingModifierTaps();
     shift_cancelled_ = true;
-    shift_tap_vk_ = 0;
+    ctrl_cancelled_ = true;
 
     ContextSensitivity sens = ContextSensitivity::Normal;
-    if (!ShouldEatKeyDown(pic, wParam, ks, &sens)) {
+    if (!ShouldEatKeyDown(pic, wParam, lParam, ks, false, &sens)) {
         *pfEaten = FALSE;
         return S_OK;
     }
@@ -2060,21 +3117,32 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         return S_OK;
     }
 
-    // W17: Query caret on every keystroke so moving/scrolling/multi-monitor host windows always stay tracked
-    // (SendCaretRect itself skips IPC RTT whenever coordinates haven't changed!)
-    SendCaretRect(pic);
-    // Block Tab AI upload when context sensitivity could not be verified (Unverified),
-    // while keeping local Chinese/Shuangpin typing 100% responsive without tripping confirmed-password guard!
-    if (sens == ContextSensitivity::Unverified && vk == VK_TAB) {
-        *pfEaten = FALSE;
-        return S_OK;
+    // FG03: Ensure local DocumentMgr/Context binding is populated even on direct KeyDown auto-takeover
+    if (pic && (pic != active_ctx_ || !active_doc_mgr_)) {
+        BindLocalContext(pic);
     }
-    HWND fg_key = GetForegroundWindow();
-    DWORD fg_key_tid = fg_key ? GetWindowThreadProcessId(fg_key, nullptr) : 0;
+
+    // R2-05: Backpressure keyboard IPC when local TSF commit queue is saturated so swallowed keys never drop commits!
+    if (TotalPendingCommitCount() >= 16) {
+        PumpPendingCommits();
+        if (!deferred_post_drain_commits_.empty() && TotalPendingCommitCount() < 16) {
+            DrainServerMouseCommit();
+        }
+        if (TotalPendingCommitCount() >= 16) {
+            ScheduleCommitRetry();
+            *pfEaten = TRUE;
+            return S_OK;
+        }
+    }
+
+    // WIN09: Always query caret rect on KeyDown (SendCaretRect already skips pipe IPC when rc == last_sent_caret_)
+    // so scrolling or moving the host window mid-word immediately repositions the candidate window!
+    SendCaretRect(pic);
+    // W06: Do NOT early-return for Unverified Tab; forward kReqFlagUnverifiedAiBlocked to server so
+    // server latches owner_ai_allowed=false (blocking FloatingBar AI too) and returns handled=false for Tab!
     xingyu::ipc::KeyPayload kp{ kc, mask };
-    uint32_t flags = (fg_key_tid != 0 && fg_key_tid == GetCurrentThreadId())
-        ? xingyu::ipc::kReqFlagForegroundThread
-        : 0u;
+    uint32_t flags = xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
     if (sens == ContextSensitivity::PasswordOrDisabled) {
         flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
     } else if (sens == ContextSensitivity::Unverified) {
@@ -2082,35 +3150,65 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     }
     auto reply = RoundTrip(xingyu::ipc::MsgType::KeyDown, &kp, sizeof(kp), flags);
     if (!reply.ok) {
-        // W04: If IPC timed out/disconnected while composing, terminate local composition & bump epoch
-        // so reconnect starts fresh instead of re-attaching a desynchronized composition!
-        if (cached_composing_) {
+        // W04 + WIN01: Distinguish unsent key (pipe connect/backoff failed -> pass key through to host app!)
+        // from sent-but-unknown reply (read timed out -> eat if composing & reset epoch to avoid duplicate char).
+        bool was_composing = cached_composing_;
+        if (was_composing) {
             EndUiElements();
             EndActiveComposition();
-            ++context_epoch_;
-            DropPendingCommitsForOtherContext();
             cached_composing_ = false;
             cached_ai_loading_ = false;
             UpdateAiPollTimer();
         }
-        *pfEaten = FALSE;
+        ++context_epoch_;
+        focus_synced_ = false;
+        *pfEaten = (was_composing && reply.write_sent) ? TRUE : FALSE;
         return S_OK;
     }
 
     *pfEaten = reply.handled ? TRUE : FALSE;
+    // FG02: Confirm focus_synced_ strictly from server ownership bit (or handled=true), never SHM alone!
+    if ((reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0 || reply.handled) {
+        focus_synced_ = true;
+    }
     HandleServerReply(pic, reply);
+    // FG02: If the pre-KeyDown SendCaretRect ran before server auto-takeover granted ownership,
+    // send caret coordinates immediately now that ownership is active so keystroke #1 positions cleanly.
+    if (!has_sent_caret_ && reply.ok && reply.handled && reply.is_composing) {
+        SendCaretRect(pic);
+    }
+    SyncSharedState();
     return S_OK;
 }
 
 STDMETHODIMP XingYuTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
+    InvalidateSensCache();
     SyncSharedState();
     UINT sh = NormalizeShiftVk(static_cast<UINT>(wParam), lParam);
-    if (sh != 0 && sh == shift_tap_vk_ && !shift_cancelled_ && cached_shift_switch_ &&
+    bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
+    if (sh != 0 && sh == shift_tap_vk_ && !shift_cancelled_ && shift_side_allowed &&
         QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
         // Request OnKeyUp notification; OnKeyUp returns FALSE so games/apps ALWAYS get balanced Shift KeyUp!
         *pfEaten = TRUE;
         return S_OK;
+    }
+    // SHIFT01: Clear armed state if Shift side was disabled mid-press so next enabled-side tap is not cancelled!
+    if (sh != 0 && sh == shift_tap_vk_) {
+        shift_tap_vk_ = 0;
+        shift_cancelled_ = false;
+        DisarmMouseTapGuard();
+    }
+    UINT ct = NormalizeCtrlVk(static_cast<UINT>(wParam), lParam);
+    if (ct != 0 && ct == ctrl_tap_vk_ && !ctrl_cancelled_ && cached_ctrl_switch_ &&
+        QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+    if (ct != 0 && ct == ctrl_tap_vk_) {
+        ctrl_tap_vk_ = 0;
+        ctrl_cancelled_ = false;
+        DisarmMouseTapGuard();
     }
     *pfEaten = FALSE;
     return S_OK;
@@ -2118,32 +3216,61 @@ STDMETHODIMP XingYuTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPAR
 
 STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    // KEY02: NEVER swallow Shift KeyUp from host apps/games!
+    InvalidateSensCache();
+    // KEY02: NEVER swallow Shift/Ctrl KeyUp from host apps/games!
     *pfEaten = FALSE;
 
     UINT sh = NormalizeShiftVk(static_cast<UINT>(wParam), lParam);
     if (sh != 0) {
         UINT armed = shift_tap_vk_;
         bool cancelled = shift_cancelled_;
+        bool mouse_used = g_tls_mouse_activity || (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
         ULONGLONG elapsed = GetTickCount64() - shift_press_tick_;
         shift_tap_vk_ = 0;
         shift_cancelled_ = false;
+        DisarmMouseTapGuard();
 
         BYTE ks[256]{};
         GetKeyboardState(ks);
         bool other_mod = (ks[VK_CONTROL] & 0x80) || (ks[VK_MENU] & 0x80) ||
                          (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool mouse_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+        bool mouse_down = mouse_used || IsAnyMouseButtonDown();
         SyncSharedState();
+        bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
         if (sh == armed && !cancelled && !other_mod && !mouse_down &&
-            elapsed <= kMaxShiftTapMs && cached_shift_switch_ &&
+            elapsed <= kMaxShiftTapMs && shift_side_allowed &&
             QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
-            HWND fg_sh = GetForegroundWindow();
-            DWORD fg_sh_tid = fg_sh ? GetWindowThreadProcessId(fg_sh, nullptr) : 0;
-            uint32_t sh_flags = (fg_sh_tid != 0 && fg_sh_tid == GetCurrentThreadId())
-                ? xingyu::ipc::kReqFlagForegroundThread
-                : 0u;
+            uint32_t sh_flags = xingyu::ipc::kReqFlagFgAware |
+                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
             auto reply = RoundTrip(xingyu::ipc::MsgType::ShiftTap, nullptr, 0, sh_flags);
+            HandleServerReply(pic, reply);
+        }
+        return S_OK;
+    }
+
+    UINT ct = NormalizeCtrlVk(static_cast<UINT>(wParam), lParam);
+    if (ct != 0) {
+        UINT armed = ctrl_tap_vk_;
+        bool cancelled = ctrl_cancelled_;
+        bool mouse_used = g_tls_mouse_activity || (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
+        ULONGLONG elapsed = GetTickCount64() - ctrl_press_tick_;
+        ctrl_tap_vk_ = 0;
+        ctrl_cancelled_ = false;
+        DisarmMouseTapGuard();
+
+        BYTE ks[256]{};
+        GetKeyboardState(ks);
+        bool other_mod = (ks[VK_SHIFT] & 0x80) || (ks[VK_MENU] & 0x80) ||
+                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
+        bool mouse_down = mouse_used || IsAnyMouseButtonDown();
+        SyncSharedState();
+        if (ct == armed && !cancelled && !other_mod && !mouse_down &&
+            elapsed <= kMaxShiftTapMs && cached_ctrl_switch_ &&
+            QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
+            uint32_t mode_cmd = 0;
+            uint32_t ct_flags = xingyu::ipc::kReqFlagFgAware |
+                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+            auto reply = RoundTrip(xingyu::ipc::MsgType::ToggleMode, &mode_cmd, sizeof(mode_cmd), ct_flags);
             HandleServerReply(pic, reply);
         }
     }
@@ -2151,6 +3278,7 @@ STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM l
 }
 
 STDMETHODIMP XingYuTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten) {
+    InvalidateSensCache();
     if (pfEaten) *pfEaten = FALSE;
     return S_OK;
 }

@@ -138,8 +138,9 @@ public:
     ~XingYuLangBarButton();
 
     void SetModeBadge(wchar_t badge_char, const wchar_t* tooltip);
-    void ClearCallbacks() { on_click = nullptr; }
+    void ClearCallbacks() { on_click = nullptr; on_right_click = nullptr; }
     std::function<void()> on_click;
+    std::function<void()> on_right_click;
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;

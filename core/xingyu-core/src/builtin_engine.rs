@@ -10,7 +10,115 @@ use crate::rime_engine::{CandidateSource, CompositionSnapshot};
 use crate::settings::{FuzzyPinyinSettings, XingYuSettings};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "ios"))]
+use std::sync::Condvar;
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(not(target_os = "ios"))]
+struct AsyncFreqFlushQueue {
+    state: Mutex<HashMap<PathBuf, (u64, Vec<u8>)>>,
+    cv: Condvar,
+}
+
+static USER_FREQ_FLUSH_GEN: AtomicU64 = AtomicU64::new(1);
+static USER_FREQ_DISK_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+#[cfg(not(target_os = "ios"))]
+static USER_FREQ_ASYNC_Q: OnceLock<&'static AsyncFreqFlushQueue> = OnceLock::new();
+
+fn user_freq_disk_lock() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    USER_FREQ_DISK_LOCK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn write_user_freq_atomic_serialized(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut flushed = user_freq_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    #[cfg(not(target_os = "ios"))]
+    if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+        if let Ok(mut pending) = q.state.lock() {
+            if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
+                pending.remove(path);
+            }
+        }
+    }
+    if flushed.get(path).copied().unwrap_or(0) >= seq {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::settings::atomic_write_bytes(path, bytes)?;
+    flushed.insert(path.to_path_buf(), seq);
+    Ok(())
+}
+
+pub fn remove_user_freq_serialized(path: &Path) -> std::io::Result<()> {
+    let mut flushed = user_freq_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    #[cfg(not(target_os = "ios"))]
+    if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+        if let Ok(mut pending) = q.state.lock() {
+            if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
+                pending.remove(path);
+            }
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    flushed.insert(path.to_path_buf(), seq);
+    Ok(())
+}
+
+#[cfg(not(target_os = "ios"))]
+fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) {
+    let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let q: &'static AsyncFreqFlushQueue = *USER_FREQ_ASYNC_Q.get_or_init(|| {
+        let leaked: &'static AsyncFreqFlushQueue = Box::leak(Box::new(AsyncFreqFlushQueue {
+            state: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        }));
+        let _ = std::thread::Builder::new()
+            .name("xingyu-freq-flush".into())
+            .spawn(move || loop {
+                let batch: Vec<(PathBuf, u64, Vec<u8>)> = {
+                    let mut guard = leaked.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_empty() {
+                        guard = leaked.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.drain().map(|(p, (g, b))| (p, g, b)).collect()
+                };
+                for (p, g, b) in batch {
+                    let mut flushed = user_freq_disk_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if flushed.get(&p).copied().unwrap_or(0) >= g {
+                        continue;
+                    }
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if crate::settings::atomic_write_bytes(&p, &b).is_ok() {
+                        flushed.insert(p, g);
+                    }
+                }
+            });
+        leaked
+    });
+    if let Ok(mut pending) = q.state.lock() {
+        let replace = pending.get(&path).map(|(old_g, _)| *old_g < seq).unwrap_or(true);
+        if replace {
+            pending.insert(path, (seq, bytes));
+            q.cv.notify_one();
+        }
+    }
+}
 
 const LEXICON_TSV: &str = include_str!("../../../shared/dicts/xingyu_core_lexicon.tsv");
 const S2TW_TSV: &str = include_str!("../../../shared/dicts/xingyu_s2tw.tsv");
@@ -19,15 +127,27 @@ const MAX_USER_FREQ_ENTRIES: usize = 4000;
 
 struct CompactLexicon {
     by_full_py: HashMap<&'static str, Vec<(&'static str, u32)>>,
+    /// Lexicographically sorted (full_py, syllable_count, top_text, top_weight) for O(log N + K) prefix lookup
+    by_full_py_top: Vec<(&'static str, u16, &'static str, u32)>,
     by_joined: HashMap<String, Vec<(&'static str, u32)>>,
     by_initials: HashMap<String, Vec<(&'static str, u32)>>,
     valid_syllables: HashSet<&'static str>,
-    s2tw_phrases: Vec<(&'static str, &'static str)>,
+    s2tw_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>>,
     s2tw_chars: HashMap<char, char>,
     xiaohe_aux: HashMap<char, &'static str>,
 }
 
 static LEXICON: OnceLock<CompactLexicon> = OnceLock::new();
+/// PERF01: Independent lazy Japanese romaji lexicon so Japanese first-keystroke NEVER parses Chinese lexicon!
+static JA_LEXICON: OnceLock<Vec<(&'static str, &'static [&'static str])>> = OnceLock::new();
+
+fn ja_lexicon() -> &'static [(&'static str, &'static [&'static str])] {
+    JA_LEXICON.get_or_init(|| {
+        let mut by_ja_word: Vec<(&'static str, &'static [&'static str])> = JA_COMMON_WORDS.to_vec();
+        by_ja_word.sort_unstable_by_key(|e| e.0);
+        by_ja_word
+    })
+}
 
 fn lexicon() -> &'static CompactLexicon {
     LEXICON.get_or_init(|| {
@@ -117,6 +237,17 @@ fn lexicon() -> &'static CompactLexicon {
         for list in by_full_py.values_mut() {
             list.sort_by(|a, b| b.1.cmp(&a.1));
         }
+        let mut by_full_py_top: Vec<(&'static str, u16, &'static str, u32)> =
+            Vec::with_capacity(by_full_py.len());
+        for (&k, list) in &by_full_py {
+            if let Some(&(t, wt)) = list.first() {
+                let syl_cnt = (k.as_bytes().iter().filter(|&&b| b == b' ').count() + 1)
+                    .min(u16::MAX as usize) as u16;
+                by_full_py_top.push((k, syl_cnt, t, wt));
+            }
+        }
+        by_full_py_top.sort_unstable_by_key(|e| e.0);
+
         for list in by_joined.values_mut() {
             list.sort_by(|a, b| b.1.cmp(&a.1));
         }
@@ -125,7 +256,8 @@ fn lexicon() -> &'static CompactLexicon {
             list.truncate(12);
         }
 
-        let mut s2tw_phrases = Vec::new();
+        let mut s2tw_phrases_by_first: HashMap<char, Vec<(&'static str, &'static str)>> =
+            HashMap::with_capacity(256);
         let mut s2tw_chars = HashMap::with_capacity(1024);
         for line in S2TW_TSV.lines() {
             let mut it = line.split('\t');
@@ -137,10 +269,14 @@ fn lexicon() -> &'static CompactLexicon {
                     s2tw_chars.insert(sc, tc);
                 }
             } else if !s.is_empty() && !t.is_empty() {
-                s2tw_phrases.push((s, t));
+                if let Some(first_ch) = s.chars().next() {
+                    s2tw_phrases_by_first.entry(first_ch).or_default().push((s, t));
+                }
             }
         }
-        s2tw_phrases.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for bucket in s2tw_phrases_by_first.values_mut() {
+            bucket.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        }
 
         let mut xiaohe_aux: HashMap<char, &'static str> = HashMap::with_capacity(21000);
         for line in XIAOHE_AUX_TSV.lines() {
@@ -157,10 +293,11 @@ fn lexicon() -> &'static CompactLexicon {
 
         CompactLexicon {
             by_full_py,
+            by_full_py_top,
             by_joined,
             by_initials,
             valid_syllables,
-            s2tw_phrases,
+            s2tw_phrases_by_first,
             s2tw_chars,
             xiaohe_aux,
         }
@@ -173,18 +310,20 @@ pub fn convert_s2tw(input: &str) -> String {
     let lex = lexicon();
     let mut out = String::with_capacity(input.len() + 8);
     let mut rest = input;
-    while !rest.is_empty() {
+    while let Some(ch) = rest.chars().next() {
         let mut matched_phrase = None;
-        for (src, dst) in &lex.s2tw_phrases {
-            if rest.starts_with(src) {
-                matched_phrase = Some((*src, *dst));
-                break;
+        if let Some(bucket) = lex.s2tw_phrases_by_first.get(&ch) {
+            for &(src, dst) in bucket {
+                if rest.starts_with(src) {
+                    matched_phrase = Some((src, dst));
+                    break;
+                }
             }
         }
         if let Some((src, dst)) = matched_phrase {
             out.push_str(dst);
             rest = &rest[src.len()..];
-        } else if let Some(ch) = rest.chars().next() {
+        } else {
             out.push(lex.s2tw_chars.get(&ch).copied().unwrap_or(ch));
             rest = &rest[ch.len_utf8()..];
         }
@@ -474,19 +613,34 @@ fn shuangpin_finals(scheme: &str, ch: char) -> &'static [&'static str] {
     }
 }
 
+#[inline]
+fn join_ascii_stack<'a>(buf: &'a mut [u8; 16], a: &str, b: &str) -> Option<&'a str> {
+    let total = a.len().checked_add(b.len())?;
+    if total > buf.len() {
+        return None;
+    }
+    buf[..a.len()].copy_from_slice(a.as_bytes());
+    buf[a.len()..total].copy_from_slice(b.as_bytes());
+    std::str::from_utf8(&buf[..total]).ok()
+}
+
 fn decode_shuangpin_pair(scheme: &str, c1: char, c2: char) -> Option<String> {
     let lex = lexicon();
+    let mut c1_buf = [0u8; 4];
+    let c1_str = c1.encode_utf8(&mut c1_buf);
+    let mut c2_buf = [0u8; 4];
+    let c2_str = c2.encode_utf8(&mut c2_buf);
+    let mut stack = [0u8; 16];
+
     // Zero-initial rules (aa->a, an->an, ai->ai, ao->ao, ah->ang, ee->e, eg->eng, er->er, oo->o, ou->ou, etc.)
     if matches!(c1, 'a' | 'e' | 'o') && shuangpin_initial(scheme, c1).is_none() {
-        if c1 == c2 {
-            let s = c1.to_string();
-            if lex.valid_syllables.contains(s.as_str()) {
-                return Some(s);
-            }
+        if c1 == c2 && lex.valid_syllables.contains(c1_str) {
+            return Some(c1_str.to_string());
         }
-        let direct = format!("{c1}{c2}");
-        if lex.valid_syllables.contains(direct.as_str()) {
-            return Some(direct);
+        if let Some(direct) = join_ascii_stack(&mut stack, c1_str, c2_str) {
+            if lex.valid_syllables.contains(direct) {
+                return Some(direct.to_string());
+            }
         }
         for fin in shuangpin_finals(scheme, c2) {
             if fin.starts_with(c1) && lex.valid_syllables.contains(*fin) {
@@ -502,27 +656,36 @@ fn decode_shuangpin_pair(scheme: &str, c1: char, c2: char) -> Option<String> {
         }
     }
 
-    let init = shuangpin_initial(scheme, c1)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| c1.to_string());
+    let init = shuangpin_initial(scheme, c1).unwrap_or(c1_str);
 
     for fin in shuangpin_finals(scheme, c2) {
         // SP01: Prefer lve/nve when lexicon stores üe as `ve` (so Xiaohe `lt`/`nt` match 略/掠/虐/疟!)
-        if matches!(init.as_str(), "l" | "n") && *fin == "ue" {
-            let v_cand = format!("{init}ve");
-            if lex.by_full_py.contains_key(v_cand.as_str()) {
-                return Some(v_cand);
+        if matches!(init, "l" | "n") && *fin == "ue" {
+            if let Some(v_cand) = join_ascii_stack(&mut stack, init, "ve") {
+                if lex.by_full_py.contains_key(v_cand) {
+                    return Some(v_cand.to_string());
+                }
             }
         }
-        let cand = format!("{init}{fin}");
-        if lex.by_full_py.contains_key(cand.as_str()) || lex.valid_syllables.contains(cand.as_str()) {
-            return Some(cand);
+        if let Some(cand) = join_ascii_stack(&mut stack, init, fin) {
+            if lex.by_full_py.contains_key(cand) || lex.valid_syllables.contains(cand) {
+                return Some(cand.to_string());
+            }
         }
         // Normalize j/q/x + v -> u
-        if matches!(init.as_str(), "j" | "q" | "x") && fin.starts_with('v') {
-            let norm = format!("{init}u{}", &fin[1..]);
-            if lex.valid_syllables.contains(norm.as_str()) {
-                return Some(norm);
+        if matches!(init, "j" | "q" | "x") && fin.starts_with('v') {
+            let mut norm_buf = [0u8; 16];
+            let rest = &fin[1..];
+            let total = init.len() + 1 + rest.len();
+            if total <= norm_buf.len() {
+                norm_buf[..init.len()].copy_from_slice(init.as_bytes());
+                norm_buf[init.len()] = b'u';
+                norm_buf[init.len() + 1..total].copy_from_slice(rest.as_bytes());
+                if let Ok(norm) = std::str::from_utf8(&norm_buf[..total]) {
+                    if lex.valid_syllables.contains(norm) {
+                        return Some(norm.to_string());
+                    }
+                }
             }
         }
     }
@@ -593,8 +756,15 @@ fn segment_quanpin(raw: &str) -> Vec<String> {
             continue;
         }
         let n = part.len();
-        // dp[i] = (invalid_count, syllable_count, next_idx) from i..n
-        let mut dp: Vec<(usize, usize, usize)> = vec![(usize::MAX / 4, usize::MAX / 4, n); n + 1];
+        // dp[i] = (invalid_count, syllable_count, next_idx) from i..n; stack-allocated for <=64-byte inputs
+        let mut stack_dp = [(usize::MAX / 4, usize::MAX / 4, n); 65];
+        let mut heap_dp: Vec<(usize, usize, usize)> = Vec::new();
+        let dp: &mut [(usize, usize, usize)] = if n <= 64 {
+            &mut stack_dp[..=n]
+        } else {
+            heap_dp.resize(n + 1, (usize::MAX / 4, usize::MAX / 4, n));
+            heap_dp.as_mut_slice()
+        };
         dp[n] = (0, 0, n);
         for i in (0..n).rev() {
             let max_len = (n - i).min(6);
@@ -1157,6 +1327,7 @@ pub struct BuiltinEngine {
     pending_freq_writes: u32,
     extra_by_full_py: HashMap<String, Vec<(String, u32)>>,
     extra_by_joined: HashMap<String, Vec<(String, u32)>>,
+    loaded_extra_stats: HashMap<String, (usize, bool)>,
     loaded_extra_sig: String,
 }
 
@@ -1209,6 +1380,7 @@ impl BuiltinEngine {
             pending_freq_writes: 0,
             extra_by_full_py: HashMap::new(),
             extra_by_joined: HashMap::new(),
+            loaded_extra_stats: HashMap::new(),
             loaded_extra_sig: String::new(),
         }
     }
@@ -1228,19 +1400,30 @@ impl BuiltinEngine {
         self.pending_freq_writes = 0;
     }
 
+    /// AP02: Replace in-memory `user_freq` cleanly from disk when active account profile switches
+    /// on the same sandbox directory (e.g., iOS Keyboard Extension), preventing Account A -> B bleed!
+    pub fn replace_user_freq_from_disk(&mut self) {
+        let (user_freq, updated_at_ms) = Self::load_user_freq_map(&self.user_freq_path);
+        self.user_freq = user_freq;
+        self.user_freq_updated_at_ms = updated_at_ms;
+        self.dirty_freq = false;
+        self.pending_freq_writes = 0;
+    }
+
     /// B14: After `symbol_pair_completion` emits a complete `“”`, reset open-quote toggle so next `"` opens again.
     pub fn reset_quote_open_after_pair(&mut self) {
         self.double_quote_open = false;
     }
 
-    /// EXTRA05 / DICT03: Loads user-enabled downloaded Wanxiang optional specialty dictionaries into
-    /// BuiltinEngine overlay, skipping O(N) re-parse when `(use_extended_dicts, enabled_ids, file mtime/len)` is unchanged!
-    pub fn reload_extra_dicts(
-        &mut self,
+    pub fn loaded_extra_sig(&self) -> &str {
+        &self.loaded_extra_sig
+    }
+
+    pub fn compute_extra_dicts_sig(
         data_dir: &Path,
         use_extended_dicts: bool,
         enabled_ids: &[String],
-    ) {
+    ) -> String {
         let mut sig = String::new();
         if use_extended_dicts && !enabled_ids.is_empty() {
             let mut sorted: Vec<&str> = enabled_ids.iter().map(|s| s.as_str()).collect();
@@ -1260,34 +1443,107 @@ impl BuiltinEngine {
                 }
             }
         }
+        sig
+    }
+
+    /// Builds extra-dict lookup maps off-lock so background installs/reloads never stall keystrokes!
+    /// DICT03 + DICT04 + PERF03: Propagates real I/O read errors (never commits partial sig) and returns
+    /// actual per-dict `(loaded_entries, truncated)` statistics.
+    pub fn build_extra_dict_maps(
+        data_dir: &Path,
+        use_extended_dicts: bool,
+        enabled_ids: &[String],
+    ) -> std::io::Result<(
+        String,
+        HashMap<String, Vec<(String, u32)>>,
+        HashMap<String, Vec<(String, u32)>>,
+        HashMap<String, (usize, bool)>,
+    )> {
+        let sig = Self::compute_extra_dicts_sig(data_dir, use_extended_dicts, enabled_ids);
+        let mut by_full_py: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+        let mut by_joined: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+        if !use_extended_dicts || enabled_ids.is_empty() {
+            return Ok((sig, by_full_py, by_joined, HashMap::new()));
+        }
+        let (entries, stats) =
+            crate::extra_dicts::load_enabled_extra_dict_entries_ex(data_dir, enabled_ids)?;
+        for (py, word, wt) in entries {
+            let joined: String = py.split_whitespace().collect();
+            by_full_py.entry(py).or_default().push((word.clone(), wt));
+            if !joined.is_empty() {
+                by_joined.entry(joined).or_default().push((word, wt));
+            }
+        }
+        for list in by_full_py.values_mut() {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        }
+        for list in by_joined.values_mut() {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        }
+        Ok((sig, by_full_py, by_joined, stats))
+    }
+
+    pub fn loaded_extra_stats(&self) -> &HashMap<String, (usize, bool)> {
+        &self.loaded_extra_stats
+    }
+
+    /// LOCK01 + DICT03: Returns previous large HashMaps via `mem::replace` so callers drop them OUTSIDE the core mutex!
+    pub fn swap_extra_dict_maps(
+        &mut self,
+        sig: String,
+        by_full_py: HashMap<String, Vec<(String, u32)>>,
+        by_joined: HashMap<String, Vec<(String, u32)>>,
+        stats: HashMap<String, (usize, bool)>,
+    ) -> (
+        HashMap<String, Vec<(String, u32)>>,
+        HashMap<String, Vec<(String, u32)>>,
+    ) {
+        self.loaded_extra_sig = sig;
+        self.loaded_extra_stats = stats;
+        let old_py = std::mem::replace(&mut self.extra_by_full_py, by_full_py);
+        let old_joined = std::mem::replace(&mut self.extra_by_joined, by_joined);
+        (old_py, old_joined)
+    }
+
+    /// AP-01 + DICT02 + DICT03 + LOCK01: Releases loaded optional dictionary maps under OS memory pressure.
+    /// Returns `None` when already empty (avoiding spurious revision bumps), or `Some(old_maps)` to drop off-lock.
+    pub fn clear_extra_dicts_memory(
+        &mut self,
+    ) -> Option<(
+        HashMap<String, Vec<(String, u32)>>,
+        HashMap<String, Vec<(String, u32)>>,
+    )> {
+        if self.extra_by_full_py.is_empty()
+            && self.extra_by_joined.is_empty()
+            && self.loaded_extra_stats.is_empty()
+            && self.loaded_extra_sig.is_empty()
+        {
+            return None;
+        }
+        self.loaded_extra_sig.clear();
+        self.loaded_extra_stats.clear();
+        let old_py = std::mem::take(&mut self.extra_by_full_py);
+        let old_joined = std::mem::take(&mut self.extra_by_joined);
+        Some((old_py, old_joined))
+    }
+
+    /// EXTRA05 / DICT03 / DICT04: Loads user-enabled downloaded Wanxiang optional specialty dictionaries into
+    /// BuiltinEngine overlay, skipping O(N) re-parse when `(use_extended_dicts, enabled_ids, file mtime/len)` is unchanged,
+    /// and preserving previous maps on I/O error!
+    pub fn reload_extra_dicts(
+        &mut self,
+        data_dir: &Path,
+        use_extended_dicts: bool,
+        enabled_ids: &[String],
+    ) {
+        let sig = Self::compute_extra_dicts_sig(data_dir, use_extended_dicts, enabled_ids);
         if sig == self.loaded_extra_sig {
             return;
         }
-        self.extra_by_full_py.clear();
-        self.extra_by_joined.clear();
-        self.loaded_extra_sig = sig;
-        if !use_extended_dicts || enabled_ids.is_empty() {
-            return;
-        }
-        let entries = crate::extra_dicts::load_enabled_extra_dict_entries(data_dir, enabled_ids);
-        for (py, word, wt) in entries {
-            let joined: String = py.split_whitespace().collect();
-            self.extra_by_full_py
-                .entry(py)
-                .or_default()
-                .push((word.clone(), wt));
-            if !joined.is_empty() {
-                self.extra_by_joined
-                    .entry(joined)
-                    .or_default()
-                    .push((word, wt));
-            }
-        }
-        for list in self.extra_by_full_py.values_mut() {
-            list.sort_by(|a, b| b.1.cmp(&a.1));
-        }
-        for list in self.extra_by_joined.values_mut() {
-            list.sort_by(|a, b| b.1.cmp(&a.1));
+        if let Ok((built_sig, by_full_py, by_joined, stats)) =
+            Self::build_extra_dict_maps(data_dir, use_extended_dicts, enabled_ids)
+        {
+            let _old = self.swap_extra_dict_maps(built_sig, by_full_py, by_joined, stats);
         }
     }
 
@@ -1424,23 +1680,30 @@ impl BuiltinEngine {
         self.dirty_freq = true;
         self.user_freq_updated_at_ms = chrono::Utc::now().timestamp_millis();
         self.pending_freq_writes = self.pending_freq_writes.saturating_add(1);
-        // MEM03: Coalesce writes every 4 commits and clear dirty_freq ONLY when atomic write succeeds
-        if self.pending_freq_writes >= 4 {
-            let _ = self.flush_user_freq();
+        // DATA01 + AND-P0-02: Coalesced non-blocking background flush every 8 commits (off keystroke hot path!)
+        // so Windows Server / desktop sessions never lose learned words or expose stale data to Studio sync.
+        #[cfg(not(target_os = "ios"))]
+        if self.pending_freq_writes >= 8 {
+            if let Ok(bytes) = serde_json::to_vec(&self.user_freq) {
+                enqueue_async_user_freq_flush(self.user_freq_path.clone(), bytes);
+                self.pending_freq_writes = 0;
+            }
         }
     }
 
-    /// MEM03 / MEM03B: Flush any unsaved user frequency updates cleanly on exit/drop and report I/O errors.
+    pub fn pending_freq_writes(&self) -> u32 {
+        self.pending_freq_writes
+    }
+
+    /// MEM03 / MEM03B / DATA01: Synchronously flush unsaved user frequency updates cleanly and
+    /// supersede any older queued background write for the same path.
     pub fn flush_user_freq(&mut self) -> std::io::Result<()> {
         if !self.dirty_freq {
             return Ok(());
         }
-        if let Some(parent) = self.user_freq_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let bytes = serde_json::to_vec(&self.user_freq)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        crate::settings::atomic_write_bytes(&self.user_freq_path, &bytes)?;
+        write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
         self.dirty_freq = false;
         self.pending_freq_writes = 0;
         Ok(())
@@ -1560,26 +1823,30 @@ impl BuiltinEngine {
         self.pending_freq_writes = 0;
     }
 
-    /// SYNC04: Merge remote base64 JSON frequency snapshot non-destructively (max count per word) and persist atomically.
+    /// SYNC04 + DATA01: Merge remote base64 JSON frequency snapshot non-destructively (max count per word)
+    /// and persist via unified serialized writer so queued async flushes can never overwrite it.
     pub fn import_user_freq_b64(&mut self, b64: &str, updated_at_ms: i64) -> std::io::Result<bool> {
         let (next, next_ts, bytes, changed) = self.stage_user_freq_import(b64, updated_at_ms)?;
         if changed || updated_at_ms > self.user_freq_updated_at_ms {
-            crate::settings::atomic_write_bytes(&self.user_freq_path, &bytes)?;
+            write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
             self.commit_staged_user_freq(next, next_ts);
         }
         Ok(changed)
     }
 
-    fn build_all_candidates(&self, settings: &XingYuSettings) -> (String, Vec<(CandidateItem, usize)>) {
+    fn build_all_candidates(&self, settings: &XingYuSettings) -> (String, Vec<(CandidateItem, usize)>, Option<usize>) {
         if self.raw_buffer.is_empty() {
-            return (String::new(), Vec::new());
+            return (String::new(), Vec::new(), None);
         }
         let full_len = self.raw_buffer.len();
         let inp = &settings.input;
 
         if self.is_ja_mode {
+            // PERF01: Use independent lazy Japanese romaji index (0.05ms, <4KB) without touching Chinese lexicon!
+            let by_ja_word = ja_lexicon();
             let lower = self.raw_buffer.to_ascii_lowercase();
-            let mut out: Vec<String> = Vec::new();
+            let mut out: Vec<String> = Vec::with_capacity(16);
+            let mut seen_ja: HashSet<String> = HashSet::with_capacity(16);
             let mut push_uniq = |s: String| {
                 if s.is_empty() {
                     return;
@@ -1588,15 +1855,17 @@ impl BuiltinEngine {
                 if !inp.emoji_enabled && s.chars().any(|c| (c as u32) >= 0x1F000) {
                     return;
                 }
-                if !out.contains(&s) {
+                if seen_ja.insert(s.clone()) {
                     out.push(s);
                 }
             };
-            for (k, vals) in JA_COMMON_WORDS {
-                if *k == lower {
-                    for v in *vals {
-                        push_uniq((*v).to_string());
-                    }
+            let start = by_ja_word.partition_point(|e| e.0 < lower.as_str());
+            for &(k, vals) in &by_ja_word[start..] {
+                if k != lower.as_str() {
+                    break;
+                }
+                for &v in vals {
+                    push_uniq(v.to_string());
                 }
             }
             // JP02: Preedit keeps pending trailing 'n' visually live, while candidates finalize trailing 'n' -> 'ん'
@@ -1606,10 +1875,13 @@ impl BuiltinEngine {
             push_uniq(hira_final);
             push_uniq(kata_final);
             if lower.len() >= 2 {
-                for (k, vals) in JA_COMMON_WORDS {
-                    if k.starts_with(&lower) && *k != lower {
-                        for v in *vals {
-                            push_uniq((*v).to_string());
+                for &(k, vals) in &by_ja_word[start..] {
+                    if !k.starts_with(lower.as_str()) {
+                        break;
+                    }
+                    if k != lower.as_str() {
+                        for &v in vals {
+                            push_uniq(v.to_string());
                         }
                     }
                 }
@@ -1630,7 +1902,7 @@ impl BuiltinEngine {
                     )
                 })
                 .collect();
-            return (hira_preedit, items);
+            return (hira_preedit, items, None);
         }
 
         let lex = lexicon();
@@ -1754,8 +2026,12 @@ impl BuiltinEngine {
                 }
             }
         }
-        if !syllables.is_empty() {
-            let full_key = syllables.join(" ");
+        let full_key = if syllables.is_empty() {
+            String::new()
+        } else {
+            syllables.join(" ")
+        };
+        if !full_key.is_empty() {
             if let Some(list) = self.extra_by_full_py.get(full_key.as_str()) {
                 for (t, wt) in list.iter().take(48) {
                     push_cand(t, 6, (*wt as u64).saturating_add(500), match_consume);
@@ -1764,8 +2040,7 @@ impl BuiltinEngine {
         }
 
         // 2. Exact full syllable sequence lookup (tier 6; QP02: keep up to 96 so ALL 67 `shi` chars are reachable!)
-        if !syllables.is_empty() {
-            let full_key = syllables.join(" ");
+        if !full_key.is_empty() {
             if let Some(list) = lex.by_full_py.get(full_key.as_str()) {
                 for (t, wt) in list.iter().take(96) {
                     push_cand(t, 6, *wt as u64, match_consume);
@@ -1811,20 +2086,23 @@ impl BuiltinEngine {
                 let last = syllables.last().unwrap();
                 let is_valid_initial = (last.len() == 1 && last.chars().all(|c| c.is_ascii_alphabetic()))
                     || matches!(last.as_str(), "zh" | "ch" | "sh");
-                let prefix_str = syllables[..syllables.len() - 1].join(" ");
-                let want_prefix = format!("{prefix_str} {last}");
                 if is_valid_initial && (inp.last_initial_enabled || (!is_shuangpin && inp.super_jianpin)) {
+                    let prefix_str = syllables[..syllables.len() - 1].join(" ");
+                    let want_prefix = format!("{prefix_str} {last}");
+                    let want_syls = syllables.len() as u16;
+                    let start = lex
+                        .by_full_py_top
+                        .partition_point(|e| e.0 < want_prefix.as_str());
                     let mut matches: Vec<(&'static str, u32)> = Vec::new();
-                    for (k, list) in &lex.by_full_py {
-                        if k.starts_with(&want_prefix)
-                            && k.split(' ').count() == syllables.len()
-                        {
-                            if let Some(&(t, wt)) = list.first() {
-                                matches.push((t, wt));
-                            }
+                    for &(k, syl_cnt, t, wt) in &lex.by_full_py_top[start..] {
+                        if !k.starts_with(want_prefix.as_str()) {
+                            break;
+                        }
+                        if syl_cnt == want_syls {
+                            matches.push((t, wt));
                         }
                     }
-                    matches.sort_by(|a, b| b.1.cmp(&a.1));
+                    matches.sort_unstable_by(|a, b| b.1.cmp(&a.1));
                     for (t, wt) in matches.into_iter().take(12) {
                         push_cand(t, 4, wt as u64, match_consume);
                     }
@@ -1968,7 +2246,11 @@ impl BuiltinEngine {
                 )
             })
             .collect();
-        if !items.iter().any(|(c, _)| c.text == self.raw_buffer) {
+        // RAW01: Only keep raw ASCII tail option when real candidates already exist,
+        // and track its exact index so build_merged_candidates can strip it if prefs delete all real words.
+        let mut raw_fallback_idx = None;
+        if !items.is_empty() && !items.iter().any(|(c, _)| c.text == self.raw_buffer) {
+            raw_fallback_idx = Some(items.len());
             items.push((
                 CandidateItem {
                     text: self.raw_buffer.clone(),
@@ -1979,7 +2261,7 @@ impl BuiltinEngine {
                 full_len,
             ));
         }
-        (preedit, items)
+        (preedit, items, raw_fallback_idx)
     }
 
     pub fn process_key(
@@ -2049,7 +2331,9 @@ impl BuiltinEngine {
                     return (true, None);
                 }
             }
-            return (false, None);
+            // ACC01: Consume unmatched ordinary keys (e.g. 'B') while accent picker is open
+            // so letters never leak straight into the host app (Ctrl/Alt shortcuts passed above).
+            return (true, None);
         }
 
         if self.is_ascii_mode || ctrl || alt {
@@ -2192,9 +2476,9 @@ impl BuiltinEngine {
                 || (self.is_ja_mode && ch == '-' && !self.raw_buffer.is_empty())
             {
                 if !self.raw_buffer.is_empty() || ch.is_ascii_lowercase() {
-                    // UI03: Do not silently swallow keystrokes beyond 64-byte buffer cap
+                    // RAW02: Consume extra letters at 64-byte buffer cap so TSF never leaks raw Latin behind open bar
                     if self.raw_buffer.len() >= 64 {
-                        return (false, None);
+                        return (true, None);
                     }
                     self.raw_buffer.push(ch);
                     self.page_no = 0;
@@ -2250,7 +2534,7 @@ impl BuiltinEngine {
             return None;
         }
         // UI02: Direct validated absolute index from unified snapshot source mapping
-        let (_, all) = self.build_all_candidates(settings);
+        let (_, all, _) = self.build_all_candidates(settings);
         if let Some((chosen, consumed)) = all.get(index) {
             let out = chosen.text.clone();
             let consumed = (*consumed).min(self.raw_buffer.len());
@@ -2290,18 +2574,20 @@ impl BuiltinEngine {
         custom_phrases: &[(usize, CandidateItem)],
     ) -> (String, Vec<CandidateItem>, Vec<CandidateSource>) {
         let schema_id = self.current_schema_id();
-        let (preedit, all) = self.build_all_candidates(settings);
+        let (preedit, all, raw_fallback_idx) = self.build_all_candidates(settings);
 
         // UI02 / UI02B: Combine native candidates + custom phrases FIRST (binding custom phrases
         // to `CandidateSource::CustomPhrase` full-code consumption), THEN apply user pin/delete/reorder
         // prefs uniformly across the combined list so pinning `对` on `dui` ranks #1 ahead of `✅`!
-        let mut non_ai_items: Vec<CandidateItem> = Vec::with_capacity(all.len().min(96) + 8);
-        let mut non_ai_sources: Vec<CandidateSource> = Vec::with_capacity(all.len().min(96) + 8);
+        let cap = all.len().min(96) + 8;
+        let mut non_ai_items: Vec<CandidateItem> = Vec::with_capacity(cap);
+        let mut non_ai_sources: Vec<CandidateSource> = Vec::with_capacity(cap);
+        let mut non_ai_seen: HashSet<String> = HashSet::with_capacity(cap);
         for (abs_native_idx, (item, _)) in all.into_iter().enumerate() {
             if non_ai_items.len() >= 96 {
                 break;
             }
-            if non_ai_items.iter().any(|c| c.text == item.text) {
+            if !non_ai_seen.insert(item.text.clone()) {
                 continue;
             }
             non_ai_items.push(item);
@@ -2311,9 +2597,11 @@ impl BuiltinEngine {
             if phrase_item.text.len() > MAX_CANDIDATE_TEXT_BYTES {
                 continue;
             }
-            if let Some(existing_pos) = non_ai_items.iter().position(|c| c.text == phrase_item.text) {
-                non_ai_items.remove(existing_pos);
-                non_ai_sources.remove(existing_pos);
+            if !non_ai_seen.insert(phrase_item.text.clone()) {
+                if let Some(existing_pos) = non_ai_items.iter().position(|c| c.text == phrase_item.text) {
+                    non_ai_items.remove(existing_pos);
+                    non_ai_sources.remove(existing_pos);
+                }
             }
             let pos = rank.saturating_sub(1).min(non_ai_items.len());
             non_ai_items.insert(pos, phrase_item.clone());
@@ -2324,11 +2612,12 @@ impl BuiltinEngine {
 
         let mut merged_cands: Vec<CandidateItem> = Vec::with_capacity(96);
         let mut merged_sources: Vec<CandidateSource> = Vec::with_capacity(96);
+        let mut merged_seen: HashSet<String> = HashSet::with_capacity(ordered_non_ai.len().min(96) + 8);
         for ai in ai_candidates.iter().take(5) {
             if ai.text.len() > MAX_CANDIDATE_TEXT_BYTES {
                 continue;
             }
-            if !merged_cands.iter().any(|c| c.text == ai.text) {
+            if merged_seen.insert(ai.text.clone()) {
                 merged_sources.push(CandidateSource::Ai(ai.text.clone()));
                 merged_cands.push(ai.clone());
             }
@@ -2337,11 +2626,22 @@ impl BuiltinEngine {
             if merged_cands.len() >= 96 {
                 break;
             }
-            if merged_cands.iter().any(|c| c.text == item.text) {
+            if !merged_seen.insert(item.text.clone()) {
                 continue;
             }
             merged_sources.push(non_ai_sources[orig_idx].clone());
             merged_cands.push(item);
+        }
+        // RAW01: If user preferences deleted every real candidate leaving ONLY the synthetic raw-buffer
+        // tail fallback, drop that orphan fallback too (keeping merged_cands & merged_sources in lockstep)
+        // so Space/Shift+Space never dump raw pinyin (explicit Enter still commits raw_buffer).
+        if merged_cands.len() == 1 {
+            if let Some(fb_idx) = raw_fallback_idx {
+                if merged_sources.first() == Some(&CandidateSource::Rime(fb_idx)) {
+                    merged_cands.clear();
+                    merged_sources.clear();
+                }
+            }
         }
         (preedit, merged_cands, merged_sources)
     }

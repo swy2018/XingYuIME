@@ -10,7 +10,8 @@ namespace xingyu::ipc {
 namespace {
 
 constexpr uint32_t kMaxPayloadBytes = kMaxIpcPayloadBytes;
-constexpr size_t kMaxConcurrentClients = 64;
+constexpr size_t kMaxConcurrentClients = 256;
+constexpr DWORD kMidFrameReadTimeoutMs = 5000;
 
 void TruncateUtf8Safe(std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return;
@@ -21,14 +22,20 @@ void TruncateUtf8Safe(std::string& s, size_t max_bytes) {
     s.resize(len);
 }
 
-bool ReadExact(HANDLE pipe, HANDLE stop_event, void* dst, size_t len) {
+bool ReadExact(
+    HANDLE pipe, HANDLE stop_event, HANDLE ev, void* dst, size_t len,
+    DWORD first_wait_ms, DWORD cont_wait_ms, ULONGLONG& frame_deadline) {
     auto* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ev) return false;
+    if (frame_deadline == 0 && first_wait_ms != INFINITE) {
+        frame_deadline = GetTickCount64() + first_wait_ms;
+    }
 
-    bool ok_all = true;
     while (done < len) {
+        // R3-18: Enforce whole-frame deadline BEFORE and AFTER synchronous buffered reads too!
+        if (frame_deadline != 0 && GetTickCount64() >= frame_deadline) {
+            return false;
+        }
         OVERLAPPED ov{};
         ov.hEvent = ev;
         ResetEvent(ev);
@@ -36,39 +43,53 @@ bool ReadExact(HANDLE pipe, HANDLE stop_event, void* dst, size_t len) {
         BOOL ok = ReadFile(pipe, p + done, static_cast<DWORD>(len - done), &chunk, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) {
-                ok_all = false;
-                break;
+                return false;
+            }
+            // WIN19 + R2-18: Enforce ONE absolute whole-frame deadline across both header and payload!
+            DWORD wait_ms = INFINITE;
+            if (done == 0 && frame_deadline == 0 && first_wait_ms == INFINITE) {
+                wait_ms = INFINITE;
+            } else {
+                ULONGLONG now = GetTickCount64();
+                if (frame_deadline == 0) {
+                    frame_deadline = now + cont_wait_ms;
+                }
+                if (now >= frame_deadline) {
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    return false;
+                }
+                wait_ms = static_cast<DWORD>(frame_deadline - now);
             }
             HANDLE waits[2] = { ev, stop_event };
-            DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, wait_ms);
             if (w != WAIT_OBJECT_0) {
                 CancelIoEx(pipe, &ov);
                 DWORD dummy = 0;
                 GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-                ok_all = false;
-                break;
+                return false;
             }
             if (!GetOverlappedResult(pipe, &ov, &chunk, FALSE) || chunk == 0) {
-                ok_all = false;
-                break;
+                return false;
             }
         } else if (chunk == 0) {
-            ok_all = false;
-            break;
+            return false;
+        }
+        if (frame_deadline == 0) {
+            frame_deadline = GetTickCount64() + cont_wait_ms;
+        } else if (GetTickCount64() > frame_deadline) {
+            return false;
         }
         done += chunk;
     }
-    CloseHandle(ev);
-    return ok_all;
+    return true;
 }
 
-bool WriteExact(HANDLE pipe, HANDLE stop_event, const void* src, size_t len) {
+bool WriteExact(HANDLE pipe, HANDLE stop_event, HANDLE ev, const void* src, size_t len) {
     const auto* p = static_cast<const uint8_t*>(src);
     size_t done = 0;
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ev) return false;
 
-    bool ok_all = true;
     while (done < len) {
         OVERLAPPED ov{};
         ov.hEvent = ev;
@@ -77,8 +98,7 @@ bool WriteExact(HANDLE pipe, HANDLE stop_event, const void* src, size_t len) {
         BOOL ok = WriteFile(pipe, p + done, static_cast<DWORD>(len - done), &chunk, &ov);
         if (!ok) {
             if (GetLastError() != ERROR_IO_PENDING) {
-                ok_all = false;
-                break;
+                return false;
             }
             HANDLE waits[2] = { ev, stop_event };
             DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
@@ -86,21 +106,17 @@ bool WriteExact(HANDLE pipe, HANDLE stop_event, const void* src, size_t len) {
                 CancelIoEx(pipe, &ov);
                 DWORD dummy = 0;
                 GetOverlappedResult(pipe, &ov, &dummy, TRUE);
-                ok_all = false;
-                break;
+                return false;
             }
             if (!GetOverlappedResult(pipe, &ov, &chunk, FALSE) || chunk == 0) {
-                ok_all = false;
-                break;
+                return false;
             }
         } else if (chunk == 0) {
-            ok_all = false;
-            break;
+            return false;
         }
         done += chunk;
     }
-    CloseHandle(ev);
-    return ok_all;
+    return true;
 }
 
 std::wstring GetCurrentUserSidString() {
@@ -155,24 +171,41 @@ PipeServer::~PipeServer() {
 
 bool PipeServer::Start(RequestCallback cb, DisconnectCallback on_disconnect) {
     if (running_.exchange(true)) return false;
+    start_ok_.store(false);
     stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!stop_event_) {
+    start_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_event_ || !start_event_) {
+        if (stop_event_) { CloseHandle(stop_event_); stop_event_ = nullptr; }
+        if (start_event_) { CloseHandle(start_event_); start_event_ = nullptr; }
         running_.store(false);
         return false;
     }
     cb_ = std::move(cb);
     on_disconnect_ = std::move(on_disconnect);
-    accept_thread_ = std::thread([this]() { RunLoop(); });
+    // R2-16 + R3-17: Catch std::exception (system_error AND bad_alloc) on accept-thread creation!
+    try {
+        accept_thread_ = std::thread([this]() { RunLoop(); });
+    } catch (const std::exception&) {
+        CloseHandle(stop_event_);
+        CloseHandle(start_event_);
+        stop_event_ = nullptr;
+        start_event_ = nullptr;
+        running_.store(false);
+        return false;
+    }
+    DWORD w = WaitForSingleObject(start_event_, 3000);
+    if (w != WAIT_OBJECT_0 || !start_ok_.load()) {
+        Stop();
+        return false;
+    }
     return true;
 }
 
-void PipeServer::ReapFinishedClientsLocked() {
+void PipeServer::DetachFinishedClientsLocked(std::vector<std::unique_ptr<ClientEntry>>& out_done) {
     auto it = clients_.begin();
     while (it != clients_.end()) {
         if ((*it)->done.load()) {
-            if ((*it)->thread.joinable()) {
-                (*it)->thread.join();
-            }
+            out_done.push_back(std::move(*it));
             it = clients_.erase(it);
         } else {
             ++it;
@@ -206,6 +239,10 @@ void PipeServer::Stop() {
             c->thread.join();
         }
     }
+    if (start_event_) {
+        CloseHandle(start_event_);
+        start_event_ = nullptr;
+    }
     if (stop_event_) {
         CloseHandle(stop_event_);
         stop_event_ = nullptr;
@@ -213,10 +250,16 @@ void PipeServer::Stop() {
 }
 
 void PipeServer::RunLoop() {
+    auto signal_start = [&](bool ok) {
+        start_ok_.store(ok);
+        if (start_event_) SetEvent(start_event_);
+    };
+
     ScopedSecurityDescriptor sec;
     if (!sec.Init()) {
         // Fail closed: never expose a null-DACL named pipe
         running_.store(false);
+        signal_start(false);
         return;
     }
 
@@ -224,32 +267,41 @@ void PipeServer::RunLoop() {
     HANDLE connect_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!connect_ev) {
         running_.store(false);
+        signal_start(false);
         return;
     }
 
-    bool first_instance = true;
-    while (running_) {
+    auto create_pipe = [&](bool first) -> HANDLE {
         DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
-                          (first_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
-        HANDLE pipe = CreateNamedPipeW(
+                          (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
+        return CreateNamedPipeW(
             pipe_name.c_str(),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            static_cast<DWORD>(kMaxConcurrentClients),
+            PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             0,
             &sec.sa);
+    };
+
+    HANDLE pipe = create_pipe(true);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        running_.store(false);
+        signal_start(false);
+        CloseHandle(connect_ev);
+        return;
+    }
+    signal_start(true);
+
+    while (running_) {
         if (pipe == INVALID_HANDLE_VALUE) {
-            DWORD err = GetLastError();
-            if (first_instance && (err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY)) {
-                running_.store(false);
-                break;
+            pipe = create_pipe(false);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                WaitForSingleObject(stop_event_, 50);
+                continue;
             }
-            WaitForSingleObject(stop_event_, 100);
-            continue;
         }
-        first_instance = false;
 
         OVERLAPPED ov{};
         ov.hEvent = connect_ev;
@@ -270,6 +322,7 @@ void PipeServer::RunLoop() {
                     DWORD dummy = 0;
                     GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                     CloseHandle(pipe);
+                    pipe = INVALID_HANDLE_VALUE;
                     break;
                 }
             }
@@ -277,100 +330,139 @@ void PipeServer::RunLoop() {
 
         if (!running_ || !connected) {
             CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
             if (!running_) break;
             continue;
         }
 
-        std::lock_guard<std::mutex> lk(mu_);
-        ReapFinishedClientsLocked();
-        if (clients_.size() >= kMaxConcurrentClients) {
-            DisconnectNamedPipe(pipe);
-            CloseHandle(pipe);
-            continue;
+        // Pre-create next listening pipe instance BEFORE dispatching accepted client to eliminate ERROR_PIPE_BUSY window
+        HANDLE next_pipe = running_ ? create_pipe(false) : INVALID_HANDLE_VALUE;
+
+        std::vector<std::unique_ptr<ClientEntry>> finished;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            DetachFinishedClientsLocked(finished);
+            if (clients_.size() >= kMaxConcurrentClients) {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            } else {
+                // WIN18 + R2-17: Insert container slot BEFORE starting std::thread so bad_alloc never destroys a joinable thread!
+                try {
+                    auto entry = std::make_unique<ClientEntry>();
+                    entry->conn_id = next_conn_id_.fetch_add(1);
+                    DWORD cpid = 0;
+                    if (GetNamedPipeClientProcessId(pipe, &cpid)) {
+                        entry->client_pid = cpid;
+                    }
+                    entry->pipe = pipe;
+                    clients_.push_back(std::move(entry));
+                    ClientEntry* raw = clients_.back().get();
+                    try {
+                        raw->thread = std::thread([this, raw]() { HandleClient(raw); });
+                    } catch (const std::exception&) {
+                        // R3-16: Pop pushed ClientEntry on BOTH std::system_error AND std::bad_alloc before closing pipe!
+                        clients_.pop_back();
+                        DisconnectNamedPipe(pipe);
+                        CloseHandle(pipe);
+                    }
+                } catch (const std::bad_alloc&) {
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                }
+            }
         }
-        auto entry = std::make_unique<ClientEntry>();
-        entry->conn_id = next_conn_id_.fetch_add(1);
-        DWORD cpid = 0;
-        if (GetNamedPipeClientProcessId(pipe, &cpid)) {
-            entry->client_pid = cpid;
+        // Join finished client threads outside mu_ so listener never blocks active dispatches
+        for (auto& c : finished) {
+            if (c->thread.joinable()) {
+                c->thread.join();
+            }
         }
-        entry->pipe = pipe;
-        ClientEntry* raw = entry.get();
-        entry->thread = std::thread([this, raw]() { HandleClient(raw); });
-        clients_.push_back(std::move(entry));
+        pipe = next_pipe;
     }
 
+    if (pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(pipe);
+    }
     CloseHandle(connect_ev);
 }
 
 void PipeServer::HandleClient(ClientEntry* entry) {
     HANDLE pipe = entry->pipe;
-    while (running_) {
-        RequestHeader hdr{};
-        if (!ReadExact(pipe, stop_event_, &hdr, sizeof(hdr))) {
-            break;
-        }
-        if (hdr.version != kProtocolVersion || hdr.payload_bytes > kMaxPayloadBytes) {
-            break;
-        }
-        std::vector<uint8_t> payload(hdr.payload_bytes);
-        if (hdr.payload_bytes > 0 && !ReadExact(pipe, stop_event_, payload.data(), hdr.payload_bytes)) {
-            break;
-        }
+    HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> out;
+    if (io_ev) {
+        out.reserve(4096);
+        while (running_) {
+            RequestHeader hdr{};
+            ULONGLONG frame_deadline = 0;
+            if (!ReadExact(pipe, stop_event_, io_ev, &hdr, sizeof(hdr), INFINITE, kMidFrameReadTimeoutMs, frame_deadline)) {
+                break;
+            }
+            if (hdr.version != kProtocolVersion || hdr.payload_bytes > kMaxPayloadBytes) {
+                break;
+            }
+            payload.resize(hdr.payload_bytes);
+            if (hdr.payload_bytes > 0 &&
+                !ReadExact(pipe, stop_event_, io_ev, payload.data(), hdr.payload_bytes, kMidFrameReadTimeoutMs, kMidFrameReadTimeoutMs, frame_deadline)) {
+                break;
+            }
 
-        auto mtype = static_cast<MsgType>(hdr.type);
-        if (hdr.session_id != 0) {
-            entry->last_session_id = hdr.session_id;
-        }
-        if (mtype == MsgType::KeyDown || mtype == MsgType::KeyUp ||
-            mtype == MsgType::FocusIn || mtype == MsgType::ShiftTap) {
-            entry->sent_key_event = true;
-        }
+            auto mtype = static_cast<MsgType>(hdr.type);
+            if (hdr.session_id != 0) {
+                entry->last_session_id = hdr.session_id;
+            }
+            if (mtype == MsgType::KeyDown || mtype == MsgType::KeyUp ||
+                mtype == MsgType::FocusIn || mtype == MsgType::ShiftTap) {
+                entry->sent_key_event = true;
+            }
 
-        DispatchResult res{};
-        if (cb_) {
-            res = cb_(entry->conn_id, entry->client_pid, hdr, payload);
-        }
+            DispatchResult res{};
+            if (cb_) {
+                res = cb_(entry->conn_id, entry->client_pid, hdr, payload);
+            }
 
-        // IPC08: Never silently truncate committed text; reject absurdly oversized (>1MB) commits cleanly
-        if (res.commit_utf8.size() > kMaxPayloadBytes) {
-            res.commit_utf8.clear();
-            res.handled = false;
-        }
-        TruncateUtf8Safe(res.preedit_utf8, kMaxPayloadBytes);
-        if (res.snapshot_json.size() > kMaxPayloadBytes) {
-            res.snapshot_json = "{\"candidates\":[]}";
-        }
+            // IPC08: Never silently truncate committed text; reject absurdly oversized (>1MB) commits cleanly
+            if (res.commit_utf8.size() > kMaxPayloadBytes) {
+                res.commit_utf8.clear();
+                res.handled = false;
+            }
+            TruncateUtf8Safe(res.preedit_utf8, kMaxPayloadBytes);
+            if (res.snapshot_json.size() > kMaxPayloadBytes) {
+                res.snapshot_json = "{\"candidates\":[]}";
+            }
 
-        ResponseHeader rhdr{};
-        rhdr.version = kProtocolVersion;
-        rhdr.handled = res.handled ? 1u : 0u;
-        rhdr.is_composing = res.is_composing ? 1u : 0u;
-        rhdr.state_flags = res.state_flags;
-        rhdr.state_revision = res.state_revision;
-        rhdr.commit_bytes = static_cast<uint32_t>(res.commit_utf8.size());
-        rhdr.preedit_bytes = static_cast<uint32_t>(res.preedit_utf8.size());
-        rhdr.snapshot_bytes = static_cast<uint32_t>(res.snapshot_json.size());
+            ResponseHeader rhdr{};
+            rhdr.version = kProtocolVersion;
+            rhdr.handled = res.handled ? 1u : 0u;
+            rhdr.is_composing = res.is_composing ? 1u : 0u;
+            rhdr.state_flags = res.state_flags;
+            rhdr.state_revision = res.state_revision;
+            rhdr.commit_bytes = static_cast<uint32_t>(res.commit_utf8.size());
+            rhdr.preedit_bytes = static_cast<uint32_t>(res.preedit_utf8.size());
+            rhdr.snapshot_bytes = static_cast<uint32_t>(res.snapshot_json.size());
 
-        size_t total_len = sizeof(rhdr) + res.commit_utf8.size() + res.preedit_utf8.size() + res.snapshot_json.size();
-        std::vector<uint8_t> out(total_len);
-        size_t off = 0;
-        std::memcpy(out.data() + off, &rhdr, sizeof(rhdr));
-        off += sizeof(rhdr);
-        if (!res.commit_utf8.empty()) {
-            std::memcpy(out.data() + off, res.commit_utf8.data(), res.commit_utf8.size());
-            off += res.commit_utf8.size();
+            size_t total_len = sizeof(rhdr) + res.commit_utf8.size() + res.preedit_utf8.size() + res.snapshot_json.size();
+            out.resize(total_len);
+            size_t off = 0;
+            std::memcpy(out.data() + off, &rhdr, sizeof(rhdr));
+            off += sizeof(rhdr);
+            if (!res.commit_utf8.empty()) {
+                std::memcpy(out.data() + off, res.commit_utf8.data(), res.commit_utf8.size());
+                off += res.commit_utf8.size();
+            }
+            if (!res.preedit_utf8.empty()) {
+                std::memcpy(out.data() + off, res.preedit_utf8.data(), res.preedit_utf8.size());
+                off += res.preedit_utf8.size();
+            }
+            if (!res.snapshot_json.empty()) {
+                std::memcpy(out.data() + off, res.snapshot_json.data(), res.snapshot_json.size());
+            }
+            if (!WriteExact(pipe, stop_event_, io_ev, out.data(), out.size())) {
+                break;
+            }
         }
-        if (!res.preedit_utf8.empty()) {
-            std::memcpy(out.data() + off, res.preedit_utf8.data(), res.preedit_utf8.size());
-            off += res.preedit_utf8.size();
-        }
-        if (!res.snapshot_json.empty()) {
-            std::memcpy(out.data() + off, res.snapshot_json.data(), res.snapshot_json.size());
-        }
-        if (!WriteExact(pipe, stop_event_, out.data(), out.size())) {
-            break;
-        }
+        CloseHandle(io_ev);
     }
 
     // Clear handle under lock BEFORE CloseHandle to prevent Stop() cancelling a recycled handle

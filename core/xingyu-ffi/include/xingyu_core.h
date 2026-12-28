@@ -50,6 +50,8 @@ char* xingyu_candidate_action(
 
 char* xingyu_get_settings_json(XingYuHandle* handle);
 char* xingyu_get_resolved_skin_json(XingYuHandle* handle);
+char* xingyu_get_resolved_skin_for_mode_json(XingYuHandle* handle, int system_is_dark);
+int xingyu_drop_extra_dicts(XingYuHandle* handle);
 char* xingyu_get_builtin_skins_json(void);
 int xingyu_update_settings_json(XingYuHandle* handle, const char* json_utf8);
 char* xingyu_get_active_prefs_json(XingYuHandle* handle);

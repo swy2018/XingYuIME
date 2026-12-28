@@ -352,7 +352,10 @@ STDMETHODIMP XingYuCandidateUIElement::GetGUID(GUID* pguid) {
 
 STDMETHODIMP XingYuCandidateUIElement::Show(BOOL bShow) {
     shown_ = bShow;
-    if (on_host_show) on_host_show(bShow);
+    AddRef();
+    auto cb = on_host_show;
+    if (cb) cb(bShow);
+    Release();
     return S_OK;
 }
 
@@ -437,19 +440,27 @@ STDMETHODIMP XingYuCandidateUIElement::Finalize() {
         // TSF02: Refuse committing default item after host-selected candidate disappeared
         return S_OK;
     }
-    if (on_finalize && !snap_.candidates.empty()) {
+    auto cb = on_finalize;
+    if (cb && !snap_.candidates.empty()) {
         UINT sel = static_cast<UINT>(std::clamp(snap_.highlighted_index, 0, static_cast<int>(snap_.candidates.size()) - 1));
         uint32_t rev = snapshot_revision_;
         has_host_selection_ = false;
         host_selection_invalidated_ = false;
         host_selected_text_.clear();
-        on_finalize(sel, rev);
+        AddRef();
+        cb(sel, rev);
+        Release();
     }
     return S_OK;
 }
 
 STDMETHODIMP XingYuCandidateUIElement::Abort() {
-    if (on_abort) on_abort();
+    auto cb = on_abort;
+    if (cb) {
+        AddRef();
+        cb();
+        Release();
+    }
     return S_OK;
 }
 
@@ -636,8 +647,12 @@ STDMETHODIMP XingYuLangBarButton::GetTooltipString(BSTR* pbstrToolTip) {
 }
 
 STDMETHODIMP XingYuLangBarButton::OnClick(TfLBIClick click, POINT, const RECT*) {
-    if (click == TF_LBI_CLK_LEFT && on_click) {
-        on_click();
+    if (click == TF_LBI_CLK_LEFT) {
+        auto cb = on_click;
+        if (cb) { AddRef(); cb(); Release(); }
+    } else if (click == TF_LBI_CLK_RIGHT) {
+        auto cb = on_right_click;
+        if (cb) { AddRef(); cb(); Release(); }
     }
     return S_OK;
 }
@@ -654,7 +669,12 @@ HICON XingYuLangBarButton::RenderGlyphIcon(wchar_t ch) const {
 
     void* bits = nullptr;
     HDC screen_dc = GetDC(nullptr);
+    if (!screen_dc) return nullptr;
     HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (!mem_dc) {
+        ReleaseDC(nullptr, screen_dc);
+        return nullptr;
+    }
     HBITMAP color_bmp = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HICON icon = nullptr;
 
@@ -666,14 +686,16 @@ HICON XingYuLangBarButton::RenderGlyphIcon(wchar_t ch) const {
             -27, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-        HGDIOBJ old_font = SelectObject(mem_dc, font);
-        SetBkMode(mem_dc, TRANSPARENT);
-        SetTextColor(mem_dc, RGB(255, 255, 255));
-        RECT rc{ 0, 0, sz, sz };
-        wchar_t str[2] = { ch, 0 };
-        DrawTextW(mem_dc, str, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(mem_dc, old_font);
-        DeleteObject(font);
+        if (font) {
+            HGDIOBJ old_font = SelectObject(mem_dc, font);
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, RGB(255, 255, 255));
+            RECT rc{ 0, 0, sz, sz };
+            wchar_t str[2] = { ch, 0 };
+            DrawTextW(mem_dc, str, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font);
+        }
         SelectObject(mem_dc, old_bmp);
 
         // Convert rendered luminance to clean premultiplied alpha matching taskbar light/dark theme
@@ -690,18 +712,21 @@ HICON XingYuLangBarButton::RenderGlyphIcon(wchar_t ch) const {
             px[i * 4 + 3] = a;
         }
 
-        HBITMAP mask_bmp = CreateBitmap(sz, sz, 1, 1, nullptr);
-        ICONINFO ii{};
-        ii.fIcon = TRUE;
-        ii.hbmColor = color_bmp;
-        ii.hbmMask = mask_bmp;
-        icon = CreateIconIndirect(&ii);
-        DeleteObject(mask_bmp);
+        uint8_t mask_bits[sz * (sz / 8)]{};
+        HBITMAP mask_bmp = CreateBitmap(sz, sz, 1, 1, mask_bits);
+        if (mask_bmp) {
+            ICONINFO ii{};
+            ii.fIcon = TRUE;
+            ii.hbmColor = color_bmp;
+            ii.hbmMask = mask_bmp;
+            icon = CreateIconIndirect(&ii);
+            DeleteObject(mask_bmp);
+        }
     }
 
     if (color_bmp) DeleteObject(color_bmp);
-    if (mem_dc) DeleteDC(mem_dc);
-    if (screen_dc) ReleaseDC(nullptr, screen_dc);
+    DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
     return icon;
 }
 

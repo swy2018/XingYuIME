@@ -13,8 +13,22 @@ final class XingYuInputController: IMKInputController {
     private var lastRevision: UInt64 = 0
     private var wasComposing: Bool = false
     private var shiftPressedAlone: Bool = false
+    private var shiftDownKeyCode: UInt16 = 0
     private var shiftDownTime: TimeInterval = 0
+    private var activationGen: UInt64 = 0
     private weak var activeClient: (any IMKTextInput)?
+
+    /// AP-11: Prefer IMK's live `self.client()` over a cached weak reference so callbacks remain reliable.
+    private func resolvedClient(_ sender: Any? = nil) -> (any IMKTextInput)? {
+        if let c = sender as? (any IMKTextInput) { return c }
+        if let c = self.client() as? (any IMKTextInput) { return c }
+        return activeClient
+    }
+
+    /// AP06-R1/R2/R3: Verify that this controller AND exact activation generation still own the shared IMK session.
+    private func ownsSharedSession(_ gen: UInt64) -> Bool {
+        return AppDelegate.activeController === self && AppDelegate.activeActivationGen == gen
+    }
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
@@ -46,18 +60,30 @@ final class XingYuInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
-        let client = sender as? (any IMKTextInput)
+        AppDelegate.activeActivationGen &+= 1
+        activationGen = AppDelegate.activeActivationGen
+        AppDelegate.activeController = self
+        let client = resolvedClient(sender)
         activeClient = client
         wasComposing = false
+        shiftPressedAlone = false
+        // AP05 + AP06-R3-02: Capture generation and re-verify ownership after synchronous IMK client query!
+        let myGen = activationGen
+        AppDelegate.sharedEngine.clearComposition()
+        AppDelegate.candidatePanel.hide()
         let bundleId = client?.bundleIdentifier() ?? ""
+        guard ownsSharedSession(myGen) else { return }
         let res = AppDelegate.sharedEngine.focusApp(bundleId)
         lastSnapshot = res.snapshot
         lastRevision = res.revision
-        AppDelegate.candidatePanel.updateSkin(AppDelegate.sharedEngine.resolvedSkin())
         bindPanelCallbacks()
-        // B04/B05: Bind async wake strictly to the active controller & guard SecureEventInput!
+        // AP-05 + AP06 + B04/B05: Bind async wake strictly to active controller + generation & guard SecureEventInput!
+        let boundGen = myGen
         AppDelegate.sharedEngine.onAsyncStateUpdate = { [weak self] _ in
-            guard let self = self, let client = self.activeClient else { return }
+            guard let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen,
+                  let client = self.resolvedClient() else { return }
             if IsSecureEventInputEnabled() {
                 AppDelegate.sharedEngine.clearComposition()
                 self.lastSnapshot = nil
@@ -71,37 +97,71 @@ final class XingYuInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
-        if let client = sender as? (any IMKTextInput) {
-            commitComposition(client)
+        let myGen = activationGen
+        // AP06-R1/R3: Commit client text FIRST (consuming local state beforehand), then re-check ownership
+        // AFTER insertText/setMarkedText returns so re-entrant activateServer on self or another controller is NEVER clobbered!
+        if let client = resolvedClient(sender) {
+            commitCompositionInternal(client, clearSharedEngine: false)
         }
-        _ = AppDelegate.sharedEngine.flushUserFreq()
-        AppDelegate.sharedEngine.onAsyncStateUpdate = nil
-        AppDelegate.candidatePanel.hide()
-        activeClient = nil
-        wasComposing = false
+        if ownsSharedSession(myGen) {
+            AppDelegate.sharedEngine.onAsyncStateUpdate = nil
+            AppDelegate.sharedEngine.clearComposition()
+            AppDelegate.candidatePanel.hide()
+            AppDelegate.activeController = nil
+        }
+        if activationGen == myGen {
+            shiftPressedAlone = false
+            activeClient = nil
+            wasComposing = false
+            lastSnapshot = nil
+        }
+        // AP-10: Offload disk persistence so app switching stays instantaneous.
+        AppDelegate.persistenceQueue.async {
+            _ = AppDelegate.sharedEngine.flushUserFreq()
+        }
         super.deactivateServer(sender)
     }
 
     override func commitComposition(_ sender: Any!) {
-        guard let client = (sender as? (any IMKTextInput)) ?? activeClient else { return }
-        // B05 + B07A: Never insert stale composition in SecureEventInput or virtual `/ac` accent picker placeholder!
-        if !IsSecureEventInputEnabled(),
-           let snap = lastSnapshot,
-           snap.isComposing,
-           !snap.rawInput.isEmpty,
-           snap.rawInput != "/ac" {
-            client.insertText(snap.rawInput, replacementRange: NSRange(location: NSNotFound, length: 0))
-        } else if wasComposing {
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
-            )
-        }
-        AppDelegate.sharedEngine.clearComposition()
+        let isCurrent = ownsSharedSession(activationGen) || AppDelegate.activeController == nil
+        commitCompositionInternal(resolvedClient(sender), clearSharedEngine: isCurrent)
+    }
+
+    private func commitCompositionInternal(_ client: (any IMKTextInput)?, clearSharedEngine: Bool) {
+        let myGen = activationGen
+        // AP06-R1: Consume local snapshot/composing state BEFORE calling synchronous IMK client callbacks
+        // so re-entrant deactivateServer/commitComposition/activateServer can never double-commit or wipe new state!
+        let snapToCommit = lastSnapshot
+        let hadMarked = wasComposing
         lastSnapshot = nil
         wasComposing = false
-        AppDelegate.candidatePanel.hide()
+
+        if let client = client {
+            // B05 + B07A: Never insert stale composition in SecureEventInput or virtual `/ac` accent picker placeholder!
+            if !IsSecureEventInputEnabled(),
+               let snap = snapToCommit,
+               snap.isComposing,
+               !snap.rawInput.isEmpty,
+               snap.rawInput != "/ac" {
+                client.insertText(snap.rawInput, replacementRange: NSRange(location: NSNotFound, length: 0))
+            } else if hadMarked {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+        }
+        // AP06-R1/R3: Re-verify ownership after synchronous IMK client callbacks before mutating shared engine/panel.
+        let stillOwnsShared = (AppDelegate.activeController === nil) || ownsSharedSession(myGen)
+        if clearSharedEngine && stillOwnsShared {
+            AppDelegate.sharedEngine.clearComposition()
+            AppDelegate.candidatePanel.hide()
+        }
+        if activationGen == myGen {
+            lastSnapshot = nil
+            wasComposing = false
+        }
     }
 
     override func menu() -> NSMenu! {
@@ -127,42 +187,46 @@ final class XingYuInputController: IMKInputController {
 
     private func clearOnSecureInputIfNeeded() -> Bool {
         guard IsSecureEventInputEnabled() else { return false }
-        AppDelegate.sharedEngine.clearComposition()
-        if wasComposing, let c = activeClient {
+        let myGen = activationGen
+        let hadMarked = wasComposing
+        lastSnapshot = nil
+        wasComposing = false
+        if hadMarked, let c = resolvedClient() {
             c.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
         }
-        lastSnapshot = nil
-        wasComposing = false
-        AppDelegate.candidatePanel.hide()
+        if ownsSharedSession(myGen) {
+            AppDelegate.sharedEngine.clearComposition()
+            AppDelegate.candidatePanel.hide()
+        }
         return true
     }
 
     @objc private func menuToggleAscii() {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(0)
-        if let c = activeClient { applyState(res, to: c) }
+        if let c = resolvedClient() { applyState(res, to: c) }
     }
 
     @objc private func menuToggleTw() {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(1)
-        if let c = activeClient { applyState(res, to: c) }
+        if let c = resolvedClient() { applyState(res, to: c) }
     }
 
     @objc private func menuToggleJa() {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(2)
-        if let c = activeClient { applyState(res, to: c) }
+        if let c = resolvedClient() { applyState(res, to: c) }
     }
 
     @objc private func menuToggleAccent() {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(4)
-        if let c = activeClient { applyState(res, to: c) }
+        if let c = resolvedClient() { applyState(res, to: c) }
     }
 
     @objc private func menuOpenSettings() {
@@ -175,24 +239,29 @@ final class XingYuInputController: IMKInputController {
         }
         activeClient = client
 
-        // B05: Strict password & secure input bypass (clear active composition + hide panel + zero state leak)
+        // B05 + AP06-R2: Strict password & secure input bypass (consume local state before client callback + verify ownership)
         if IsSecureEventInputEnabled() {
-            if wasComposing || lastSnapshot?.isComposing == true {
-                AppDelegate.sharedEngine.clearComposition()
+            let myGen = activationGen
+            let hadComp = wasComposing || lastSnapshot?.isComposing == true
+            lastSnapshot = nil
+            wasComposing = false
+            if hadComp {
                 client.setMarkedText(
                     "",
                     selectionRange: NSRange(location: 0, length: 0),
                     replacementRange: NSRange(location: NSNotFound, length: 0)
                 )
             }
-            lastSnapshot = nil
-            wasComposing = false
-            AppDelegate.candidatePanel.hide()
+            if ownsSharedSession(myGen) {
+                AppDelegate.sharedEngine.clearComposition()
+                AppDelegate.candidatePanel.hide()
+            }
             return false
         }
 
-        // B04A: Explicit mouse-click commit when user clicks outside the composition area
+        // B04A + AP-12: Explicit mouse-click commit & clear any pending solo-Shift tap
         if event.type == .leftMouseDown {
+            shiftPressedAlone = false
             if wasComposing || lastSnapshot?.isComposing == true {
                 commitComposition(client)
             }
@@ -212,12 +281,15 @@ final class XingYuInputController: IMKInputController {
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // Never intercept macOS Command (⌘) or Function shortcuts
+        // AP-12: Commit active composition cleanly before Command (⌘) shortcuts so the candidate panel never orphans
         if flags.contains(.command) {
+            if wasComposing || lastSnapshot?.isComposing == true {
+                commitComposition(client)
+            }
             return false
         }
 
-        // Caps Lock -> instant direct English passthrough
+        // Caps Lock -> instant direct English passthrough when idle
         if flags.contains(.capsLock) && !(lastSnapshot?.isComposing ?? false) {
             return false
         }
@@ -226,12 +298,14 @@ final class XingYuInputController: IMKInputController {
             return false
         }
 
-        // B09B: Bind Space, digits 1-9, and [ / ] partial-char selection strictly to the snapshot & revision
-        // ACTUALLY PRESENTED in CandidatePanel, and NEVER fall back to unversioned processKey on empty/out-of-bounds!
+        // B09B + CORE02: Bind Space, Shift+Space, digits 1-9 (including CapsLock/AZERTY Shift+1..9), and [ / ]
+        // strictly to the snapshot & revision ACTUALLY PRESENTED in CandidatePanel!
         let renderedSnap = AppDelegate.candidatePanel.presentedSnapshot ?? lastSnapshot
         let renderedRev = (AppDelegate.candidatePanel.presentedSnapshot != nil) ? AppDelegate.candidatePanel.presentedRevision : lastRevision
-        if mask == 0, let snap = renderedSnap, snap.isComposing {
-            if keycode == 0x20 { // Space -> select rendered highlighted candidate at rendered revision
+        let noCtrlAlt = (mask & ((1 << 2) | (1 << 3))) == 0
+        let noShiftCtrlAlt = (mask & ((1 << 0) | (1 << 2) | (1 << 3))) == 0
+        if noCtrlAlt, let snap = renderedSnap, snap.isComposing {
+            if keycode == 0x20 { // Space / Shift+Space -> select rendered highlighted candidate at rendered revision
                 if !snap.candidates.isEmpty {
                     let hi = min(max(0, snap.highlightedIndex), snap.candidates.count - 1)
                     let res = AppDelegate.sharedEngine.selectCandidate(index: hi, revision: renderedRev)
@@ -239,7 +313,7 @@ final class XingYuInputController: IMKInputController {
                 }
                 return true
             }
-            if keycode >= 0x31 && keycode <= 0x39 { // Digits 1-9
+            if keycode >= 0x31 && keycode <= 0x39 { // Digits 1-9 (incl. CapsLock / AZERTY Shift+1..9)
                 let idx = Int(keycode - 0x31)
                 if idx < snap.candidates.count {
                     let res = AppDelegate.sharedEngine.selectCandidate(index: idx, revision: renderedRev)
@@ -248,19 +322,20 @@ final class XingYuInputController: IMKInputController {
                 // Consume out-of-bounds digit cleanly instead of falling back to unversioned processKey!
                 return true
             }
-            if (keycode == 0x5B || keycode == 0x5D) && snap.rawInput != "/ac" {
-                let sdict = AppDelegate.sharedEngine.settingsDict()
-                let inp = sdict["input"] as? [String: Any]
-                let hk = sdict["hotkeys"] as? [String: Any]
-                let partialBrackets = (inp?["partial_commit_brackets"] as? Bool) ?? true
-                let pageBrackets = (hk?["page_brackets"] as? Bool) ?? false
+            if noShiftCtrlAlt && (keycode == 0x5B || keycode == 0x5D) && snap.rawInput != "/ac" {
+                let partialBrackets = AppDelegate.cachedPartialCommitBrackets
+                let pageBrackets = AppDelegate.cachedPageBrackets
                 if partialBrackets && !pageBrackets {
                     if !snap.candidates.isEmpty {
                         let hi = min(max(0, snap.highlightedIndex), snap.candidates.count - 1)
                         let text = snap.candidates[hi].text
                         let chosen = (keycode == 0x5B) ? text.firstGrapheme : text.lastGrapheme
                         if !chosen.isEmpty {
+                            let myGen = activationGen
+                            wasComposing = false
+                            lastSnapshot = nil
                             client.insertText(chosen, replacementRange: NSRange(location: NSNotFound, length: 0))
+                            guard ownsSharedSession(myGen) else { return true }
                             AppDelegate.sharedEngine.clearComposition()
                             let res = AppDelegate.sharedEngine.snapshot()
                             applyState(res, to: client)
@@ -277,18 +352,29 @@ final class XingYuInputController: IMKInputController {
     }
 
     private func handleFlagsChanged(_ event: NSEvent, client: any IMKTextInput) -> Bool {
+        let mode = AppDelegate.cachedCnEnSwitch
+        guard mode == "shift" || mode == "lshift" || mode == "rshift" else {
+            shiftPressedAlone = false
+            return false
+        }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let isShiftKey = event.keyCode == 56 || event.keyCode == 60 // Left/Right Shift
-        guard isShiftKey else {
+        let kc = event.keyCode
+        let isAllowedShift: Bool = switch mode {
+        case "lshift": kc == 56
+        case "rshift": kc == 60
+        default: kc == 56 || kc == 60
+        }
+        guard isAllowedShift else {
             shiftPressedAlone = false
             return false
         }
         if flags.contains(.shift) && !flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option) {
             shiftPressedAlone = true
+            shiftDownKeyCode = kc
             shiftDownTime = event.timestamp
             return false
         }
-        if !flags.contains(.shift) && shiftPressedAlone {
+        if !flags.contains(.shift) && shiftPressedAlone && shiftDownKeyCode == kc {
             shiftPressedAlone = false
             let elapsed = event.timestamp - shiftDownTime
             if elapsed < 0.45 {
@@ -302,6 +388,7 @@ final class XingYuInputController: IMKInputController {
     private func translateKeyEvent(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> (Int32, Int32)? {
         var mask: Int32 = 0
         if flags.contains(.shift) { mask |= (1 << 0) }
+        if flags.contains(.capsLock) { mask |= (1 << 1) }
         if flags.contains(.control) { mask |= (1 << 2) }
         if flags.contains(.option) { mask |= (1 << 3) }
 
@@ -335,14 +422,23 @@ final class XingYuInputController: IMKInputController {
     }
 
     private func bindPanelCallbacks() {
+        let boundGen = activationGen
         AppDelegate.candidatePanel.onSelectCandidate = { [weak self] idx, renderedRev in
-            guard let self = self, !self.clearOnSecureInputIfNeeded(), let client = self.activeClient else { return }
+            guard let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen,
+                  !self.clearOnSecureInputIfNeeded(),
+                  let client = self.resolvedClient() else { return }
             // B09B: Pass the exact rendered revision from the panel so async AI shifts cannot commit an unseen word
             let res = AppDelegate.sharedEngine.selectCandidate(index: idx, revision: renderedRev)
             self.applyState(res, to: client)
         }
         AppDelegate.candidatePanel.onCandidateAction = { [weak self] action, snap, renderedRev, idx, cand in
-            guard let self = self, !self.clearOnSecureInputIfNeeded(), let client = self.activeClient else { return }
+            guard let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen,
+                  !self.clearOnSecureInputIfNeeded(),
+                  let client = self.resolvedClient() else { return }
             guard renderedRev == self.lastRevision,
                   idx >= 0, idx < snap.candidates.count,
                   snap.candidates[idx].text == cand.text,
@@ -374,13 +470,79 @@ final class XingYuInputController: IMKInputController {
         }
     }
 
+    private static func utf16Offset(in text: String, utf8ByteOffset: Int) -> Int {
+        let clamped = min(max(0, utf8ByteOffset), text.utf8.count)
+        let utf8Idx = text.utf8.index(text.utf8.startIndex, offsetBy: clamped)
+        let utf16Idx = utf8Idx.samePosition(in: text.utf16) ?? text.utf16.endIndex
+        return text.utf16.distance(from: text.utf16.startIndex, to: utf16Idx)
+    }
+
+    private static func isValidScreenRect(_ rect: NSRect) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              !(rect.origin == .zero && rect.size == .zero) else {
+            return false
+        }
+        return NSScreen.screens.contains { screen in
+            let expanded = screen.frame.insetBy(dx: -80, dy: -80)
+            return expanded.intersects(rect) || expanded.contains(rect.origin)
+        }
+    }
+
+    private func resolveCaretRect(for client: any IMKTextInput, relIdx: Int) -> NSRect {
+        var lineRect = NSRect.zero
+        client.attributes(forCharacterIndex: relIdx, lineHeightRectangle: &lineRect)
+        if Self.isValidScreenRect(lineRect) {
+            return lineRect
+        }
+        if relIdx != 0 {
+            lineRect = .zero
+            client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+            if Self.isValidScreenRect(lineRect) {
+                return lineRect
+            }
+        }
+        // AP13: `firstRect(forCharacterRange:)` takes an absolute document UTF-16 offset, never composition-relative relIdx!
+        let marked = client.markedRange()
+        let absLocation: Int
+        if marked.location != NSNotFound {
+            let clampedRel = min(max(0, relIdx), marked.length)
+            absLocation = marked.location + clampedRel
+        } else {
+            let sel = client.selectedRange()
+            absLocation = (sel.location != NSNotFound) ? sel.location : 0
+        }
+        let firstRect = client.firstRect(forCharacterRange: NSRange(location: absLocation, length: 0), actualRange: nil)
+        if Self.isValidScreenRect(firstRect) {
+            return firstRect
+        }
+        if marked.location != NSNotFound && absLocation != marked.location {
+            let markedStartRect = client.firstRect(forCharacterRange: NSRange(location: marked.location, length: 0), actualRange: nil)
+            if Self.isValidScreenRect(markedStartRect) {
+                return markedStartRect
+            }
+        }
+        let mouse = NSEvent.mouseLocation
+        return NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
+    }
+
     private func applyState(_ res: KeyResult, to client: any IMKTextInput) {
+        let myGen = activationGen
         if let commit = res.commit, !commit.isEmpty {
+            // AP-06 + AP06-R2 + AP06-R3-01: Clear local composing state BEFORE synchronous insertText so re-entrant
+            // deactivateServer/commitComposition cannot double-commit rawInput, then re-verify session ownership!
+            if res.snapshot?.isComposing != true {
+                wasComposing = false
+                lastSnapshot = nil
+            }
             client.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
+            guard ownsSharedSession(myGen) else { return }
         }
         guard let snap = res.snapshot else {
-            lastSnapshot = nil
-            AppDelegate.candidatePanel.hide()
+            if ownsSharedSession(myGen) {
+                lastSnapshot = nil
+                AppDelegate.candidatePanel.hide()
+            }
             return
         }
         lastSnapshot = snap
@@ -388,6 +550,8 @@ final class XingYuInputController: IMKInputController {
 
         if snap.isComposing {
             let isPicker = (snap.rawInput == "/ac")
+            let utf16Len = snap.rawInput.utf16.count
+            let relIdx = isPicker ? 0 : Self.utf16Offset(in: snap.rawInput, utf8ByteOffset: snap.cursorPos)
             if !isPicker {
                 wasComposing = true
                 let marked = NSAttributedString(
@@ -396,24 +560,17 @@ final class XingYuInputController: IMKInputController {
                 )
                 client.setMarkedText(
                     marked,
-                    selectionRange: NSRange(location: snap.rawInput.utf16.count, length: 0),
+                    selectionRange: NSRange(location: min(relIdx, utf16Len), length: 0),
                     replacementRange: NSRange(location: NSNotFound, length: 0)
                 )
+                guard ownsSharedSession(myGen) else { return }
             }
-            // B07: IMKTextInput.attributes(forCharacterIndex:lineHeightRectangle:) expects a composition-relative UTF-16 index!
-            var lineRect = NSRect.zero
-            let relIdx = isPicker ? 0 : min(max(0, snap.cursorPos), snap.rawInput.utf16.count)
-            client.attributes(forCharacterIndex: relIdx, lineHeightRectangle: &lineRect)
-            if lineRect.origin == .zero && lineRect.size == .zero {
-                client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-            }
-            if lineRect.origin == .zero && lineRect.size == .zero {
-                let mouse = NSEvent.mouseLocation
-                lineRect = NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
-            }
+            // B07 + AP-09 + AP06-R2: Resolve caret rect and re-verify session ownership before showing shared panel!
+            let lineRect = resolveCaretRect(for: client, relIdx: relIdx)
+            guard ownsSharedSession(myGen) else { return }
             AppDelegate.candidatePanel.show(snapshot: snap, revision: res.revision, caretRect: lineRect)
         } else {
-            // B06: Only clear marked text when exiting active composition so idle text selections are NEVER clobbered!
+            // B06: Only clear marked text when exiting active composition without a commit (e.g. Backspace/Esc)
             if wasComposing {
                 wasComposing = false
                 client.setMarkedText(
@@ -421,6 +578,7 @@ final class XingYuInputController: IMKInputController {
                     selectionRange: NSRange(location: 0, length: 0),
                     replacementRange: NSRange(location: NSNotFound, length: 0)
                 )
+                guard ownsSharedSession(myGen) else { return }
             }
             AppDelegate.candidatePanel.hide()
         }

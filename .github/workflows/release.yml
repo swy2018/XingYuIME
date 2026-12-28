@@ -162,6 +162,21 @@ jobs:
             END {
               if (count == 0) { print "FAIL: no ELF LOAD segments"; exit 1 }
             }'
+          # AND09: Verify every Kotlin external fun in XingYuNative.kt is exported as an exact defined FUNC symbol in libxingyu_ffi.so!
+          mapfile -t KT_FNS < <(grep -oE 'external fun [A-Za-z0-9_]+' platforms/android/app/src/main/java/com/xingyuime/android/XingYuNative.kt | awk '{print $3}')
+          if (( ${#KT_FNS[@]} == 0 )); then
+            echo "FAIL: Zero Kotlin external fun declarations found in XingYuNative.kt"
+            exit 1
+          fi
+          DEFINED_FUNCS="$("${TOOLCHAIN}/llvm-readelf" --dyn-syms -W platforms/android/app/src/main/jniLibs/arm64-v8a/libxingyu_ffi.so | awk '$4 == "FUNC" && ($5 == "GLOBAL" || $5 == "WEAK") && $7 != "UND" { print $NF }')"
+          for fn_name in "${KT_FNS[@]}"; do
+            expected_sym="Java_com_xingyuime_android_XingYuNative_${fn_name}"
+            if ! grep -Fxq "${expected_sym}" <<< "${DEFINED_FUNCS}"; then
+              echo "FAIL: Missing exact defined JNI FUNC export ${expected_sym} in libxingyu_ffi.so"
+              exit 1
+            fi
+          done
+          echo "Verified ${#KT_FNS[@]}/${#KT_FNS[@]} exact JNI FUNC exports in libxingyu_ffi.so"
           (cd platforms/android && gradle assembleRelease --no-daemon -PxingyuVersionName="${VER}" -PxingyuVersionCode="${VER_CODE}")
           RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ZIP_LIST="$(unzip -l "${RAW_APK}")"
@@ -287,7 +302,8 @@ jobs:
             build
           PROD_DIR="platforms/apple/build/macos/Build/Products/Release"
           APP="${PROD_DIR}/XingYuIME.app"
-          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64 x86_64
+          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64
+          lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch x86_64
           test -f "${APP}/Contents/Resources/LICENSE"
           test -f "${APP}/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -f "${APP}/Contents/Resources/PRIVACY.md"
@@ -419,20 +435,32 @@ jobs:
           sha256sum "${FINAL_FILES[@]}" > SHA256SUMS.txt
           sha256sum "${win_setup}" > "${win_setup}.sha256"
           sha256sum "${android_apk}" > "${android_apk}.sha256"
+          sha256sum "${macos_zip}" > "${macos_zip}.sha256"
           sha256sum -c SHA256SUMS.txt
           sha256sum -c "${win_setup}.sha256"
           sha256sum -c "${android_apk}.sha256"
+          sha256sum -c "${macos_zip}.sha256"
 
-          # REL03: Explicitly disclose ephemeral community Android signing when applicable so users never hit silent upgrade failure.
+          # CI01 + CI03 + REL03: Match Android & macOS update notes strictly to the actual signed vs unsigned assets.
+          if [[ "${android_apk}" == *-community.apk ]]; then
+            ANDROID_UPDATE_NOTE="社区临时签名版，后续升级需先卸载旧版并备份/同步个人词库"
+          else
+            ANDROID_UPDATE_NOTE="支持应用内 SHA-256 校验覆盖自更新"
+          fi
+          if [[ "${macos_zip}" == *-signed-notarized.zip ]]; then
+            MACOS_UPDATE_NOTE="已通过 Apple Developer ID 签名与公证，支持应用内 SHA-256 与签名公证校验自更新"
+          else
+            MACOS_UPDATE_NOTE="未签名开发构建（不含 Apple 公证票据，不支持应用内自动更新，需手动安装放行）"
+          fi
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           cat > "${NOTES_FILE}" <<EOF
           ## 星语输入法 XingYu IME ${RELEASE_TAG}
 
           - **官方网站 (Website)**: https://swy2018.github.io/XingYuIME/
-          - **Windows 10/11 (x64 + x86 WoW64)**: 推荐下载单文件安装向导 \`${win_setup}\`（自动注册 64 位与 32 位 TSF 输入法、保留个人词库），或绿色包 \`${win_zip}\`。
-          - **macOS 13+ Universal2 (Apple Silicon + Intel)**: 下载 \`${macos_zip}\`，解压将 \`XingYuIME.app\` 放入 \`~/Library/Input Methods/\` 后注销重登启用。
-          - **Android 9–16 (arm64-v8a · 16KB 对齐)**: 下载 \`${android_apk}\`。
-          - **iPhone & iPad**: 详见仓库 \`platforms/apple/APP_STORE_SUBMISSION.md\`。
+          - **Windows 10/11 (x64 + x86 WoW64)**: 推荐下载单文件安装向导 \`${win_setup}\`（自动注册 64 位与 32 位 TSF 输入法、保留个人词库、支持应用内 SHA-256 校验自更新），或绿色包 \`${win_zip}\`。
+          - **macOS 13+ Universal2 (Apple Silicon + Intel)**: 下载 \`${macos_zip}\`，解压将 \`XingYuIME.app\` 放入 \`~/Library/Input Methods/\` 后注销重登启用（${MACOS_UPDATE_NOTE}）。
+          - **Android 9–16 (arm64-v8a · 16KB 对齐)**: 下载 \`${android_apk}\`（${ANDROID_UPDATE_NOTE}）。
+          - **iPhone & iPad**: 请直接前往 Apple App Store 下载（$0.99 一次性买断，无广告、无订阅、无遥测）：https://apps.apple.com/app/id6853008420。
           EOF
           if [[ "${android_apk}" == *-community.apk ]]; then
             cat >> "${NOTES_FILE}" <<'EOF'
@@ -441,9 +469,15 @@ jobs:
           EOF
           fi
 
-          gh release create "${RELEASE_TAG}" --verify-tag --notes-file "${NOTES_FILE}" --title "星语输入法 XingYu IME ${RELEASE_TAG}" \
+          # CI02: Mark alpha/beta/rc tags explicitly as prerelease and never promote them to Latest!
+          RELEASE_FLAGS=()
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease --latest=false)
+          fi
+
+          gh release create "${RELEASE_TAG}" --verify-tag "${RELEASE_FLAGS[@]}" --notes-file "${NOTES_FILE}" --title "星语输入法 XingYu IME ${RELEASE_TAG}" \
             "${win_setup}" "${win_setup}.sha256" \
             "${win_zip}" \
             "${android_apk}" "${android_apk}.sha256" \
-            "${macos_zip}" \
+            "${macos_zip}" "${macos_zip}.sha256" \
             SHA256SUMS.txt

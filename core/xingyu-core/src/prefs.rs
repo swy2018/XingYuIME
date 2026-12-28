@@ -126,11 +126,20 @@ impl CandidatePrefStore {
 
     fn next_local_ts(&self, sc: &str, cd: &str, word_opt: Option<&str>) -> i64 {
         let mut max_existing = 0i64;
-        for rec in self.records.values() {
-            if rec.schema_id == sc && rec.code == cd {
-                if word_opt.map(|w| rec.word == w).unwrap_or(true) {
-                    max_existing = max_existing.max(rec.updated_at_ms);
+        if let Some(w) = word_opt {
+            if let Some(rec) = self
+                .records
+                .get(&(sc.to_string(), cd.to_string(), w.to_string()))
+            {
+                max_existing = rec.updated_at_ms;
+            }
+        } else {
+            let start = (sc.to_string(), cd.to_string(), String::new());
+            for ((k_sc, k_cd, _), rec) in self.records.range(start..) {
+                if k_sc != sc || k_cd != cd {
+                    break;
                 }
+                max_existing = max_existing.max(rec.updated_at_ms);
             }
         }
         now_ms().max(max_existing.saturating_add(1))
@@ -199,17 +208,21 @@ impl CandidatePrefStore {
         let target_pos = new_pos.clamp(1, MAX_PIN_SLOT);
         let ts = self.next_local_ts(&sc, &cd, None);
 
-        let mut active_pins: Vec<(String, u16)> = self
-            .records
-            .values()
-            .filter(|r| r.schema_id == sc && r.code == cd && r.word != wd)
-            .filter_map(|r| match r.op {
-                PrefOp::Pin(slot) if slot >= 1 && slot <= MAX_PIN_SLOT => {
-                    Some((r.word.clone(), slot))
+        let start = (sc.clone(), cd.clone(), String::new());
+        let mut active_pins: Vec<(String, u16)> = Vec::new();
+        for ((k_sc, k_cd, _), r) in self.records.range(start..) {
+            if k_sc != &sc || k_cd != &cd {
+                break;
+            }
+            if r.word == wd {
+                continue;
+            }
+            if let PrefOp::Pin(slot) = r.op {
+                if (1..=MAX_PIN_SLOT).contains(&slot) {
+                    active_pins.push((r.word.clone(), slot));
                 }
-                _ => None,
-            })
-            .collect();
+            }
+        }
 
         if let Some(sw) = swap_word
             .map(sanitize_pref_token)
@@ -371,21 +384,26 @@ impl CandidatePrefStore {
         code: &str,
         raw: Vec<CandidateItem>,
     ) -> Vec<(CandidateItem, usize)> {
+        if self.records.is_empty() {
+            return raw.into_iter().enumerate().map(|(i, c)| (c, i)).collect();
+        }
         let sc = sanitize_pref_token(schema_id);
         let cd = sanitize_pref_token(code);
         let mut deleted: HashSet<&str> = HashSet::new();
         let mut pins: Vec<(&str, u16)> = Vec::new();
-        for rec in self.records.values() {
-            if rec.schema_id == sc && rec.code == cd {
-                match rec.op {
-                    PrefOp::Delete => {
-                        deleted.insert(rec.word.as_str());
-                    }
-                    PrefOp::Pin(slot) if slot >= 1 && slot <= MAX_PIN_SLOT => {
-                        pins.push((rec.word.as_str(), slot));
-                    }
-                    _ => {}
+        let start = (sc.clone(), cd.clone(), String::new());
+        for ((k_sc, k_cd, _), rec) in self.records.range(start..) {
+            if k_sc != &sc || k_cd != &cd {
+                break;
+            }
+            match rec.op {
+                PrefOp::Delete => {
+                    deleted.insert(rec.word.as_str());
                 }
+                PrefOp::Pin(slot) if slot >= 1 && slot <= MAX_PIN_SLOT => {
+                    pins.push((rec.word.as_str(), slot));
+                }
+                _ => {}
             }
         }
         if deleted.is_empty() && pins.is_empty() {

@@ -58,6 +58,7 @@ bool FloatingBarWindow::Create(HINSTANCE hinst) {
 
 void FloatingBarWindow::ReleaseDeviceResources() {
     if (d2d_ctx_) d2d_ctx_->SetTarget(nullptr);
+    brush_.Reset();
     swap_chain_.Reset();
     dcomp_visual_.Reset();
     dcomp_target_.Reset();
@@ -69,6 +70,10 @@ void FloatingBarWindow::ReleaseDeviceResources() {
     d3d_dev_.Reset();
     win_w_ = 0;
     win_h_ = 0;
+    last_draw_x_ = INT_MIN;
+    last_draw_y_ = INT_MIN;
+    last_swp_w_ = 0;
+    last_swp_h_ = 0;
     ready_ = false;
 }
 
@@ -122,15 +127,25 @@ bool FloatingBarWindow::InitDeviceResources() {
 
 bool FloatingBarWindow::RebuildSwapChain(int w, int h) {
     if (!ready_ || !dxgi_dev_ || !d2d_ctx_ || !dcomp_visual_ || !dcomp_dev_ || w <= 0 || h <= 0) return false;
-    if (swap_chain_ && win_w_ == w && win_h_ == h) return true;
+    if (d3d_dev_ && d3d_dev_->GetDeviceRemovedReason() != S_OK) {
+        ReleaseDeviceResources();
+        return false;
+    }
+    if (swap_chain_ && win_w_ == w && win_h_ == h) {
+        d2d_ctx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+        return true;
+    }
 
     d2d_ctx_->SetTarget(nullptr);
     swap_chain_.Reset();
 
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
-    if (FAILED(dxgi_dev_->GetAdapter(&adapter))) return false;
-    if (FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), &factory))) return false;
+    if (FAILED(dxgi_dev_->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), &factory))) {
+        ReleaseDeviceResources();
+        return false;
+    }
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = static_cast<UINT>(w);
@@ -142,22 +157,30 @@ bool FloatingBarWindow::RebuildSwapChain(int w, int h) {
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
 
-    if (FAILED(factory->CreateSwapChainForComposition(dxgi_dev_.Get(), &desc, nullptr, &swap_chain_))) return false;
+    if (FAILED(factory->CreateSwapChainForComposition(dxgi_dev_.Get(), &desc, nullptr, &swap_chain_))) {
+        ReleaseDeviceResources();
+        return false;
+    }
     ComPtr<IDXGISurface> surface;
-    if (FAILED(swap_chain_->GetBuffer(0, __uuidof(IDXGISurface), &surface))) { swap_chain_.Reset(); return false; }
+    if (FAILED(swap_chain_->GetBuffer(0, __uuidof(IDXGISurface), &surface))) {
+        ReleaseDeviceResources();
+        return false;
+    }
 
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         static_cast<float>(dpi_), static_cast<float>(dpi_));
     ComPtr<ID2D1Bitmap1> bmp;
-    if (FAILED(d2d_ctx_->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &bmp))) { swap_chain_.Reset(); return false; }
+    if (FAILED(d2d_ctx_->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &bmp))) {
+        ReleaseDeviceResources();
+        return false;
+    }
     d2d_ctx_->SetTarget(bmp.Get());
     d2d_ctx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
 
     if (FAILED(dcomp_visual_->SetContent(swap_chain_.Get())) || FAILED(dcomp_dev_->Commit())) {
-        d2d_ctx_->SetTarget(nullptr);
-        swap_chain_.Reset();
+        ReleaseDeviceResources();
         return false;
     }
     win_w_ = w;
@@ -204,16 +227,18 @@ void FloatingBarWindow::ComputeLayout(int& out_w, int& out_h) {
     out_h = static_cast<int>(std::ceil((kBarHeight + kBarOuterPad * 2.0f) * scale));
 }
 
-void FloatingBarWindow::Render() {
-    if (!d2d_ctx_ || !swap_chain_) return;
+bool FloatingBarWindow::Render() {
+    if (!d2d_ctx_ || !swap_chain_) return false;
     d2d_ctx_->BeginDraw();
     d2d_ctx_->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(d2d_ctx_->CreateSolidColorBrush(theme_.panel_bg, &brush)) || !brush) {
-        d2d_ctx_->EndDraw();
-        return;
+    if (!brush_) {
+        if (FAILED(d2d_ctx_->CreateSolidColorBrush(theme_.panel_bg, &brush_)) || !brush_) {
+            d2d_ctx_->EndDraw();
+            return false;
+        }
     }
+    ID2D1SolidColorBrush* brush = brush_.Get();
 
     float radius = kBarHeight * 0.5f;
     float vis_alpha = edge_tucked_ ? 0.52f : opacity_;
@@ -223,20 +248,20 @@ void FloatingBarWindow::Render() {
         D2D1::RectF(pill_rect_.left, pill_rect_.top + 2.0f, pill_rect_.right, pill_rect_.bottom + 3.5f),
         radius, radius);
     brush->SetColor(D2D1::ColorF(0.04f, 0.08f, 0.16f, edge_tucked_ ? 0.08f : 0.18f));
-    d2d_ctx_->FillRoundedRectangle(sh_rr, brush.Get());
+    d2d_ctx_->FillRoundedRectangle(sh_rr, brush);
 
     // Capsule surface
     D2D1_ROUNDED_RECT main_rr = D2D1::RoundedRect(pill_rect_, radius, radius);
     brush->SetColor(ScaleAlpha(theme_.panel_bg, vis_alpha));
-    d2d_ctx_->FillRoundedRectangle(main_rr, brush.Get());
+    d2d_ctx_->FillRoundedRectangle(main_rr, brush);
     brush->SetColor(ScaleAlpha(theme_.panel_border, vis_alpha));
-    d2d_ctx_->DrawRoundedRectangle(main_rr, brush.Get(), 1.0f);
+    d2d_ctx_->DrawRoundedRectangle(main_rr, brush, 1.0f);
 
     // Brand star drag handle on left
     D2D1_RECT_F star_rc = D2D1::RectF(pill_rect_.left + 5.0f, pill_rect_.top + 4.0f, pill_rect_.left + 25.0f, pill_rect_.bottom - 4.0f);
     brush->SetColor(ScaleAlpha(theme_.accent_color, vis_alpha));
     if (fmt_brand_) {
-        d2d_ctx_->DrawText(L"✦", 1, fmt_brand_.Get(), star_rc, brush.Get());
+        d2d_ctx_->DrawText(L"✦", 1, fmt_brand_.Get(), star_rc, brush);
     }
 
     for (size_t i = 0; i < buttons_.size(); ++i) {
@@ -245,22 +270,46 @@ void FloatingBarWindow::Render() {
         D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 12.0f, 12.0f);
         if (hov) {
             brush->SetColor(ScaleAlpha(theme_.pill_hover_bg, vis_alpha));
-            d2d_ctx_->FillRoundedRectangle(brr, brush.Get());
+            d2d_ctx_->FillRoundedRectangle(brr, brush);
         } else if (b.accent) {
             brush->SetColor(ScaleAlpha(theme_.accent_color, 0.15f * vis_alpha));
-            d2d_ctx_->FillRoundedRectangle(brr, brush.Get());
+            d2d_ctx_->FillRoundedRectangle(brr, brush);
         }
         brush->SetColor(ScaleAlpha(b.accent ? theme_.accent_color : theme_.text_color, vis_alpha));
         if (fmt_btn_) {
-            d2d_ctx_->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_btn_.Get(), b.rect, brush.Get());
+            d2d_ctx_->DrawText(b.label.c_str(), static_cast<UINT32>(b.label.size()), fmt_btn_.Get(), b.rect, brush);
         }
     }
 
-    d2d_ctx_->EndDraw();
-    swap_chain_->Present(1, 0);
+    HRESULT hr_end = d2d_ctx_->EndDraw();
+    HRESULT hr_pres = SUCCEEDED(hr_end) ? swap_chain_->Present(0, 0) : hr_end;
+    if (hr_end == D2DERR_RECREATE_TARGET ||
+        hr_end == DXGI_ERROR_DEVICE_REMOVED ||
+        hr_end == DXGI_ERROR_DEVICE_RESET ||
+        hr_pres == DXGI_ERROR_DEVICE_REMOVED ||
+        hr_pres == DXGI_ERROR_DEVICE_RESET ||
+        hr_pres == DXGI_ERROR_DEVICE_HUNG) {
+        static thread_local bool recovering = false;
+        if (!recovering) {
+            recovering = true;
+            ReleaseDeviceResources();
+            bool ok = false;
+            if (InitDeviceResources() && cfg_.show_floating_bar && !suppressed_) {
+                int w = 0, h = 0;
+                ComputeLayout(w, h);
+                if (RebuildSwapChain(w, h) && Render()) {
+                    SnapAndClampPosition(true);
+                    ok = true;
+                }
+            }
+            recovering = false;
+            return ok;
+        }
+    }
+    return SUCCEEDED(hr_end) && SUCCEEDED(hr_pres);
 }
 
-void FloatingBarWindow::SnapAndClampPosition() {
+void FloatingBarWindow::SnapAndClampPosition(bool force_pos) {
     if (!hwnd_ || win_w_ <= 0 || win_h_ <= 0) return;
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -275,32 +324,73 @@ void FloatingBarWindow::SnapAndClampPosition() {
     if (GetMonitorInfoW(mon, &mi)) {
         work = mi.rcWork;
     }
-    pos_x_ = std::clamp(pos_x_, static_cast<int>(work.left), static_cast<int>(work.right) - win_w_);
-    pos_y_ = std::clamp(pos_y_, static_cast<int>(work.top), static_cast<int>(work.bottom) - win_h_);
+    int max_x = std::max<int>(static_cast<int>(work.left), static_cast<int>(work.right) - win_w_);
+    int max_y = std::max<int>(static_cast<int>(work.top), static_cast<int>(work.bottom) - win_h_);
+    pos_x_ = std::clamp(pos_x_, static_cast<int>(work.left), max_x);
+    pos_y_ = std::clamp(pos_y_, static_cast<int>(work.top), max_y);
 
     int draw_x = pos_x_;
     if (cfg_.auto_hide_edge && edge_tucked_) {
         if (pos_x_ <= work.left + 12) draw_x = work.left - win_w_ + 28;
         else if (pos_x_ + win_w_ >= work.right - 12) draw_x = work.right - 28;
     }
-    SetWindowPos(hwnd_, HWND_TOPMOST, draw_x, pos_y_, win_w_, win_h_, SWP_NOACTIVATE);
+    if (force_pos || draw_x != last_draw_x_ || pos_y_ != last_draw_y_ || win_w_ != last_swp_w_ || win_h_ != last_swp_h_) {
+        SetWindowPos(hwnd_, HWND_TOPMOST, draw_x, pos_y_, win_w_, win_h_, SWP_NOACTIVATE | SWP_NOREDRAW);
+        last_draw_x_ = draw_x;
+        last_draw_y_ = pos_y_;
+        last_swp_w_ = win_w_;
+        last_swp_h_ = win_h_;
+    }
+}
+
+void FloatingBarWindow::HideAndScheduleRecovery() {
+    if (visible_ && hwnd_) {
+        ShowWindow(hwnd_, SW_HIDE);
+        visible_ = false;
+    }
+    if (hwnd_ && !recover_armed_ && recover_attempts_ < 6) {
+        if (SetTimer(hwnd_, kRecoverTimerId, 500, nullptr) != 0) {
+            recover_armed_ = true;
+            ++recover_attempts_;
+        }
+    }
+}
+
+void FloatingBarWindow::RenderOrRecover() {
+    if (!Render()) {
+        HideAndScheduleRecovery();
+    }
 }
 
 void FloatingBarWindow::RefreshVisibility() {
-    if (!hwnd_ || !ready_) return;
+    if (!hwnd_) return;
     if (!cfg_.show_floating_bar || suppressed_) {
-        ShowWindow(hwnd_, SW_HIDE);
+        if (visible_) {
+            ShowWindow(hwnd_, SW_HIDE);
+            visible_ = false;
+        }
+        return;
+    }
+    if (!ready_ && !InitDeviceResources()) {
+        HideAndScheduleRecovery();
         return;
     }
     int w = 0, h = 0;
     ComputeLayout(w, h);
-    if (!RebuildSwapChain(w, h)) {
-        ShowWindow(hwnd_, SW_HIDE);
+    if (!RebuildSwapChain(w, h) || !Render()) {
+        HideAndScheduleRecovery();
         return;
     }
-    SnapAndClampPosition();
-    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-    Render();
+    if (recover_armed_ && hwnd_) {
+        KillTimer(hwnd_, kRecoverTimerId);
+    }
+    recover_armed_ = false;
+    recover_attempts_ = 0;
+    SnapAndClampPosition(!visible_);
+    if (!visible_) {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        visible_ = true;
+    }
 }
 
 void FloatingBarWindow::ApplyStyle(const FloatingBarConfig& cfg, const VisualTheme& theme, float opacity) {
@@ -308,17 +398,28 @@ void FloatingBarWindow::ApplyStyle(const FloatingBarConfig& cfg, const VisualThe
     theme_ = theme;
     opacity_ = std::clamp(opacity, 0.55f, 1.0f);
     if (!cfg_.auto_hide_edge) edge_tucked_ = false;
+    recover_attempts_ = 0;
     RefreshVisibility();
 }
 
 void FloatingBarWindow::UpdateStatus(const FloatingBarStatus& st) {
+    // WIN13: Only skip refresh when device is healthy and visibility matches expected state!
+    bool want_visible = cfg_.show_floating_bar && !suppressed_;
+    if (status_initialized_ && status_ == st && ready_ && visible_ == want_visible) return;
     status_ = st;
+    status_initialized_ = true;
     RefreshVisibility();
 }
 
 void FloatingBarWindow::SetSuppressed(bool suppressed) {
-    if (suppressed_ == suppressed) return;
+    bool want_visible = cfg_.show_floating_bar && !suppressed;
+    bool changed = (suppressed_ != suppressed);
+    // R3-19: Only reset recovery retry budget when suppression state actually changes (never bypass 6-retry cap!)
+    if (!changed && (!want_visible || (ready_ && visible_) || recover_armed_)) return;
     suppressed_ = suppressed;
+    if (changed) {
+        recover_attempts_ = 0;
+    }
     RefreshVisibility();
 }
 
@@ -342,13 +443,21 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return MA_NOACTIVATE;
 
     case WM_DPICHANGED: {
-        dpi_ = HIWORD(wp);
+        UINT new_dpi = HIWORD(wp);
+        if (new_dpi == 0) new_dpi = 96;
+        dpi_ = new_dpi;
         if (auto* suggested = reinterpret_cast<const RECT*>(lp)) {
             pos_x_ = suggested->left;
             pos_y_ = suggested->top;
             has_pos_ = true;
         }
+        if (in_dpi_change_ || !cfg_.show_floating_bar || suppressed_) {
+            return 0;
+        }
+        in_dpi_change_ = true;
+        last_draw_x_ = INT_MIN;
         RefreshVisibility();
+        in_dpi_change_ = false;
         return 0;
     }
 
@@ -369,7 +478,7 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (edge_tucked_) {
             edge_tucked_ = false;
             SnapAndClampPosition();
-            Render();
+            RenderOrRecover();
         }
         if (dragging_) {
             POINT cur{};
@@ -390,7 +499,7 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (nh != hovered_btn_) {
             hovered_btn_ = nh;
-            Render();
+            RenderOrRecover();
         }
         return 0;
     }
@@ -399,7 +508,7 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         tracking_mouse_ = false;
         if (hovered_btn_ != -1) {
             hovered_btn_ = -1;
-            Render();
+            RenderOrRecover();
         }
         if (cfg_.auto_hide_edge && !dragging_) {
             SetTimer(hwnd_, kEdgeHideTimerId, 450, nullptr);
@@ -412,8 +521,12 @@ LRESULT FloatingBarWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (!tracking_mouse_ && cfg_.auto_hide_edge) {
                 edge_tucked_ = true;
                 SnapAndClampPosition();
-                Render();
+                RenderOrRecover();
             }
+        } else if (wp == kRecoverTimerId) {
+            KillTimer(hwnd_, kRecoverTimerId);
+            recover_armed_ = false;
+            RefreshVisibility();
         }
         return 0;
 

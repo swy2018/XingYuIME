@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use tokio::runtime::Runtime;
 use unicode_segmentation::UnicodeSegmentation;
@@ -122,6 +122,52 @@ fn split_graphemes(s: &str) -> Vec<&str> {
     s.graphemes(true).collect()
 }
 
+fn is_active_url_prefix(lower: &str) -> bool {
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("file:/")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+}
+
+fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let active_url = is_active_url_prefix(&lower);
+    if active_url {
+        // Note: Exclude '[' and ']' because wanxiang_pro's lua_processor@*wanxiang.super_processor
+        // runs before recognizer and interprets '['/']' as select-first/last-char, destroying the URL!
+        return matches!(
+            next_ch,
+            ':' | '.'
+                | '/'
+                | '?'
+                | '='
+                | '&'
+                | '#'
+                | '%'
+                | '+'
+                | '~'
+                | ';'
+                | '@'
+                | '-'
+                | '_'
+                | '!'
+                | '$'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | ','
+        );
+    }
+    match next_ch {
+        ':' => matches!(lower.as_str(), "http" | "https" | "ftp" | "mailto" | "file"),
+        '.' => lower.contains('@') || lower.contains('.') || lower == "www",
+        _ => false,
+    }
+}
+
 /// PRIV01: Deterministic per-account personal data directory isolating `candidate_prefs.json`,
 /// `builtin_user_freq.json`, and `custom_phrases.json` between logged-out (`data_dir`) and
 /// each signed-in `(server_url, user_id)` account (`data_dir/profiles/<hash16>`).
@@ -210,6 +256,31 @@ pub fn clear_scoped_sync_cursor(
     settings::atomic_write_bytes(&path, &bytes)
 }
 
+fn is_valid_profile_marker(s: &str) -> bool {
+    if s == "local" {
+        return true;
+    }
+    s.starts_with("acct_") && s.len() == 21 && s[5..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// AP02: Strictly distinguish NotFound (defaults to `"local"`) from I/O errors or corrupt marker content
+/// so profile reloads NEVER mistakenly treat two accounts as the same profile and merge frequencies!
+fn read_active_profile_marker(data_dir: &Path) -> Result<String, String> {
+    let path = data_dir.join("active_profile_key.txt");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if is_valid_profile_marker(trimmed) {
+                Ok(trimmed.to_string())
+            } else {
+                Err("active_profile_key.txt 内容格式无效".into())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("local".to_string()),
+        Err(e) => Err(format!("读取 active_profile_key.txt 失败: {e}")),
+    }
+}
+
 #[derive(Default)]
 struct AiOverlayState {
     candidates: Vec<CandidateItem>,
@@ -224,13 +295,17 @@ pub struct XingYuCore {
     pub prefs: CandidatePrefStore,
     pub rime: Option<RimeEngine>,
     pub builtin: BuiltinEngine,
-    pub ai: Arc<AiClient>,
-    pub sync: SyncClient,
+    /// AP-20: Lazily constructed on first AI/async call so iOS Keyboard Extension pays zero idle thread/TLS RSS.
+    ai_lazy: OnceLock<Arc<AiClient>>,
+    rt_lazy: OnceLock<Runtime>,
     pub session: Option<AuthSession>,
     pub session_gen: u64,
+    /// DICT01: Monotonic epoch bumped on every extra-dict install/remove/drop/reload to discard stale off-lock loads.
+    pub extra_dict_epoch: u64,
+    /// AP02: Tracks `active_profile_key.txt` so in-place sandbox profile switches cleanly reset in-memory user_freq.
+    active_profile_marker: String,
     pub sync_rev: i64,
     pub prefs_sync_rev: i64,
-    pub rt: Runtime,
     ai_overlay: Arc<Mutex<AiOverlayState>>,
     state_revision: Arc<AtomicU64>,
     wake_cb: Arc<WakeRegistry>,
@@ -281,11 +356,6 @@ impl XingYuCore {
         let sync_rev = cursor.sync_rev;
         let prefs_sync_rev = cursor.prefs_sync_rev;
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-
         let last_cn = if settings.input.schema_id == "jaroomaji" {
             "wanxiang_pro".to_string()
         } else {
@@ -306,13 +376,15 @@ impl XingYuCore {
             prefs,
             rime: None,
             builtin,
-            ai: Arc::new(AiClient::new()),
-            sync: SyncClient::with_lan_http(false),
+            ai_lazy: OnceLock::new(),
+            rt_lazy: OnceLock::new(),
             session,
             session_gen: 1,
+            extra_dict_epoch: 1,
+            active_profile_marker: read_active_profile_marker(data_dir)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
             sync_rev,
             prefs_sync_rev,
-            rt,
             ai_overlay: Arc::new(Mutex::new(AiOverlayState::default())),
             state_revision: Arc::new(AtomicU64::new(1)),
             wake_cb: Arc::new(WakeRegistry::default()),
@@ -326,6 +398,45 @@ impl XingYuCore {
             last_was_digit: false,
             ephemeral_no_learn: false,
         })
+    }
+
+    pub fn ai_client(&self) -> Arc<AiClient> {
+        self.ai_lazy.get_or_init(|| Arc::new(AiClient::new())).clone()
+    }
+
+    pub fn runtime(&self) -> std::io::Result<&Runtime> {
+        if let Some(rt) = self.rt_lazy.get() {
+            return Ok(rt);
+        }
+        #[cfg(target_os = "ios")]
+        let workers = 1usize;
+        #[cfg(not(target_os = "ios"))]
+        let workers = 2usize;
+        let built = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()?;
+        let _ = self.rt_lazy.set(built);
+        Ok(self.rt_lazy.get().expect("rt_lazy initialized"))
+    }
+
+    /// DICT02 + LOCK01: Only invalidate candidate history & bump revision if extra dicts were actually loaded;
+    /// returns evicted maps + `(wake_cb, rev)` so callers drop memory and fire UI wake OUTSIDE the core mutex!
+    pub fn drop_extra_dicts_memory(
+        &mut self,
+    ) -> Option<(
+        (
+            HashMap<String, Vec<(String, u32)>>,
+            HashMap<String, Vec<(String, u32)>>,
+        ),
+        Arc<WakeRegistry>,
+        u64,
+    )> {
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
+        let old_maps = self.builtin.clear_extra_dicts_memory()?;
+        self.displayed_history.clear();
+        let rev = self.bump_revision();
+        Some((old_maps, self.wake_cb.clone(), rev))
     }
 
     pub fn bump_revision(&self) -> u64 {
@@ -349,15 +460,17 @@ impl XingYuCore {
     }
 
     pub fn list_extra_dicts(&self) -> Vec<ExtraDictStatus> {
-        extra_dicts::list_extra_dicts(
+        extra_dicts::list_extra_dicts_with_loaded(
             &self.data_dir,
             self.settings.dict.use_extended_dicts,
             &self.settings.dict.enabled_extra_dicts,
+            Some(self.builtin.loaded_extra_stats()),
         )
     }
 
     pub fn install_extra_dict_blocking(&mut self, id: &str) -> Result<ExtraDictStatus, String> {
-        let status = self.rt.block_on(extra_dicts::install_extra_dict(&self.data_dir, id))?;
+        let rt = self.runtime().map_err(|e| format!("初始化运行时失败: {e}"))?;
+        let status = rt.block_on(extra_dicts::install_extra_dict(&self.data_dir, id))?;
         if !self.settings.dict.enabled_extra_dicts.iter().any(|x| x == id) {
             self.settings.dict.enabled_extra_dicts.push(id.to_string());
         }
@@ -388,6 +501,7 @@ impl XingYuCore {
             let _ = self.save_settings();
             return Err(e);
         }
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
         self.builtin.reload_extra_dicts(
             &self.data_dir,
             self.settings.dict.use_extended_dicts,
@@ -513,7 +627,7 @@ impl XingYuCore {
                 schema_compiler::mark_deployed_hash(user_dir, &prep.hash)
                     .map_err(|e| EngineError::InitFailed(format!("保存部署标记失败: {e}")))?;
             }
-        } else if has_dicts {
+        } else if has_dicts && !schema_compiler::has_cached_build(user_dir, &prep.hash) {
             let _ = schema_compiler::save_cached_build(user_dir, &prep.hash);
         }
         self.rime_dll_path = Some(dll_path.to_path_buf());
@@ -525,7 +639,56 @@ impl XingYuCore {
         Ok(())
     }
 
+    /// DICT02: Redeploy Rime extra-dict configuration independently without touching BuiltinEngine maps.
+    pub fn deploy_rime_only(&mut self) -> Result<(), String> {
+        let Some(user_dir) = self.rime_user_dir.clone() else {
+            return Ok(());
+        };
+        let has_dicts = user_dir.join("dicts").is_dir()
+            || self
+                .rime_shared_dir
+                .as_ref()
+                .map(|d| d.join("dicts").is_dir())
+                .unwrap_or(false);
+        let prep = schema_compiler::prepare_rime_user_config_with_extras(
+            &user_dir,
+            &self.settings,
+            Some(&self.data_dir),
+            self.rime_shared_dir.as_deref(),
+        )
+        .map_err(|e| format!("写入方案配置失败: {e}"))?;
+        if prep.needs_deploy && has_dicts {
+            let Some(r) = self.rime.as_mut() else {
+                return Err("librime 引擎未就绪，无法部署方案".into());
+            };
+            if schema_compiler::restore_cached_build(&user_dir, &prep.hash)
+                && r.reinit_session().is_ok()
+                && r.has_valid_session()
+            {
+                schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
+                    .map_err(|e| format!("写入部署标记失败: {e}"))?;
+            } else {
+                r.deploy_workspace(true)?;
+                if !r.has_valid_session() {
+                    return Err("部署后会话失效".into());
+                }
+                let _ = schema_compiler::save_cached_build(&user_dir, &prep.hash);
+                schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
+                    .map_err(|e| format!("写入部署标记失败: {e}"))?;
+            }
+            self.displayed_history.clear();
+            self.bump_revision();
+        }
+        Ok(())
+    }
+
     pub fn reload_from_disk(&mut self) -> Result<(), String> {
+        self.reload_from_disk_ex(true)
+    }
+
+    pub fn reload_from_disk_ex(&mut self, reload_builtin_extra_dicts: bool) -> Result<(), String> {
+        // AP02: Validate active_profile_key.txt FIRST before mutating any state!
+        let new_profile_marker = read_active_profile_marker(&self.data_dir)?;
         let prev_settings = self.settings.clone();
         let prev_prefs = self.prefs.clone();
         // NEW-SYNC02 + NEW-PRIV04: Parse existing settings.json strictly, and if signed in (`auth_session.json` exists)
@@ -683,13 +846,24 @@ impl XingYuCore {
         }
         self.sync_rev = new_cursor.sync_rev;
         self.prefs_sync_rev = new_cursor.prefs_sync_rev;
+        let profile_marker_changed = new_profile_marker != self.active_profile_marker;
+        self.active_profile_marker = new_profile_marker;
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
         self.builtin.switch_user_freq_dir(&new_profile_dir);
-        self.builtin.reload_extra_dicts(
-            &self.data_dir,
-            self.settings.dict.use_extended_dicts,
-            &self.settings.dict.enabled_extra_dicts,
-        );
-        self.builtin.reload_user_freq_from_disk();
+        if reload_builtin_extra_dicts {
+            self.builtin.reload_extra_dicts(
+                &self.data_dir,
+                self.settings.dict.use_extended_dicts,
+                &self.settings.dict.enabled_extra_dicts,
+            );
+        }
+        if profile_marker_changed {
+            // AP02: In-place profile switch (same sandbox path): replace in-memory user_freq cleanly, NEVER merge!
+            self.builtin.clear();
+            self.builtin.replace_user_freq_from_disk();
+        } else {
+            self.builtin.reload_user_freq_from_disk();
+        }
         self.apply_runtime_options(preserved_ascii);
         if let Some((was_ja, was_tw)) = preserved_runtime_schema {
             if let Some(r) = self.rime.as_mut() {
@@ -779,8 +953,19 @@ impl XingYuCore {
 
     /// Dedicated Shift tap handler: commits raw ASCII if composing (per setting) and toggles CN/EN.
     pub fn handle_shift_tap(&mut self) -> Option<String> {
+        // SHIFT01: Honor explicit cn_en_switch setting; ignore Shift tap when configured as "none" or "ctrl"
+        if !matches!(
+            self.settings.hotkeys.cn_en_switch.as_str(),
+            "shift" | "lshift" | "rshift"
+        ) {
+            return None;
+        }
         let mut commit = None;
         let next_ascii = if let Some(r) = self.rime.as_mut() {
+            // KEY02: Explicitly exit accent picker before toggling ASCII mode so ordinary keys aren't swallowed!
+            if r.is_accent_mode() {
+                r.exit_accent_mode();
+            }
             let raw = r.raw_input();
             if !raw.is_empty() {
                 if self.settings.hotkeys.shift_commit_ascii {
@@ -792,6 +977,9 @@ impl XingYuCore {
             r.set_option("ascii_mode", next);
             next
         } else {
+            if self.builtin.is_accent_mode() {
+                self.builtin.exit_accent_mode();
+            }
             let raw = self.builtin.raw_input();
             if !raw.is_empty() {
                 if self.settings.hotkeys.shift_commit_ascii {
@@ -1001,7 +1189,9 @@ impl XingYuCore {
     }
 
     pub fn clear_ai_state(&mut self) {
-        self.ai.cancel_inflight();
+        if let Some(ai) = self.ai_lazy.get() {
+            ai.cancel_inflight();
+        }
         if let Ok(mut st) = self.ai_overlay.lock() {
             let changed = !st.candidates.is_empty() || st.loading || !st.status.is_empty();
             st.candidates.clear();
@@ -1186,6 +1376,7 @@ impl XingYuCore {
 
         let is_release = (mask & (1 << 30)) != 0;
         let shift = (mask & (1 << 0)) != 0;
+        let lock = (mask & (1 << 1)) != 0;
         let ctrl = (mask & (1 << 2)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
@@ -1203,8 +1394,67 @@ impl XingYuCore {
 
         let before_raw = self.active_raw_input();
         let before_schema = self.active_schema_id();
+        let in_accent = self
+            .rime
+            .as_ref()
+            .map(|r| r.is_accent_mode())
+            .unwrap_or_else(|| self.builtin.is_accent_mode());
+        let was_composing = in_accent
+            || !before_raw.is_empty()
+            || self
+                .rime
+                .as_ref()
+                .map(|r| r.is_composing_fast())
+                .unwrap_or(false);
 
-        if !is_release && !shift && !ctrl && !alt {
+        // CAPS01 / ACC01: While already composing (outside accent picker), strip CapsLock (`Lock` bit 1<<1)
+        // and normalize ASCII letter case strictly by Shift state so librime's `good_old_caps_lock`
+        // never returns handled=false and CapsLock+Shift still produces uppercase Xiaohe aux codes.
+        let mut effective_keycode = keycode;
+        let mut effective_mask = mask;
+        if !is_release && !ctrl && !alt && lock && was_composing && !in_accent {
+            effective_mask &= !(1 << 1);
+            if shift && (b'a' as i32..=b'z' as i32).contains(&effective_keycode) {
+                effective_keycode -= 32;
+            } else if !shift && (b'A' as i32..=b'Z' as i32).contains(&effective_keycode) {
+                effective_keycode += 32;
+            }
+        }
+
+        // Guard Shift+Space against wanxiang_pro's inherited `{accept: Shift+space, select: .next}`
+        // binding which otherwise wipes active composition and silently switches into Japanese mode.
+        let is_shift_space = !is_release && shift && !ctrl && !alt && effective_keycode == 0x20;
+        if is_shift_space && !was_composing {
+            return (false, None);
+        }
+        // RAW04C: On layouts where digits require Shift (e.g. AZERTY Shift+1..9), route shifted digits
+        // through the same displayed-candidate index mapping & OOB guard so librime Selector cannot pick deleted items!
+        let is_shifted_digit = !is_release
+            && shift
+            && !ctrl
+            && !alt
+            && (b'1' as i32..=b'9' as i32).contains(&effective_keycode);
+
+        // Skip redundant pre-key snapshot_with_sources (which runs RimeGetContext + Lua filters!)
+        // for plain lowercase letters a-z (when select_keys has no letters) and non-menu keys
+        // like Backspace/Escape/Home/End/Delete that never inspect pre-key candidates.
+        let select_keys_has_letter = self
+            .rime
+            .as_ref()
+            .map(|r| r.select_keys_has_letter())
+            .unwrap_or(false);
+        let is_plain_alpha = (b'a' as i32..=b'z' as i32).contains(&effective_keycode)
+            && !shift
+            && !select_keys_has_letter;
+        let needs_pre_snapshot = matches!(
+            effective_keycode,
+            0x20 | 0xFF09 | 0xFF0D | 0xFF51..=0xFF56
+        ) || ((0x21..=0x7E).contains(&effective_keycode) && !is_plain_alpha);
+
+        if was_composing
+            && needs_pre_snapshot
+            && ((!is_release && !shift && !ctrl && !alt) || is_shift_space || is_shifted_digit)
+        {
             let custom_phrases = self.current_custom_phrases();
             let snap_and_keys = {
                 let overlay = self.ai_overlay.lock().ok();
@@ -1231,9 +1481,21 @@ impl XingYuCore {
             };
 
             if let Some((snap_rev, snap, sources, select_keys)) = snap_and_keys {
+                if is_shift_space {
+                    if snap.is_composing && !snap.candidates.is_empty() {
+                        let hi = snap.highlighted_index.max(0) as usize;
+                        if hi < snap.candidates.len() {
+                            self.record_displayed_sources(snap_rev, sources);
+                            let commit = self.select_displayed_candidate_at_revision(hi, Some(snap_rev));
+                            return (true, commit);
+                        }
+                    }
+                    return (snap.is_composing, None);
+                }
+
                 // W25: Allow Tab AI mixed-input trigger whenever composing (even when local candidates are temporarily empty!)
                 if snap.is_composing
-                    && keycode == 0xFF09
+                    && effective_keycode == 0xFF09
                     && self.settings.ai.enabled
                     && !sensitive
                 {
@@ -1242,64 +1504,145 @@ impl XingYuCore {
                     }
                 }
 
-                if snap.is_composing && !snap.candidates.is_empty() {
-                    // RIME01 / RIME02: Display-layer arrows and paging when Rime is mounted
-                    if self.rime.is_some()
-                        && !self.rime.as_ref().map(|r| r.is_accent_mode()).unwrap_or(false)
-                    {
-                        let (pg_sz, overflow_pages, native_pg, rime_last) = {
-                            let overlay = self.ai_overlay.lock().ok();
-                            let ai_cands = overlay
-                                .as_ref()
-                                .map(|o| o.candidates.as_slice())
-                                .unwrap_or(&[]);
-                            self.rime
-                                .as_ref()
-                                .unwrap()
-                                .native_paging_meta(&self.prefs, ai_cands, &custom_phrases)
-                        };
-                        let handled_nav = self.rime.as_mut().unwrap().handle_display_nav(
-                            keycode,
-                            pg_sz,
-                            snap.candidates.len(),
-                            overflow_pages,
-                            native_pg,
-                            rime_last,
-                            self.settings.hotkeys.page_minus_equal,
-                            self.settings.hotkeys.page_comma_period,
-                            snap.is_ja_mode,
-                        );
-                        if handled_nav {
-                            self.displayed_history.clear();
-                            self.bump_revision();
-                            return (true, None);
-                        }
-                    }
-
-                    // Sogou-parity Enter key behavior: commit_raw | commit_first | clear
-                    if keycode == 0xFF0D {
-                        match self.settings.hotkeys.enter_key_behavior.as_str() {
-                            "commit_first" => {
+                // Standard Enter key behavior (applies even when local candidates are temporarily empty)
+                if snap.is_composing && effective_keycode == 0xFF0D {
+                    match self.settings.hotkeys.enter_key_behavior.as_str() {
+                        "commit_first" => {
+                            if !snap.candidates.is_empty() {
                                 self.record_displayed_sources(snap_rev, sources);
                                 let commit = self.select_displayed_candidate_at_revision(0, Some(snap_rev));
                                 return (true, commit);
                             }
-                            "clear" => {
-                                self.clear_composition_and_history();
-                                return (true, None);
-                            }
-                            _ => {} // commit_raw handled natively by librime express_editor
+                            return (true, None);
+                        }
+                        "clear" => {
+                            self.clear_composition_and_history();
+                            return (true, None);
+                        }
+                        _ => {} // commit_raw handled natively by librime express_editor / BuiltinEngine
+                    }
+                }
+
+                // KEY01: Handle Rime display-layer paging & navigation BEFORE the 0-displayed-candidate guard
+                // so when every candidate on the current Rime page was deleted, paging keys (`=` / `.` / PageDown)
+                // can still advance to subsequent pages!
+                let is_display_nav_key = matches!(
+                    effective_keycode,
+                    0xFF51..=0xFF56 | 0x2D | 0x3D | 0x2C | 0x2E
+                );
+                if snap.is_composing
+                    && is_display_nav_key
+                    && self.rime.is_some()
+                    && !in_accent
+                    && (!snap.candidates.is_empty()
+                        || self
+                            .rime
+                            .as_ref()
+                            .map(|r| r.has_native_candidates())
+                            .unwrap_or(false))
+                {
+                    let (pg_sz, overflow_pages, native_pg, rime_last) = {
+                        let overlay = self.ai_overlay.lock().ok();
+                        let ai_cands = overlay
+                            .as_ref()
+                            .map(|o| o.candidates.as_slice())
+                            .unwrap_or(&[]);
+                        self.rime
+                            .as_ref()
+                            .unwrap()
+                            .native_paging_meta(&self.prefs, ai_cands, &custom_phrases)
+                    };
+                    let handled_nav = self.rime.as_mut().unwrap().handle_display_nav(
+                        effective_keycode,
+                        pg_sz,
+                        snap.candidates.len(),
+                        overflow_pages,
+                        native_pg,
+                        rime_last,
+                        self.settings.hotkeys.page_minus_equal,
+                        self.settings.hotkeys.page_comma_period,
+                        snap.is_ja_mode,
+                    );
+                    if handled_nav {
+                        self.displayed_history.clear();
+                        self.bump_revision();
+                        return (true, None);
+                    }
+                }
+
+                // Prevent librime express_editor / punctuator / partial_commit from dumping raw
+                // untranslated pinyin to the app when a typo or unmatched aux code yields 0 candidates.
+                if snap.is_composing && snap.candidates.is_empty() && !in_accent {
+                    if effective_keycode == 0x20 {
+                        return (true, None);
+                    }
+                    if (0x21..=0x7E).contains(&effective_keycode) {
+                        let ch = (effective_keycode as u8) as char;
+                        // RAW04: When Rime's native menu still has hidden/deleted candidates while displayed
+                        // candidates are empty after pref filtering, block select_keys (1..9) from committing hidden entries!
+                        let effective_select_keys = if select_keys.is_empty() {
+                            "123456789"
+                        } else {
+                            select_keys.as_str()
+                        };
+                        if self
+                            .rime
+                            .as_ref()
+                            .map(|r| r.has_native_candidates())
+                            .unwrap_or(false)
+                            && effective_select_keys.contains(ch)
+                        {
+                            return (true, None);
+                        }
+                        // URL01: When already inside a recognized URL prefix on librime, apply URL rules FIRST
+                        // (allowing IPv6 '[' / ']' and matrix ';' before blocking brackets!).
+                        let is_url_cont =
+                            self.rime.is_some() && looks_like_url_or_email(&before_raw, ch);
+                        if !is_url_cont && (ch == '[' || ch == ']') {
+                            return (true, None);
+                        }
+                        // PUNC01: Preserve ';' in Shuangpin schemes where ';' is a valid speller final (ing)
+                        let is_sp_semicolon = ch == ';'
+                            && !snap.is_ja_mode
+                            && self.settings.input.input_mode == "shuangpin"
+                            && matches!(
+                                self.settings.input.shuangpin_scheme.as_str(),
+                                "ms" | "sogou" | "ziguang"
+                            );
+                        let is_xiaohe_slash = ch == '/'
+                            && !snap.is_ja_mode
+                            && self.settings.input.input_mode == "shuangpin"
+                            && self.settings.input.shuangpin_scheme == "xiaohe"
+                            && self.settings.input.xiaohe_aux_enabled;
+                        let allowed_continuation = if self.rime.is_some() {
+                            ch.is_ascii_alphanumeric()
+                                || is_sp_semicolon
+                                || matches!(ch, '/' | '\\' | '\'' | '`' | '@' | '-' | '_')
+                                || is_url_cont
+                        } else {
+                            // PUNC01: BuiltinEngine only accepts alnum, speller ';', Xiaohe '/', "'", and JA '-'
+                            ch.is_ascii_alphanumeric()
+                                || is_sp_semicolon
+                                || is_xiaohe_slash
+                                || ch == '\''
+                                || (snap.is_ja_mode && ch == '-')
+                        };
+                        if !allowed_continuation {
+                            return (true, None);
                         }
                     }
+                }
+
+                if snap.is_composing && !snap.candidates.is_empty() {
 
                     // B09D: `[` / `]` -> select first / last extended grapheme cluster of highlighted candidate (以词定字)
                     if self.settings.input.partial_commit_brackets
-                        && (keycode == b'[' as i32 || keycode == b']' as i32)
+                        && (effective_keycode == b'[' as i32 || effective_keycode == b']' as i32)
                     {
                         let hi = snap.highlighted_index.max(0) as usize;
                         if let Some(cand) = snap.candidates.get(hi) {
                             let clusters = split_graphemes(&cand.text);
-                            let picked = if keycode == b'[' as i32 {
+                            let picked = if effective_keycode == b'[' as i32 {
                                 clusters.first().copied()
                             } else {
                                 clusters.last().copied()
@@ -1319,10 +1662,10 @@ impl XingYuCore {
                         }
                     }
 
-                    let selected_idx = if keycode == 0x20 {
+                    let selected_idx = if effective_keycode == 0x20 {
                         Some(snap.highlighted_index.max(0) as usize)
-                    } else if (0x21..=0x7E).contains(&keycode) {
-                        let ch = (keycode as u8) as char;
+                    } else if (0x21..=0x7E).contains(&effective_keycode) {
+                        let ch = (effective_keycode as u8) as char;
                         let effective_keys = if select_keys.is_empty() {
                             "123456789"
                         } else {
@@ -1338,9 +1681,11 @@ impl XingYuCore {
                             self.record_displayed_sources(snap_rev, sources);
                             let commit = self.select_displayed_candidate_at_revision(idx, Some(snap_rev));
                             return (true, commit);
-                        } else if self.rime.as_ref().map(|r| r.overflow_subpage() > 0).unwrap_or(false) {
-                            // RIME02D: Block out-of-bounds digit select keys on overflow subpage so native Rime
-                            // cannot commit an undisplayed candidate!
+                        } else if self.rime.is_none()
+                            || self.rime.as_ref().map(|r| r.has_native_candidates()).unwrap_or(false)
+                        {
+                            // RIME02D / RAW04B: Swallow out-of-bounds select keys on ANY page with native
+                            // candidates (not only overflow subpage!) so deleting #9 cannot let '9' commit deleted item!
                             return (true, None);
                         }
                     }
@@ -1348,32 +1693,94 @@ impl XingYuCore {
             }
         }
 
+        // URL02: Apply the EXACT same engine-aware continuation rules for shifted printable ASCII keys
+        // in 0-candidate states so non-US keyboard layouts (where '.', '-', ';', '/' require Shift) behave consistently!
+        if !is_release && shift && !ctrl && !alt && was_composing && !in_accent {
+            if (0x21..=0x7E).contains(&effective_keycode) {
+                let ch = (effective_keycode as u8) as char;
+                let is_ja = self.active_schema_id() == "jaroomaji";
+                let is_sp_semicolon = ch == ';'
+                    && !is_ja
+                    && self.settings.input.input_mode == "shuangpin"
+                    && matches!(
+                        self.settings.input.shuangpin_scheme.as_str(),
+                        "ms" | "sogou" | "ziguang"
+                    );
+                let is_xiaohe_slash = ch == '/'
+                    && !is_ja
+                    && self.settings.input.input_mode == "shuangpin"
+                    && self.settings.input.shuangpin_scheme == "xiaohe"
+                    && self.settings.input.xiaohe_aux_enabled;
+                let is_url_cont = self.rime.is_some() && looks_like_url_or_email(&before_raw, ch);
+                // PERF02: Check `ch.is_ascii_digit()` FIRST so Shift+A..Z Xiaohe aux codes never call RimeGetContext!
+                let rime_hidden_select = ch.is_ascii_digit()
+                    && self
+                        .rime
+                        .as_ref()
+                        .map(|r| r.has_native_candidates())
+                        .unwrap_or(false);
+                let allowed_shifted = !rime_hidden_select
+                    && if self.rime.is_some() {
+                        ch.is_ascii_alphanumeric()
+                            || is_sp_semicolon
+                            || matches!(ch, '/' | '\\' | '\'' | '`' | '@' | '-' | '_')
+                            || is_url_cont
+                    } else {
+                        ch.is_ascii_alphanumeric()
+                            || is_sp_semicolon
+                            || is_xiaohe_slash
+                            || ch == '\''
+                            || (is_ja && ch == '-')
+                    };
+                if !allowed_shifted {
+                    let has_cands = self
+                        .snapshot_atomic()
+                        .1
+                        .map(|s| !s.candidates.is_empty())
+                        .unwrap_or(false);
+                    if !has_cands {
+                        return (true, None);
+                    }
+                }
+            }
+        }
+
         // Sogou smart punctuation after number (e.g. 3.14 / 12:30 -> half-width '.' or ':')
-        let is_idle_cn = if let Some(r) = self.rime.as_ref() {
-            r.raw_input().is_empty() && !r.get_option("ascii_mode") && !r.is_accent_mode()
-        } else {
-            self.builtin.raw_input().is_empty()
-                && !self.builtin.get_option("ascii_mode")
-                && !self.builtin.is_accent_mode()
-        };
+        // KEY01: Reuse unified !was_composing (covering Rime native composing state even if raw_buffer is empty)
+        let is_idle_cn = !was_composing
+            && if let Some(r) = self.rime.as_ref() {
+                !r.get_option("ascii_mode")
+            } else {
+                !self.builtin.get_option("ascii_mode")
+            };
         if !is_release && !ctrl && !alt && is_idle_cn {
             if self.settings.input.smart_punct_after_number
                 && self.last_was_digit
-                && (keycode == b'.' as i32 || keycode == b':' as i32)
+                && (effective_keycode == b'.' as i32 || effective_keycode == b':' as i32)
             {
                 self.last_was_digit = false;
-                let ch = (keycode as u8) as char;
+                let ch = (effective_keycode as u8) as char;
                 return (true, Some(ch.to_string()));
             }
-            if !shift && (b'0' as i32..=b'9' as i32).contains(&keycode) {
+            if !shift && (b'0' as i32..=b'9' as i32).contains(&effective_keycode) {
                 self.last_was_digit = true;
-            } else if keycode != 0xFFE1 && keycode != 0xFFE2 {
+            } else if effective_keycode != 0xFFE1 && effective_keycode != 0xFFE2 {
                 self.last_was_digit = false;
             }
         }
 
-        // UI01: Compute merged total candidate count for BuiltinEngine navigation
-        let builtin_merged_total = if self.rime.is_none() {
+        // UI01: Only compute merged total candidate count for keys that actually read it
+        // (Right/Down, PageDown, '=', '.'), avoiding a full duplicate decode on every letter/Backspace/Space!
+        let needs_builtin_total = !is_release
+            && !ctrl
+            && !alt
+            && was_composing
+            && !in_accent
+            && matches!(
+                effective_keycode,
+                0xFF53 | 0xFF54 | 0xFF56 | 0x3D | 0x2E
+            );
+        let builtin_merged_total = if self.rime.is_none() && needs_builtin_total {
             let custom_phrases = self.current_custom_phrases();
             let overlay = self.ai_overlay.lock().ok();
             let ai_cands = overlay
@@ -1390,15 +1797,34 @@ impl XingYuCore {
             None
         };
 
-        let (handled, mut commit) = match self.rime.as_mut() {
-            Some(r) => r.process_key(keycode, mask),
+        let (mut handled, mut commit) = match self.rime.as_mut() {
+            Some(r) => r.process_key(effective_keycode, effective_mask),
             None => self.builtin.process_key_with_total(
-                keycode,
-                mask,
+                effective_keycode,
+                effective_mask,
                 &self.settings,
                 builtin_merged_total,
             ),
         };
+        // PUNC01 / KEY01 safety net: While actively composing, NEVER allow an unhandled printable ASCII key
+        // (without Ctrl/Alt) to punch through to the host app while the composition bar stays open!
+        if !handled
+            && commit.is_none()
+            && !is_release
+            && !ctrl
+            && !alt
+            && was_composing
+            && !in_accent
+            && (0x21..=0x7E).contains(&effective_keycode)
+            && (!self.active_raw_input().is_empty()
+                || self
+                    .rime
+                    .as_ref()
+                    .map(|r| r.is_composing_fast())
+                    .unwrap_or(false))
+        {
+            handled = true;
+        }
         if self.settings.input.symbol_pair_completion && is_idle_cn {
             if let Some(ref text) = commit {
                 let paired = match text.as_str() {
@@ -1475,17 +1901,18 @@ impl XingYuCore {
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
         let timeout = self.settings.ai.timeout_ms;
-        let ai = self.ai.clone();
+        let ai = self.ai_client();
         let overlay = self.ai_overlay.clone();
         let rev_ctr = self.state_revision.clone();
         let wake = self.wake_cb.clone();
+        let rt = self.runtime().map_err(|e| format!("初始化 AI 运行时失败: {e}"))?;
         let my_gen = ai.cancel_inflight();
         if let Ok(mut st) = overlay.lock() {
             st.loading = true;
             st.status = "AI 思考中...".into();
             rev_ctr.fetch_add(1, Ordering::AcqRel);
         }
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             let res = ai.convert_with_gen(&url, &token, timeout, req, my_gen).await;
             let wake_rev = {
                 let Ok(mut st) = overlay.lock() else {
@@ -1552,8 +1979,9 @@ impl XingYuCore {
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
         let timeout = self.settings.ai.timeout_ms;
-        let ai = self.ai.clone();
-        match self.rt.block_on(ai.convert(&url, &token, timeout, req)) {
+        let ai = self.ai_client();
+        let rt = self.runtime().map_err(|e| format!("初始化 AI 运行时失败: {e}"))?;
+        match rt.block_on(ai.convert(&url, &token, timeout, req)) {
             Ok(res) => {
                 self.push_ai_result(res.clone());
                 Ok(res)
@@ -1568,8 +1996,15 @@ impl XingYuCore {
     pub fn ai_health_check_blocking(&self) -> AiHealthReport {
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
-        let ai = self.ai.clone();
-        self.rt.block_on(ai.health_check(&url, &token))
+        let ai = self.ai_client();
+        match self.runtime() {
+            Ok(rt) => rt.block_on(ai.health_check(&url, &token)),
+            Err(e) => AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail: e.to_string(),
+            },
+        }
     }
 
     /// Captures snapshot, candidate source mapping, and state_revision atomically under overlay lock
@@ -1638,7 +2073,10 @@ impl XingYuCore {
         platform: &str,
     ) -> Result<AuthSession, SyncError> {
         let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
-        let sess = self.rt.block_on(client.register(
+        let rt = self
+            .runtime()
+            .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
+        let sess = rt.block_on(client.register(
             server_url,
             username,
             email,
@@ -1660,7 +2098,10 @@ impl XingYuCore {
         platform: &str,
     ) -> Result<AuthSession, SyncError> {
         let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
-        let sess = self.rt.block_on(client.login(
+        let rt = self
+            .runtime()
+            .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
+        let sess = rt.block_on(client.login(
             server_url,
             identifier,
             password,
@@ -1744,7 +2185,10 @@ impl XingYuCore {
     pub fn delete_account_blocking(&mut self) -> Result<(), SyncError> {
         let sess = self.session.clone().ok_or(SyncError::Unauthenticated)?;
         let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
-        self.rt.block_on(client.delete_account(&sess))?;
+        let rt = self
+            .runtime()
+            .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
+        rt.block_on(client.delete_account(&sess))?;
         self.logout()
             .map_err(|e| SyncError::Network(format!("远端已注销但本地会话清理失败: {e}")))?;
         Ok(())
@@ -1753,7 +2197,10 @@ impl XingYuCore {
     pub fn account_summary_blocking(&self) -> Result<AccountSummary, SyncError> {
         let sess = self.session.as_ref().ok_or(SyncError::Unauthenticated)?;
         let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
-        self.rt.block_on(client.account_summary(sess))
+        let rt = self
+            .runtime()
+            .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
+        rt.block_on(client.account_summary(sess))
     }
 
     pub fn sync_now_blocking(&mut self) -> Result<SyncOutcome, SyncError> {
@@ -1775,7 +2222,10 @@ impl XingYuCore {
         let mut staged_settings = self.settings.clone();
         let mut staged_prefs = self.prefs.clone();
         let client = SyncClient::with_lan_http(self.settings.sync.allow_lan_http);
-        let (outcome, returned_udb, returned_udb_ts) = self.rt.block_on(client.sync_now(
+        let rt = self
+            .runtime()
+            .map_err(|e| SyncError::Network(format!("初始化运行时失败: {e}")))?;
+        let (outcome, returned_udb, returned_udb_ts) = rt.block_on(client.sync_now(
             &sess,
             req_since_rev,
             &mut staged_settings,
@@ -1838,7 +2288,13 @@ impl XingYuCore {
                 restore_or_remove(&prefs_path, prev_prefs.0, &prev_prefs.1);
             }
             if wrote_u {
-                restore_or_remove(&udb_path, prev_udb.0, &prev_udb.1);
+                if prev_udb.0 {
+                    if let Some(ref b) = prev_udb.1 {
+                        let _ = builtin_engine::write_user_freq_atomic_serialized(&udb_path, b);
+                    }
+                } else {
+                    let _ = builtin_engine::remove_user_freq_serialized(&udb_path);
+                }
             }
         };
 
@@ -1867,7 +2323,7 @@ impl XingYuCore {
             wrote_p = true;
         }
         if let Some((_, _, ref udb_bytes, _)) = staged_udb {
-            if let Err(e) = settings::atomic_write_bytes(&udb_path, udb_bytes) {
+            if let Err(e) = builtin_engine::write_user_freq_atomic_serialized(&udb_path, udb_bytes) {
                 rollback_files(wrote_s, wrote_p, false);
                 return Err(SyncError::Network(format!("本地保存同步词频失败: {e}")));
             }
@@ -1927,7 +2383,7 @@ impl XingYuCore {
 
 #[cfg(test)]
 mod grapheme_tests {
-    use super::split_graphemes;
+    use super::{XingYuCore, split_graphemes};
 
     #[test]
     fn grapheme_select_preserves_flags_keycaps_and_zwj() {
@@ -1938,5 +2394,379 @@ mod grapheme_tests {
         assert_eq!(split_graphemes("👨‍👩‍👧家"), vec!["👨‍👩‍👧", "家"]);
         // B09D: IVS variation selectors (U+E0100..=U+E01EF) stay bound to base ideograph
         assert_eq!(split_graphemes("葛\u{E0100}饰"), vec!["葛\u{E0100}", "饰"]);
+    }
+
+    #[test]
+    fn mid_composition_capslock_and_shift_space_do_not_leak_or_switch_schema() {
+        let dir = std::env::temp_dir().join(format!("xy_mid_comp_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.settings.input.xiaohe_aux_enabled = true;
+        core.apply_runtime_options(None);
+
+        // Start composing "wo"
+        assert_eq!(core.process_key_mapped(b'w' as i32, 0).0, true);
+        assert_eq!(core.process_key_mapped(b'o' as i32, 0).0, true);
+        // CAPS01: CapsLock ON + Shift held sends lowercase 'o' via ToUnicodeEx; must normalize back to 'O' aux!
+        let (h_aux, c_aux) = core.process_key_mapped(b'o' as i32, (1 << 0) | (1 << 1));
+        assert!(h_aux && c_aux.is_none());
+        assert_eq!(core.active_raw_input(), "woO");
+        // Backspace back to "wo", then bare CapsLock ON sending uppercase 'Y' must fold to lowercase 'y'
+        assert!(core.process_key_mapped(0xFF08, 0).0);
+        let (handled_caps, commit_caps) = core.process_key_mapped(b'Y' as i32, 1 << 1);
+        assert!(handled_caps);
+        assert!(commit_caps.is_none());
+        assert_eq!(core.active_raw_input(), "woy");
+
+        // Shift+Space while composing commits candidate instead of switching schema to jaroomaji
+        let (handled_ss, commit_ss) = core.process_key_mapped(0x20, 1 << 0);
+        assert!(handled_ss);
+        assert!(commit_ss.is_some());
+        assert_eq!(core.active_schema_id(), "wanxiang_pro");
+
+        // Shift+Space while idle passes through without switching schema
+        let (handled_idle_ss, commit_idle_ss) = core.process_key_mapped(0x20, 1 << 0);
+        assert!(!handled_idle_ss);
+        assert!(commit_idle_ss.is_none());
+        assert_eq!(core.active_schema_id(), "wanxiang_pro");
+
+        // ACC01: Accent mode must preserve uppercase filter 'E' even with CapsLock ON,
+        // consume unmatched letters like 'B' without leaking, and pass through Ctrl shortcuts!
+        core.toggle_mode(4);
+        assert!(core.process_key_mapped(b'E' as i32, 1 << 1).0);
+        let (_, acc_snap) = core.snapshot_atomic();
+        let acc_snap = acc_snap.unwrap();
+        assert!(acc_snap.candidates.iter().any(|c| c.text == "É"));
+        let (h_unmatched, c_unmatched) = core.process_key_mapped(b'B' as i32, 0);
+        assert!(h_unmatched && c_unmatched.is_none());
+        let (h_ctrl_c, c_ctrl_c) = core.process_key_mapped(b'c' as i32, 1 << 2);
+        assert!(!h_ctrl_c && c_ctrl_c.is_none());
+        core.toggle_mode(4);
+
+        // SHIFT01: handle_shift_tap must be no-op when cn_en_switch is "none" or "ctrl"
+        core.settings.hotkeys.cn_en_switch = "ctrl".into();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.handle_shift_tap().is_none());
+        assert_eq!(core.active_raw_input(), "w");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_candidate_space_and_punct_never_dump_raw_pinyin_but_enter_still_commits_raw() {
+        let dir = std::env::temp_dir().join(format!("xy_zero_cand_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.settings.input.xiaohe_aux_enabled = true;
+        core.apply_runtime_options(None);
+
+        // RAW01: "woZZ" naturally produces 0 candidates (no artificial delete_word!)
+        for (kc, m) in [
+            (b'w' as i32, 0),
+            (b'o' as i32, 0),
+            (b'Z' as i32, 1 << 0),
+            (b'Z' as i32, 1 << 0),
+        ] {
+            assert!(core.process_key_mapped(kc, m).0);
+        }
+        let (_, snap) = core.snapshot_atomic();
+        let snap = snap.unwrap();
+        assert!(snap.is_composing);
+        assert!(
+            snap.candidates.is_empty(),
+            "test precondition failed: expected 0 candidates for 'woZZ', got {:?}",
+            snap.candidates
+        );
+        // Space, Shift+Space, comma, period, brackets, colon, and shifted '!' must all swallow without dumping "woZZ"
+        for (kc, m) in [
+            (0x20, 0),
+            (0x20, 1 << 0),
+            (b',' as i32, 0),
+            (b'.' as i32, 0),
+            (b'[' as i32, 0),
+            (b']' as i32, 0),
+            (b'!' as i32, 1 << 0),
+            (b':' as i32, 1 << 0),
+        ] {
+            let (h, c) = core.process_key_mapped(kc, m);
+            assert!(h, "key 0x{kc:x} should be swallowed in 0-cand state");
+            assert!(c.is_none(), "key 0x{kc:x} must not dump raw latin");
+        }
+        // Explicit Enter still honors enter_key_behavior = "commit_raw"
+        let (h_ent, c_ent) = core.process_key_mapped(0xFF0D, 0);
+        assert!(h_ent);
+        assert_eq!(c_ent.as_deref(), Some("woZZ"));
+
+        // Enter with enter_key_behavior = "clear" also clears in 0-candidate state
+        core.settings.hotkeys.enter_key_behavior = "clear".into();
+        for (kc, m) in [
+            (b'w' as i32, 0),
+            (b'o' as i32, 0),
+            (b'Z' as i32, 1 << 0),
+            (b'Z' as i32, 1 << 0),
+        ] {
+            assert!(core.process_key_mapped(kc, m).0);
+        }
+        let (h_clr, c_clr) = core.process_key_mapped(0xFF0D, 0);
+        assert!(h_clr);
+        assert!(c_clr.is_none());
+        assert!(core.active_raw_input().is_empty());
+
+        // RAW02: 65th letter at 64-byte buffer cap is consumed (never leaks to host app)
+        for _ in 0..64 {
+            assert!(core.process_key_mapped(b'a' as i32, 0).0);
+        }
+        let (h65, c65) = core.process_key_mapped(b'b' as i32, 0);
+        assert!(h65 && c65.is_none());
+        assert_eq!(core.active_raw_input().len(), 64);
+
+        // PUNC01: BuiltinEngine 0-cand swallows \, `, @, _ instead of leaking to host
+        core.clear_composition_and_history();
+        for (kc, m) in [
+            (b'w' as i32, 0),
+            (b'o' as i32, 0),
+            (b'Z' as i32, 1 << 0),
+            (b'Z' as i32, 1 << 0),
+        ] {
+            assert!(core.process_key_mapped(kc, m).0);
+        }
+        assert!(core.snapshot_atomic().1.unwrap().candidates.is_empty());
+        for (kc, m) in [
+            (b'\\' as i32, 0),
+            (b'`' as i32, 0),
+            (b'@' as i32, 1 << 0),
+            (b'_' as i32, 1 << 0),
+        ] {
+            let (h, c) = core.process_key_mapped(kc, m);
+            assert!(h && c.is_none(), "BuiltinEngine 0-cand leaked key 0x{kc:x}");
+        }
+
+        // RAW01: Deleting ALL real candidates via prefs strips the orphan raw-buffer tail fallback
+        core.clear_composition_and_history();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        let mut deleted_any = false;
+        for _ in 0..32 {
+            let page_cands = core.snapshot_atomic().1.unwrap().candidates;
+            let real_words: Vec<String> = page_cands
+                .into_iter()
+                .map(|c| c.text)
+                .filter(|t| t != "wo")
+                .collect();
+            if real_words.is_empty() {
+                break;
+            }
+            deleted_any = true;
+            for w in real_words {
+                core.prefs.delete_word("wanxiang_pro", "wo", &w, "test");
+            }
+        }
+        assert!(deleted_any);
+        let after_del = core.snapshot_atomic().1.unwrap();
+        assert!(
+            after_del.candidates.is_empty(),
+            "orphan raw tail should be stripped when all real candidates deleted, got {:?}",
+            after_del.candidates
+        );
+        let (h_sp_del, c_sp_del) = core.process_key_mapped(0x20, 0);
+        assert!(h_sp_del && c_sp_del.is_none());
+
+        // TEST01 / PUNC01: Microsoft Shuangpin allows ';' in genuine 0-candidate state
+        core.clear_composition_and_history();
+        core.settings.input.shuangpin_scheme = "ms".into();
+        core.settings.input.last_initial_enabled = false;
+        core.apply_runtime_options(None);
+        assert!(core.process_key_mapped(b'q' as i32, 0).0);
+        assert!(
+            core.snapshot_atomic().1.unwrap().candidates.is_empty(),
+            "TEST01 precondition failed: expected 0 candidates for 'q' with last_initial_enabled=false"
+        );
+        assert!(core.process_key_mapped(b';' as i32, 0).0);
+        assert_eq!(core.active_raw_input(), "q;");
+        assert!(
+            !core.snapshot_atomic().1.unwrap().candidates.is_empty(),
+            "TEST01 expected 'q;' (qing) to decode into candidates in MS Shuangpin"
+        );
+
+        // URL01: mailto:, file:///a.txt, and URL query/fragment continuations
+        assert!(super::looks_like_url_or_email("mailto", ':'));
+        assert!(super::looks_like_url_or_email("file", ':'));
+        assert!(super::looks_like_url_or_email("http", ':'));
+        assert!(super::looks_like_url_or_email("file:///a", '.'));
+        assert!(super::looks_like_url_or_email("http://a.cn/p", '?'));
+        assert!(super::looks_like_url_or_email("http://a.cn/p?k", '='));
+        assert!(super::looks_like_url_or_email("http://a.cn/p?k=1", '&'));
+        assert!(super::looks_like_url_or_email("http://a.cn/p?k=1&b=2", '#'));
+        assert!(!super::looks_like_url_or_email("wnk", '.'));
+        assert!(!super::looks_like_url_or_email("wnk", '?'));
+        assert!(!super::looks_like_url_or_email("wnk", '#'));
+        assert!(!super::looks_like_url_or_email("wO", ':'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires local librime runtime (run explicitly with --ignored)"]
+    fn librime_wanxiang_pro_mid_composition_regressions() {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .expect("LOCALAPPDATA env var is required for librime integration test");
+        let rt_root = std::path::PathBuf::from(&local_app_data)
+            .join("XingYuIME")
+            .join("runtime");
+        let rime_dll = rt_root.join("rime.dll");
+        let rime_shared = rt_root.join("data");
+        assert!(
+            rime_dll.is_file(),
+            "missing librime runtime DLL: {}",
+            rime_dll.display()
+        );
+        assert!(
+            rime_shared.join("wanxiang_pro.schema.yaml").is_file(),
+            "missing wanxiang_pro.schema.yaml under {}",
+            rime_shared.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!("xy_librime_reg_{}", uuid::Uuid::new_v4()));
+        let user_dir = dir.join("rime_user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let src_build = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("XingYuIME")
+            .join("rime_user")
+            .join("build");
+        if src_build.is_dir() {
+            let dst_build = user_dir.join("build");
+            let _ = std::fs::create_dir_all(&dst_build);
+            if let Ok(rd) = std::fs::read_dir(&src_build) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let _ = std::fs::copy(&p, dst_build.join(entry.file_name()));
+                    }
+                }
+            }
+        }
+
+        let mut core = XingYuCore::open(&dir).unwrap();
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.settings.input.xiaohe_aux_enabled = true;
+        core.attach_rime(&rime_dll, &rime_shared, &user_dir)
+            .expect("attach_rime should succeed against local wanxiang_pro runtime");
+        assert!(core.rime.is_some());
+
+        // 1. CAPS01: CapsLock ON mid-composition must NOT return handled=false or leak raw Latin
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        let (h_caps, c_caps) = core.process_key_mapped(b'N' as i32, 1 << 1);
+        assert!(h_caps && c_caps.is_none());
+        assert_eq!(core.active_raw_input(), "won");
+        // CapsLock + Shift sends lowercase 'k' -> restores uppercase 'K' aux
+        let (h_aux, c_aux) = core.process_key_mapped(b'k' as i32, (1 << 0) | (1 << 1));
+        assert!(h_aux && c_aux.is_none());
+        assert_eq!(core.active_raw_input(), "wonK");
+
+        // 2. Shift+Space while composing commits candidate and NEVER switches schema to jaroomaji
+        core.clear_composition_and_history();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        let (h_ss, c_ss) = core.process_key_mapped(0x20, 1 << 0);
+        assert!(h_ss && c_ss.is_some());
+        assert_eq!(core.active_schema_id(), "wanxiang_pro");
+
+        // 3. ZERO_CAND on real wanxiang_pro ("wnk"): Space / , / . / [ / ] / ! / : never dump raw Latin
+        core.clear_composition_and_history();
+        for kc in [b'w' as i32, b'n' as i32, b'k' as i32] {
+            assert!(core.process_key_mapped(kc, 0).0);
+        }
+        let (_, zsnap) = core.snapshot_atomic();
+        let zsnap = zsnap.unwrap();
+        assert!(zsnap.is_composing && zsnap.candidates.is_empty());
+        for (kc, m) in [
+            (0x20, 0),
+            (0x20, 1 << 0),
+            (b',' as i32, 0),
+            (b'.' as i32, 0),
+            (b'[' as i32, 0),
+            (b']' as i32, 0),
+            (b'!' as i32, 1 << 0),
+            (b':' as i32, 1 << 0),
+        ] {
+            let (h, c) = core.process_key_mapped(kc, m);
+            assert!(h, "real librime 0-cand key 0x{kc:x} leaked");
+            assert!(c.is_none(), "real librime 0-cand key 0x{kc:x} dumped raw latin: {c:?}");
+        }
+        // Explicit Enter still commits raw "wnk"
+        let (h_ent, c_ent) = core.process_key_mapped(0xFF0D, 0);
+        assert!(h_ent && c_ent.as_deref() == Some("wnk"));
+
+        // 4. ACC01: Accent mode with CapsLock ON preserves uppercase 'E' -> 'É', consumes 'B', passes Ctrl+C
+        core.toggle_mode(4);
+        assert!(core.process_key_mapped(b'E' as i32, 1 << 1).0);
+        let (_, asnap) = core.snapshot_atomic();
+        assert!(asnap.unwrap().candidates.iter().any(|c| c.text == "É"));
+        let (h_unm, c_unm) = core.process_key_mapped(b'B' as i32, 0);
+        assert!(h_unm && c_unm.is_none());
+        let (h_cc, c_cc) = core.process_key_mapped(b'c' as i32, 1 << 2);
+        assert!(!h_cc && c_cc.is_none());
+        core.toggle_mode(4);
+
+        // 5. RAW03: Home + insert + Delete keep raw_input 100% synced via real rime_get_api()->get_input!
+        core.clear_composition_and_history();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        assert!(core.process_key_mapped(0xFF50, 0).0); // Home
+        assert!(core.process_key_mapped(b'n' as i32, 0).0);
+        assert!(core.process_key_mapped(b'i' as i32, 0).0);
+        assert_eq!(core.active_raw_input(), "niwo");
+        assert!(core.process_key_mapped(0xFFFF, 0).0); // Delete 'w'
+        assert_eq!(core.active_raw_input(), "nio");
+
+        // 6. URL01: Full URL with port, matrix ';', query '?=&', fragment '#' works cleanly,
+        // while '['/']' stay guarded so wanxiang.super_processor cannot destroy the URL by dumping 'h'/'a'!
+        core.clear_composition_and_history();
+        for ch in "http://127.0.0.1:8080/a;b=1?k=v&x=2#top".chars() {
+            let m = if matches!(ch, ':' | '?' | '&' | '#') {
+                1 << 0
+            } else {
+                0
+            };
+            let (h, c) = core.process_key_mapped(ch as i32, m);
+            assert!(h && c.is_none(), "URL char {ch:?} failed");
+        }
+        assert_eq!(core.active_raw_input(), "http://127.0.0.1:8080/a;b=1?k=v&x=2#top");
+        let (h_lb, c_lb) = core.process_key_mapped(b'[' as i32, 0);
+        assert!(h_lb && c_lb.is_none(), "'[' must not trigger super_processor URL destruction");
+        assert_eq!(core.active_raw_input(), "http://127.0.0.1:8080/a;b=1?k=v&x=2#top");
+
+        // 7. RAW04B: Deleting ONLY the last displayed candidate (#9) on page 0 must block '9' from committing it!
+        core.clear_composition_and_history();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        let page0 = core.snapshot_atomic().1.unwrap().candidates;
+        assert!(page0.len() >= 2);
+        let last_idx = page0.len();
+        core.prefs.delete_word("wanxiang_pro", "wo", &page0[last_idx - 1].text, "test");
+        let after_one_del = core.snapshot_atomic().1.unwrap().candidates;
+        assert_eq!(after_one_del.len(), last_idx - 1);
+        let last_key = (b'0' + last_idx as u8) as i32;
+        let (h_oob, c_oob) = core.process_key_mapped(last_key, 0);
+        assert!(h_oob && c_oob.is_none(), "RAW04B out-of-bounds select key leaked deleted candidate: {c_oob:?}");
+        // RAW04C: AZERTY-style Shift+digit must also hit displayed-candidate OOB guard!
+        let (h_oob_sh, c_oob_sh) = core.process_key_mapped(last_key, 1 << 0);
+        assert!(h_oob_sh && c_oob_sh.is_none(), "RAW04C shifted OOB select key leaked deleted candidate: {c_oob_sh:?}");
+
+        // 8. RAW04: Deleting ALL displayed page-0 Rime candidates blocks '1' from committing a hidden candidate!
+        for c in after_one_del {
+            core.prefs.delete_word("wanxiang_pro", "wo", &c.text, "test");
+        }
+        assert!(core.snapshot_atomic().1.unwrap().candidates.is_empty());
+        let (h_d1, c_d1) = core.process_key_mapped(b'1' as i32, 0);
+        assert!(h_d1 && c_d1.is_none(), "RAW04 digit leaked deleted candidate: {c_d1:?}");
+
+        eprintln!("[librime] verified wanxiang_pro CAPS01/ACC01/SHIFT_SPACE/ZERO_CAND/RAW03/RAW04/URL01 regressions");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

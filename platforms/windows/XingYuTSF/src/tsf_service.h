@@ -57,13 +57,13 @@ public:
     // ITfCompositionSink
     STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
 
-    // EditSession helpers (safe under both sync and async edit sessions via AddRef + epoch/gen/seq guards)
-    bool IsEpochCurrent(uint32_t expected_epoch) const { return context_epoch_ == expected_epoch; }
-    bool IsCompositionGenCurrent(uint32_t expected_epoch, uint64_t expected_gen) const {
-        return context_epoch_ == expected_epoch && comp_gen_ == expected_gen;
+    // EditSession helpers (safe under both sync and async edit sessions via AddRef + doc_epoch/gen/seq guards)
+    bool IsEpochCurrent(uint32_t expected_doc_epoch) const { return doc_epoch_ == expected_doc_epoch; }
+    bool IsCompositionGenCurrent(uint32_t expected_doc_epoch, uint64_t expected_gen) const {
+        return doc_epoch_ == expected_doc_epoch && comp_gen_ == expected_gen;
     }
-    bool IsPreeditSeqCurrent(uint32_t expected_epoch, uint64_t expected_gen, uint64_t expected_seq) const {
-        return context_epoch_ == expected_epoch && comp_gen_ == expected_gen && preedit_seq_ == expected_seq;
+    bool IsPreeditSeqCurrent(uint32_t expected_doc_epoch, uint64_t expected_gen, uint64_t expected_seq) const {
+        return doc_epoch_ == expected_doc_epoch && comp_gen_ == expected_gen && preedit_seq_ == expected_seq;
     }
     void SetActiveComposition(ITfComposition* comp, ITfContext* ctx);
     void SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx);
@@ -79,14 +79,22 @@ public:
     }
     void ClearCompositionRef(ITfComposition* expected);
     bool DetachActiveComposition(ITfContext* only_for_ctx, ITfComposition** out_comp, ITfContext** out_ctx);
-    void OnAsyncCommitCompleted(ITfContext* ctx, uint32_t epoch, uint64_t commit_id, bool succeeded, const std::wstring& text);
-    void OnAsyncCommitAbandoned(uint64_t commit_id);
+    void OnAsyncCommitCompleted(
+        ITfContext* ctx, uint32_t epoch, uint64_t commit_id, bool succeeded, const std::wstring& text,
+        ITfComposition* retry_comp = nullptr, ITfContext* retry_comp_ctx = nullptr);
+    void OnAsyncCommitAbandoned(
+        ITfContext* ctx, uint32_t epoch, uint64_t commit_id, const std::wstring& text,
+        ITfComposition* retry_comp = nullptr, ITfContext* retry_comp_ctx = nullptr);
+    size_t TotalPendingCommitCount() const {
+        return pending_commits_.size() + deferred_post_drain_commits_.size() + (commit_async_inflight_ ? 1 : 0);
+    }
     void PumpPendingCommits();
     void DropPendingCommitsForOtherContext();
 
 private:
     struct IpcReply {
         bool ok = false;
+        bool write_sent = false;
         bool handled = false;
         bool is_composing = false;
         uint32_t state_flags = 0;
@@ -102,8 +110,9 @@ private:
     void EnsureSharedState();
     void CloseSharedState();
     void SyncSharedState();
-    bool PipeWriteExact(const void* buf, size_t len, DWORD timeout_ms);
-    bool PipeReadExact(void* buf, size_t len, DWORD timeout_ms);
+    LONG ReadServerUiInteractSeq();
+    bool PipeWriteExact(const void* buf, size_t len, ULONGLONG deadline_tick);
+    bool PipeReadExact(void* buf, size_t len, ULONGLONG deadline_tick);
     IpcReply RoundTrip(xingyu::ipc::MsgType type, const void* payload, uint32_t payload_len, uint32_t extra_flags = 0);
 
     enum class ContextSensitivity {
@@ -113,11 +122,15 @@ private:
     };
 
     ContextSensitivity QueryContextSensitivity(ITfContext* pic);
+    void InvalidateSensCache();
     bool IsContextInFocusedDoc(ITfContext* pic) const;
-    bool ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, const BYTE ks[256], ContextSensitivity* out_sens = nullptr);
+    bool ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, const BYTE ks[256], bool is_test_phase, ContextSensitivity* out_sens = nullptr);
+    bool TrySendOpenSettings();
     void ApplyStateFlags(uint32_t flags, bool composing, uint32_t revision);
-    void HandleServerReply(ITfContext* pic, const IpcReply& reply);
+    bool HandleServerReply(ITfContext* pic, const IpcReply& reply, bool allow_commit_reserve = true, bool is_mouse_drain_reply = false);
 
+    void BindLocalFocusDoc(ITfDocumentMgr* pdim);
+    void BindLocalContext(ITfContext* pic);
     void SendFocusIn(ITfDocumentMgr* pdim);
     void SendFocusOut();
     void SendCaretRect(ITfContext* pic);
@@ -125,9 +138,14 @@ private:
     void SelectCandidateFromHost(UINT index, uint32_t expected_revision);
     void AbortCompositionFromHost();
     void ToggleModeFromLangBar();
+    void OpenSettingsFromLangBar();
+
+    void ArmMouseTapGuard();
+    void DisarmMouseTapGuard();
+    void CancelPendingModifierTaps();
 
     // TSF Composition & UIElement management (strictly called on STA thread)
-    void CommitText(ITfContext* pic, const std::string& utf8);
+    bool CommitText(ITfContext* pic, const std::string& utf8, bool allow_overflow_reserve = false);
     void UpdateCompositionText(ITfContext* pic, const std::wstring& text);
     void EndActiveComposition();
     void SyncUiElements(ITfContext* pic, bool is_composing, const std::wstring& preedit, const std::string& snapshot_json, uint32_t revision);
@@ -137,8 +155,11 @@ private:
     void EnsurePollWindow();
     void DestroyPollWindow();
     void UpdateAiPollTimer();
+    void ScheduleCommitRetry();
+    void ClearCommitRetry();
     void PollUiLessSnapshot();
-    void DrainServerMouseCommit();
+    bool DrainServerMouseCommit();
+    void FlushDeferredPostDrainCommits();
     static LRESULT CALLBACK PollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     std::atomic<ULONG> ref_count_{ 1 };
@@ -155,19 +176,34 @@ private:
     bool pending_end_async_inflight_ = false;
     uint64_t pending_end_async_id_ = 0;
     uint32_t pending_end_retries_ = 0;
-    // W08: Per-(ITfContext, epoch) serialized FIFO commit queue so retries never cross-contaminate or invert order!
+    // W08 / WIN02 / WIN04: Per-(ITfContext, epoch, bound_comp) serialized FIFO commit queue
+    // so retries keep their exact original composition binding and never hijack subsequent preedits!
     struct PendingCommit {
         ITfContext* ctx = nullptr;
         uint32_t epoch = 0;
         std::wstring text;
+        ITfComposition* bound_comp = nullptr;
+        ITfContext* bound_comp_ctx = nullptr;
+    };
+    struct DeferredPostDrainCommit {
+        ITfContext* ctx = nullptr;
+        uint32_t epoch = 0;
+        std::string utf8;
+        ITfComposition* bound_comp = nullptr;
+        ITfContext* bound_comp_ctx = nullptr;
     };
     std::deque<PendingCommit> pending_commits_;
+    std::deque<DeferredPostDrainCommit> deferred_post_drain_commits_;
+    bool pumping_commits_ = false;
     bool commit_async_inflight_ = false;
     ITfContext* commit_async_ctx_ = nullptr;
     uint32_t commit_async_epoch_ = 0;
     uint64_t commit_async_id_ = 0;
     uint64_t next_commit_async_id_ = 1;
     uint64_t last_acked_commit_seq_ = 0;
+    DWORD last_pipe_server_pid_ = 0;
+    bool pending_mouse_drain_ = false;
+    bool in_host_show_ = false;
 
     XingYuCandidateUIElement* cand_elem_ = nullptr;
     XingYuReadingUIElement* reading_elem_ = nullptr;
@@ -186,15 +222,22 @@ private:
     HWND poll_hwnd_ = nullptr;
     bool ai_poll_running_ = false;
     int poll_fail_streak_ = 0;
+    int shm_skip_streak_ = 0;
+    int open_settings_retries_ = 0;
+    int commit_retry_count_ = 0;
+    bool commit_retry_armed_ = false;
+    bool draining_mouse_commits_ = false;
 
     uint32_t session_id_ = 0;
-    uint32_t context_epoch_ = 1;
+    uint32_t context_epoch_ = 1; // IPC session epoch (bumped on context changes AND IPC failure recovery)
+    uint32_t doc_epoch_ = 1;     // Local TSF document commit epoch (bumped ONLY on real focus/context changes)
     uint64_t comp_gen_ = 1;
     uint64_t preedit_seq_ = 0;
     uint32_t seq_ = 0;
     uint32_t last_revision_ = 0;
     uint32_t last_ui_revision_ = 0;
     ULONGLONG last_launch_tick_ = 0;
+    ULONGLONG pipe_backoff_until_ = 0;
     RECT last_sent_caret_{};
     bool has_sent_caret_ = false;
     bool notify_hwnd_registered_ = false;
@@ -205,12 +248,30 @@ private:
     bool cached_ascii_mode_ = false;
     bool cached_ascii_punct_ = false;
     bool cached_shift_switch_ = true;
+    bool cached_lshift_switch_ = true;
+    bool cached_rshift_switch_ = true;
+    bool cached_ctrl_switch_ = false;
     bool cached_ai_loading_ = false;
+    bool focus_synced_ = false;
 
-    // Independent left/right Shift tap state machine (balanced KeyDown/KeyUp, zero stuck Shift in games!)
+    // Independent left/right Shift & Ctrl tap state machines (balanced KeyDown/KeyUp, zero stuck modifiers in games!)
     UINT shift_tap_vk_ = 0;
     ULONGLONG shift_press_tick_ = 0;
     bool shift_cancelled_ = false;
+    UINT ctrl_tap_vk_ = 0;
+    ULONGLONG ctrl_press_tick_ = 0;
+    bool ctrl_cancelled_ = false;
+    LONG mod_tap_ui_seq_ = 0;
+
+    // SEC01: Single-use intra-keystroke sensitivity handoff strictly from OnTestKeyDown -> OnKeyDown
+    // for the exact (ITfContext*, doc_epoch_, wParam, lParam) tuple; NEVER cached across keystrokes!
+    bool sens_handoff_valid_ = false;
+    ITfContext* sens_handoff_ctx_ = nullptr;
+    uint32_t sens_handoff_doc_epoch_ = 0;
+    WPARAM sens_handoff_wp_ = 0;
+    LPARAM sens_handoff_lp_ = 0;
+    int64_t sens_handoff_us_ = 0;
+    ContextSensitivity sens_handoff_val_ = ContextSensitivity::Unverified;
 
     std::string proc_basename_utf8_;
 };

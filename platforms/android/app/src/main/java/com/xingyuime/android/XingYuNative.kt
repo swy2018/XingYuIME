@@ -8,10 +8,6 @@ import org.json.JSONObject
 import java.io.File
 
 object XingYuNative {
-    init {
-        System.loadLibrary("xingyu_ffi")
-    }
-
     @JvmStatic external fun open(dataDir: String): Long
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun processKey(handle: Long, keycode: Int, mask: Int, sensitive: Boolean): String
@@ -32,6 +28,8 @@ object XingYuNative {
     ): String
     @JvmStatic external fun getSettingsJson(handle: Long): String
     @JvmStatic external fun getResolvedSkinJson(handle: Long): String
+    @JvmStatic external fun getResolvedSkinForModeJson(handle: Long, systemIsDark: Boolean): String
+    @JvmStatic external fun dropExtraDicts(handle: Long): Int
     @JvmStatic external fun getBuiltinSkinsJson(): String
     @JvmStatic external fun getSessionJson(handle: Long): String
     @JvmStatic external fun updateSettingsJson(handle: Long, json: String): Int
@@ -140,26 +138,112 @@ data class SkinPresetItem(
 
 object XingYuCoreHolder {
     const val ACTION_SETTINGS_UPDATED = "com.xingyuime.android.SETTINGS_UPDATED"
+    const val EXTRA_IN_PROCESS = "in_process"
+
+    // AND05/AND06/AND07: Process-wide serial core I/O queue that outlives Activity destruction so
+    // queued settings writes, notifications, and sync/auth mutations always run in strict FIFO order.
+    val coreIo: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newSingleThreadExecutor()
+    // AND17 + AND20: Track failed consent persistence per-field so an unrelated save never clears another failed consent toggle!
+    val failedConsentFields: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    // AND32: Immediately block IME AI triggers when user toggles ai.enabled OFF even before queued coreIo writes finish.
+    @Volatile
+    var aiRevokedPending: Boolean = false
+
+    fun hasFailedSyncConsent(): Boolean = synchronized(failedConsentFields) {
+        failedConsentFields.any { it.startsWith("sync.") }
+    }
+
+    fun hasFailedLanHttpConsent(): Boolean = failedConsentFields.contains("sync.allow_lan_http")
+
+    fun existingHandle(): Long = handle
 
     private val lock = Any()
     @Volatile
     private var handle: Long = 0L
+    @Volatile
+    private var loadAttempted: Boolean = false
+    @Volatile
+    var nativeAvailable: Boolean = false
+        private set
+    @Volatile
+    var nativeLoadError: String? = null
+        private set
+
+    fun accountSessionKey(handle: Long): String {
+        if (handle == 0L || !nativeAvailable) return "local"
+        return runCatching {
+            val sess = JSONObject(XingYuNative.getSessionJson(handle))
+            if (sess.optBoolean("logged_in", false)) {
+                val srv = sess.optString("server_url", "").trim()
+                val uid = sess.optJSONObject("user")?.optString("user_id", "")?.trim() ?: ""
+                if (srv.isNotEmpty() && uid.isNotEmpty()) "acct|$srv|$uid" else "local"
+            } else {
+                "local"
+            }
+        }.getOrDefault("local")
+    }
+
+    fun ensureLibraryLoaded(): Boolean {
+        if (loadAttempted) return nativeAvailable
+        synchronized(lock) {
+            if (!loadAttempted) {
+                try {
+                    System.loadLibrary("xingyu_ffi")
+                    nativeAvailable = true
+                    nativeLoadError = null
+                } catch (t: Throwable) {
+                    nativeAvailable = false
+                    nativeLoadError = t.message ?: t.javaClass.simpleName
+                } finally {
+                    loadAttempted = true
+                }
+            }
+            return nativeAvailable
+        }
+    }
 
     fun ensureOpen(context: Context): Long {
         val current = handle
         if (current != 0L) return current
+        if (!ensureLibraryLoaded()) return 0L
         synchronized(lock) {
-            if (handle == 0L) {
-                val dir = File(context.applicationContext.filesDir, "xingyu_data")
-                dir.mkdirs()
-                handle = XingYuNative.open(dir.absolutePath)
+            if (handle == 0L && nativeAvailable) {
+                try {
+                    val dir = File(context.applicationContext.filesDir, "xingyu_data")
+                    dir.mkdirs()
+                    handle = XingYuNative.open(dir.absolutePath)
+                } catch (t: Throwable) {
+                    nativeAvailable = false
+                    nativeLoadError = t.message ?: t.javaClass.simpleName
+                    handle = 0L
+                }
             }
             return handle
         }
     }
 
-    fun notifySettingsUpdated(context: Context) {
-        val intent = Intent(ACTION_SETTINGS_UPDATED).setPackage(context.packageName)
+    fun getResolvedSkinSafe(handle: Long, systemIsDark: Boolean): ResolvedSkin {
+        if (handle == 0L || !nativeAvailable) return parseResolvedSkin("{}")
+        val raw = try {
+            XingYuNative.getResolvedSkinForModeJson(handle, systemIsDark)
+        } catch (_: UnsatisfiedLinkError) {
+            runCatching { XingYuNative.getResolvedSkinJson(handle) }.getOrDefault("{}")
+        } catch (_: Throwable) {
+            "{}"
+        }
+        return parseResolvedSkin(raw)
+    }
+
+    fun getBuiltinSkinsSafe(): List<SkinPresetItem> {
+        if (!ensureLibraryLoaded()) return emptyList()
+        val raw = runCatching { XingYuNative.getBuiltinSkinsJson() }.getOrDefault("[]")
+        return parseBuiltinSkins(raw)
+    }
+
+    fun notifySettingsUpdated(context: Context, inProcess: Boolean = true) {
+        val intent = Intent(ACTION_SETTINGS_UPDATED)
+            .setPackage(context.packageName)
+            .putExtra(EXTRA_IN_PROCESS, inProcess)
         context.sendBroadcast(intent)
     }
 

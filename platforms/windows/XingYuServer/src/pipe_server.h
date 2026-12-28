@@ -45,11 +45,13 @@ private:
 
     void RunLoop();
     void HandleClient(ClientEntry* entry);
-    void ReapFinishedClientsLocked();
+    void DetachFinishedClientsLocked(std::vector<std::unique_ptr<ClientEntry>>& out_done);
 
     std::atomic<bool> running_{ false };
+    std::atomic<bool> start_ok_{ false };
     std::atomic<uint64_t> next_conn_id_{ 1 };
     HANDLE stop_event_ = nullptr;
+    HANDLE start_event_ = nullptr;
     std::thread accept_thread_;
     std::mutex mu_;
     std::vector<std::unique_ptr<ClientEntry>> clients_;

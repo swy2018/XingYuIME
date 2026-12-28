@@ -1,9 +1,11 @@
 use crate::settings::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 pub const MAX_EXTRA_DICT_BYTES: usize = 32 * 1024 * 1024;
 const WANXIANG_RAW_BASE: &str =
@@ -83,6 +85,10 @@ pub struct ExtraDictStatus {
     pub enabled: bool,
     pub size_bytes: u64,
     pub entry_count: usize,
+    #[serde(default)]
+    pub loaded_entries: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 pub fn find_extra_dict(id: &str) -> Option<&'static ExtraDictSpec> {
@@ -129,9 +135,194 @@ pub fn strip_pinyin_tones(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn parse_dict_yaml_line(line: &str) -> Option<(String, String, u32)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut parts = line.split('\t');
+    let word = parts.next().map(str::trim).filter(|w| !w.is_empty())?;
+    let py_raw = parts.next().map(str::trim).filter(|p| !p.is_empty())?;
+    let weight = parts
+        .next()
+        .and_then(|w| w.trim().parse::<u32>().ok())
+        .unwrap_or(500)
+        .max(1);
+    let py = strip_pinyin_tones(py_raw);
+    if py.is_empty() {
+        return None;
+    }
+    Some((py, word.to_string(), weight))
+}
+
+fn line_has_valid_pinyin_chars(py_raw: &str) -> bool {
+    for syllable in py_raw.split_whitespace() {
+        let base = syllable.split(';').next().unwrap_or(syllable);
+        for ch in base.chars() {
+            if matches!(
+                ch,
+                'ā' | 'á' | 'ǎ' | 'à' | 'Ā' | 'Á' | 'Ǎ' | 'À'
+                | 'ō' | 'ó' | 'ǒ' | 'ò' | 'Ō' | 'Ó' | 'Ǒ' | 'Ò'
+                | 'ē' | 'é' | 'ě' | 'è' | 'Ē' | 'É' | 'Ě' | 'È'
+                | 'ī' | 'í' | 'ǐ' | 'ì' | 'Ī' | 'Í' | 'Ǐ' | 'Ì'
+                | 'ū' | 'ú' | 'ǔ' | 'ù' | 'Ū' | 'Ú' | 'Ǔ' | 'Ù'
+                | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ü'
+                | 'ń' | 'ň' | 'ǹ' | 'Ń' | 'Ň' | 'Ǹ'
+                | 'ḿ' | 'Ḿ'
+            ) || ch.is_ascii_alphabetic()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_dict_yaml_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let mut parts = line.split('\t');
+    let Some(_word) = parts.next().map(str::trim).filter(|w| !w.is_empty()) else {
+        return false;
+    };
+    let Some(py_raw) = parts.next().map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    line_has_valid_pinyin_chars(py_raw)
+}
+
 fn count_dict_entries(content: &str) -> usize {
-    // EXTRA04: Share exact parser validation so invalid tab-containing lines never inflate counts
-    parse_dict_yaml_entries(content).len()
+    // EXTRA04: Zero-allocation exact parser validation (avoids allocating 400k+ Strings just to count!)
+    let mut count = 0usize;
+    let mut in_body = false;
+    for line in content.lines() {
+        if !in_body {
+            if line.trim() == "..." {
+                in_body = true;
+            }
+            continue;
+        }
+        if is_valid_dict_yaml_line(line) {
+            count += 1;
+        }
+    }
+    count
+}
+
+static ENTRY_COUNT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u128), usize>>> = OnceLock::new();
+
+fn count_dict_entries_cached_res(
+    path: &Path,
+    size_bytes: u64,
+    mtime_ms: u128,
+) -> std::io::Result<usize> {
+    let cache = ENTRY_COUNT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (path.to_path_buf(), size_bytes, mtime_ms);
+    if let Ok(map) = cache.lock() {
+        if let Some(&cnt) = map.get(&key) {
+            return Ok(cnt);
+        }
+    }
+    // DICT04: Propagate real I/O errors and only cache complete, error-free scans!
+    let scanned: std::io::Result<usize> = (|| {
+        let f = fs::File::open(path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, f);
+        let mut buf = String::new();
+        let mut in_body = false;
+        let mut cnt = 0usize;
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !in_body {
+                        if buf.trim() == "..." {
+                            in_body = true;
+                        }
+                    } else if is_valid_dict_yaml_line(&buf) {
+                        cnt += 1;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(cnt)
+    })();
+    match scanned {
+        Ok(count) => {
+            if let Ok(mut map) = cache.lock() {
+                if map.len() > 64 {
+                    map.clear();
+                }
+                map.insert(key, count);
+            }
+            Ok(count)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn cache_entry_count(path: &Path, size_bytes: u64, mtime_ms: u128, count: usize) {
+    let key = (path.to_path_buf(), size_bytes, mtime_ms);
+    let cache = ENTRY_COUNT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, count);
+    }
+}
+
+fn count_dict_entries_cached(path: &Path, size_bytes: u64, mtime_ms: u128) -> usize {
+    count_dict_entries_cached_res(path, size_bytes, mtime_ms).unwrap_or(0)
+}
+
+#[cfg(target_os = "ios")]
+const IOS_MAX_EXTRA_ENTRIES: usize = 25_000;
+
+/// DICT03: Compute fair per-dict entry budgets when constrained by iOS Jetsam ceiling so one huge
+/// dictionary (e.g. `wuzhong` = 66k entries) never starves smaller enabled dictionaries to 0 entries.
+fn compute_ios_budgets<'a>(enabled_counts: &[(&'a str, usize)]) -> HashMap<&'a str, usize> {
+    #[cfg(not(target_os = "ios"))]
+    {
+        return enabled_counts.iter().map(|&(id, c)| (id, c)).collect();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let mut result: HashMap<&str, usize> = HashMap::with_capacity(enabled_counts.len());
+        let mut remaining = IOS_MAX_EXTRA_ENTRIES;
+        let mut pending: Vec<(&str, usize)> = enabled_counts.to_vec();
+        // Water-filling allocation: small dicts take what they need first, remainder splits evenly among large dicts.
+        while !pending.is_empty() && remaining > 0 {
+            let share = (remaining / pending.len()).max(1);
+            let mut next_pending = Vec::new();
+            let mut any_satisfied = false;
+            for (id, need) in pending {
+                if need <= share {
+                    let take = need.min(remaining);
+                    result.insert(id, take);
+                    remaining = remaining.saturating_sub(take);
+                    any_satisfied = true;
+                } else {
+                    next_pending.push((id, need));
+                }
+            }
+            if !any_satisfied {
+                let n = next_pending.len();
+                let base = remaining / n;
+                let extra = remaining % n;
+                for (i, (id, _)) in next_pending.into_iter().enumerate() {
+                    result.insert(id, base + if i < extra { 1 } else { 0 });
+                }
+                break;
+            }
+            pending = next_pending;
+        }
+        result
+    }
 }
 
 pub fn list_extra_dicts(
@@ -139,20 +330,66 @@ pub fn list_extra_dicts(
     use_extended_dicts: bool,
     enabled_ids: &[String],
 ) -> Vec<ExtraDictStatus> {
+    list_extra_dicts_with_loaded(data_dir, use_extended_dicts, enabled_ids, None)
+}
+
+/// DICT03: When `actual_loaded` is supplied (from `BuiltinEngine::loaded_extra_stats()`), report
+/// true in-memory loaded counts & truncation flags (zero after `drop_extra_dicts`, accurate on iOS).
+pub fn list_extra_dicts_with_loaded(
+    data_dir: &Path,
+    use_extended_dicts: bool,
+    enabled_ids: &[String],
+    actual_loaded: Option<&HashMap<String, (usize, bool)>>,
+) -> Vec<ExtraDictStatus> {
     let enabled_set: HashSet<&str> = enabled_ids.iter().map(|s| s.as_str()).collect();
-    EXTRA_DICT_CATALOG
-        .iter()
-        .map(|spec| {
-            let path = extra_dicts_dir(data_dir).join(format!("{}.dict.yaml", spec.id));
-            let meta = fs::metadata(&path).ok();
-            let installed = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-            let size_bytes = meta.map(|m| m.len()).unwrap_or(0);
-            let entry_count = if installed {
-                fs::read_to_string(&path)
-                    .map(|s| count_dict_entries(&s))
+    let mut rows: Vec<(ExtraDictSpec, bool, bool, u64, usize)> = Vec::with_capacity(EXTRA_DICT_CATALOG.len());
+    for spec in EXTRA_DICT_CATALOG {
+        let path = extra_dicts_dir(data_dir).join(format!("{}.dict.yaml", spec.id));
+        let meta = fs::metadata(&path).ok();
+        let installed = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime_ms = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let entry_count = if installed {
+            count_dict_entries_cached(&path, size_bytes, mtime_ms)
+        } else {
+            0
+        };
+        let enabled = use_extended_dicts && installed && enabled_set.contains(spec.id);
+        rows.push((*spec, installed, enabled, size_bytes, entry_count));
+    }
+    let budgets = if actual_loaded.is_none() {
+        let active_counts: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|(_, _, enabled, _, _)| *enabled)
+            .map(|(spec, _, _, _, cnt)| (spec.id, *cnt))
+            .collect();
+        Some(compute_ios_budgets(&active_counts))
+    } else {
+        None
+    };
+    rows.into_iter()
+        .map(|(spec, installed, enabled, size_bytes, entry_count)| {
+            let (loaded_entries, truncated) = if let Some(actual) = actual_loaded {
+                if enabled {
+                    let (ld, tr) = actual.get(spec.id).copied().unwrap_or((0, false));
+                    (ld, tr || (ld < entry_count && ld > 0))
+                } else {
+                    (0, false)
+                }
+            } else if enabled {
+                let ld = budgets
+                    .as_ref()
+                    .and_then(|b| b.get(spec.id).copied())
                     .unwrap_or(0)
+                    .min(entry_count);
+                (ld, ld < entry_count)
             } else {
-                0
+                (0, false)
             };
             ExtraDictStatus {
                 id: spec.id.to_string(),
@@ -160,11 +397,13 @@ pub fn list_extra_dicts(
                 name_en: spec.name_en.to_string(),
                 description: spec.description.to_string(),
                 approx_size: spec.approx_size.to_string(),
-                download_url: extra_dict_download_url(spec),
+                download_url: extra_dict_download_url(&spec),
                 installed,
-                enabled: use_extended_dicts && installed && enabled_set.contains(spec.id),
+                enabled,
                 size_bytes,
                 entry_count,
+                loaded_entries,
+                truncated,
             }
         })
         .collect()
@@ -236,6 +475,8 @@ pub fn write_extra_dict_bytes(
         enabled: true,
         size_bytes: bytes.len() as u64,
         entry_count: entries,
+        loaded_entries: entries,
+        truncated: false,
     })
 }
 
@@ -259,31 +500,14 @@ pub fn parse_dict_yaml_entries(content: &str) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
     let mut in_body = false;
     for line in content.lines() {
-        let trimmed = line.trim();
         if !in_body {
-            if trimmed == "..." {
+            if line.trim() == "..." {
                 in_body = true;
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split('\t');
-        let Some(word) = parts.next().map(str::trim).filter(|w| !w.is_empty()) else {
-            continue;
-        };
-        let Some(py_raw) = parts.next().map(str::trim).filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let weight = parts
-            .next()
-            .and_then(|w| w.trim().parse::<u32>().ok())
-            .unwrap_or(500)
-            .max(1);
-        let py = strip_pinyin_tones(py_raw);
-        if !py.is_empty() {
-            out.push((py, word.to_string(), weight));
+        if let Some(entry) = parse_dict_yaml_line(line) {
+            out.push(entry);
         }
     }
     out
@@ -293,31 +517,117 @@ pub fn load_enabled_extra_dict_entries(
     data_dir: &Path,
     enabled_ids: &[String],
 ) -> Vec<(String, String, u32)> {
-    // Keep iOS Keyboard Extension safely within its strict Jetsam RAM limit
-    #[cfg(target_os = "ios")]
-    const MAX_ENTRIES: usize = 80_000;
-    #[cfg(not(target_os = "ios"))]
-    const MAX_ENTRIES: usize = usize::MAX;
+    load_enabled_extra_dict_entries_ex(data_dir, enabled_ids)
+        .map(|(entries, _)| entries)
+        .unwrap_or_default()
+}
 
-    let mut all = Vec::new();
+/// DICT03 + DICT04 + PERF03:
+/// - Propagates real I/O read errors instead of treating them as EOF (preserving previous valid maps!)
+/// - Non-iOS performs a single streaming pass per file (parses + populates entry-count cache together)
+/// - iOS runs fair water-filling budget pre-scan so no large dict starves smaller ones under Jetsam
+pub fn load_enabled_extra_dict_entries_ex(
+    data_dir: &Path,
+    enabled_ids: &[String],
+) -> std::io::Result<(Vec<(String, String, u32)>, HashMap<String, (usize, bool)>)> {
+    let mut valid_files: Vec<(&str, PathBuf, u64, u128)> = Vec::new();
     let mut seen_ids = HashSet::new();
     for id in enabled_ids {
-        if all.len() >= MAX_ENTRIES {
-            break;
-        }
         if !seen_ids.insert(id.as_str()) {
             continue;
         }
         let Some(path) = extra_dict_path(data_dir, id) else {
             continue;
         };
-        if let Ok(content) = fs::read_to_string(&path) {
-            let parsed = parse_dict_yaml_entries(&content);
-            let remaining = MAX_ENTRIES.saturating_sub(all.len());
-            all.extend(parsed.into_iter().take(remaining));
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        valid_files.push((id.as_str(), path, meta.len(), mtime_ms));
+    }
+
+    #[cfg(target_os = "ios")]
+    let (budgets, total_counts): (HashMap<&str, usize>, HashMap<&str, usize>) = {
+        let mut counts = Vec::with_capacity(valid_files.len());
+        let mut total_map = HashMap::with_capacity(valid_files.len());
+        for &(id, ref path, len, mtime_ms) in &valid_files {
+            let cnt = count_dict_entries_cached_res(path, len, mtime_ms)?;
+            counts.push((id, cnt));
+            total_map.insert(id, cnt);
+        }
+        (compute_ios_budgets(&counts), total_map)
+    };
+
+    let mut all = Vec::new();
+    let mut stats: HashMap<String, (usize, bool)> = HashMap::with_capacity(valid_files.len());
+    for (id, path, _len, _mtime_ms) in valid_files {
+        #[cfg(target_os = "ios")]
+        let cap = budgets.get(id).copied().unwrap_or(0);
+        #[cfg(not(target_os = "ios"))]
+        let cap = usize::MAX;
+        if cap == 0 {
+            #[cfg(target_os = "ios")]
+            {
+                let tot = total_counts.get(id).copied().unwrap_or(0);
+                stats.insert(id.to_string(), (0, tot > 0));
+            }
+            continue;
+        }
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = String::new();
+        let mut in_body = false;
+        let mut loaded_this = 0usize;
+        let mut hit_cap = false;
+        loop {
+            if loaded_this >= cap {
+                hit_cap = true;
+                break;
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    if !in_body {
+                        if line.trim() == "..." {
+                            in_body = true;
+                        }
+                    } else if let Some(entry) = parse_dict_yaml_line(&line) {
+                        all.push(entry);
+                        loaded_this += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if !hit_cap {
+                cache_entry_count(&path, _len, _mtime_ms, loaded_this);
+            }
+            stats.insert(id.to_string(), (loaded_this, false));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let tot = total_counts.get(id).copied().unwrap_or(loaded_this);
+            stats.insert(id.to_string(), (loaded_this, hit_cap && loaded_this < tot));
         }
     }
-    all
+    Ok((all, stats))
 }
 
 #[cfg(test)]

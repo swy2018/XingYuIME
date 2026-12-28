@@ -12,12 +12,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static var retainedDelegate: AppDelegate?
     private var imkServer: IMKServer?
     private var settingsWindow: NSWindow?
+    private var appearanceObservation: NSKeyValueObservation?
 
     static let sharedEngine: XingYuEngine = {
         XingYuEngine(dataDir: XingYuSharedStorage.hostPrimaryDirectory())
     }()
 
     static let candidatePanel = CandidatePanelController()
+    // AP-05 + AP05/AP06: Track active IMKInputController & monotonic activation generation so late/re-entrant
+    // deactivateServer never clobbers a newly activated session.
+    weak static var activeController: XingYuInputController?
+    static var activeActivationGen: UInt64 = 0
+    // AP-10: Offload user-frequency persistence from synchronous focus-switch deactivateServer.
+    static let persistenceQueue = DispatchQueue(label: "com.xingyuime.macos.persistence", qos: .utility)
+
+    static var cachedPartialCommitBrackets: Bool = true
+    static var cachedPageBrackets: Bool = false
+    static var cachedCnEnSwitch: String = "shift"
+
+    static func isSystemDarkMode() -> Bool {
+        NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    static func refreshResolvedSkin() {
+        let skin = sharedEngine.resolvedSkin(systemIsDark: isSystemDarkMode())
+        candidatePanel.updateSkin(skin)
+    }
+
+    static func refreshCachedInputFlags() {
+        let sdict = sharedEngine.settingsDict()
+        let inp = sdict["input"] as? [String: Any]
+        let hk = sdict["hotkeys"] as? [String: Any]
+        cachedPartialCommitBrackets = (inp?["partial_commit_brackets"] as? Bool) ?? true
+        cachedPageBrackets = (hk?["page_brackets"] as? Bool) ?? false
+        cachedCnEnSwitch = (hk?["cn_en_switch"] as? String) ?? "shift"
+    }
 
     static func main() {
         let app = NSApplication.shared
@@ -34,15 +63,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let bundleId = Bundle.main.bundleIdentifier ?? "com.xingyuime.inputmethod.XingYu"
         imkServer = IMKServer(name: connName, bundleIdentifier: bundleId)
 
-        AppDelegate.candidatePanel.updateSkin(AppDelegate.sharedEngine.resolvedSkin())
+        AppDelegate.refreshResolvedSkin()
+        AppDelegate.refreshCachedInputFlags()
+
+        // AP-18: Dynamically re-resolve skin when macOS Light/Dark appearance changes.
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
+            DispatchQueue.main.async {
+                AppDelegate.refreshResolvedSkin()
+            }
+        }
 
         NotificationCenter.default.addObserver(
             forName: .xingYuSettingsDidChange,
             object: nil,
             queue: .main
-        ) { _ in
-            _ = AppDelegate.sharedEngine.reloadSettings()
-            AppDelegate.candidatePanel.updateSkin(AppDelegate.sharedEngine.resolvedSkin())
+        ) { note in
+            // AP-23: Skip redundant disk reload when in-process MacSettingsView already updated sharedEngine.
+            let needsDiskReload = (note.userInfo?["needsDiskReload"] as? Bool) ?? true
+            if needsDiskReload {
+                _ = AppDelegate.sharedEngine.reloadSettings()
+            }
+            AppDelegate.refreshResolvedSkin()
+            AppDelegate.refreshCachedInputFlags()
         }
     }
 
@@ -71,7 +113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        _ = AppDelegate.sharedEngine.flushUserFreq()
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        AppDelegate.persistenceQueue.sync {
+            _ = AppDelegate.sharedEngine.flushUserFreq()
+        }
     }
 }
 

@@ -704,7 +704,7 @@ textarea {
   align-self: center;
 }
 
-/* Hover Micro-Pill Toolbar (Sogou-style interactive preview) */
+/* Hover Micro-Pill Toolbar (interactive candidate action preview) */
 .hover-pill {
   position: absolute;
   bottom: calc(100% + 6px);
@@ -1159,7 +1159,7 @@ textarea {
   cursor: pointer;
 }
 
-/* Sogou-style Floating Status Bar Preview */
+/* Floating Status Bar Preview */
 .floatbar-stage {
   display: flex;
   align-items: center;

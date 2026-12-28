@@ -190,6 +190,7 @@ pub struct RimeEngine {
     display_highlight: usize,
     overflow_subpage: usize,
     page0_overflow_pages: usize,
+    select_keys_has_letter: std::cell::Cell<bool>,
 }
 
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, EngineError> {
@@ -240,7 +241,36 @@ impl RimeEngine {
             unsafe { load_sym(&lib, b"RimeCommitComposition\0")? };
         let fn_select_on_page: FnSelectOnPage =
             unsafe { load_sym(&lib, b"RimeSelectCandidateOnCurrentPage\0")? };
-        let fn_get_input: Option<FnGetInput> = unsafe { load_sym(&lib, b"RimeGetInput\0").ok() };
+        let mut fn_get_input: Option<FnGetInput> = unsafe { load_sym(&lib, b"RimeGetInput\0").ok() };
+        // RAW03: On Windows librime DLLs, RimeGetInput is exposed via rime_get_api()->get_input (slot 70 in
+        // official rime_api.h). Verify data_size + 4 exported C function-pointer anchors before binding!
+        if fn_get_input.is_none() {
+            type FnRimeGetApi = unsafe extern "C" fn() -> *const c_void;
+            if let Ok(get_api) = unsafe { load_sym::<FnRimeGetApi>(&lib, b"rime_get_api\0") } {
+                let api_ptr = unsafe { get_api() };
+                if !api_ptr.is_null() {
+                    let data_size = unsafe { *(api_ptr as *const c_int) } as usize;
+                    let slot_size = std::mem::size_of::<usize>();
+                    let min_bytes = 76 * slot_size;
+                    if data_size.saturating_add(std::mem::size_of::<c_int>()) >= min_bytes {
+                        let slots = api_ptr as *const usize;
+                        let s1 = unsafe { *slots.add(1) };
+                        let s19 = unsafe { *slots.add(19) };
+                        let s24 = unsafe { *slots.add(24) };
+                        let s75 = unsafe { *slots.add(75) };
+                        let s70 = unsafe { *slots.add(70) };
+                        if s1 == fn_setup as usize
+                            && s19 == fn_process_key as usize
+                            && s24 == fn_get_context as usize
+                            && s75 == fn_select_on_page as usize
+                            && s70 != 0
+                        {
+                            fn_get_input = Some(unsafe { std::mem::transmute::<usize, FnGetInput>(s70) });
+                        }
+                    }
+                }
+            }
+        }
         let fn_deployer_init: Option<FnDeployerInit> =
             unsafe { load_sym(&lib, b"RimeDeployerInitialize\0").ok() };
         let fn_deploy_workspace: Option<FnDeployWorkspace> =
@@ -329,11 +359,44 @@ impl RimeEngine {
             display_highlight: 0,
             overflow_subpage: 0,
             page0_overflow_pages: 0,
+            select_keys_has_letter: std::cell::Cell::new(true),
         })
     }
 
     pub fn has_valid_session(&self) -> bool {
         self.session_id != 0
+    }
+
+    pub fn select_keys_has_letter(&self) -> bool {
+        self.select_keys_has_letter.get()
+    }
+
+    /// Lightweight composition check using ONLY RimeGetStatus (zero Lua filter / RimeGetContext overhead).
+    pub fn is_composing_fast(&self) -> bool {
+        if self.accent_mode {
+            return true;
+        }
+        if self.session_id == 0 {
+            return false;
+        }
+        let mut st = RimeStatus {
+            data_size: (std::mem::size_of::<RimeStatus>() - std::mem::size_of::<c_int>()) as c_int,
+            schema_id: ptr::null(),
+            schema_name: ptr::null(),
+            is_disabled: 0,
+            is_composing: 0,
+            is_ascii_mode: 0,
+            is_full_shape: 0,
+            is_simplified: 0,
+            is_traditional: 0,
+            is_ascii_punct: 0,
+        };
+        if unsafe { (self.fn_get_status)(self.session_id, &mut st) } == 0 {
+            return false;
+        }
+        let composing = st.is_composing != 0;
+        unsafe { (self.fn_free_status)(&mut st) };
+        composing
     }
 
     pub fn set_ephemeral_no_learn(&mut self, no_learn: bool) {
@@ -486,6 +549,7 @@ impl RimeEngine {
         if self.session_id == 0 {
             return false;
         }
+        self.select_keys_has_letter.set(true);
         if let Ok(cs) = CString::new(schema_id) {
             unsafe { (self.fn_select_schema)(self.session_id, cs.as_ptr()) != 0 }
         } else {
@@ -555,6 +619,7 @@ impl RimeEngine {
             (self.fn_init)(&mut traits);
             self.session_id = (self.fn_create_session)();
             self.raw_buffer.clear();
+            self.select_keys_has_letter.set(true);
             if self.session_id == 0 {
                 return Err("快速重载会话失败".into());
             }
@@ -604,6 +669,7 @@ impl RimeEngine {
                 self.session_id = (self.fn_create_session)();
             }
             self.raw_buffer.clear();
+            self.select_keys_has_letter.set(true);
             if self.session_id == 0 {
                 return Err("部署后无法重建 librime 会话".into());
             }
@@ -727,6 +793,10 @@ impl RimeEngine {
             if is_release {
                 return (true, None);
             }
+            // ACC01: Never swallow Ctrl/Alt shortcuts (Ctrl+C, Ctrl+V, etc.) while accent picker is open
+            if ctrl || alt {
+                return (false, None);
+            }
             if keycode == 0xFF1B {
                 self.exit_accent_mode();
                 return (true, None);
@@ -780,6 +850,11 @@ impl RimeEngine {
                 }
             }
         }
+        let prev_preedit = if self.fn_get_input.is_none() {
+            self.read_preedit_string()
+        } else {
+            String::new()
+        };
         let handled = unsafe { (self.fn_process_key)(self.session_id, keycode, mask) != 0 };
         let commit = self.take_commit();
 
@@ -791,8 +866,30 @@ impl RimeEngine {
             } else if keycode == 0xFF08 {
                 self.raw_buffer.pop();
             } else if (0x21..=0x7E).contains(&keycode) {
+                let after_preedit = self.read_preedit_string();
                 let ch = (keycode as u8) as char;
-                if ch.is_ascii_alphabetic() || matches!(ch, '@' | '.' | '/' | ':' | '_' | '-') {
+                if after_preedit != prev_preedit
+                    && (ch.is_ascii_alphanumeric()
+                        || matches!(
+                            ch,
+                            '@' | '.'
+                                | '/'
+                                | ':'
+                                | '_'
+                                | '-'
+                                | '?'
+                                | '='
+                                | '&'
+                                | '#'
+                                | '%'
+                                | '+'
+                                | '~'
+                                | ';'
+                                | '\''
+                                | '\\'
+                                | '`'
+                        ))
+                {
                     self.raw_buffer.push(ch);
                 }
             }
@@ -808,6 +905,72 @@ impl RimeEngine {
         }
 
         (handled, commit)
+    }
+
+    pub fn has_native_candidates(&self) -> bool {
+        if self.session_id == 0 {
+            return false;
+        }
+        let mut ctx = RimeContext {
+            data_size: (std::mem::size_of::<RimeContext>() - std::mem::size_of::<c_int>()) as c_int,
+            composition: RimeComposition {
+                length: 0,
+                cursor_pos: 0,
+                sel_start: 0,
+                sel_end: 0,
+                preedit: ptr::null(),
+            },
+            menu: RimeMenu {
+                page_size: 9,
+                page_no: 0,
+                is_last_page: 1,
+                highlighted_candidate_index: 0,
+                num_candidates: 0,
+                candidates: ptr::null(),
+                select_keys: ptr::null(),
+            },
+            commit_text_preview: ptr::null(),
+            select_labels: ptr::null(),
+        };
+        if unsafe { (self.fn_get_context)(self.session_id, &mut ctx) } == 0 {
+            return false;
+        }
+        let has = ctx.menu.num_candidates > 0;
+        unsafe { (self.fn_free_context)(&mut ctx) };
+        has
+    }
+
+    fn read_preedit_string(&self) -> String {
+        if self.session_id == 0 {
+            return String::new();
+        }
+        let mut ctx = RimeContext {
+            data_size: (std::mem::size_of::<RimeContext>() - std::mem::size_of::<c_int>()) as c_int,
+            composition: RimeComposition {
+                length: 0,
+                cursor_pos: 0,
+                sel_start: 0,
+                sel_end: 0,
+                preedit: ptr::null(),
+            },
+            menu: RimeMenu {
+                page_size: 9,
+                page_no: 0,
+                is_last_page: 1,
+                highlighted_candidate_index: 0,
+                num_candidates: 0,
+                candidates: ptr::null(),
+                select_keys: ptr::null(),
+            },
+            commit_text_preview: ptr::null(),
+            select_labels: ptr::null(),
+        };
+        if unsafe { (self.fn_get_context)(self.session_id, &mut ctx) } == 0 {
+            return String::new();
+        }
+        let pre = unsafe { cstr_to_string(ctx.composition.preedit) };
+        unsafe { (self.fn_free_context)(&mut ctx) };
+        pre
     }
 
     fn read_native_candidate_text(&self, index: usize) -> Option<String> {
@@ -1024,7 +1187,7 @@ impl RimeEngine {
             select_labels: ptr::null(),
         };
 
-        let has_ctx = unsafe { (self.fn_get_context)(self.session_id, &mut ctx) != 0 };
+        let has_ctx = is_composing_rime && unsafe { (self.fn_get_context)(self.session_id, &mut ctx) != 0 };
         let mut preedit = String::new();
         let mut raw_cands: Vec<CandidateItem> = Vec::new();
         let mut page_size = 9;
@@ -1042,6 +1205,8 @@ impl RimeEngine {
             is_last_page = ctx.menu.is_last_page != 0;
             highlighted_index = ctx.menu.highlighted_candidate_index;
             select_keys = unsafe { cstr_to_string(ctx.menu.select_keys) };
+            self.select_keys_has_letter
+                .set(select_keys.bytes().any(|b| b.is_ascii_alphabetic()));
             if !ctx.menu.candidates.is_null() && ctx.menu.num_candidates > 0 {
                 let slice = unsafe {
                     std::slice::from_raw_parts(ctx.menu.candidates, ctx.menu.num_candidates as usize)

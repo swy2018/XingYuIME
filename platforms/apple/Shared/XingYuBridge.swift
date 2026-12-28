@@ -201,6 +201,71 @@ public struct ResolvedSkin: Codable, Equatable {
     }
 }
 
+#if canImport(SwiftUI)
+/// Precomputed SwiftUI colors for a ResolvedSkin — eliminates per-keystroke hex parsing in SwiftUI body (AP-07).
+public struct ResolvedSkinPalette: Equatable {
+    public let skin: ResolvedSkin
+    public let isDark: Bool
+    public let panelBg: Color
+    public let panelBgFill: Color
+    public let panelBg2Fill: Color
+    public let panelBorder: Color
+    public let panelBorderSoft: Color
+    public let dividerColor: Color
+    public let dividerSoft: Color
+    public let preeditText: Color
+    public let textColor: Color
+    public let labelColor: Color
+    public let commentColor: Color
+    public let hiliteBg: Color
+    public let hiliteBorder: Color
+    public let hiliteText: Color
+    public let hiliteLabel: Color
+    public let accentColor: Color
+    public let accentBadgeBg: Color
+    public let keyboardShellBg: Color
+    public let keyCapNormal: Color
+    public let keyCapSpecial: Color
+
+    public init(skin: ResolvedSkin) {
+        self.skin = skin
+        let dark = skin.isDark
+        self.isDark = dark
+        let opaqueBg = HexColor.swiftUI(skin.panelBg)
+        self.panelBg = opaqueBg
+        self.panelBgFill = HexColor.swiftUI(skin.panelBg, opacityMultiplier: skin.panelOpacity)
+        self.panelBg2Fill = HexColor.swiftUI(skin.panelBg2, opacityMultiplier: skin.panelOpacity)
+        self.panelBorder = HexColor.swiftUI(skin.panelBorder)
+        self.panelBorderSoft = HexColor.swiftUI(skin.panelBorder, opacityMultiplier: 0.45)
+        self.dividerColor = HexColor.swiftUI(skin.dividerColor)
+        self.dividerSoft = HexColor.swiftUI(skin.dividerColor, opacityMultiplier: 0.55)
+        self.preeditText = HexColor.swiftUI(skin.preeditText)
+        self.textColor = HexColor.swiftUI(skin.textColor)
+        self.labelColor = HexColor.swiftUI(skin.labelColor)
+        self.commentColor = HexColor.swiftUI(skin.commentColor)
+        self.hiliteBg = HexColor.swiftUI(skin.hiliteBg)
+        self.hiliteBorder = HexColor.swiftUI(skin.hiliteBorder)
+        self.hiliteText = HexColor.swiftUI(skin.hiliteText)
+        self.hiliteLabel = HexColor.swiftUI(skin.hiliteLabel)
+        self.accentColor = HexColor.swiftUI(skin.accentColor)
+        self.accentBadgeBg = HexColor.swiftUI(skin.accentColor, opacityMultiplier: 0.14)
+        self.keyboardShellBg = dark
+            ? opaqueBg.opacity(0.95)
+            : Color(.sRGB, red: 0.84, green: 0.86, blue: 0.90, opacity: 1.0)
+        self.keyCapNormal = dark ? Color.white.opacity(0.22) : Color.white
+        self.keyCapSpecial = dark
+            ? Color.white.opacity(0.14)
+            : Color(.sRGB, red: 0.72, green: 0.76, blue: 0.82, opacity: 1.0)
+    }
+
+    public static func == (lhs: ResolvedSkinPalette, rhs: ResolvedSkinPalette) -> Bool {
+        lhs.skin == rhs.skin
+    }
+
+    public static let fallback = ResolvedSkinPalette(skin: .fallback)
+}
+#endif
+
 public struct SkinPresetItem: Codable, Identifiable, Equatable {
     public let id: String
     public let name: String
@@ -229,12 +294,34 @@ public struct SkinPresetItem: Codable, Identifiable, Equatable {
 // MARK: - Hex Color & Grapheme Utilities
 
 public enum HexColor {
+    private static func hexNibble(_ byte: UInt8) -> UInt64? {
+        switch byte {
+        case 48...57: return UInt64(byte - 48)
+        case 65...70: return UInt64(byte - 55)
+        case 97...102: return UInt64(byte - 87)
+        default: return nil
+        }
+    }
+
     public static func rgba(from hex: String) -> (Double, Double, Double, Double) {
-        var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("#") { s.removeFirst() }
+        let bytes = Array(hex.utf8)
+        var start = 0
+        var end = bytes.count
+        while start < end && (bytes[start] == 32 || bytes[start] == 9 || bytes[start] == 10 || bytes[start] == 13) {
+            start += 1
+        }
+        while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 10 || bytes[end - 1] == 13) {
+            end -= 1
+        }
+        if start < end && bytes[start] == 35 { start += 1 } // '#'
+        let len = end - start
+        guard len == 6 || len == 8 else { return (0.97, 0.98, 0.99, 1.0) }
         var val: UInt64 = 0
-        guard Scanner(string: s).scanHexInt64(&val) else { return (0.97, 0.98, 0.99, 1.0) }
-        if s.count == 8 {
+        for i in start..<end {
+            guard let nib = hexNibble(bytes[i]) else { return (0.97, 0.98, 0.99, 1.0) }
+            val = (val << 4) | nib
+        }
+        if len == 8 {
             return (
                 Double((val >> 24) & 0xFF) / 255.0,
                 Double((val >> 16) & 0xFF) / 255.0,
@@ -334,8 +421,9 @@ private func xingYuWakeTrampoline(_ userdata: UnsafeMutableRawPointer?, _ revisi
 }
 
 public final class XingYuEngine {
-    private let lock = NSLock()
-    private var handle: OpaquePointer?
+    // AP-13: Immutable handle synchronized internally by Rust `Arc<Mutex<HandleSlot>>`.
+    // Eliminates redundant outer Swift lock and eliminates String->UTF8 copy overhead on every keystroke.
+    private let handle: OpaquePointer?
     private var wakeId: UInt = 0
     public let dataDir: URL
     public var onAsyncStateUpdate: ((UInt64) -> Void)?
@@ -343,10 +431,11 @@ public final class XingYuEngine {
     public init(dataDir: URL) {
         self.dataDir = dataDir
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        self.handle = dataDir.path.withCString { cstr in
+        let opened = dataDir.path.withCString { cstr in
             xingyu_open(cstr)
         }
-        if let h = self.handle {
+        self.handle = opened
+        if let h = opened {
             let id = WakeRegistry.register(self)
             self.wakeId = id
             xingyu_set_wake_callback(h, xingYuWakeTrampoline, UnsafeMutableRawPointer(bitPattern: id))
@@ -361,11 +450,7 @@ public final class XingYuEngine {
         if id != 0 {
             WakeRegistry.unregister(id)
         }
-        lock.lock()
-        let h = handle
-        handle = nil
-        lock.unlock()
-        if let h = h {
+        if let h = handle {
             xingyu_set_wake_callback(h, nil, nil)
             xingyu_close(h)
         }
@@ -375,71 +460,72 @@ public final class XingYuEngine {
         onAsyncStateUpdate?(revision)
     }
 
-    private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
-        guard let ptr = ptr else { return "{}" }
+    private static func withCStringData<R>(
+        _ ptr: UnsafeMutablePointer<CChar>?,
+        default fallback: R,
+        _ decode: (Data) -> R?
+    ) -> R {
+        guard let ptr = ptr else { return fallback }
         defer { xingyu_free_string(ptr) }
-        return String(cString: ptr)
+        let len = strlen(ptr)
+        guard len > 0 else { return fallback }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(ptr), count: len, deallocator: .none)
+        return decode(data) ?? fallback
     }
 
-    private func decodeKeyResult(_ json: String) -> KeyResult {
-        guard let data = json.data(using: .utf8),
-              let parsed = try? JSONDecoder().decode(KeyResult.self, from: data) else {
-            return KeyResult()
+    private func decodeKeyResult(_ ptr: UnsafeMutablePointer<CChar>?) -> KeyResult {
+        Self.withCStringData(ptr, default: KeyResult()) { data in
+            try? JSONDecoder().decode(KeyResult.self, from: data)
         }
-        return parsed
+    }
+
+    private func decodeJsonDict(_ ptr: UnsafeMutablePointer<CChar>?) -> [String: Any] {
+        Self.withCStringData(ptr, default: [:]) { data in
+            (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
     }
 
     public func reloadSettings() -> Bool {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return false }
         return xingyu_reload_settings(h) == 1
     }
 
     public func clearComposition() {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return }
         _ = xingyu_clear_composition(h)
     }
 
     public func focusApp(_ bundleOrProcessName: String) -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        let json = bundleOrProcessName.withCString { cstr in
-            consumeCString(xingyu_focus_app(h, cstr))
+        let ptr = bundleOrProcessName.withCString { cstr in
+            xingyu_focus_app(h, cstr)
         }
-        return decodeKeyResult(json)
+        return decodeKeyResult(ptr)
     }
 
     public func processKey(keycode: Int32, mask: Int32 = 0, sensitive: Bool = false) -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        let json = consumeCString(xingyu_process_key_ex(h, keycode, mask, sensitive ? 1 : 0))
-        return decodeKeyResult(json)
+        return decodeKeyResult(xingyu_process_key_ex(h, keycode, mask, sensitive ? 1 : 0))
     }
 
     public func selectCandidate(index: Int, revision: UInt64 = 0) -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        let json = consumeCString(xingyu_select_candidate_rev(h, Int32(index), revision))
-        return decodeKeyResult(json)
+        return decodeKeyResult(xingyu_select_candidate_rev(h, Int32(index), revision))
     }
 
     public func shiftTap() -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        return decodeKeyResult(consumeCString(xingyu_shift_tap(h)))
+        return decodeKeyResult(xingyu_shift_tap(h))
     }
 
     public func toggleMode(_ cmd: UInt32) -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        return decodeKeyResult(consumeCString(xingyu_toggle_mode(h, cmd)))
+        return decodeKeyResult(xingyu_toggle_mode(h, cmd))
     }
 
     public func snapshot() -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        return decodeKeyResult(consumeCString(xingyu_get_snapshot_json(h)))
+        return decodeKeyResult(xingyu_get_snapshot_json(h))
     }
 
     public func candidateAction(
@@ -450,58 +536,52 @@ public final class XingYuEngine {
         fromPos: Int,
         neighbor: String = ""
     ) -> KeyResult {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return KeyResult() }
-        let json: String = action.withCString { a in
+        let ptr: UnsafeMutablePointer<CChar>? = action.withCString { a in
             schemaId.withCString { sc in
                 code.withCString { cd in
                     word.withCString { wd in
                         neighbor.withCString { nb in
-                            consumeCString(xingyu_candidate_action(h, a, sc, cd, wd, Int32(fromPos), nb))
+                            xingyu_candidate_action(h, a, sc, cd, wd, Int32(fromPos), nb)
                         }
                     }
                 }
             }
         }
-        return decodeKeyResult(json)
+        return decodeKeyResult(ptr)
     }
 
-    public func resolvedSkin() -> ResolvedSkin {
-        lock.lock(); defer { lock.unlock() }
+    public func resolvedSkin(systemIsDark: Bool? = nil) -> ResolvedSkin {
         guard let h = handle else { return .fallback }
-        let json = consumeCString(xingyu_get_resolved_skin_json(h))
-        guard let data = json.data(using: .utf8),
-              let parsed = try? JSONDecoder().decode(ResolvedSkin.self, from: data) else {
-            return .fallback
+        let ptr: UnsafeMutablePointer<CChar>? = if let isDark = systemIsDark {
+            xingyu_get_resolved_skin_for_mode_json(h, isDark ? 1 : 0)
+        } else {
+            xingyu_get_resolved_skin_json(h)
         }
-        return parsed
+        return Self.withCStringData(ptr, default: .fallback) { data in
+            try? JSONDecoder().decode(ResolvedSkin.self, from: data)
+        }
+    }
+
+    @discardableResult
+    public func dropExtraDicts() -> Bool {
+        guard let h = handle else { return false }
+        return xingyu_drop_extra_dicts(h) == 1
     }
 
     public static func builtinSkins() -> [SkinPresetItem] {
-        guard let ptr = xingyu_get_builtin_skins_json() else { return [] }
-        defer { xingyu_free_string(ptr) }
-        let json = String(cString: ptr)
-        guard let data = json.data(using: .utf8),
-              let list = try? JSONDecoder().decode([SkinPresetItem].self, from: data) else {
-            return []
+        withCStringData(xingyu_get_builtin_skins_json(), default: []) { data in
+            try? JSONDecoder().decode([SkinPresetItem].self, from: data)
         }
-        return list
     }
 
     public func settingsDict() -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return [:] }
-        let json = consumeCString(xingyu_get_settings_json(h))
-        guard let data = json.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
-        }
-        return obj
+        return decodeJsonDict(xingyu_get_settings_json(h))
     }
 
     @discardableResult
     public func updateSettingsDict(_ dict: [String: Any]) -> Bool {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle,
               let data = try? JSONSerialization.data(withJSONObject: dict),
               let str = String(data: data, encoding: .utf8) else {
@@ -513,132 +593,113 @@ public final class XingYuEngine {
     }
 
     public func triggerAi(context: String = "") -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return ["ok": false] }
-        let json = context.withCString { cstr in
-            consumeCString(xingyu_trigger_ai(h, cstr))
+        let ptr = context.withCString { cstr in
+            xingyu_trigger_ai(h, cstr)
         }
-        return parseJsonDict(json)
+        return decodeJsonDict(ptr)
     }
 
     public func aiHealth() -> [String: Any] {
-        // Note: Rust xingyu_ai_health releases internal core mutex before network probe
         guard let h = handle else { return ["reachable": false] }
-        return parseJsonDict(consumeCString(xingyu_ai_health(h)))
+        return decodeJsonDict(xingyu_ai_health(h))
     }
 
     public func syncNow() -> [String: Any] {
         guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
-        return parseJsonDict(consumeCString(xingyu_sync_now(h)))
+        return decodeJsonDict(xingyu_sync_now(h))
     }
 
     public func sessionDict() -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return ["logged_in": false] }
-        return parseJsonDict(consumeCString(xingyu_get_session_json(h)))
+        return decodeJsonDict(xingyu_get_session_json(h))
     }
 
     public func authRegister(serverUrl: String, username: String, email: String, password: String, deviceName: String, platform: String) -> [String: Any] {
         guard let h = handle else { return ["ok": false] }
-        let json: String = serverUrl.withCString { u in
+        let ptr: UnsafeMutablePointer<CChar>? = serverUrl.withCString { u in
             username.withCString { n in
                 email.withCString { e in
                     password.withCString { p in
                         deviceName.withCString { d in
                             platform.withCString { pl in
-                                consumeCString(xingyu_auth_register(h, u, n, e, p, d, pl))
+                                xingyu_auth_register(h, u, n, e, p, d, pl)
                             }
                         }
                     }
                 }
             }
         }
-        return parseJsonDict(json)
+        return decodeJsonDict(ptr)
     }
 
     public func authLogin(serverUrl: String, identifier: String, password: String, deviceName: String, platform: String) -> [String: Any] {
         guard let h = handle else { return ["ok": false] }
-        let json: String = serverUrl.withCString { u in
+        let ptr: UnsafeMutablePointer<CChar>? = serverUrl.withCString { u in
             identifier.withCString { id in
                 password.withCString { p in
                     deviceName.withCString { d in
                         platform.withCString { pl in
-                            consumeCString(xingyu_auth_login(h, u, id, p, d, pl))
+                            xingyu_auth_login(h, u, id, p, d, pl)
                         }
                     }
                 }
             }
         }
-        return parseJsonDict(json)
+        return decodeJsonDict(ptr)
     }
 
     public func authLogout() -> Bool {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return false }
         return xingyu_auth_logout(h) == 1
     }
 
     public func setEphemeralMode(_ enabled: Bool) {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return }
         _ = xingyu_set_ephemeral_mode(h, enabled ? 1 : 0)
     }
 
     @discardableResult
     public func flushUserFreq() -> Bool {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return false }
         return xingyu_flush_user_freq(h) == 1
     }
 
     public func listExtraDicts() -> [[String: Any]] {
-        lock.lock(); defer { lock.unlock() }
         guard let h = handle else { return [] }
-        let json = consumeCString(xingyu_list_extra_dicts_json(h))
-        guard let data = json.data(using: .utf8),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+        return Self.withCStringData(xingyu_list_extra_dicts_json(h), default: []) { data in
+            (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         }
-        return arr
     }
 
     public func installExtraDict(_ id: String) -> [String: Any] {
-        // Network download runs outside Swift lock; Rust FFI HandleSlot synchronizes safely
         guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
-        let json = id.withCString { cstr in
-            consumeCString(xingyu_install_extra_dict(h, cstr))
+        let ptr = id.withCString { cstr in
+            xingyu_install_extra_dict(h, cstr)
         }
-        return parseJsonDict(json)
+        return decodeJsonDict(ptr)
     }
 
     public func removeExtraDict(_ id: String) -> [String: Any] {
         guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
-        let json = id.withCString { cstr in
-            consumeCString(xingyu_remove_extra_dict(h, cstr))
+        let ptr = id.withCString { cstr in
+            xingyu_remove_extra_dict(h, cstr)
         }
-        return parseJsonDict(json)
+        return decodeJsonDict(ptr)
     }
 
     public func deleteAccount() -> [String: Any] {
         guard let h = handle else { return ["ok": false] }
-        return parseJsonDict(consumeCString(xingyu_delete_account(h)))
+        return decodeJsonDict(xingyu_delete_account(h))
     }
 
     public func deleteAccountFor(expectedUserId: String, expectedServerUrl: String) -> [String: Any] {
         guard let h = handle else { return ["ok": false] }
-        let json: String = expectedUserId.withCString { uid in
+        let ptr: UnsafeMutablePointer<CChar>? = expectedUserId.withCString { uid in
             expectedServerUrl.withCString { srv in
-                consumeCString(xingyu_delete_account_for(h, uid, srv))
+                xingyu_delete_account_for(h, uid, srv)
             }
         }
-        return parseJsonDict(json)
-    }
-
-    private func parseJsonDict(_ json: String) -> [String: Any] {
-        guard let data = json.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
-        }
-        return obj
+        return decodeJsonDict(ptr)
     }
 }

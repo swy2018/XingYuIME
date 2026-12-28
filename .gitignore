@@ -9,7 +9,9 @@
 **/bin/
 **/obj/
 **/build/
+**/build_x64/
 **/build_x86/
+**/build_x86_vs/
 **/.vs/
 **/*.user
 **/*.pdb
@@ -43,6 +45,10 @@ platforms/apple/.xcframework-headers/
 platforms/apple/.xcframework-libs/
 platforms/apple/XingYuIME.xcodeproj/
 platforms/apple/build/
+# Private commercial iOS / iPadOS client (maintained locally for App Store distribution)
+platforms/apple/iOS/
+platforms/apple/project.ios.yml
+platforms/apple/APP_STORE_SUBMISSION.md
 *.apk
 *.aab
 *.ipa

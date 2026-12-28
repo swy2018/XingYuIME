@@ -100,10 +100,13 @@ public:
     void UpdateState(const RenderState& state);
     void MoveNearCaret(const RECT& caret_rect);
     void Hide();
+    bool IsVisible() const { return visible_; }
     HWND hwnd() const { return hwnd_; }
 
     std::function<void(int, uint32_t)> on_select_candidate;
     std::function<void(const HoverActionEvent&)> on_hover_action;
+    std::function<void()> on_open_settings;
+    std::function<void()> on_render_failed;
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -121,6 +124,7 @@ private:
     HWND hwnd_ = nullptr;
     HINSTANCE hinst_ = nullptr;
     UINT dpi_ = 96;
+    UINT rendered_dpi_ = 0;
     RECT caret_rect_ = { 300, 300, 302, 324 };
     int win_w_ = 0;
     int win_h_ = 0;
@@ -128,6 +132,9 @@ private:
     int cap_h_ = 0;
     bool dcomp_dirty_ = false;
     bool visible_ = false;
+    bool in_dpi_change_ = false;
+    bool last_render_ok_ = true;
+    bool render_failed_notified_ = false;
     bool has_twemoji_ = false;
     int last_pos_x_ = INT_MIN;
     int last_pos_y_ = INT_MIN;
@@ -140,6 +147,7 @@ private:
     // Layout rects in DIPs
     std::vector<D2D1_RECT_F> cand_rects_;
     D2D1_RECT_F panel_rect_{};
+    D2D1_RECT_F settings_btn_rect_{};
     float divider_y_ = 0.0f;
     D2D1_RECT_F hover_pill_rect_{};
     struct PillBtn {
@@ -152,10 +160,11 @@ private:
     int hovered_cand_ = -1;
     int hover_toolbar_cand_ = -1;
     int hovered_pill_btn_ = -1;
+    bool hovered_settings_btn_ = false;
     bool tracking_mouse_ = false;
 
     // W13: Pressed pointer identity captured on WM_LBUTTONDOWN and verified on WM_LBUTTONUP
-    enum class PressKind { None, Candidate, Pill };
+    enum class PressKind { None, Candidate, Pill, SettingsBtn };
     PressKind press_kind_ = PressKind::None;
     int press_cand_idx_ = -1;
     uint32_t press_rev_ = 0;
@@ -174,6 +183,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Factory1> d2d_factory_;
     Microsoft::WRL::ComPtr<ID2D1Device> d2d_dev_;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2d_ctx_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1> swap_chain_;
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp_dev_;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcomp_target_;
@@ -187,6 +197,17 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_label_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_comment_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt_pill_;
+
+    // Cached DirectWrite layouts populated once in ComputeLayout() and reused in Render()
+    struct CachedCandLayout {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> label;
+        float label_w = 0.0f;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> text;
+        float text_w = 0.0f;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> comment;
+    };
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> preedit_layout_;
+    std::vector<CachedCandLayout> cand_layouts_;
 };
 
 } // namespace xingyu::ui

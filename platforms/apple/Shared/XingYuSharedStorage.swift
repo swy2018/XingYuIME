@@ -19,6 +19,12 @@ public final class XingYuSharedStorage {
         public let profileKey: String
     }
 
+    public enum HostSyncOutcome {
+        case synced
+        case noHostSnapshotYet
+        case failed
+    }
+
     private enum BoundedReadResult {
         case missing
         case ok(Data)
@@ -57,9 +63,8 @@ public final class XingYuSharedStorage {
     }
 
     public static func extensionPrimaryDirectory() -> URL {
-        let priv = privateDataDirectory()
-        _ = syncReadOnlySnapshotFromHost(into: priv, force: true)
-        return priv
+        // AP-02: Never touch App Group synchronously during cold viewDidLoad or without Full Access.
+        return privateDataDirectory()
     }
 
     private static let maxSnapshotBytes: Int = 8 * 1024 * 1024
@@ -67,6 +72,8 @@ public final class XingYuSharedStorage {
     private static let maxUserFreqEntries: Int = 4000
     private static let maxUserFreqKeyBytes: Int = 64
     private static let maxExtraDictBytes: Int = 32 * 1024 * 1024
+    // AP-01: Cap extra dict size synced into iOS Keyboard Extension to stay safely below Jetsam (~48-64 MB).
+    private static let maxExtensionExtraDictBytes: Int = 4 * 1024 * 1024
     private static let allowedExtraDictIds: Set<String> = [
         "huaxue", "yixue", "yaopin", "wuzhong", "shici", "fangyan", "taifeng"
     ]
@@ -74,6 +81,10 @@ public final class XingYuSharedStorage {
     // B16A: Tracks privateDirs whose cached `host_snapshot.json` was invalidated by a failed sync,
     // guaranteeing `readHostMeta` returns `known: false` even if OS deletion of `dstEnv` fails!
     private static var invalidatedEnvDirs: Set<String> = []
+    // AP03-R3-01: Dedicated tiny lock for main-thread `readHostMeta` cache so it NEVER stalls on `extensionStorageLock`
+    // while background coordinated App Group I/O is running!
+    private static let metaCacheLock = NSLock()
+    private static var cachedHostMetaByDir: [String: HostMeta] = [:]
     // PRIV01-D2 + B16A: Single mutex serializing ALL extension-side profile switching, recovery,
     // snapshot syncing, throttle timestamp updates, and mirroring on `privateDir`.
     private static let extensionStorageLock = NSLock()
@@ -494,18 +505,32 @@ public final class XingYuSharedStorage {
         return (settings, HostMeta(known: true, aiRequiresToken: aiReq, syncUserdb: syncUdb, profileKey: pkey))
     }
 
+    private static func updateCachedHostMeta(_ meta: HostMeta, forDirKey dirKey: String) {
+        metaCacheLock.lock()
+        cachedHostMetaByDir[dirKey] = meta
+        metaCacheLock.unlock()
+    }
+
     public static func readHostMeta(in privateDir: URL) -> HostMeta {
-        extensionStorageLock.lock()
-        defer { extensionStorageLock.unlock() }
         let dirKey = privateDir.standardizedFileURL.path
-        if invalidatedEnvDirs.contains(dirKey) {
-            return HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        metaCacheLock.lock()
+        if let cached = cachedHostMetaByDir[dirKey] {
+            metaCacheLock.unlock()
+            return cached
         }
+        metaCacheLock.unlock()
+
+        // Cold path before first sync: read atomically-written local envelope without contending on extensionStorageLock.
         let url = privateDir.appendingPathComponent("host_snapshot.json")
-        if let parsed = parseEnvelope(at: url) {
-            return parsed.meta
+        let fallback = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        let resolved = parseEnvelope(at: url)?.meta ?? fallback
+        metaCacheLock.lock()
+        let out = cachedHostMetaByDir[dirKey] ?? resolved
+        if cachedHostMetaByDir[dirKey] == nil {
+            cachedHostMetaByDir[dirKey] = out
         }
-        return HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        metaCacheLock.unlock()
+        return out
     }
 
     /// NEW-SYNC01/02 + PRIV01-C/E: Serialized under `publishLock`, publishes atomic `host_snapshot.json`,
@@ -598,12 +623,59 @@ public final class XingYuSharedStorage {
             }
         }
 
-        _ = mirrorExtraDicts(from: privateDir, to: groupDir, coordinator: coordinator)
+        _ = mirrorExtraDicts(
+            from: privateDir,
+            to: groupDir,
+            coordinator: coordinator,
+            maxBytesPerFile: maxExtraDictBytes,
+            coordinateSourceReads: false
+        )
         #endif
     }
 
+    private static func fileSizeAndMtime(at url: URL) -> (size: Int, mtime: TimeInterval)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue else {
+            return nil
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return (size, mtime)
+    }
+
+    /// AP-01 / AP-14: Zero-buffer APFS clone copy via FileManager.copyItem + atomic replaceItemAt.
+    private static func atomicCloneFile(from src: URL, to dst: URL, preserveMtime: TimeInterval) -> Bool {
+        let fm = FileManager.default
+        let tmp = dst.deletingLastPathComponent().appendingPathComponent(".xy_tmp_\(UUID().uuidString)")
+        defer {
+            if fm.fileExists(atPath: tmp.path) {
+                try? fm.removeItem(at: tmp)
+            }
+        }
+        do {
+            try fm.copyItem(at: src, to: tmp)
+            if preserveMtime > 0 {
+                try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: preserveMtime)], ofItemAtPath: tmp.path)
+            }
+            if fm.fileExists(atPath: dst.path) {
+                _ = try fm.replaceItemAt(dst, withItemAt: tmp, backupItemName: nil, options: [.usingNewMetadataOnly])
+            } else {
+                try fm.moveItem(at: tmp, to: dst)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     @discardableResult
-    private static func mirrorExtraDicts(from srcBase: URL, to dstBase: URL, coordinator: NSFileCoordinator) -> Bool {
+    private static func mirrorExtraDicts(
+        from srcBase: URL,
+        to dstBase: URL,
+        coordinator: NSFileCoordinator,
+        maxBytesPerFile: Int = maxExtraDictBytes,
+        coordinateSourceReads: Bool = false,
+        isStillAllowed: () -> Bool = { true }
+    ) -> Bool {
         let fm = FileManager.default
         let srcDir = srcBase.appendingPathComponent("extra_dicts", isDirectory: true)
         let dstDir = dstBase.appendingPathComponent("extra_dicts", isDirectory: true)
@@ -614,49 +686,82 @@ public final class XingYuSharedStorage {
         }
         var allOk = true
         for id in allowedExtraDictIds {
+            if !isStillAllowed() { return false }
             let fname = "\(id).dict.yaml"
             let srcFile = srcDir.appendingPathComponent(fname)
             let dstFile = dstDir.appendingPathComponent(fname)
-            if fm.fileExists(atPath: srcFile.path) {
-                guard let srcAttrs = try? fm.attributesOfItem(atPath: srcFile.path),
-                      let srcSize = (srcAttrs[.size] as? NSNumber)?.intValue,
-                      srcSize > 0, srcSize <= maxExtraDictBytes else {
-                    allOk = false
-                    continue
+
+            if coordinateSourceReads {
+                // Group -> Extension: coordinate reading App Group source, then clone into private extension dir
+                var err: NSError?
+                var itemOk = false
+                coordinator.coordinate(readingItemAt: srcFile, options: [], error: &err) { coordinatedSrc in
+                    guard isStillAllowed() else { return }
+                    if !fm.fileExists(atPath: coordinatedSrc.path) {
+                        if fm.fileExists(atPath: dstFile.path) {
+                            do { try fm.removeItem(at: dstFile) } catch { return }
+                        }
+                        itemOk = true
+                        return
+                    }
+                    guard let srcMeta = fileSizeAndMtime(at: coordinatedSrc),
+                          srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
+                        return
+                    }
+                    // AP-01: Intentionally skip oversized dicts (>4 MB) in Keyboard Extension without failing sync!
+                    if srcMeta.size > maxBytesPerFile {
+                        if fm.fileExists(atPath: dstFile.path) {
+                            try? fm.removeItem(at: dstFile)
+                        }
+                        itemOk = true
+                        return
+                    }
+                    if let dstMeta = fileSizeAndMtime(at: dstFile),
+                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
+                        itemOk = true
+                        return
+                    }
+                    itemOk = atomicCloneFile(from: coordinatedSrc, to: dstFile, preserveMtime: srcMeta.mtime)
                 }
-                let dstSize = (try? fm.attributesOfItem(atPath: dstFile.path)[.size] as? NSNumber)?.intValue ?? -1
-                if srcSize != dstSize {
-                    guard case .ok(let bytes) = readBoundedFile(at: srcFile, maxBytes: maxExtraDictBytes) else {
+                if err != nil || !itemOk {
+                    allOk = false
+                }
+            } else {
+                // Host -> Group: source is private Host dir under publishLock, coordinate writing App Group target
+                if fm.fileExists(atPath: srcFile.path) {
+                    guard let srcMeta = fileSizeAndMtime(at: srcFile),
+                          srcMeta.size > 0, srcMeta.size <= maxBytesPerFile else {
                         allOk = false
+                        continue
+                    }
+                    if let dstMeta = fileSizeAndMtime(at: dstFile),
+                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
                         continue
                     }
                     var err: NSError?
                     var wrote = false
                     coordinator.coordinate(writingItemAt: dstFile, options: .forReplacing, error: &err) { target in
-                        do {
-                            try bytes.write(to: target, options: .atomic)
-                            wrote = true
-                        } catch {}
+                        wrote = atomicCloneFile(from: srcFile, to: target, preserveMtime: srcMeta.mtime)
                     }
                     if err != nil || !wrote {
                         allOk = false
                     }
-                }
-            } else if fm.fileExists(atPath: dstFile.path) {
-                var err: NSError?
-                var removed = false
-                coordinator.coordinate(writingItemAt: dstFile, options: .forDeleting, error: &err) { target in
-                    if !fm.fileExists(atPath: target.path) {
-                        removed = true
-                        return
+                } else if fm.fileExists(atPath: dstFile.path) {
+                    var err: NSError?
+                    var removed = false
+                    coordinator.coordinate(writingItemAt: dstFile, options: .forDeleting, error: &err) { target in
+                        if !fm.fileExists(atPath: target.path) {
+                            removed = true
+                            return
+                        }
+                        do {
+                            try fm.removeItem(at: target)
+                            removed = true
+                        } catch {}
                     }
-                    do {
-                        try fm.removeItem(at: target)
-                        removed = true
-                    } catch {}
-                }
-                if err != nil || !removed {
-                    allOk = false
+                    if err != nil || !removed {
+                        allOk = false
+                    }
                 }
             }
         }
@@ -668,6 +773,8 @@ public final class XingYuSharedStorage {
         #if os(macOS)
         return true
         #else
+        publishLock.lock()
+        defer { publishLock.unlock() }
         guard let groupDir = appGroupDataDirectory() else { return true }
         let profileKey = safeProfileKey(forHostDir: privateDir)
         let hostDataDir: URL = (profileKey == "local")
@@ -721,33 +828,49 @@ public final class XingYuSharedStorage {
         #endif
     }
 
-    /// B16A + PRIV01-D2: Returns `true` ONLY when live Host snapshot, profile switch, prefs/freq merge,
-    /// and extra-dict sync ALL succeed under `extensionStorageLock`.
-    /// On ANY failure (regardless of `force`), removes stale `dstEnv` and clears `lastSyncTimestamp = 0`
-    /// so subsequent non-forced calls never return a throttled stale `true`.
+    /// B16A + PRIV01-D2 + AP04-R1 + AP02-R3-05: Distinguishes `.synced` vs `.noHostSnapshotYet` (first-time Full Access
+    /// before Host App has saved/published) vs `.failed`.
     @discardableResult
-    public static func syncReadOnlySnapshotFromHost(into privateDir: URL, force: Bool = false) -> Bool {
+    public static func syncReadOnlySnapshotFromHost(
+        into privateDir: URL,
+        force: Bool = false,
+        isStillAllowed: () -> Bool = { true }
+    ) -> Bool {
+        return syncReadOnlySnapshotFromHostDetailed(into: privateDir, force: force, isStillAllowed: isStillAllowed) == .synced
+    }
+
+    public static func syncReadOnlySnapshotFromHostDetailed(
+        into privateDir: URL,
+        force: Bool = false,
+        isStillAllowed: () -> Bool = { true }
+    ) -> HostSyncOutcome {
         extensionStorageLock.lock()
         defer { extensionStorageLock.unlock() }
 
-        let now = Date().timeIntervalSince1970
-        if !force && lastSyncTimestamp > 0 && (now - lastSyncTimestamp) < 3.0 {
-            return true
-        }
-
         let dirKey = privateDir.standardizedFileURL.path
         let dstEnv = privateDir.appendingPathComponent("host_snapshot.json")
-        func failSync() -> Bool {
+        let unknownMeta = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        func failSync(_ outcome: HostSyncOutcome = .failed) -> HostSyncOutcome {
             invalidatedEnvDirs.insert(dirKey)
+            updateCachedHostMeta(unknownMeta, forDirKey: dirKey)
             let fm = FileManager.default
             if fm.fileExists(atPath: dstEnv.path) {
                 do { try fm.removeItem(at: dstEnv) } catch {
-                    // Best-effort truncate/invalidate fallback; `invalidatedEnvDirs` already blocks `readHostMeta`!
+                    // Best-effort truncate/invalidate fallback; `cachedHostMetaByDir` already blocks `readHostMeta`!
                     try? Data().write(to: dstEnv, options: .atomic)
                 }
             }
             lastSyncTimestamp = 0
-            return false
+            return outcome
+        }
+
+        guard isStillAllowed() else {
+            return failSync()
+        }
+
+        let now = Date().timeIntervalSince1970
+        if !force && lastSyncTimestamp > 0 && (now - lastSyncTimestamp) < 3.0 {
+            return .synced
         }
 
         guard let groupDir = appGroupDataDirectory() else {
@@ -758,12 +881,19 @@ public final class XingYuSharedStorage {
         let srcEnv = groupDir.appendingPathComponent("host_snapshot.json")
         let dstSettings = privateDir.appendingPathComponent("settings.json")
         var hostMeta: HostMeta? = nil
+        var envMissing = false
         var envWritten = false
         var settingsWritten = false
 
         var err1: NSError?
         coordinator.coordinate(readingItemAt: srcEnv, options: [], error: &err1) { target in
-            guard case .ok(let envData) = readBoundedFile(at: target),
+            guard isStillAllowed() else { return }
+            let envRead = readBoundedFile(at: target)
+            if case .missing = envRead {
+                envMissing = true
+                return
+            }
+            guard case .ok(let envData) = envRead,
                   let parsed = parseEnvelope(at: target) else { return }
             hostMeta = parsed.meta
             // B16A: Verify atomic write of local host_snapshot.json succeeds — never ignore write error!
@@ -796,7 +926,10 @@ public final class XingYuSharedStorage {
             }
         }
 
-        guard let meta = hostMeta, meta.known, err1 == nil, envWritten, settingsWritten else {
+        if isStillAllowed() && err1 == nil && envMissing {
+            return failSync(.noHostSnapshotYet)
+        }
+        guard isStillAllowed(), let meta = hostMeta, meta.known, err1 == nil, envWritten, settingsWritten else {
             return failSync()
         }
 
@@ -811,6 +944,7 @@ public final class XingYuSharedStorage {
         var err2: NSError?
         var prefsOk = false
         coordinator.coordinate(readingItemAt: srcPrefs, options: [], error: &err2) { target in
+            guard isStillAllowed() else { return }
             let groupRes = readBoundedFile(at: target)
             let localRes = readBoundedFile(at: dstPrefs)
             if case .failed = groupRes { return }
@@ -829,7 +963,7 @@ public final class XingYuSharedStorage {
                 prefsOk = true
             } catch {}
         }
-        guard err2 == nil, prefsOk else {
+        guard isStillAllowed(), err2 == nil, prefsOk else {
             return failSync()
         }
 
@@ -839,6 +973,7 @@ public final class XingYuSharedStorage {
             var err3: NSError?
             var freqOk = false
             coordinator.coordinate(readingItemAt: srcFreq, options: [], error: &err3) { target in
+                guard isStillAllowed() else { return }
                 let groupRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
                 let localRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
                 if case .failed = groupRes { return }
@@ -857,26 +992,38 @@ public final class XingYuSharedStorage {
                     freqOk = true
                 } catch {}
             }
-            guard err3 == nil, freqOk else {
+            guard isStillAllowed(), err3 == nil, freqOk else {
                 return failSync()
             }
         }
 
-        guard mirrorExtraDicts(from: groupDir, to: privateDir, coordinator: coordinator) else {
+        guard mirrorExtraDicts(
+            from: groupDir,
+            to: privateDir,
+            coordinator: coordinator,
+            maxBytesPerFile: maxExtensionExtraDictBytes,
+            coordinateSourceReads: true,
+            isStillAllowed: isStillAllowed
+        ) else {
             return failSync()
         }
 
         invalidatedEnvDirs.remove(dirKey)
+        updateCachedHostMeta(meta, forDirKey: dirKey)
         lastSyncTimestamp = Date().timeIntervalSince1970
-        return true
+        return .synced
     }
 
-    /// PRIV01-D2 + NEW-SYNC01: Serialized under `extensionStorageLock` so mirroring NEVER races with
-    /// profile switching or journal recovery, and only mirrors when `active_profile_key.txt` matches LIVE Host.
-    public static func mirrorExtensionChangesIfAllowed(from privateDir: URL, hasFullAccess: Bool) {
+    /// PRIV01-D2 + NEW-SYNC01 + AP04-R1: Serialized under `extensionStorageLock`, re-verifies Full Access
+    /// inside EVERY coordinated App Group callback, and only mirrors when `active_profile_key.txt` matches LIVE Host.
+    public static func mirrorExtensionChangesIfAllowed(
+        from privateDir: URL,
+        hasFullAccess: Bool,
+        isStillAllowed: () -> Bool = { true }
+    ) {
         extensionStorageLock.lock()
         defer { extensionStorageLock.unlock() }
-        guard hasFullAccess, let groupDir = appGroupDataDirectory() else { return }
+        guard hasFullAccess && isStillAllowed(), let groupDir = appGroupDataDirectory() else { return }
         guard let localProfileKey = currentExtensionProfileKey(in: privateDir) else { return }
         let coordinator = NSFileCoordinator(filePresenter: nil)
         let liveEnvUrl = groupDir.appendingPathComponent("host_snapshot.json")
@@ -884,9 +1031,10 @@ public final class XingYuSharedStorage {
         var liveMeta: HostMeta? = nil
         var envErr: NSError?
         coordinator.coordinate(readingItemAt: liveEnvUrl, options: [], error: &envErr) { target in
+            guard isStillAllowed() else { return }
             liveMeta = parseEnvelope(at: target)?.meta
         }
-        guard let meta = liveMeta, meta.known, meta.profileKey == localProfileKey else { return }
+        guard isStillAllowed(), let meta = liveMeta, meta.known, meta.profileKey == localProfileKey else { return }
         let groupProfDir = groupProfileDir(in: groupDir, profileKey: meta.profileKey)
 
         let srcPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
@@ -895,28 +1043,34 @@ public final class XingYuSharedStorage {
         if case .ok = localPrefsRes {
             var err1: NSError?
             coordinator.coordinate(writingItemAt: dstPrefs, options: .forMerging, error: &err1) { target in
-                guard let cur = parseEnvelope(at: liveEnvUrl)?.meta,
+                guard isStillAllowed(),
+                      let cur = parseEnvelope(at: liveEnvUrl)?.meta,
                       cur.known && cur.profileKey == localProfileKey else { return }
                 let existingRes = readBoundedFile(at: target)
-                if let merged = mergePrefJsonData(base: existingRes, incoming: localPrefsRes) {
+                if let merged = mergePrefJsonData(base: existingRes, incoming: localPrefsRes),
+                   merged != dataOf(existingRes) {
+                    guard isStillAllowed() else { return }
                     try? merged.write(to: target, options: .atomic)
                 }
             }
         }
 
-        if meta.syncUserdb {
+        if meta.syncUserdb && isStillAllowed() {
             let srcFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
             let dstFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
             let localFreqRes = readBoundedFile(at: srcFreq, maxBytes: maxUserFreqBytes)
             if case .ok = localFreqRes {
                 var err2: NSError?
                 coordinator.coordinate(writingItemAt: dstFreq, options: .forMerging, error: &err2) { target in
-                    guard let current = parseEnvelope(at: liveEnvUrl)?.meta,
+                    guard isStillAllowed(),
+                          let current = parseEnvelope(at: liveEnvUrl)?.meta,
                           current.known && current.syncUserdb && current.profileKey == localProfileKey else {
                         return
                     }
                     let existingRes = readBoundedFile(at: target, maxBytes: maxUserFreqBytes)
-                    if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes) {
+                    if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes),
+                       merged != dataOf(existingRes) {
+                        guard isStillAllowed() else { return }
                         try? merged.write(to: target, options: .atomic)
                     }
                 }

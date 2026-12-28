@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.2"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.0.0"
+  #define MyAppNumericVersion "1.0.2"
 #endif
 
 #ifndef StagingDir
@@ -122,8 +122,8 @@ Name: "{group}\卸载星语输入法"; Filename: "{uninstallexe}"; Tasks: startm
 Name: "{autodesktop}\星语设置中心"; Filename: "{app}\{#MyAppStudioExe}"; IconFilename: "{app}\xingyu.ico"; Tasks: desktopicon
 
 [Run]
-; Optional launch of XingYu Studio on finish page (non-elevated as original user)
-Filename: "{app}\{#MyAppStudioExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchStudio}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; Optional launch of XingYu Studio on finish page (non-elevated as original user; blocked if install rolled back)
+Filename: "{app}\{#MyAppStudioExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchStudio}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchPostInstall
 
 [UninstallDelete]
 ; WIN07: Clean up ONLY exact product backup filenames left from live hot-swap upgrades; NEVER touch %APPDATA%\XingYuIME!
@@ -144,6 +144,17 @@ var
   TrackedBackups: array[0..3] of String;
   TrackedCount: Integer;
   InstallCommitted: Boolean;
+  InstallFailureCode: Integer;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := InstallFailureCode;
+end;
+
+function CanLaunchPostInstall: Boolean;
+begin
+  Result := (InstallFailureCode = 0) and InstallCommitted;
+end;
 
 function RunHelperScript(const ScriptPath, ActionName, AppDir: String): Integer;
 var
@@ -344,7 +355,8 @@ begin
           '注册 Windows TSF 输入法组件失败（x64=' + IntToStr(Rc64) + ', x86=' + IntToStr(Rc32) +
           '），且自动回滚或原组件重新注册未完全成功。请重启后重新运行安装程序恢复。',
           mbCriticalError, MB_OK);
-      Abort();
+      InstallFailureCode := 1;
+      Exit;
     end;
 
     // WIN05/WIN06: Configure or cleanly remove elevated task based on selected task, checking exit code!
@@ -365,17 +377,41 @@ begin
       RcRm := RunHelperScript(HelperPath, 'RemoveTask', '');
       if RcRm <> 0 then
       begin
-        MsgBox(
-          '已取消勾选开机高权限守护，但清理旧版计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
-          '）。请先在任务计划程序中移除旧任务后重试。',
-          mbCriticalError, MB_OK);
-        Abort();
+        // WIN01: ssPostInstall cannot abort via Abort(); rollback newly installed components and return non-zero exit code!
+        RecoveryClean := True;
+        if RunRegSvr32(ExpandConstant('{sys}'), Dll64, True) <> 0 then
+          RecoveryClean := False;
+        if IsWin64 then
+          if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, True) <> 0 then
+            RecoveryClean := False;
+        RbOk := RollbackTrackedBackups(Dll64, Dll32, Restored64, Restored32);
+        if not RbOk then
+          RecoveryClean := False;
+        if Restored64 then
+          if RunRegSvr32(ExpandConstant('{sys}'), Dll64, False) <> 0 then
+            RecoveryClean := False;
+        if IsWin64 and Restored32 then
+          if RunRegSvr32(ExpandConstant('{syswow64}'), Dll32, False) <> 0 then
+            RecoveryClean := False;
+        if RecoveryClean then
+          MsgBox(
+            '已取消勾选开机高权限守护，但清理旧版计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
+            '），已完整回滚并恢复原版本。请先在任务计划程序中移除旧任务后重试。',
+            mbCriticalError, MB_OK)
+        else
+          MsgBox(
+            '已取消勾选开机高权限守护，清理旧版计划任务 XingYuIME_Server 失败（错误码 ' + IntToStr(RcRm) +
+            '），且自动回滚或原组件重新注册未完全成功。请重启后手动清理任务并重装恢复。',
+            mbCriticalError, MB_OK);
+        InstallFailureCode := 2;
+        Exit;
       end;
       RcTask := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
       if RcTask <> 0 then
         MsgBox('启动星语候选服务失败（错误码 ' + IntToStr(RcTask) + '），请稍后手动启动 XingYuServer.exe。', mbError, MB_OK);
     end;
 
+    InstallFailureCode := 0;
     InstallCommitted := True;
     CleanupTrackedBackups();
   end;

@@ -43,7 +43,8 @@ ClassFactory g_factory;
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
+    (void)lpReserved;
     if (reason == DLL_PROCESS_ATTACH) {
         xingyu::tsf::g_hinst = hinst;
         DisableThreadLibraryCalls(hinst);

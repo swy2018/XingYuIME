@@ -4,7 +4,7 @@
 
 ## 中文声明
 
-**星语输入法（XingYu IME）是一款完全免费、开源（Apache-2.0）、面向中·英·日三语专业人士的跨平台输入法。我们坚守「零遥测、零广告、零数据变现、本地离线优先」原则。**
+**星语输入法（XingYu IME）是一款面向中·英·日三语专业人士的跨平台输入法（Windows / macOS / Android 免费开源并遵循 Apache-2.0，iPhone / iPad 通过 Apple App Store 一次性买断分发）。全五端共同坚守「零遥测、零广告、零数据变现、本地离线优先」原则。**
 
 1. **零遥测与零第三方追踪**
    - 本软件不包含任何广告 SDK、统计分析 SDK、崩溃上报追踪器或用户行为埋点。
@@ -38,7 +38,7 @@
 
 ## English Privacy Policy
 
-**XingYu IME is a free, open-source (Apache-2.0) trilingual (Chinese / English / Japanese) input method built with zero telemetry, zero ads, and offline-first privacy.**
+**XingYu IME is a trilingual (Chinese / English / Japanese) cross-platform input method (free & open-source under Apache-2.0 on Windows, macOS, and Android; distributed as a one-time paid app on the Apple App Store for iPhone & iPad) built with zero telemetry, zero ads, and offline-first privacy across all platforms.**
 
 1. **Zero Telemetry & Offline-First Core**: XingYu IME contains no analytics, advertising SDKs, crash trackers, or background keystroke logging. All typing—Quanpin, 8 Shuangpin schemes, full Japanese Romaji/Kana, Taiwan Traditional conversion, accented European letters, emoji/flag candidates, and local frequency learning—runs 100% locally on-device.
 2. **Strict Personal Dictionary Isolation**: Your learned word frequencies, pinned/deleted candidate preferences, and personal custom phrases are stored **locally on your device by default**. Zero personal dictionaries are included in the public repository. If you opt into self-hosted sync, your personal dictionary syncs privately under your own account only and is never shared with other users.

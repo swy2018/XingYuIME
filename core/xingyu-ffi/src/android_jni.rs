@@ -6,13 +6,14 @@
 use crate::{
     XingYuHandle, xingyu_ai_health, xingyu_auth_login, xingyu_auth_logout, xingyu_auth_register,
     xingyu_candidate_action, xingyu_clear_composition, xingyu_close, xingyu_delete_account,
-    xingyu_delete_account_for, xingyu_flush_user_freq, xingyu_focus_app, xingyu_free_string,
-    xingyu_get_active_prefs_json, xingyu_get_builtin_skins_json, xingyu_get_resolved_skin_json,
-    xingyu_get_session_json, xingyu_get_settings_json, xingyu_get_snapshot_json,
-    xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
-    xingyu_reload_settings, xingyu_remove_extra_dict, xingyu_select_candidate_rev,
-    xingyu_set_ephemeral_mode, xingyu_shift_tap, xingyu_sync_now, xingyu_toggle_mode,
-    xingyu_trigger_ai, xingyu_update_settings_json,
+    xingyu_delete_account_for, xingyu_drop_extra_dicts, xingyu_flush_user_freq, xingyu_focus_app,
+    xingyu_free_string, xingyu_get_active_prefs_json, xingyu_get_builtin_skins_json,
+    xingyu_get_resolved_skin_for_mode_json, xingyu_get_resolved_skin_json, xingyu_get_session_json,
+    xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_install_extra_dict,
+    xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex, xingyu_reload_settings,
+    xingyu_remove_extra_dict, xingyu_select_candidate_rev, xingyu_set_ephemeral_mode,
+    xingyu_shift_tap, xingyu_sync_now, xingyu_toggle_mode, xingyu_trigger_ai,
+    xingyu_update_settings_json,
 };
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
@@ -195,6 +196,29 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_getResolvedSkinJs
 ) -> jstring {
     let ptr = xingyu_get_resolved_skin_json(handle as *mut XingYuHandle);
     cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_getResolvedSkinForModeJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    system_is_dark: jboolean,
+) -> jstring {
+    let ptr = xingyu_get_resolved_skin_for_mode_json(
+        handle as *mut XingYuHandle,
+        if system_is_dark != 0 { 1 } else { 0 },
+    );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_dropExtraDicts(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jint {
+    xingyu_drop_extra_dicts(handle as *mut XingYuHandle)
 }
 
 #[unsafe(no_mangle)]

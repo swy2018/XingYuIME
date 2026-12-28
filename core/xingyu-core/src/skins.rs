@@ -319,6 +319,54 @@ fn apply_overrides(out: &mut ResolvedSkin, ov: &SkinOverrides) {
     }
 }
 
+fn apply_layout_only_overrides(out: &mut ResolvedSkin, ov: &SkinOverrides) {
+    if let Some(v) = ov.border_width {
+        if v.is_finite() {
+            out.border_width = v.clamp(0.0, 3.0);
+        }
+    }
+    if let Some(v) = ov.panel_opacity {
+        if v.is_finite() {
+            out.panel_opacity = v.clamp(0.55, 1.0);
+        }
+    }
+    if let Some(v) = ov.shadow_strength {
+        if v.is_finite() {
+            out.shadow_strength = v.clamp(0.0, 1.0);
+        }
+    }
+    if let Some(v) = ov.divider_visible {
+        out.divider_visible = v;
+    }
+    if let Some(v) = ov
+        .highlight_style
+        .as_deref()
+        .and_then(sanitize_highlight_style)
+    {
+        out.highlight_style = v;
+    }
+    if let Some(v) = ov.corner_radius {
+        if v.is_finite() {
+            out.corner_radius = v.clamp(0.0, 24.0);
+        }
+    }
+    if let Some(v) = ov.highlight_radius {
+        if v.is_finite() {
+            out.highlight_radius = v.clamp(0.0, 16.0);
+        }
+    }
+    if let Some(v) = ov.padding_x {
+        if v.is_finite() {
+            out.padding_x = v.clamp(6.0, 26.0);
+        }
+    }
+    if let Some(v) = ov.padding_y {
+        if v.is_finite() {
+            out.padding_y = v.clamp(4.0, 20.0);
+        }
+    }
+}
+
 pub fn resolve_skin(ap: &AppearanceSettings) -> ResolvedSkin {
     resolve_skin_for_mode(ap, false)
 }
@@ -333,8 +381,10 @@ pub fn resolve_skin_for_mode(ap: &AppearanceSettings, system_is_dark: bool) -> R
         (custom, base)
     };
     let (mut custom_entry, mut base) = pick_entry(&ap.theme);
+    let mut switched_to_dark = false;
     if ap.follow_system_theme && system_is_dark && base.mode == "light" && !ap.dark_theme.is_empty() {
         (custom_entry, base) = pick_entry(&ap.dark_theme);
+        switched_to_dark = true;
     }
 
     let mut out = ResolvedSkin {
@@ -406,7 +456,12 @@ pub fn resolve_skin_for_mode(ap: &AppearanceSettings, system_is_dark: bool) -> R
     if let Some(c) = custom_entry {
         apply_overrides(&mut out, &c.overrides);
     }
-    apply_overrides(&mut out, &ap.skin_overrides);
+    // SKIN01: When auto-switched to dark_theme, do NOT overlay light-theme workspace color overrides onto dark text!
+    if switched_to_dark {
+        apply_layout_only_overrides(&mut out, &ap.skin_overrides);
+    } else {
+        apply_overrides(&mut out, &ap.skin_overrides);
+    }
     out
 }
 
