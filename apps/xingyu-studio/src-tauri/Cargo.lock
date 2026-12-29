@@ -4330,10 +4330,11 @@ dependencies = [
 
 [[package]]
 name = "xingyu-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "libc",
  "libloading 0.8.9",
  "reqwest 0.12.28",
  "serde",
@@ -4347,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-studio"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "chrono",
  "serde",

@@ -141,15 +141,15 @@ const WORKFLOWS = {
   dict: {
     img: 'studio-dict',
     chrome: ['星语设置中心 · 专业词库与短语', 'XingYu Studio — Dictionaries & Phrases', 'XingYu Studio — 専門辞書'],
-    title: ['七大可选专业词库与自定义短语', '7 optional specialty dicts & dynamic phrases', '7種の専門辞書とカスタム定型文'],
+    title: ['18 套开源专业词库与本地自定义导入', '18 open-source dicts & local custom import', '18種の専門辞書とローカル辞書インポート'],
     desc: [
-      '支持自定义短语（含 $year/$month/$day 动态日期宏）与本机置顶/删词记忆，并提供化学、医学、药品、动植物、诗词、方言、台风七大万象官方专业扩展词库按需一键下载安装与随时卸载（绝不后台自动拉取）。',
-      'Dynamic custom phrases ($year/$month/$day), local pin/delete memory, plus on-demand one-click install & removal for all 7 official Wanxiang specialty dictionaries (zero automatic background downloads).',
-      '動的日付マクロ対応の定型文、ローカル固定/非表示管理に加え、7種の専門拡張辞書を必要な時だけワンクリックで導入・削除できます（バックグラウンド自動取得なし）。',
+      '内置动态日期宏短语与本机置顶/删词记忆；提供 18 套合规商用开源扩展词库（万象 7 套 + 维基百科/维基词典/网络流行语 3 套 + 清华 THUOCL 8 套）按需一键下载安装与随时卸载，并支持五端自由导入本地 .dict.yaml / .txt / .tsv 词库文件（绝不后台自动拉取）。',
+      'Dynamic phrases ($year/$month/$day), local pin/delete memory, 18 commercial-safe open-source specialty dictionaries (7 Wanxiang + 3 Wikipedia/Wiktionary/Web Slang + 8 THUOCL) with on-demand one-click install/uninstall, plus 5-platform local .dict.yaml / .txt / .tsv custom dictionary import.',
+      '動的日付マクロ定型文、ローカル固定管理に加え、18種の商用利用可能なオープンソース専門辞書（万象7種・Wikipedia/Wiktionary/ネット用語3種・清華THUOCL8種）のオンデマンド導入と、全5プラットフォームでのローカル .dict.yaml / .txt / .tsv 辞書インポートに対応します。',
     ],
-    spec1: ['Windows / macOS / Android 个人词频与置顶 100% 纯本地离线保存', 'Personal frequency & pins stay 100% local on desktop & Android', 'デスクトップ・Android は個人辞書・学習頻度を100%ローカル保存'],
-    spec2: ['iPhone / iPad 需登录系统 Apple 账户（iCloud），通过 Apple 原生 iCloud 键值同步（无需星语账号）', 'iPhone & iPad sync via native Apple iCloud KVS (Apple Account required; no XingYu account)', 'iPhone・iPad は Apple 純正 iCloud KVS 同期（Apple アカウント必要・星語アカウント不要）'],
-    spec3: ['公开仓库与安装包零个人词库残留，支持离线二元上下文联想', 'Zero personal dicts in public repo; offline bigram next-word prediction', '公開パッケージに個人辞書は一切不含、オフライン次語予測を内蔵'],
+    spec1: ['18 套合规开源词库（CC-BY-4.0 / Unlicense / MIT）按需下载，离线毫秒出词', '18 commercial-safe open-source dicts (CC-BY-4.0 / Unlicense / MIT), instant offline lookup', '18種のオープンソース専門辞書をオンデマンド導入、オフライン即時変換'],
+    spec2: ['全五端支持导入雾凇、白霜等本地 .dict.yaml / .txt / .tsv 自定义词库，自动标注拼音', 'Import local Rime .dict.yaml / .txt / .tsv custom dicts on all 5 platforms with auto Pinyin annotation', '全プラットフォームでローカル .dict.yaml / .txt / .tsv 辞書を取込可能（拼音自動付与）'],
+    spec3: ['个人词库、词频与导入词库 100% 留存本机（iOS/iPadOS 可选 Apple 原生 iCloud 同步）', 'Personal freqs & imported dicts stay local (optional native Apple iCloud KVS on iOS/iPadOS)', '個人辞書・学習頻度・取込辞書はローカル完結（iOS/iPadOS は純正 iCloud 同期対応）'],
   },
   ai: {
     img: 'studio-ai',
@@ -173,7 +173,7 @@ let lang = 'zh';
 let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.1';
+let hydratedTag = 'v1.1.2';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -456,7 +456,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.1';
+      : 'v1.1.2';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

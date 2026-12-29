@@ -521,6 +521,111 @@ impl XingYuCore {
         Ok(status)
     }
 
+    pub fn import_custom_dict_from_file(
+        &mut self,
+        display_name: &str,
+        src_path: &Path,
+    ) -> Result<ExtraDictStatus, String> {
+        let (id, title, bytes, entries) =
+            extra_dicts::normalize_custom_dict_from_file(display_name, src_path)?;
+        let data_dir = self.data_dir.clone();
+        let mut fallback = self.settings.clone();
+        if self.session.is_some() {
+            fallback.dict.custom_phrases.clear();
+        }
+        // D11: Parse & update fresh disk `settings.json` ONLY (dict fields), never clobbering other settings/phrases!
+        let tx = extra_dicts::commit_dict_tx_on_disk(&data_dir, &id, &bytes, true, &fallback)?;
+
+        // D13b: Build new BuiltinEngine maps BEFORE mutating in-memory `self.settings` so old maps stay intact on failure!
+        let build_res = BuiltinEngine::build_extra_dict_maps(
+            &self.data_dir,
+            tx.updated_use_extended,
+            &tx.updated_enabled_ids,
+        );
+        let built = match build_res {
+            Ok(v) => v,
+            Err(e) => {
+                let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                    Ok((u, en)) => {
+                        self.settings.dict.use_extended_dicts = u;
+                        self.settings.dict.enabled_extra_dicts = en;
+                        String::new()
+                    }
+                    Err(rb) => format!("（回滚异常: {rb}）"),
+                };
+                return Err(format!("重载扩展词库索引失败: {e}{rb_note}"));
+            }
+        };
+
+        let prev_use_ext = self.settings.dict.use_extended_dicts;
+        let prev_enabled = self.settings.dict.enabled_extra_dicts.clone();
+        self.settings.dict.use_extended_dicts = tx.updated_use_extended;
+        self.settings.dict.enabled_extra_dicts = tx.updated_enabled_ids.clone();
+
+        if self.rime_user_dir.is_some() {
+            let pre_live_opts = self.capture_live_runtime_state();
+            if let Err(e) = self.deploy_rime_only_with_live(Some(pre_live_opts), true, true, true) {
+                // D11b + D13 + D13b: Conditional disk rollback + restore memory + forced-deploy/re-attach old Rime
+                // while preserving live ASCII/Japanese/Traditional/punctuation runtime options!
+                let rb_res = tx.rollback_conditional_on_disk(&data_dir);
+                let mut rb_errs: Vec<String> = Vec::new();
+                match rb_res {
+                    Ok((u, en)) => {
+                        self.settings.dict.use_extended_dicts = u;
+                        self.settings.dict.enabled_extra_dicts = en;
+                    }
+                    Err(rb) => {
+                        self.settings.dict.use_extended_dicts = prev_use_ext;
+                        self.settings.dict.enabled_extra_dicts = prev_enabled;
+                        rb_errs.push(rb);
+                    }
+                }
+                if let Err(re) = self.recover_rime_after_rollback_with_live(Some(pre_live_opts)) {
+                    rb_errs.push(format!("Rime 回滚恢复失败: {re}"));
+                }
+                let rb_note = if rb_errs.is_empty() {
+                    "（已回滚恢复原有词库与 Rime 配置）".to_string()
+                } else {
+                    format!("（回滚异常: {}）", rb_errs.join("; "))
+                };
+                return Err(format!("{e}{rb_note}"));
+            }
+        }
+
+        let (sig, by_py, by_joined, stats) = built;
+        let (ld, tr) = stats.get(&id).copied().unwrap_or((0, false));
+        let _old = self.builtin.swap_extra_dict_maps(sig, by_py, by_joined, stats);
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
+        self.displayed_history.clear();
+        self.bump_revision();
+
+        let size_bytes = bytes.len() as u64;
+        Ok(ExtraDictStatus {
+            id,
+            name: title.clone(),
+            name_en: title,
+            description: "本机导入的自定义词库（100% 离线本地保存，支持 Rime .dict.yaml 与中文词表）"
+                .to_string(),
+            approx_size: if size_bytes >= 1024 * 1024 {
+                format!("{:.1} MB", (size_bytes as f64) / (1024.0 * 1024.0))
+            } else if size_bytes >= 1024 {
+                format!("{} KB", (size_bytes + 512) / 1024)
+            } else {
+                format!("{size_bytes} B")
+            },
+            download_url: String::new(),
+            installed: true,
+            enabled: tx.updated_use_extended,
+            size_bytes,
+            entry_count: entries,
+            loaded_entries: ld,
+            truncated: tr,
+            source: "custom".to_string(),
+            license: "本地导入".to_string(),
+            is_custom: true,
+        })
+    }
+
     pub fn remove_extra_dict(&mut self, id: &str) -> Result<(), String> {
         let prev_enabled = self.settings.dict.enabled_extra_dicts.clone();
         self.settings.dict.enabled_extra_dicts.retain(|x| x != id);
@@ -833,6 +938,49 @@ impl XingYuCore {
         self.apply_runtime_options(None);
         self.bump_revision();
         Ok(())
+    }
+
+    /// D13 / D13b: Forces deployment marker invalidation, restores generated Rime user config &
+    /// re-attaches/redeploys Rime after a failed dict deploy rollback while preserving live runtime options!
+    pub fn recover_rime_after_rollback(&mut self) -> Result<(), String> {
+        self.recover_rime_after_rollback_with_live(None)
+    }
+
+    pub fn recover_rime_after_rollback_with_live(
+        &mut self,
+        pre_captured_live: Option<(bool, bool, bool, bool, bool)>,
+    ) -> Result<(), String> {
+        let Some(user_dir) = self.rime_user_dir.clone() else {
+            return Ok(());
+        };
+        let live_opts = pre_captured_live.unwrap_or_else(|| self.capture_live_runtime_state());
+        // D13: Always invalidate deployed hash marker BEFORE recovery so a failed deploy that touched
+        // `build/` or session state without updating the marker NEVER skips actual cache restore / redeploy!
+        schema_compiler::clear_deployed_hash_res(&user_dir)
+            .map_err(|e| format!("清理部署标记失败: {e}"))?;
+        if self.rime.is_none() {
+            if let (Some(dll), Some(shared)) = (
+                self.rime_dll_path.clone(),
+                self.rime_shared_dir.clone(),
+            ) {
+                self.attach_rime(&dll, &shared, &user_dir)
+                    .map_err(|e| format!("回滚重连 Rime 引擎失败: {e}"))?;
+                // D13b: Restore live ASCII/Japanese/Traditional/punctuation/full-shape state after attach!
+                self.restore_rebuilt_rime_state(live_opts, true, true, true);
+                return Ok(());
+            }
+            // No DLL path recorded — still restore generated user YAML/extra dict copies cleanly.
+            schema_compiler::prepare_rime_user_config_with_extras(
+                &user_dir,
+                &self.settings,
+                Some(&self.data_dir),
+                self.rime_shared_dir.as_deref(),
+            )
+            .map_err(|e| format!("回滚恢复 Rime 配置失败: {e}"))?;
+            return Ok(());
+        }
+        self.deploy_rime_only_with_live(Some(live_opts), true, true, true)
+            .map(|_| ())
     }
 
     /// DICT02 / CFG01 / CFG03 / CFG04 / CFG06: Redeploy Rime configuration independently when compile-relevant

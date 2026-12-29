@@ -65,6 +65,7 @@ object XingYuNative {
     @JvmStatic external fun listExtraDictsJson(handle: Long): String
     @JvmStatic external fun installExtraDict(handle: Long, dictId: String): String
     @JvmStatic external fun removeExtraDict(handle: Long, dictId: String): String
+    @JvmStatic external fun importCustomDict(handle: Long, displayName: String, filePath: String): String
 }
 
 data class CandidateItem(

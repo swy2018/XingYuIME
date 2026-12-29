@@ -33,6 +33,10 @@ export const api = {
   listExtraDicts: () => invoke<ExtraDictStatus[]>("list_extra_dicts"),
   installExtraDict: (dictId: string) =>
     invoke<SaveOutcome<[ExtraDictStatus[], XingYuSettings]>>("install_extra_dict", { dictId }),
+  pickAndImportCustomDict: () =>
+    invoke<SaveOutcome<[ExtraDictStatus, ExtraDictStatus[], XingYuSettings]> | null>(
+      "pick_and_import_custom_dict"
+    ),
   removeExtraDict: (dictId: string) =>
     invoke<SaveOutcome<[ExtraDictStatus[], XingYuSettings]>>("remove_extra_dict", { dictId }),
   notifyImeReload: () => invoke<boolean>("notify_ime_reload"),

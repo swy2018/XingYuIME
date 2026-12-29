@@ -16,3 +16,6 @@ chrono.workspace = true
 libloading.workspace = true
 base64 = "0.22"
 unicode-segmentation = "1.12"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

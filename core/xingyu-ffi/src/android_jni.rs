@@ -9,9 +9,10 @@ use crate::{
     xingyu_delete_account_for, xingyu_drop_extra_dicts, xingyu_flush_user_freq, xingyu_focus_app,
     xingyu_free_string, xingyu_get_active_prefs_json, xingyu_get_builtin_skins_json,
     xingyu_get_resolved_skin_for_mode_json, xingyu_get_resolved_skin_json, xingyu_get_session_json,
-    xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_install_extra_dict,
-    xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex, xingyu_reload_settings,
-    xingyu_remove_extra_dict, xingyu_select_candidate_rev, xingyu_set_ephemeral_mode,
+    xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_import_custom_dict,
+    xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
+    xingyu_reload_settings, xingyu_remove_extra_dict, xingyu_select_candidate_rev,
+    xingyu_set_ephemeral_mode,
     xingyu_shift_tap, xingyu_sync_now, xingyu_toggle_mode, xingyu_trigger_ai,
     xingyu_update_settings_json,
 };
@@ -498,5 +499,19 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_removeExtraDict(
 ) -> jstring {
     let id = jstr_to_cstring(&mut env, dict_id);
     let ptr = xingyu_remove_extra_dict(handle as *mut XingYuHandle, id.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_importCustomDict(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    display_name: JString,
+    file_path: JString,
+) -> jstring {
+    let name = jstr_to_cstring(&mut env, display_name);
+    let path = jstr_to_cstring(&mut env, file_path);
+    let ptr = xingyu_import_custom_dict(handle as *mut XingYuHandle, name.as_ptr(), path.as_ptr());
     cptr_to_jstring(&mut env, ptr)
 }

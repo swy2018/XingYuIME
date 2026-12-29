@@ -385,9 +385,89 @@ fn is_safe_single_filename(name: &str) -> bool {
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
 }
 
+const XINGYU_MANAGED_EXTRA_DICT_HEADER: &str = "# xingyu-managed-extra-dict\n";
+
+/// D05c: Bounded UTF-8 reader matching 80 MiB cap on the exact opened FD (no unbounded `fs::read_to_string`).
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let (file, len) = crate::extra_dicts::open_regular_file_bounded_io(path, max_bytes)?;
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes).min(4 * 1024 * 1024));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "词库文件超过 80 MiB 上限",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// D05 + D05c: Streaming bounded inspection of an existing Rime `xy_extra_*.dict.yaml` target:
+/// returns `(has_managed_header, total_bytes, sha256_hex)` using only a 64 KiB buffer!
+fn inspect_existing_rime_extra_file(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<(bool, u64, String)> {
+    use std::io::Read;
+    let (mut file, _len) = crate::extra_dicts::open_regular_file_bounded_io(path, max_bytes)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut head = Vec::with_capacity(XINGYU_MANAGED_EXTRA_DICT_HEADER.len());
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "目标 Rime 词库文件超过安全大小上限",
+            ));
+        }
+        if head.len() < XINGYU_MANAGED_EXTRA_DICT_HEADER.len() {
+            let need = XINGYU_MANAGED_EXTRA_DICT_HEADER.len() - head.len();
+            head.extend_from_slice(&buf[..n.min(need)]);
+        }
+        hasher.update(&buf[..n]);
+    }
+    let is_managed = head.as_slice() == XINGYU_MANAGED_EXTRA_DICT_HEADER.as_bytes();
+    Ok((is_managed, total, hasher.finalize_hex()))
+}
+
+fn render_rime_extra_dict_yaml(raw: &str, dict_name: &str, include_managed_header: bool) -> String {
+    let mut out_yaml = String::with_capacity(raw.len() + 64);
+    if include_managed_header {
+        out_yaml.push_str(XINGYU_MANAGED_EXTRA_DICT_HEADER);
+    }
+    let mut replaced_name = false;
+    let mut in_body = false;
+    for line in raw.lines() {
+        if !in_body {
+            // D05c + D05d: Strip ephemeral per-commit `# xingyu-rev:` header lines from Rime deploy copies
+            // so reinstalling identical content NEVER churns prism_cache AND legacy v1.1.1 byte comparison stays exact!
+            if line.trim_start().starts_with("# xingyu-rev:") {
+                continue;
+            }
+            if line.trim() == "..." {
+                in_body = true;
+            } else if !replaced_name && line.trim_start().starts_with("name:") {
+                out_yaml.push_str(&format!("name: {dict_name}\n"));
+                replaced_name = true;
+                continue;
+            }
+        }
+        out_yaml.push_str(line);
+        out_yaml.push('\n');
+    }
+    out_yaml
+}
+
 /// Syncs user-enabled downloaded Wanxiang optional dictionaries into `user_dir/dicts/`
 /// and generates `user_dir/wanxiang_pro.dict.yaml` ONLY with a managed header so user-owned
-/// `wanxiang_pro.dict.yaml` (e.g. local custom imports) is NEVER deleted or lost (DICT01/EXTRA01).
+/// `wanxiang_pro.dict.yaml` (e.g. local custom imports) is NEVER deleted or lost (DICT01/EXTRA01/D05).
 pub fn sync_rime_extra_dicts(
     data_dir: &Path,
     shared_dir: Option<&Path>,
@@ -395,6 +475,8 @@ pub fn sync_rime_extra_dicts(
     use_extended_dicts: bool,
     enabled_ids: &[String],
 ) -> std::io::Result<String> {
+    let max_dict_bytes = crate::extra_dicts::MAX_EXTRA_DICT_BYTES;
+    let max_dst_bytes = max_dict_bytes.saturating_add(4096);
     let mut active: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let dst_dicts_dir = user_dir.join("dicts");
@@ -406,32 +488,39 @@ pub fn sync_rime_extra_dicts(
             let Some(src_path) = crate::extra_dicts::extra_dict_path(data_dir, id) else {
                 continue;
             };
-            let Ok(raw) = std::fs::read_to_string(&src_path) else {
-                continue;
+            // D05 + D05c: Bounded read distinguishing NotFound from real I/O or oversize errors!
+            let raw = match read_bounded_utf8_file(&src_path, max_dict_bytes) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             };
             std::fs::create_dir_all(&dst_dicts_dir)?;
             let dict_name = format!("xy_extra_{id}");
             let dst_path = dst_dicts_dir.join(format!("{dict_name}.dict.yaml"));
-            let mut out_yaml = String::with_capacity(raw.len() + 32);
-            let mut replaced_name = false;
-            let mut in_body = false;
-            for line in raw.lines() {
-                if !in_body {
-                    if line.trim() == "..." {
-                        in_body = true;
-                    } else if !replaced_name && line.trim_start().starts_with("name:") {
-                        out_yaml.push_str(&format!("name: {dict_name}\n"));
-                        replaced_name = true;
-                        continue;
+            let out_yaml = render_rime_extra_dict_yaml(&raw, &dict_name, true);
+            let digest = sha256_hex(out_yaml.as_bytes());
+            // D05 + D05c: Streaming bounded verification of existing destination; allow seamless byte-exact
+            // migration of v1.1.1 legacy generated `xy_extra_*.dict.yaml` (exact match without new header),
+            // while still refusing to overwrite any unmanaged user file with PermissionDenied!
+            let needs_write = match inspect_existing_rime_extra_file(&dst_path, max_dst_bytes) {
+                Ok((true, _, existing_digest)) => existing_digest != digest,
+                Ok((false, existing_len, existing_digest)) => {
+                    let legacy_bytes =
+                        &out_yaml.as_bytes()[XINGYU_MANAGED_EXTRA_DICT_HEADER.len()..];
+                    if existing_len == legacy_bytes.len() as u64
+                        && existing_digest == sha256_hex(legacy_bytes)
+                    {
+                        true
+                    } else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("拒绝覆盖非星语托管的词库文件: {}", dst_path.display()),
+                        ));
                     }
                 }
-                out_yaml.push_str(line);
-                out_yaml.push('\n');
-            }
-            let digest = sha256_hex(out_yaml.as_bytes());
-            let needs_write = std::fs::read(&dst_path)
-                .map(|b| sha256_hex(&b) != digest)
-                .unwrap_or(true);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e),
+            };
             if needs_write {
                 atomic_write_bytes(&dst_path, out_yaml.as_bytes())?;
             }
@@ -443,71 +532,209 @@ pub fn sync_rime_extra_dicts(
     let override_dict = user_dir.join("wanxiang_pro.dict.yaml");
     let user_orig_backup = user_dir.join("wanxiang_pro.dict.yaml.user_orig");
 
-    if active.is_empty() {
-        // DICT01/EXTRA01: ONLY remove our own generated file (never delete a user-owned wanxiang_pro.dict.yaml!)
-        if let Ok(cur) = std::fs::read_to_string(&override_dict) {
-            if cur.starts_with(XINGYU_MANAGED_DICT_HEADER) {
-                if let Ok(orig) = std::fs::read(&user_orig_backup) {
-                    atomic_write_bytes(&override_dict, &orig)?;
-                    let _ = std::fs::remove_file(&user_orig_backup);
-                } else {
-                    let _ = std::fs::remove_file(&override_dict);
+    // D05b: Update/restore `wanxiang_pro.dict.yaml` FIRST BEFORE removing obsolete `xy_extra_*.dict.yaml`
+    // copies so a `.user_orig` read failure NEVER leaves `override_dict` referencing deleted files!
+    let final_fp = if active.is_empty() {
+        match std::fs::read(&override_dict) {
+            Ok(cur_bytes) => {
+                if cur_bytes.starts_with(XINGYU_MANAGED_DICT_HEADER.as_bytes()) {
+                    match std::fs::read(&user_orig_backup) {
+                        Ok(orig) => {
+                            atomic_write_bytes(&override_dict, &orig)?;
+                            match std::fs::remove_file(&user_orig_backup) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            match std::fs::remove_file(&override_dict) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let base_fp = std::fs::read(&override_dict)
-            .ok()
-            .or_else(|| shared_dir.and_then(|sd| std::fs::read(sd.join("wanxiang_pro.dict.yaml")).ok()))
-            .map(|b| sha256_hex(&b))
-            .unwrap_or_default();
-        return Ok(format!("base:{base_fp}"));
-    }
-
-    // DICT01: Inspect existing wanxiang_pro.dict.yaml as raw bytes; fail fast on read error (NEVER overwrite!),
-    // and always refresh `.user_orig` backup whenever the user placed a non-managed custom dict file.
-    if override_dict.exists() {
-        let cur_bytes = std::fs::read(&override_dict)?;
-        if !cur_bytes.starts_with(XINGYU_MANAGED_DICT_HEADER.as_bytes()) {
-            atomic_write_bytes(&user_orig_backup, &cur_bytes)?;
+        let base_bytes = match std::fs::read(&override_dict) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(sd) = shared_dir {
+                    match std::fs::read(sd.join("wanxiang_pro.dict.yaml")) {
+                        Ok(b) => Some(b),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let base_fp = base_bytes.map(|b| sha256_hex(&b)).unwrap_or_default();
+        format!("base:{base_fp}")
+    } else {
+        // DICT01 + D05b: Inspect existing wanxiang_pro.dict.yaml as raw bytes; propagate real read errors,
+        // and always refresh `.user_orig` backup whenever the user placed a non-managed custom dict file.
+        match std::fs::read(&override_dict) {
+            Ok(cur_bytes) => {
+                if !cur_bytes.starts_with(XINGYU_MANAGED_DICT_HEADER.as_bytes()) {
+                    atomic_write_bytes(&user_orig_backup, &cur_bytes)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-    }
 
-    // Base imports: prefer preserved user-owned original, else shared wanxiang_pro.dict.yaml, else defaults
-    let base_yaml = std::fs::read_to_string(&user_orig_backup)
-        .ok()
-        .or_else(|| shared_dir.and_then(|sd| std::fs::read_to_string(sd.join("wanxiang_pro.dict.yaml")).ok()))
-        .unwrap_or_else(|| {
-            "---\nname: wanxiang_pro\nversion: \"LTS\"\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n  - dicts/cuoyin.pro\n  - dicts/duoyin.pro\n  - dicts/diming.pro\n  - dicts/mingren.pro\n  - dicts/yiren.pro\n...\n".to_string()
-        });
-    let mut merged = String::with_capacity(XINGYU_MANAGED_DICT_HEADER.len() + base_yaml.len() + 256);
-    merged.push_str(XINGYU_MANAGED_DICT_HEADER);
-    let mut inserted = false;
-    for line in base_yaml.lines() {
-        if !inserted && line.trim() == "..." {
+        // Base imports: prefer preserved user-owned original, else shared wanxiang_pro.dict.yaml, else defaults
+        let base_yaml = match std::fs::read_to_string(&user_orig_backup) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(sd) = shared_dir {
+                    match std::fs::read_to_string(sd.join("wanxiang_pro.dict.yaml")) {
+                        Ok(s) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            "---\nname: wanxiang_pro\nversion: \"LTS\"\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n  - dicts/cuoyin.pro\n  - dicts/duoyin.pro\n  - dicts/diming.pro\n  - dicts/mingren.pro\n  - dicts/yiren.pro\n...\n".to_string()
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    "---\nname: wanxiang_pro\nversion: \"LTS\"\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n  - dicts/cuoyin.pro\n  - dicts/duoyin.pro\n  - dicts/diming.pro\n  - dicts/mingren.pro\n  - dicts/yiren.pro\n...\n".to_string()
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let mut merged = String::with_capacity(XINGYU_MANAGED_DICT_HEADER.len() + base_yaml.len() + 256);
+        merged.push_str(XINGYU_MANAGED_DICT_HEADER);
+        let mut inserted = false;
+        for line in base_yaml.lines() {
+            if !inserted && line.trim() == "..." {
+                for (dname, _) in &active {
+                    merged.push_str(&format!("  - dicts/{dname}\n"));
+                }
+                inserted = true;
+            }
+            merged.push_str(line);
+            merged.push('\n');
+        }
+        if !inserted {
             for (dname, _) in &active {
                 merged.push_str(&format!("  - dicts/{dname}\n"));
             }
-            inserted = true;
+            merged.push_str("...\n");
         }
-        merged.push_str(line);
-        merged.push('\n');
-    }
-    if !inserted {
-        for (dname, _) in &active {
-            merged.push_str(&format!("  - dicts/{dname}\n"));
+        if std::fs::read_to_string(&override_dict).ok().as_deref() != Some(merged.as_str()) {
+            atomic_write_bytes(&override_dict, merged.as_bytes())?;
         }
-        merged.push_str("...\n");
+        let merged_digest = sha256_hex(merged.as_bytes());
+        let fp = active
+            .iter()
+            .map(|(n, d)| format!("{n}:{d}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("merged:{merged_digest}|{fp}")
+    };
+
+    // D05 + D05b + D05b-1 + D05b-1b + D05c: Now that `wanxiang_pro.dict.yaml` is verified & updated, clean up
+    // obsolete managed copies — strictly preserving any `xy_extra_*` still referenced by the final active YAML
+    // (either user `override_dict` or shared `wanxiang_pro.dict.yaml` when override is absent)!
+    let mut keep_names: std::collections::HashSet<String> =
+        active.iter().map(|(n, _)| n.clone()).collect();
+    let eff_yaml_opt = match std::fs::read_to_string(&override_dict) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => shared_dir
+            .and_then(|sd| std::fs::read_to_string(sd.join("wanxiang_pro.dict.yaml")).ok()),
+        Err(e) => return Err(e),
+    };
+    if let Some(eff_yaml) = eff_yaml_opt {
+        for raw_line in eff_yaml.lines() {
+            let line = raw_line.split('#').next().unwrap_or(raw_line).trim();
+            if let Some(after) = line.strip_prefix("import_tables:") {
+                let inner = after.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+                if let Some(seq) = inner {
+                    for part in seq.split(',') {
+                        let item = part.trim().trim_matches(&['"', '\''][..]).trim();
+                        let stem = item.strip_prefix("dicts/").unwrap_or(item);
+                        let stem = stem.strip_suffix(".dict.yaml").unwrap_or(stem);
+                        if let Some(id_part) = stem.strip_prefix("xy_extra_") {
+                            if crate::extra_dicts::is_valid_extra_dict_id(id_part) {
+                                keep_names.insert(stem.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix('-') {
+                let item = rest.trim().trim_matches(&['"', '\''][..]).trim();
+                let stem = item.strip_prefix("dicts/").unwrap_or(item);
+                let stem = stem.strip_suffix(".dict.yaml").unwrap_or(stem);
+                if let Some(id_part) = stem.strip_prefix("xy_extra_") {
+                    if crate::extra_dicts::is_valid_extra_dict_id(id_part) {
+                        keep_names.insert(stem.to_string());
+                    }
+                }
+            }
+        }
     }
-    if std::fs::read_to_string(&override_dict).ok().as_deref() != Some(merged.as_str()) {
-        atomic_write_bytes(&override_dict, merged.as_bytes())?;
+    let rd = match std::fs::read_dir(&dst_dicts_dir) {
+        Ok(r) => Some(r),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(rd) = rd {
+        for entry_res in rd {
+            let entry = entry_res?;
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if let Some(stem) = name_str.strip_suffix(".dict.yaml") {
+                if let Some(id_part) = stem.strip_prefix("xy_extra_") {
+                    if crate::extra_dicts::is_valid_extra_dict_id(id_part)
+                        && !keep_names.contains(stem)
+                    {
+                        let p = entry.path();
+                        let (is_managed, existing_len, existing_digest) =
+                            match inspect_existing_rime_extra_file(&p, max_dst_bytes) {
+                                Ok(v) => v,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => return Err(e),
+                            };
+                        let safe_to_remove = if is_managed {
+                            true
+                        } else if let Some(src_path) =
+                            crate::extra_dicts::extra_dict_path(data_dir, id_part)
+                        {
+                            match read_bounded_utf8_file(&src_path, max_dict_bytes) {
+                                Ok(raw) => {
+                                    let legacy = render_rime_extra_dict_yaml(&raw, stem, false);
+                                    existing_len == legacy.len() as u64
+                                        && existing_digest == sha256_hex(legacy.as_bytes())
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            false
+                        };
+                        if safe_to_remove {
+                            match std::fs::remove_file(&p) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let merged_digest = sha256_hex(merged.as_bytes());
-    let fp = active
-        .iter()
-        .map(|(n, d)| format!("{n}:{d}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(format!("merged:{merged_digest}|{fp}"))
+
+    Ok(final_fp)
 }
 
 /// Writes deterministic Rime custom patch YAMLs to `user_dir`.
@@ -580,11 +807,17 @@ pub fn prepare_rime_user_config_with_extras(
     })
 }
 
-pub fn clear_deployed_hash(user_dir: &Path) {
+pub fn clear_deployed_hash_res(user_dir: &Path) -> std::io::Result<()> {
     let p = user_dir.join(".xingyu_deployed_hash");
-    if p.exists() {
-        let _ = std::fs::remove_file(p);
+    match std::fs::remove_file(&p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
+}
+
+pub fn clear_deployed_hash(user_dir: &Path) {
+    let _ = clear_deployed_hash_res(user_dir);
 }
 
 pub fn mark_deployed_hash(user_dir: &Path, hash: &str) -> std::io::Result<()> {
@@ -946,5 +1179,36 @@ mod tests {
         assert!(!has_cached_build(&dir, hash));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_rime_extra_dicts_migrates_legacy_v111_and_protects_unmanaged_files() {
+        let base = std::env::temp_dir().join(format!("xy_d05_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let user_dir = base.join("rime_user");
+        std::fs::create_dir_all(data_dir.join("extra_dicts")).unwrap();
+        std::fs::create_dir_all(user_dir.join("dicts")).unwrap();
+
+        let src_yaml = "---\nname: huaxue\n...\n苯\tben\t500\n";
+        std::fs::write(data_dir.join("extra_dicts").join("huaxue.dict.yaml"), src_yaml).unwrap();
+
+        // 1. Legacy v1.1.1 generated file (exact content WITHOUT `# xingyu-managed-extra-dict\n`) MUST migrate cleanly!
+        let legacy_dst = "---\nname: xy_extra_huaxue\n...\n苯\tben\t500\n";
+        let dst_path = user_dir.join("dicts").join("xy_extra_huaxue.dict.yaml");
+        std::fs::write(&dst_path, legacy_dst).unwrap();
+        sync_rime_extra_dicts(&data_dir, None, &user_dir, true, &["huaxue".to_string()])
+            .expect("legacy v1.1.1 managed file must migrate without PermissionDenied");
+        assert!(std::fs::read_to_string(&dst_path)
+            .unwrap()
+            .starts_with(XINGYU_MANAGED_EXTRA_DICT_HEADER));
+
+        // 2. Unmanaged user file with arbitrary content MUST still be refused with PermissionDenied!
+        std::fs::write(&dst_path, "# user custom file\n---\nname: xy_extra_huaxue\n...\n自定义\tzi ding yi\n").unwrap();
+        let err = sync_rime_extra_dicts(&data_dir, None, &user_dir, true, &["huaxue".to_string()])
+            .expect_err("unmanaged user file must be protected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

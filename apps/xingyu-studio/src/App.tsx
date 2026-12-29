@@ -732,6 +732,73 @@ export default function App() {
     return resultList;
   };
 
+  const handleImportCustomDict = async () => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      showToast("账号切换后配置尚未刷新，请先点击重试加载最新配置", true);
+      return null;
+    }
+    const epoch = accountEpochRef.current;
+    void enqueueFlushUncommitted(epoch, {
+      errorPrefix: "导入自定义词库前保存待提交配置失败",
+      showErrorToast: true,
+      updateUi: true,
+      emitReloadToast: true,
+    });
+    ++settingsSeqRef.current;
+    let resultList: import("./types").ExtraDictStatus[] | null = null;
+    const task = saveChainRef.current.then(async () => {
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
+        return;
+      }
+      if (Object.keys(failedPatchRef.current).length > 0) {
+        const msg = "导入自定义词库已中止：存在未保存成功的本地配置，请先修复或重试后再操作";
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        showToast(msg, true, 6000);
+        return;
+      }
+      try {
+        const res = await api.pickAndImportCustomDict();
+        if (!res) return;
+        const [imported, list, saved] = res.data;
+        if (epoch !== accountEpochRef.current) return;
+        lastCommittedSettingsRef.current = saved;
+        const nextUi = overlayUncommittedEdits(saved);
+        settingsRef.current = nextUi;
+        setBoot((prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: nextUi,
+                server_running: serverRunningFromReload(res.reload_status),
+              }
+            : prev
+        );
+        resultList = list;
+        reportSaveToast(
+          `已导入并启用「${imported.name}」（${imported.entry_count.toLocaleString()} 词）`,
+          res.reload_status
+        );
+      } catch (err) {
+        activeSaveErrorCountRef.current += 1;
+        const msg = `导入自定义词库失败: ${err}`;
+        unresolvedOpErrorRef.current = msg;
+        setUnresolvedOpError(msg);
+        if (epoch === accountEpochRef.current) {
+          if (lastCommittedSettingsRef.current) {
+            const nextUi = overlayUncommittedEdits(lastCommittedSettingsRef.current);
+            settingsRef.current = nextUi;
+            setBoot((prev) => (prev ? { ...prev, settings: nextUi } : prev));
+          }
+          showToast(msg, true);
+        }
+      }
+    });
+    saveChainRef.current = task.catch(() => {});
+    await task;
+    return resultList;
+  };
+
   const handleRemoveExtraDict = async (id: string, name: string) => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) {
       showToast("账号切换后配置尚未刷新，请先点击重试加载最新配置", true);
@@ -1292,6 +1359,7 @@ export default function App() {
             prefs={boot.prefs}
             onPatchDict={patchDict}
             onInstallExtraDict={handleInstallExtraDict}
+            onImportCustomDict={handleImportCustomDict}
             onRemoveExtraDict={handleRemoveExtraDict}
             onPinWord={handlePinWord}
             onDeleteWord={handleDeleteWord}

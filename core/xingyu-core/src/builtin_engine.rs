@@ -164,6 +164,123 @@ struct T9Index {
 }
 
 static LEXICON: OnceLock<CompactLexicon> = OnceLock::new();
+static PINYIN_ANNOTATOR: OnceLock<PinyinAnnotator> = OnceLock::new();
+
+struct PinyinAnnotator {
+    phrase_py: HashMap<&'static str, (&'static str, u32)>,
+    char_py: HashMap<char, (&'static str, u32)>,
+}
+
+fn is_cjk_unified_ideograph(c: char) -> bool {
+    let u = c as u32;
+    (0x4E00..=0x9FFF).contains(&u) || (0x3400..=0x4DBF).contains(&u)
+}
+
+fn pinyin_annotator() -> &'static PinyinAnnotator {
+    PINYIN_ANNOTATOR.get_or_init(|| {
+        let mut phrase_py: HashMap<&'static str, (&'static str, u32)> =
+            HashMap::with_capacity(24_000);
+        let mut char_py: HashMap<char, (&'static str, u32)> = HashMap::with_capacity(7_000);
+        for line in LEXICON_TSV.lines() {
+            let mut it = line.split('\t');
+            let (Some(py), Some(text), Some(wt_s)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let wt = wt_s.parse::<u32>().unwrap_or(10);
+            let mut chars = text.chars();
+            let Some(first) = chars.next() else {
+                continue;
+            };
+            if chars.next().is_none() {
+                if is_cjk_unified_ideograph(first) && !py.contains(' ') {
+                    let replace = char_py.get(&first).map(|&(_, old)| wt > old).unwrap_or(true);
+                    if replace {
+                        char_py.insert(first, (py, wt));
+                    }
+                }
+            } else {
+                let cnt = text.chars().count();
+                if (2..=6).contains(&cnt) && text.chars().all(is_cjk_unified_ideograph) {
+                    let syl_cnt = py.split(' ').filter(|s| !s.is_empty()).count();
+                    if syl_cnt == cnt {
+                        let replace = phrase_py
+                            .get(text)
+                            .map(|&(_, old)| wt > old)
+                            .unwrap_or(true);
+                        if replace {
+                            phrase_py.insert(text, (py, wt));
+                        }
+                    }
+                }
+            }
+        }
+        PinyinAnnotator { phrase_py, char_py }
+    })
+}
+
+/// Annotates a pure-Chinese word with space-separated lowercase ASCII pinyin using greedy
+/// longest-subphrase lookup in the built-in 22k-phrase lexicon (handling common polyphones like
+/// `银行 -> yin hang`, `长度 -> chang du`) with highest-frequency single-char & TW->SC fallback.
+pub fn annotate_chinese_word_pinyin(word: &str) -> Option<String> {
+    let trimmed = word.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(trimmed.chars().count() + 1);
+    let mut chars: Vec<char> = Vec::with_capacity(trimmed.chars().count());
+    for (idx, ch) in trimmed.char_indices() {
+        if !is_cjk_unified_ideograph(ch) {
+            return None;
+        }
+        offsets.push(idx);
+        chars.push(ch);
+    }
+    let n = chars.len();
+    if n == 0 || n > 32 {
+        return None;
+    }
+    offsets.push(trimmed.len());
+
+    let ann = pinyin_annotator();
+    let lex = lexicon();
+    let mut out = String::with_capacity(n * 5);
+    let mut i = 0usize;
+    while i < n {
+        let mut matched = false;
+        let max_len = (n - i).min(6);
+        for len in (2..=max_len).rev() {
+            let slice = &trimmed[offsets[i]..offsets[i + len]];
+            if let Some(&(py, _)) = ann.phrase_py.get(slice) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(py);
+                i += len;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = chars[i];
+        let py = ann
+            .char_py
+            .get(&ch)
+            .or_else(|| lex.tw2s_chars.get(&ch).and_then(|s| ann.char_py.get(s)))
+            .map(|&(p, _)| p)?;
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(py);
+        i += 1;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
 static T9_INDEX: OnceLock<T9Index> = OnceLock::new();
 static BUILTIN_BIGRAMS_CN_MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
 static BUILTIN_BIGRAMS_JA_MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
@@ -1975,7 +2092,9 @@ impl BuiltinEngine {
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                             .map(|d| d.as_millis())
                             .unwrap_or(0);
-                        sig.push_str(&format!("{id}:{}:{};", meta.len(), mtime));
+                        // APL02: Include head content fingerprint (`# xingyu-rev:`) so same-size/same-ms overwrites invalidate!
+                        let head_fp = crate::extra_dicts::file_head_fingerprint(&p);
+                        sig.push_str(&format!("{id}:{}:{}:{:016x};", meta.len(), mtime, head_fp));
                     }
                 }
             }
@@ -2002,20 +2121,126 @@ impl BuiltinEngine {
         if !use_extended_dicts || enabled_ids.is_empty() {
             return Ok((sig, by_full_py, by_joined, HashMap::new()));
         }
-        let (entries, stats) =
-            crate::extra_dicts::load_enabled_extra_dict_entries_ex(data_dir, enabled_ids)?;
-        for (py, word, wt) in entries {
-            let joined: String = py.split_whitespace().collect();
-            by_full_py.entry(py).or_default().push((word.clone(), wt));
-            if !joined.is_empty() {
-                by_joined.entry(joined).or_default().push((word, wt));
+        // D04 + D04b: Track exact final surviving entries & cap-64 evictions independently per index
+        // (so dedup in one index never masks cap-64 eviction in the other index!).
+        let mut by_full_py_tmp: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+        let mut by_joined_tmp: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+        let mut dict_idx_map: HashMap<String, usize> = HashMap::new();
+        let mut dict_ids_order: Vec<String> = Vec::new();
+        let mut entry_owners: Vec<usize> = Vec::new();
+        let mut cap_evicted: Vec<bool> = Vec::new();
+
+        fn insert_bounded_tracked(
+            map: &mut HashMap<String, Vec<(String, u32, usize)>>,
+            key: String,
+            word: String,
+            wt: u32,
+            eid: usize,
+            cap_evicted: &mut [bool],
+        ) {
+            const PER_KEY_CAP: usize = 64;
+            let list = map.entry(key).or_default();
+            if let Some(existing) = list.iter_mut().find(|(w, _, _)| *w == word) {
+                if wt > existing.1 {
+                    existing.1 = wt;
+                    existing.2 = eid;
+                }
+                return;
+            }
+            if list.len() < PER_KEY_CAP {
+                list.push((word, wt, eid));
+            } else if let Some((min_idx, &(_, min_wt, min_eid))) = list
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(_, w, _))| w)
+            {
+                if wt > min_wt {
+                    cap_evicted[min_eid] = true;
+                    list[min_idx] = (word, wt, eid);
+                } else {
+                    cap_evicted[eid] = true;
+                }
+            } else {
+                cap_evicted[eid] = true;
             }
         }
-        for list in by_full_py.values_mut() {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+        let stream_meta = crate::extra_dicts::stream_enabled_extra_dict_entries_by_dict(
+            data_dir,
+            enabled_ids,
+            |dict_id, py, word, wt| {
+                let d_idx = if let Some(&idx) = dict_idx_map.get(dict_id) {
+                    idx
+                } else {
+                    let idx = dict_ids_order.len();
+                    dict_ids_order.push(dict_id.to_string());
+                    dict_idx_map.insert(dict_id.to_string(), idx);
+                    idx
+                };
+                let eid = entry_owners.len();
+                entry_owners.push(d_idx);
+                cap_evicted.push(false);
+                let joined: String = py.split_whitespace().collect();
+                insert_bounded_tracked(
+                    &mut by_full_py_tmp,
+                    py,
+                    word.clone(),
+                    wt,
+                    eid,
+                    &mut cap_evicted,
+                );
+                if !joined.is_empty() {
+                    insert_bounded_tracked(
+                        &mut by_joined_tmp,
+                        joined,
+                        word,
+                        wt,
+                        eid,
+                        &mut cap_evicted,
+                    );
+                }
+            },
+        )?;
+
+        let mut survived = vec![false; entry_owners.len()];
+        by_full_py.reserve(by_full_py_tmp.len());
+        for (k, mut list) in by_full_py_tmp {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut stripped = Vec::with_capacity(list.len());
+            for (w, wt, eid) in list {
+                survived[eid] = true;
+                stripped.push((w, wt));
+            }
+            by_full_py.insert(k, stripped);
         }
-        for list in by_joined.values_mut() {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        by_joined.reserve(by_joined_tmp.len());
+        for (k, mut list) in by_joined_tmp {
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut stripped = Vec::with_capacity(list.len());
+            for (w, wt, eid) in list {
+                survived[eid] = true;
+                stripped.push((w, wt));
+            }
+            by_joined.insert(k, stripped);
+        }
+
+        let mut retained_per_dict = vec![0usize; dict_ids_order.len()];
+        let mut evicted_per_dict = vec![false; dict_ids_order.len()];
+        for (eid, &owner) in entry_owners.iter().enumerate() {
+            if survived[eid] {
+                retained_per_dict[owner] += 1;
+            }
+            if cap_evicted[eid] {
+                evicted_per_dict[owner] = true;
+            }
+        }
+        let mut stats: HashMap<String, (usize, bool)> = HashMap::with_capacity(stream_meta.len());
+        for (dict_id, (_tot, budget_trunc)) in stream_meta {
+            let (ret, evict) = dict_idx_map
+                .get(&dict_id)
+                .map(|&idx| (retained_per_dict[idx], evicted_per_dict[idx]))
+                .unwrap_or((0, false));
+            stats.insert(dict_id, (ret, budget_trunc || evict));
         }
         Ok((sig, by_full_py, by_joined, stats))
     }
@@ -2739,17 +2964,25 @@ impl BuiltinEngine {
                 let max_span = (n - pos).min(4);
                 for span in (1..=max_span).rev() {
                     let key = syllables[pos..pos + span].join(" ");
-                    if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
-                        if let Some((t, _)) = list.first() {
-                            matched = Some((span, t.as_str()));
+                    let core_best = lex.by_full_py.get(key.as_str()).and_then(|l| l.first().copied());
+                    let extra_best = self
+                        .extra_by_full_py
+                        .get(key.as_str())
+                        .and_then(|l| l.first().map(|(t, wt)| (t.as_str(), *wt)));
+                    match (core_best, extra_best) {
+                        (Some((ct, cw)), Some((et, ew))) => {
+                            matched = Some((span, if ew > cw { et } else { ct }));
                             break;
                         }
-                    }
-                    if let Some(list) = lex.by_full_py.get(key.as_str()) {
-                        if let Some(&(t, _)) = list.first() {
-                            matched = Some((span, t));
+                        (Some((ct, _)), None) => {
+                            matched = Some((span, ct));
                             break;
                         }
+                        (None, Some((et, _))) => {
+                            matched = Some((span, et));
+                            break;
+                        }
+                        (None, None) => {}
                     }
                 }
                 if let Some((span, w)) = matched {
@@ -2783,15 +3016,20 @@ impl BuiltinEngine {
             for span in 1..=max_span {
                 let key = syllables[i..i + span].join(" ");
                 let mut span_words: Vec<(&str, u32)> = Vec::with_capacity(5);
-                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
-                    for (t, wt) in list.iter().take(2) {
-                        span_words.push((t.as_str(), (*wt).max(150_000)));
-                    }
-                }
                 if let Some(list) = lex.by_full_py.get(key.as_str()) {
                     for &(t, wt) in list.iter().take(3) {
-                        if !span_words.iter().any(|(ew, _)| *ew == t) {
-                            span_words.push((t, wt));
+                        span_words.push((t, wt));
+                    }
+                }
+                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
+                    for (t, wt) in list.iter().take(2) {
+                        // D14: Preserve max weight when custom/extra dict upgrades an existing core word!
+                        if let Some((_, existing_wt)) =
+                            span_words.iter_mut().find(|(ew, _)| *ew == t.as_str())
+                        {
+                            *existing_wt = (*existing_wt).max(*wt);
+                        } else {
+                            span_words.push((t.as_str(), *wt));
                         }
                     }
                 }
@@ -2984,8 +3222,9 @@ impl BuiltinEngine {
             }
         }
 
+        // D15: Merge T9 duplicates keeping the best (tier, total_score), matching Quanpin/Shuangpin ranking!
         let mut scored: Vec<(String, u8, u64, usize)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize, preconverted: bool| {
             let text = if self.is_traditional && !preconverted {
                 convert_s2tw(raw_text)
@@ -2995,9 +3234,19 @@ impl BuiltinEngine {
             if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
                 return;
             }
-            if seen.insert(text.clone()) {
-                let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
-                scored.push((text, tier, base_score.saturating_add(user_boost), consumed));
+            let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
+            let total_score = base_score.saturating_add(user_boost);
+            if let Some(&idx) = seen.get(&text) {
+                let entry = &mut scored[idx];
+                if (tier, total_score) > (entry.1, entry.2) {
+                    entry.1 = tier;
+                    entry.2 = total_score;
+                    entry.3 = consumed;
+                }
+            } else {
+                let idx = scored.len();
+                seen.insert(text.clone(), idx);
+                scored.push((text, tier, total_score, consumed));
             }
         };
 
@@ -3317,10 +3566,10 @@ impl BuiltinEngine {
             consumed
         };
 
-        // QP01: Rank strictly by (tier, score) so high-weight single-char prefixes (e.g. "的" = 53M)
-        // NEVER outrank full-word matches (e.g. "德国" = 11M)!
+        // QP01 + D15: Rank strictly by (tier, score) and merge duplicates by keeping the best (tier, score)
+        // so higher-weight custom dicts upgrade core words while lower-weight extra entries never demote them!
         let mut scored: Vec<(String, u8, u64, usize)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize, preconverted: bool| {
             let text = if self.is_traditional && !preconverted {
                 convert_s2tw(raw_text)
@@ -3330,9 +3579,19 @@ impl BuiltinEngine {
             if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
                 return;
             }
-            if seen.insert(text.clone()) {
-                let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
-                scored.push((text, tier, base_score.saturating_add(user_boost), consumed));
+            let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
+            let total_score = base_score.saturating_add(user_boost);
+            if let Some(&idx) = seen.get(&text) {
+                let entry = &mut scored[idx];
+                if (tier, total_score) > (entry.1, entry.2) {
+                    entry.1 = tier;
+                    entry.2 = total_score;
+                    entry.3 = consumed;
+                }
+            } else {
+                let idx = scored.len();
+                seen.insert(text.clone(), idx);
+                scored.push((text, tier, total_score, consumed));
             }
         };
 
@@ -3348,7 +3607,7 @@ impl BuiltinEngine {
         if !is_shuangpin {
             if let Some(list) = self.extra_by_joined.get(&lower) {
                 for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, (*wt as u64).saturating_add(500), full_len, false);
+                    push_cand(t, 6, *wt as u64, full_len, false);
                 }
             }
         }
@@ -3360,7 +3619,7 @@ impl BuiltinEngine {
         if !full_key.is_empty() {
             if let Some(list) = self.extra_by_full_py.get(full_key.as_str()) {
                 for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, (*wt as u64).saturating_add(500), match_consume, false);
+                    push_cand(t, 6, *wt as u64, match_consume, false);
                 }
             }
         }

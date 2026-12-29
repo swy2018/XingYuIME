@@ -2017,10 +2017,11 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xingyu-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "libc",
  "libloading",
  "reqwest",
  "serde",
@@ -2034,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-ffi"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "jni",
  "serde",
@@ -2045,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-sync-server"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "argon2",
  "axum",

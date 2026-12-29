@@ -29,6 +29,8 @@ int xingyu_flush_user_freq(XingYuHandle* handle);
 char* xingyu_list_extra_dicts_json(XingYuHandle* handle);
 char* xingyu_install_extra_dict(XingYuHandle* handle, const char* dict_id);
 char* xingyu_download_extra_dict_file(XingYuHandle* handle, const char* dict_id);
+char* xingyu_import_custom_dict(XingYuHandle* handle, const char* display_name, const char* file_path);
+char* xingyu_stage_custom_dict_file(XingYuHandle* handle, const char* display_name, const char* file_path);
 char* xingyu_remove_extra_dict(XingYuHandle* handle, const char* dict_id);
 uint64_t xingyu_get_state_revision(XingYuHandle* handle);
 char* xingyu_focus_app(XingYuHandle* handle, const char* process_name_utf8);

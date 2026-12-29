@@ -21,13 +21,13 @@
 
 | 维度 | 商业级特性 |
 |---|---|
-| **全拼、8 套双拼 & 离线整句引擎** | 内置 **Beam-3 Viterbi DP + 二元语言模型** 离线整句解码与**下一个词上下文联想预测**；默认即用**全拼**（支持 `rwkk → 让我看看` 超级简拼、11 组模糊音、`bir → 比如` 末字首字母）；一键切换 **小鹤 / 自然码 / 搜狗 / 微软 / 智能 ABC / 紫光 / 拼音加加 / 国标** 全 8 套双拼，Windows 端通过 Prism 缓存实现 **<100ms 方案秒切**。 |
+| **全拼、8 套双拼 & 离线整句引擎** | 内置 **Beam-3 Viterbi DP + 二元语言模型** 离线整句解码与**下一个词上下文联想预测**；默认即用**全拼**（支持 `rwkk → 让我看看` 超级简拼、11 组模糊音、`bir → 比如` 末字首字母）；一键切换 **小鹤 / 自然码 / 微软 / 智能 ABC / 紫光 / 拼音加加 / 国标等全 8 套双拼**，Windows 端通过 Prism 缓存实现 **<100ms 方案秒切**。 |
 | **中·英·日三语无缝切换 & 专业日语** | `Shift` 轻触秒切中/英、`Caps Lock` 直输英文、`Ctrl+Shift+F` 切换**台湾繁体 (`繁`)**、`Ctrl+Shift+J` 切换**专业日语输入法 (`あ`)**（支持长复合罗马音如 `hoshinoerika → 星野絵里香`、`la`/`lla`/`xa` 小假名、外来语扩展罗马音，以及 **`F6–F10` 平假/片假/半角片假/全角英数/半角英数一键转换**）；`Ctrl+Shift+'` 或移动端长按元音快速输入**欧洲变音字母** (`é à ü ñ ç ß`)。 |
 | **移动端旗舰手感（Android / iOS / iPadOS）** | 原生**中文九宫格（T9）与 26 键一键切换**（含左侧拼音分词条与退格自动解锁）、**下一个词上下文联想栏**、**空格键左右滑动移动光标**、英文三态 Shift / 大写锁定 / **句首自动大写** / **双击空格自动句号**、顶行长按输入 `1–0` 数字与完整符号/希腊/数学/Emoji 面板、**竖屏单手模式**、三档键盘高度、加速长按退格与按键气泡预览。 |
 | **按需 AI 三语混输** | 平时打字 100% 离线零干扰；遇到长句中英日混输（如 `womingtianzai zemi youge presentation yaozuo → 我明天在ゼミ有个presentation要做`），按 `Tab` 或点 `✨AI` 即可调用您自托管的兼容星语转换协议（`POST /v1/convert`）的本机/NAS 推理网关异步给出精准候选。 |
 | **高效率输入细节** | `[` `]` **以词定字**、鼠标悬停/移动端长按候选词**置顶 / 前移 / 后移 / 删词隐藏**、数字后智能半角标点 (`3.14` / `12:30`)、成对符号补全、希腊/数学/箭头符号 (`aerfa → α`, `qiuhe → ∑`, `sanjiaoxing → △`, `dui → ✅/√`)、技术品牌自动大小写 (`macbookpro → MacBook Pro`)、Emoji 候选。 |
 | **五端原生体验 & 13 套皮肤** | 全端默认遵循**各操作系统原生默认字体**（Windows 微软雅黑 UI / Apple SF+苹方 / Android Roboto+Noto CJK），内置 **13 套浅色/暗夜/渐变/高对比主题** 并支持深度自定义。 |
-| **纯本地离线隐私 & iCloud 同步** | Windows 端原生 UI-Less TSF (x64 + x86) + Direct2D/DirectComposition 渲染，全屏/无边框游戏自动隐藏状态栏且保持中文输入；全端密码框强制旁路隔离；**Windows / macOS / Android 100% 纯本地离线存储，无需注册登录**；**iPhone / iPad 在已登录系统 Apple 账户（iCloud）时默认启用 Apple 原生 iCloud 键值同步**（范围包括输入设置、外观、置顶/删词偏好、**自定义短语的缩写与正文**及本地词频，不含 AI 配置与密钥；无需注册星语账号，可在宿主 App 或系统 iCloud 设置中按项或全局关闭，详见 [`PRIVACY.md`](PRIVACY.md)）；内置万象官方全部 **7 套专业扩展词库**（化学/医学/药品/物种/诗词/方言/台风，CC-BY-4.0）按需自选下载安装。 |
+| **纯本地离线隐私 & 18 套开源词库** | Windows 端原生 UI-Less TSF (x64 + x86) + Direct2D/DirectComposition 渲染，全屏/无边框游戏自动隐藏状态栏且保持中文输入；全端密码框强制旁路隔离；**Windows / macOS / Android 100% 纯本地离线存储，无需注册登录**；**iPhone / iPad 在已登录系统 Apple 账户（iCloud）时默认启用 Apple 原生 iCloud 键值同步**（范围包括输入设置、外观、置顶/删词偏好、**自定义短语的缩写与正文**及本地词频，不含 AI 配置与密钥；无需注册星语账号，可在宿主 App 或系统 iCloud 设置中按项或全局关闭，详见 [`PRIVACY.md`](PRIVACY.md)）；内置 **18 套商业合规开源专业词库**（万象 7 套 CC-BY-4.0 / 维基百科、维基词典、网络流行语 Unlicense / 清华 THUOCL 8 套 MIT）按需自选下载安装，并支持**全五端导入本地自定义 `.dict.yaml` / `.txt` / `.tsv` 词库**（如雾凇/白霜等，纯词表自动标注拼音）。 |
 
 ---
 
@@ -75,8 +75,8 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.1-Setup-x64.exe + .sha256)
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.1
+# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.2-Setup-x64.exe + .sha256)
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.2
 ```
 
 ---

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Pin, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { Download, FileUp, Pin, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { SwitchRow } from "../components/SwitchRow";
 import type {
@@ -15,6 +15,7 @@ interface DictPageProps {
   prefs: PrefRecord[];
   onPatchDict: (patch: Partial<DictSettings>) => void;
   onInstallExtraDict: (id: string, name: string, approxSize: string) => Promise<ExtraDictStatus[] | null>;
+  onImportCustomDict: () => Promise<ExtraDictStatus[] | null>;
   onRemoveExtraDict: (id: string, name: string) => Promise<ExtraDictStatus[] | null>;
   onPinWord: (schemaId: string, code: string, word: string) => Promise<void>;
   onDeleteWord: (schemaId: string, code: string, word: string) => Promise<void>;
@@ -27,6 +28,7 @@ export const DictPage: React.FC<DictPageProps> = ({
   prefs,
   onPatchDict,
   onInstallExtraDict,
+  onImportCustomDict,
   onRemoveExtraDict,
   onPinWord,
   onDeleteWord,
@@ -42,6 +44,9 @@ export const DictPage: React.FC<DictPageProps> = ({
   const [busy, setBusy] = useState(false);
   const [extraDicts, setExtraDicts] = useState<ExtraDictStatus[]>([]);
   const [busyDictId, setBusyDictId] = useState<string | null>(null);
+  const [dictSourceFilter, setDictSourceFilter] = useState<
+    "all" | "wanxiang" | "zhwiki" | "thuocl" | "custom"
+  >("all");
   const listReqSeqRef = useRef<number>(0);
 
   // BAR03-G: Version-tag listExtraDicts queries so late responses can NEVER overwrite a newer install/remove list!
@@ -63,17 +68,42 @@ export const DictPage: React.FC<DictPageProps> = ({
 
   const handleInstallExtraDict = async (item: ExtraDictStatus) => {
     setBusyDictId(item.id);
-    const mutSeq = ++listReqSeqRef.current;
     try {
       const list = await onInstallExtraDict(item.id, item.name, item.approx_size);
       if (list) {
-        listReqSeqRef.current = Math.max(listReqSeqRef.current, mutSeq) + 1;
+        listReqSeqRef.current += 1;
         setExtraDicts(list);
       }
     } finally {
       setBusyDictId(null);
     }
   };
+
+  const handleImportCustomDict = async () => {
+    setBusyDictId("__custom_import__");
+    try {
+      const list = await onImportCustomDict();
+      if (list) {
+        listReqSeqRef.current += 1;
+        setExtraDicts(list);
+      }
+    } finally {
+      setBusyDictId(null);
+    }
+  };
+
+  const visibleExtraDicts = useMemo(() => {
+    if (dictSourceFilter === "all") return extraDicts;
+    return extraDicts.filter((d) => {
+      if (dictSourceFilter === "custom") return Boolean(d.is_custom || d.source === "custom");
+      return (d.source || "wanxiang") === dictSourceFilter;
+    });
+  }, [extraDicts, dictSourceFilter]);
+
+  const customDictCount = useMemo(
+    () => extraDicts.filter((d) => Boolean(d.is_custom || d.source === "custom")).length,
+    [extraDicts]
+  );
 
   const handleToggleExtraDict = (item: ExtraDictStatus, enable: boolean) => {
     const cur = dict.enabled_extra_dicts ?? [];
@@ -85,11 +115,10 @@ export const DictPage: React.FC<DictPageProps> = ({
 
   const handleRemoveExtraDict = async (item: ExtraDictStatus) => {
     setBusyDictId(item.id);
-    const mutSeq = ++listReqSeqRef.current;
     try {
       const list = await onRemoveExtraDict(item.id, item.name);
       if (list) {
-        listReqSeqRef.current = Math.max(listReqSeqRef.current, mutSeq) + 1;
+        listReqSeqRef.current += 1;
         setExtraDicts(list);
       }
     } finally {
@@ -198,7 +227,7 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
 
         <p className="field-hint" style={{ marginBottom: 12 }}>
-          以下 7 套万象官方专业扩展词库均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取，并可随时一键移除。
+          以下 18 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇、搜狗转换词库）或纯中文词表 <code>.txt</code>。
         </p>
 
         <div className="switch-list">
@@ -232,29 +261,70 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
       </section>
 
-      {/* 1.5 万象官方 7 大专业可选扩展词库 */}
+      {/* 1.5 专业扩展词库与本地自定义导入 */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">万象官方专业扩展词库（7 大领域按需自选）</h2>
+            <h2 className="card-title">专业扩展词库与本地导入</h2>
             <p className="card-subtitle">
-              直接按需从官方开源仓库下载安装（CC-BY-4.0），安装后全平台离线可用并实时热生效。
+              内置万象（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 18 套开源合规词库，并支持导入任意本地 Rime <code>.dict.yaml</code> 或中文词表 <code>.txt</code>。
             </p>
           </div>
-          <span className="badge badge-accent">
-            已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 7}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            <span className="badge badge-accent">
+              已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 18}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busyDictId !== null}
+              onClick={handleImportCustomDict}
+            >
+              <FileUp size={13} />
+              {busyDictId === "__custom_import__" ? "导入中..." : "导入本地词库"}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+          {(
+            [
+              ["all", `全部 (${extraDicts.length || 18})`],
+              ["custom", `本机导入 (${customDictCount})`],
+              ["wanxiang", "万象官方 · CC-BY-4.0 (7)"],
+              ["zhwiki", "维基百科与词典 · Unlicense (3)"],
+              ["thuocl", "清华 THUOCL · MIT (8)"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn btn-sm ${dictSourceFilter === key ? "btn-primary" : ""}`}
+              onClick={() => setDictSourceFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         <div>
-          {extraDicts.map((item) => {
+          {visibleExtraDicts.length === 0 && (
+            <p className="field-hint" style={{ padding: "12px 0" }}>
+              {dictSourceFilter === "custom"
+                ? "尚未导入本机自定义词库。点击右上角「导入本地词库」即可导入白霜/雾凇/万象 .dict.yaml、词+拼音 .tsv 或纯中文词表 .txt。"
+                : "正在加载词库目录..."}
+            </p>
+          )}
+          {visibleExtraDicts.map((item) => {
             const isWorking = busyDictId === item.id;
+            const licenseLabel = item.license || (item.is_custom ? "本地导入" : "CC-BY-4.0");
             return (
               <div key={item.id} className="item-row" style={{ gap: 12 }}>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
                     <span className="code-chip">{item.id}</span>
+                    <span className="badge badge-muted">{licenseLabel}</span>
                     <span className="badge badge-muted">{item.approx_size}</span>
                     {item.installed && (
                       <span className={`badge ${item.enabled ? "badge-ok" : "badge-muted"}`}>
@@ -295,7 +365,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                         onClick={() => handleRemoveExtraDict(item)}
                       >
                         <Trash2 size={13} />
-                        卸载
+                        {item.is_custom ? "删除" : "卸载"}
                       </button>
                     </>
                   )}

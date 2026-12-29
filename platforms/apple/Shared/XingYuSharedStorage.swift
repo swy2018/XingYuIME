@@ -138,12 +138,127 @@ public final class XingYuSharedStorage {
     private static let maxUserFreqBytes: Int = 512 * 1024
     private static let maxUserFreqEntries: Int = 4000
     private static let maxUserFreqKeyBytes: Int = 64
-    private static let maxExtraDictBytes: Int = 32 * 1024 * 1024
+    private static let maxExtraDictBytes: Int = 80 * 1024 * 1024
     // AP-01: Cap extra dict size synced into iOS Keyboard Extension to stay safely below Jetsam (~48-64 MB).
     private static let maxExtensionExtraDictBytes: Int = 4 * 1024 * 1024
-    private static let allowedExtraDictIds: Set<String> = [
-        "huaxue", "yixue", "yaopin", "wuzhong", "shici", "fangyan", "taifeng"
+    private static let officialExtraDictIds: Set<String> = [
+        "huaxue", "yixue", "yaopin", "wuzhong", "shici", "fangyan", "taifeng",
+        "zhwiki", "zhwiktionary", "web_slang",
+        "thuocl_it", "thuocl_caijing", "thuocl_law", "thuocl_chengyu",
+        "thuocl_lishi", "thuocl_diming", "thuocl_food", "thuocl_car",
     ]
+
+    public static func isValidExtraDictId(_ id: String) -> Bool {
+        if officialExtraDictIds.contains(id) { return true }
+        guard id.hasPrefix("custom_") else { return false }
+        let suffix = id.dropFirst("custom_".count)
+        guard !suffix.isEmpty, suffix.count <= 48 else { return false }
+        return suffix.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x61 && s.value <= 0x7A)
+                || (s.value >= 0x30 && s.value <= 0x39)
+                || s.value == 0x5F
+        }
+    }
+
+    /// APL01: Distinguish genuine missing directory (`ENOENT`) from real I/O enumeration failure (returns `nil`).
+    private static func discoverExtraDictIds(in dirs: [URL], fm: FileManager) -> [String]? {
+        var ids = officialExtraDictIds
+        for dir in dirs {
+            do {
+                let names = try fm.contentsOfDirectory(atPath: dir.path)
+                for name in names where name.hasSuffix(".dict.yaml") {
+                    let stem = String(name.dropLast(".dict.yaml".count))
+                    if isValidExtraDictId(stem) {
+                        ids.insert(stem)
+                    }
+                }
+            } catch {
+                let nsErr = error as NSError
+                let isMissing = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoSuchFileError)
+                    || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT))
+                if !isMissing {
+                    return nil
+                }
+            }
+        }
+        return ids.sorted()
+    }
+
+    /// APL01 + APL06: Distinguish regular file (`.present`), missing (`ENOENT` -> `.missing`), and
+    /// real errors OR non-regular entries (symlinks, FIFOs, directories, devices -> `.error`) so
+    /// symlinks are NEVER followed, FIFOs NEVER block, and directories are NEVER recursively deleted!
+    private enum FilePresence {
+        case present
+        case missing
+        case error
+    }
+
+    private static func probeFilePresence(at url: URL) -> FilePresence {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            return ((st.st_mode & S_IFMT) == S_IFREG) ? .present : .error
+        }
+        return (errno == ENOENT) ? .missing : .error
+    }
+
+    /// APL02 + APL06: Atomic `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat(fd)` regular-file validation
+    /// reading `(size, mtime, head512)` on the EXACT opened FD so symlinks/FIFOs never sneak in or block!
+    private static func fileContentFingerprint(at url: URL) -> (size: Int, mtime: TimeInterval, head: Data)? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(Int.max) else {
+            return nil
+        }
+        let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        var buf = [UInt8](repeating: 0, count: 512)
+        var filled = 0
+        while filled < buf.count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: filled), raw.count - filled)
+            }
+            if n > 0 {
+                filled += n
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return (Int(st.st_size), mtime, Data(buf.prefix(filled)))
+    }
+
+    /// APL04: Reclaim orphaned `.xy_ext_stage_*` / `.xy_ext_bak_*` dirs left behind if prior process was killed mid-sync.
+    private static func reclaimOrphanedExtTempDirs(in privateDir: URL, excluding: Set<String>, fm: FileManager) {
+        guard let names = try? fm.contentsOfDirectory(atPath: privateDir.path) else { return }
+        for name in names {
+            if excluding.contains(name) { continue }
+            if name.hasPrefix(".xy_ext_stage_") || name.hasPrefix(".xy_ext_bak_") {
+                try? fm.removeItem(at: privateDir.appendingPathComponent(name))
+            }
+        }
+    }
+
+    private static let activePublishBackupLock = NSLock()
+    private static var activePublishBackupDirs: Set<String> = []
+
+    /// APL04: Reclaim orphaned `.xy_pub_bak_*` dirs left behind if Host was killed mid-publish.
+    private static func reclaimOrphanedPublishBackupDirs(in groupDir: URL, fm: FileManager) {
+        activePublishBackupLock.lock()
+        let active = activePublishBackupDirs
+        activePublishBackupLock.unlock()
+        guard let names = try? fm.contentsOfDirectory(atPath: groupDir.path) else { return }
+        for name in names where name.hasPrefix(".xy_pub_bak_") && !active.contains(name) {
+            try? fm.removeItem(at: groupDir.appendingPathComponent(name))
+        }
+    }
     private static var lastSyncTimestamp: TimeInterval = 0
     // B16A: Tracks privateDirs whose cached `host_snapshot.json` was invalidated by a failed sync,
     // guaranteeing `readHostMeta` returns `known: false` even if OS deletion of `dstEnv` fails!
@@ -993,13 +1108,26 @@ public final class XingYuSharedStorage {
         }
 
         let fm = FileManager.default
-        let backupTempDir = groupDir.appendingPathComponent(".xy_pub_bak_\(UUID().uuidString)", isDirectory: true)
+        let backupTempDirName = ".xy_pub_bak_\(UUID().uuidString)"
+        let backupTempDir = groupDir.appendingPathComponent(backupTempDirName, isDirectory: true)
+        activePublishBackupLock.lock()
+        activePublishBackupDirs.insert(backupTempDirName)
+        activePublishBackupLock.unlock()
+        var handedOffBackupDir = false
         var createdBackupTempDir = false
         var publishBackups: [PublishBackup] = []
 
         func cleanupTempBackupDir() {
             if fm.fileExists(atPath: backupTempDir.path) {
                 try? fm.removeItem(at: backupTempDir)
+            }
+            activePublishBackupLock.lock()
+            activePublishBackupDirs.remove(backupTempDirName)
+            activePublishBackupLock.unlock()
+        }
+        defer {
+            if !handedOffBackupDir {
+                cleanupTempBackupDir()
             }
         }
 
@@ -1008,13 +1136,18 @@ public final class XingYuSharedStorage {
             for b in items.reversed() {
                 switch b.original {
                 case .absent:
-                    if fm.fileExists(atPath: b.url.path) {
+                    switch probeFilePresence(at: b.url) {
+                    case .error:
+                        allOk = false
+                    case .present:
                         do {
                             try fm.removeItem(at: b.url)
-                            if fm.fileExists(atPath: b.url.path) { allOk = false }
+                            if probeFilePresence(at: b.url) != .missing { allOk = false }
                         } catch {
                             allOk = false
                         }
+                    case .missing:
+                        break
                     }
                 case .bytes(let orig):
                     do {
@@ -1026,7 +1159,9 @@ public final class XingYuSharedStorage {
                 case .clonedFile(let bakUrl, let origMtime, let origSize):
                     if !atomicCloneFile(from: bakUrl, to: b.url, preserveMtime: origMtime) {
                         allOk = false
-                    } else if let meta = fileSizeAndMtime(at: b.url), meta.size != origSize {
+                    } else if let meta = fileSizeAndMtime(at: b.url) {
+                        if meta.size != origSize { allOk = false }
+                    } else {
                         allOk = false
                     }
                 }
@@ -1050,6 +1185,7 @@ public final class XingYuSharedStorage {
                 abortInTx(revoked: true)
                 return
             }
+            reclaimOrphanedPublishBackupDirs(in: groupDir, fm: fm)
 
             // 1. custom_phrases.json
             let groupPhrasesUrl = groupProfDir.appendingPathComponent("custom_phrases.json")
@@ -1156,23 +1292,35 @@ public final class XingYuSharedStorage {
                 abortInTx(revoked: false)
                 return
             }
-            for id in allowedExtraDictIds.sorted() {
+            guard let publishExtraIds = discoverExtraDictIds(in: [srcExtraDir, dstExtraDir], fm: fm) else {
+                abortInTx(revoked: false)
+                return
+            }
+            for id in publishExtraIds {
                 guard isStillAuthorized() else { abortInTx(revoked: true); return }
                 let fname = "\(id).dict.yaml"
                 let srcFile = srcExtraDir.appendingPathComponent(fname)
                 let dstFile = dstExtraDir.appendingPathComponent(fname)
-                if fm.fileExists(atPath: srcFile.path) {
-                    guard let srcMeta = fileSizeAndMtime(at: srcFile),
-                          srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
+                switch probeFilePresence(at: srcFile) {
+                case .error:
+                    abortInTx(revoked: false)
+                    return
+                case .present:
+                    guard let srcFp = fileContentFingerprint(at: srcFile),
+                          srcFp.size > 0, srcFp.size <= maxExtraDictBytes else {
                         abortInTx(revoked: false)
                         return
                     }
-                    if let dstMeta = fileSizeAndMtime(at: dstFile),
-                       dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
-                        continue
-                    }
                     let backupPayload: BackupPayload
-                    if fm.fileExists(atPath: dstFile.path) {
+                    switch probeFilePresence(at: dstFile) {
+                    case .error:
+                        abortInTx(revoked: false)
+                        return
+                    case .present:
+                        if let dstFp = fileContentFingerprint(at: dstFile),
+                           dstFp.size == srcFp.size && abs(dstFp.mtime - srcFp.mtime) < 0.001 && dstFp.head == srcFp.head {
+                            continue
+                        }
                         guard let dstMeta = fileSizeAndMtime(at: dstFile) else {
                             abortInTx(revoked: false)
                             return
@@ -1192,41 +1340,50 @@ public final class XingYuSharedStorage {
                             return
                         }
                         backupPayload = .clonedFile(url: bakFile, mtime: dstMeta.mtime, size: dstMeta.size)
-                    } else {
+                    case .missing:
                         backupPayload = .absent
                     }
+                    let srcMeta = (size: srcFp.size, mtime: srcFp.mtime)
                     guard isStillAuthorized() else { abortInTx(revoked: true); return }
                     guard atomicCloneFile(from: srcFile, to: dstFile, preserveMtime: srcMeta.mtime, isStillAllowed: isStillAuthorized) else {
                         abortInTx(revoked: !isStillAuthorized())
                         return
                     }
                     publishBackups.append(PublishBackup(url: dstFile, original: backupPayload))
-                } else if fm.fileExists(atPath: dstFile.path) {
-                    guard let dstMeta = fileSizeAndMtime(at: dstFile) else {
+                case .missing:
+                    switch probeFilePresence(at: dstFile) {
+                    case .error:
                         abortInTx(revoked: false)
                         return
-                    }
-                    if !createdBackupTempDir {
+                    case .missing:
+                        break
+                    case .present:
+                        guard let dstMeta = fileSizeAndMtime(at: dstFile) else {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                        if !createdBackupTempDir {
+                            do {
+                                try fm.createDirectory(at: backupTempDir, withIntermediateDirectories: true)
+                                createdBackupTempDir = true
+                            } catch {
+                                abortInTx(revoked: false)
+                                return
+                            }
+                        }
+                        let bakFile = backupTempDir.appendingPathComponent(fname)
+                        guard atomicCloneFile(from: dstFile, to: bakFile, preserveMtime: dstMeta.mtime) else {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                        guard isStillAuthorized() else { abortInTx(revoked: true); return }
                         do {
-                            try fm.createDirectory(at: backupTempDir, withIntermediateDirectories: true)
-                            createdBackupTempDir = true
+                            try fm.removeItem(at: dstFile)
+                            publishBackups.append(PublishBackup(url: dstFile, original: .clonedFile(url: bakFile, mtime: dstMeta.mtime, size: dstMeta.size)))
                         } catch {
                             abortInTx(revoked: false)
                             return
                         }
-                    }
-                    let bakFile = backupTempDir.appendingPathComponent(fname)
-                    guard atomicCloneFile(from: dstFile, to: bakFile, preserveMtime: dstMeta.mtime) else {
-                        abortInTx(revoked: false)
-                        return
-                    }
-                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
-                    do {
-                        try fm.removeItem(at: dstFile)
-                        publishBackups.append(PublishBackup(url: dstFile, original: .clonedFile(url: bakFile, mtime: dstMeta.mtime, size: dstMeta.size)))
-                    } catch {
-                        abortInTx(revoked: false)
-                        return
                     }
                 }
             }
@@ -1293,27 +1450,37 @@ public final class XingYuSharedStorage {
                 cleanupTempBackupDir()
             }
         )
+        handedOffBackupDir = true
         return (.ok, handle)
         #endif
     }
 
+    /// APL06: Atomic `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat(fd)` regular-file size & mtime.
     private static func fileSizeAndMtime(at url: URL) -> (size: Int, mtime: TimeInterval)? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = (attrs[.size] as? NSNumber)?.intValue else {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(Int.max) else {
             return nil
         }
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return (size, mtime)
+        let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        return (Int(st.st_size), mtime)
     }
 
-    /// AP-01 / AP-14 / IC03A: Zero-buffer APFS clone copy via FileManager.copyItem + atomic replaceItemAt,
-    /// re-verifying `isStillAllowed()` right BEFORE replacing/moving into `dst` so revocation during copy never commits!
+    /// AP-01 / AP-14 / IC03A / APL01 / APL06: Zero-buffer APFS clone copy via FileManager.copyItem + atomic replaceItemAt,
+    /// verifying BOTH `src` and copied `tmp` are strict regular files (`S_IFREG`, no symlinks/FIFOs/dirs)
+    /// and using 3-state `probeFilePresence` on `dst`!
     private static func atomicCloneFile(
         from src: URL,
         to dst: URL,
         preserveMtime: TimeInterval,
         isStillAllowed: () -> Bool = { true }
     ) -> Bool {
+        guard probeFilePresence(at: src) == .present else { return false }
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appendingPathComponent(".xy_tmp_\(UUID().uuidString)")
         defer {
@@ -1324,13 +1491,17 @@ public final class XingYuSharedStorage {
         do {
             guard isStillAllowed() else { return false }
             try fm.copyItem(at: src, to: tmp)
+            guard probeFilePresence(at: tmp) == .present else { return false }
             if preserveMtime > 0 {
                 try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: preserveMtime)], ofItemAtPath: tmp.path)
             }
             guard isStillAllowed() else { return false }
-            if fm.fileExists(atPath: dst.path) {
+            switch probeFilePresence(at: dst) {
+            case .error:
+                return false
+            case .present:
                 _ = try fm.replaceItemAt(dst, withItemAt: tmp, backupItemName: nil, options: [.usingNewMetadataOnly])
-            } else {
+            case .missing:
                 try fm.moveItem(at: tmp, to: dst)
             }
             return true
@@ -1553,6 +1724,10 @@ public final class XingYuSharedStorage {
         let unknownMeta = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
         let fm = FileManager.default
 
+        // APL04: Always reclaim any orphaned `.xy_ext_stage_*` / `.xy_ext_bak_*` dirs immediately after acquiring
+        // `extensionStorageLock` (BEFORE reading marker/journal, so even repeated early recovery failures never leak)!
+        reclaimOrphanedExtTempDirs(in: privateDir, excluding: [], fm: fm)
+
         func failSync(_ outcome: HostSyncOutcome = .failed) -> HostSyncOutcome {
             invalidatedEnvDirs.insert(dirKey)
             updateCachedHostMeta(unknownMeta, forDirKey: dirKey)
@@ -1651,17 +1826,38 @@ public final class XingYuSharedStorage {
             if hasFullSnap {
                 let fromExtraCache = fromCache.appendingPathComponent("extra_dicts", isDirectory: true)
                 do { try fm.createDirectory(at: extExtraDir, withIntermediateDirectories: true) } catch { return failSync() }
-                for id in allowedExtraDictIds.sorted() {
+                guard let recoverExtraIds = discoverExtraDictIds(in: [fromExtraCache, extExtraDir], fm: fm) else {
+                    return failSync()
+                }
+                for id in recoverExtraIds {
                     let fname = "\(id).dict.yaml"
                     let src = fromExtraCache.appendingPathComponent(fname)
                     let dst = extExtraDir.appendingPathComponent(fname)
-                    if fm.fileExists(atPath: src.path) {
-                        guard let metaSrc = fileSizeAndMtime(at: src),
-                              atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else {
+                    switch probeFilePresence(at: src) {
+                    case .error:
+                        return failSync()
+                    case .present:
+                        guard let metaSrc = fileSizeAndMtime(at: src) else {
                             return failSync()
                         }
-                    } else if fm.fileExists(atPath: dst.path) {
-                        do { try fm.removeItem(at: dst) } catch { return failSync() }
+                        // APL03: Strictly enforce Extension 4 MiB Jetsam ceiling even during snapshot recovery!
+                        if metaSrc.size > maxExtensionExtraDictBytes {
+                            switch probeFilePresence(at: dst) {
+                            case .error: return failSync()
+                            case .present: do { try fm.removeItem(at: dst) } catch { return failSync() }
+                            case .missing: break
+                            }
+                            continue
+                        }
+                        guard atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else {
+                            return failSync()
+                        }
+                    case .missing:
+                        switch probeFilePresence(at: dst) {
+                        case .error: return failSync()
+                        case .present: do { try fm.removeItem(at: dst) } catch { return failSync() }
+                        case .missing: break
+                        }
                     }
                 }
             }
@@ -1763,29 +1959,44 @@ public final class XingYuSharedStorage {
             }
 
             let srcExtraDir = groupDir.appendingPathComponent("extra_dicts", isDirectory: true)
+            guard let syncExtraIds = discoverExtraDictIds(in: [srcExtraDir, extExtraDir], fm: fm) else {
+                return
+            }
             var createdStage = false
-            for id in allowedExtraDictIds.sorted() {
+            for id in syncExtraIds {
                 guard isStillAllowed() else { return }
                 let fname = "\(id).dict.yaml"
                 let srcFile = srcExtraDir.appendingPathComponent(fname)
                 let curDstFile = extExtraDir.appendingPathComponent(fname)
-                if !fm.fileExists(atPath: srcFile.path) {
+                switch probeFilePresence(at: srcFile) {
+                case .error:
+                    return
+                case .missing:
                     stagedExtraActions[id] = .delete
                     continue
+                case .present:
+                    break
                 }
-                guard let srcMeta = fileSizeAndMtime(at: srcFile),
-                      srcMeta.size > 0, srcMeta.size <= maxExtraDictBytes else {
+                guard let srcFp = fileContentFingerprint(at: srcFile),
+                      srcFp.size > 0, srcFp.size <= maxExtraDictBytes else {
                     return
                 }
                 // AP-01: Skip oversized dicts (>4 MB) in Keyboard Extension without failing sync!
-                if srcMeta.size > maxExtensionExtraDictBytes {
+                if srcFp.size > maxExtensionExtraDictBytes {
                     stagedExtraActions[id] = .delete
                     continue
                 }
-                if let dstMeta = fileSizeAndMtime(at: curDstFile),
-                   dstMeta.size == srcMeta.size && abs(dstMeta.mtime - srcMeta.mtime) < 0.001 {
-                    stagedExtraActions[id] = .unchanged
-                    continue
+                switch probeFilePresence(at: curDstFile) {
+                case .error:
+                    return
+                case .present:
+                    if let dstFp = fileContentFingerprint(at: curDstFile),
+                       dstFp.size == srcFp.size && abs(dstFp.mtime - srcFp.mtime) < 0.001 && dstFp.head == srcFp.head {
+                        stagedExtraActions[id] = .unchanged
+                        continue
+                    }
+                case .missing:
+                    break
                 }
                 if !createdStage {
                     do {
@@ -1796,10 +2007,10 @@ public final class XingYuSharedStorage {
                     }
                 }
                 let stageFile = extStageDir.appendingPathComponent(fname)
-                guard atomicCloneFile(from: srcFile, to: stageFile, preserveMtime: srcMeta.mtime, isStillAllowed: isStillAllowed) else {
+                guard atomicCloneFile(from: srcFile, to: stageFile, preserveMtime: srcFp.mtime, isStillAllowed: isStillAllowed) else {
                     return
                 }
-                stagedExtraActions[id] = .copyFrom(url: stageFile, mtime: srcMeta.mtime, size: srcMeta.size)
+                stagedExtraActions[id] = .copyFrom(url: stageFile, mtime: srcFp.mtime, size: srcFp.size)
             }
             readStageOk = true
         }
@@ -1835,13 +2046,27 @@ public final class XingYuSharedStorage {
         } catch {
             return failSync()
         }
-        for id in allowedExtraDictIds.sorted() {
+        guard let discoveredExtIds = discoverExtraDictIds(in: [extExtraDir], fm: fm) else {
+            return failSync()
+        }
+        let allSyncedExtraIds = Array(Set(stagedExtraActions.keys).union(discoveredExtIds)).sorted()
+        for id in allSyncedExtraIds {
             let fname = "\(id).dict.yaml"
             let curFile = extExtraDir.appendingPathComponent(fname)
-            if fm.fileExists(atPath: curFile.path) {
+            switch probeFilePresence(at: curFile) {
+            case .error:
+                if createdExtBakDir { try? fm.removeItem(at: extBakDir) }
+                return failSync()
+            case .missing:
+                break
+            case .present:
                 guard let metaCur = fileSizeAndMtime(at: curFile) else {
                     if createdExtBakDir { try? fm.removeItem(at: extBakDir) }
                     return failSync()
+                }
+                // APL03: Never snapshot/restore oversized (>4 MiB) extra dicts into Keyboard Extension cache!
+                if metaCur.size > maxExtensionExtraDictBytes {
+                    continue
                 }
                 if !createdExtBakDir {
                     do {
@@ -1896,15 +2121,23 @@ public final class XingYuSharedStorage {
                     do { try fm.removeItem(at: pf) } catch { return failSync() }
                 }
             }
-            for id in allowedExtraDictIds.sorted() {
+            guard let prevCacheDiscovered = discoverExtraDictIds(in: [prevExtraCache], fm: fm) else {
+                return failSync()
+            }
+            let cacheExtraIds = Array(Set(allSyncedExtraIds).union(prevCacheDiscovered)).sorted()
+            for id in cacheExtraIds {
                 let fname = "\(id).dict.yaml"
                 let dstCache = prevExtraCache.appendingPathComponent(fname)
-                if let bak = prevExtraSnapshot[id] {
+                if let bak = prevExtraSnapshot[id], bak.size <= maxExtensionExtraDictBytes {
                     guard atomicCloneFile(from: bak.url, to: dstCache, preserveMtime: bak.mtime) else {
                         return failSync()
                     }
-                } else if fm.fileExists(atPath: dstCache.path) {
-                    do { try fm.removeItem(at: dstCache) } catch { return failSync() }
+                } else {
+                    switch probeFilePresence(at: dstCache) {
+                    case .error: return failSync()
+                    case .present: do { try fm.removeItem(at: dstCache) } catch { return failSync() }
+                    case .missing: break
+                    }
                 }
             }
             do {
@@ -1949,22 +2182,31 @@ public final class XingYuSharedStorage {
                     }
                 }
             }
-            // AG01C: Restore/remove extra_dicts/*.dict.yaml from pre-transaction snapshot!
-            for id in allowedExtraDictIds.sorted() {
+            // AG01C + APL03: Restore/remove extra_dicts/*.dict.yaml from pre-transaction snapshot (<= 4 MiB only)!
+            for id in allSyncedExtraIds {
                 let fname = "\(id).dict.yaml"
                 let dstFile = extExtraDir.appendingPathComponent(fname)
-                if let bak = prevExtraSnapshot[id] {
+                if let bak = prevExtraSnapshot[id], bak.size <= maxExtensionExtraDictBytes {
                     if !atomicCloneFile(from: bak.url, to: dstFile, preserveMtime: bak.mtime) {
                         restoredAll = false
-                    } else if let meta = fileSizeAndMtime(at: dstFile), meta.size != bak.size {
+                    } else if let meta = fileSizeAndMtime(at: dstFile) {
+                        if meta.size != bak.size { restoredAll = false }
+                    } else {
                         restoredAll = false
                     }
-                } else if fm.fileExists(atPath: dstFile.path) {
-                    do {
-                        try fm.removeItem(at: dstFile)
-                        if fm.fileExists(atPath: dstFile.path) { restoredAll = false }
-                    } catch {
+                } else {
+                    switch probeFilePresence(at: dstFile) {
+                    case .error:
                         restoredAll = false
+                    case .present:
+                        do {
+                            try fm.removeItem(at: dstFile)
+                            if probeFilePresence(at: dstFile) != .missing { restoredAll = false }
+                        } catch {
+                            restoredAll = false
+                        }
+                    case .missing:
+                        break
                     }
                 }
             }
@@ -2129,7 +2371,7 @@ public final class XingYuSharedStorage {
             }
         }
 
-        for id in allowedExtraDictIds.sorted() {
+        for id in allSyncedExtraIds {
             guard isStillAllowed() else {
                 rollbackTransaction()
                 return failSync()
@@ -2140,11 +2382,17 @@ public final class XingYuSharedStorage {
             case .unchanged:
                 break
             case .delete:
-                if fm.fileExists(atPath: dstFile.path) {
+                switch probeFilePresence(at: dstFile) {
+                case .error:
+                    rollbackTransaction()
+                    return failSync()
+                case .present:
                     do { try fm.removeItem(at: dstFile) } catch {
                         rollbackTransaction()
                         return failSync()
                     }
+                case .missing:
+                    break
                 }
             case .copyFrom(let stageFile, let mtime, _):
                 guard atomicCloneFile(from: stageFile, to: dstFile, preserveMtime: mtime, isStillAllowed: isStillAllowed) else {

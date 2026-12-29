@@ -762,6 +762,26 @@ public final class XingYuEngine {
         return decodeJsonDict(ptr)
     }
 
+    public func importCustomDict(name: String, filePath: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = name.withCString { nPtr in
+            filePath.withCString { pPtr in
+                xingyu_import_custom_dict(h, nPtr, pPtr)
+            }
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func stageCustomDictFile(name: String, filePath: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = name.withCString { nPtr in
+            filePath.withCString { pPtr in
+                xingyu_stage_custom_dict_file(h, nPtr, pPtr)
+            }
+        }
+        return decodeJsonDict(ptr)
+    }
+
     public func removeExtraDict(_ id: String) -> [String: Any] {
         guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
         let ptr = id.withCString { cstr in

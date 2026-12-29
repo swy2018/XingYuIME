@@ -4,10 +4,37 @@ XingYu IME (星语输入法) is licensed under the **Apache License 2.0** (`LICE
 It incorporates or optionally interoperates with the following open-source components and datasets.
 All required copyright notices and license texts for distributed dependencies are preserved below and bundled with every platform release artifact.
 
-## 1. Built-in Compact Lexicon & Auxiliary Data (`shared/dicts/`)
-- **Upstream Source**: `rime-wanxiang` (万象拼音基础词库 `zi.pro` / `jichu.pro` and optional specialty dicts `huaxue`, `yixue`, `yaopin`, `wuzhong`, `shici`, `fangyan`, `taifeng`) — https://github.com/amzxyz/rime_wanxiang / https://github.com/amzxyz/rime-wanxiang-data
-- **License**: Creative Commons Attribution 4.0 International (**CC-BY-4.0**) — https://creativecommons.org/licenses/by/4.0/
-- **Modifications Made**: Extracted high-frequency single characters, Xiaohe auxiliary shape lookup codes (`xingyu_xiaohe_aux.tsv`), and core phrases (`xingyu_core_lexicon.tsv`), normalized accented pinyin tone marks into plain ASCII pinyin syllables, and added curated multilingual symbols, emojis, national flags, and technical brand casing. Zero personal or proprietary third-party dictionaries are included.
+## 1. Built-in Compact Lexicon & Optional Open-Source Dictionaries (`shared/dicts/`, `core/xingyu-core/src/extra_dicts.rs`)
+- **Upstream Source (Base Lexicon & Wanxiang Specialty Dicts)**: `rime-wanxiang` (万象拼音基础词库 `zi.pro` / `jichu.pro` and optional specialty dicts `huaxue`, `yixue`, `yaopin`, `wuzhong`, `shici`, `fangyan`, `taifeng`) — https://github.com/amzxyz/rime_wanxiang / https://github.com/amzxyz/rime-wanxiang-data
+  - **License**: Creative Commons Attribution 4.0 International (**CC-BY-4.0**) — https://creativecommons.org/licenses/by/4.0/
+  - **Modifications Made**: Extracted high-frequency single characters, Xiaohe auxiliary shape lookup codes (`xingyu_xiaohe_aux.tsv`), and core phrases (`xingyu_core_lexicon.tsv`), normalized accented pinyin tone marks into plain ASCII pinyin syllables, and added curated multilingual symbols, emojis, national flags, and technical brand casing. Zero personal or proprietary third-party dictionaries are included.
+- **Upstream Source (Optional Wikipedia / Wiktionary / Web-Slang Dicts)**: `fcitx5-pinyin-zhwiki` (`zhwiki`, `zhwiktionary`, `web-slang` Rime `.dict.yaml` releases) — https://github.com/felixonmars/fcitx5-pinyin-zhwiki
+  - **License**: **The Unlicense** (public domain dedication; optional on-demand user download, normalized to CJK entries locally).
+- **Upstream Source (Optional THUOCL Domain Lexicons)**: Tsinghua University Open Chinese Lexicon (**THUOCL**, `IT`, `caijing`, `law`, `chengyu`, `lishimingren`, `diming`, `food`, `car`) — https://github.com/thunlp/THUOCL
+  - **License**: **MIT License** (optional on-demand user download; pinyin annotated locally via XingYu IME's built-in lexicon).
+  ```text
+  MIT License
+
+  Copyright (c) 2018 THUNLP
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+  ```
 
 ## 2. Simplified-to-Taiwan-Traditional Table (`shared/dicts/xingyu_s2tw.tsv`)
 - **Upstream Source**: Open Chinese Convert (**OpenCC**) `STCharacters.txt` & `TWVariants.txt` and Taiwan phrase conventions — https://github.com/BYVoid/OpenCC

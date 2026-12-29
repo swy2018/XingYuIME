@@ -191,6 +191,11 @@ export interface ExtraDictStatus {
   enabled: boolean;
   size_bytes: number;
   entry_count: number;
+  loaded_entries?: number;
+  truncated?: boolean;
+  source?: string;
+  license?: string;
+  is_custom?: boolean;
 }
 
 export interface DictSettings {

@@ -68,28 +68,36 @@ static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLE_REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<Mutex<HandleSlot>>>>> = OnceLock::new();
 /// LOCK02: Serializes extra-dict disk installs/removals OUTSIDE the core mutex so large writes/sync_all never stall keystrokes!
 static EXTRA_DICT_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static EXTRA_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn extra_dict_io_lock() -> &'static Mutex<()> {
     EXTRA_DICT_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// DICT01 + DICT02 + LOCK01 + AND08: Unified off-lock extra-dict builder with epoch + live file-signature
-/// validation, bounded retry on external file change, and off-lock deallocation of superseded HashMaps.
-fn reload_extra_dicts_off_lock(
+#[derive(Debug)]
+enum ReloadExtraOutcome {
+    Applied,
+    Superseded,
+    Failed,
+}
+
+/// DICT01 + DICT02 + LOCK01 + AND08 + D12: Unified off-lock extra-dict builder distinguishing
+/// `Applied`, `Superseded` (newer epoch / handle closed), and real `Failed(io_err)`.
+fn reload_extra_dicts_off_lock_ex(
     arc: &Arc<Mutex<HandleSlot>>,
     expected_epoch: Option<u64>,
-) -> bool {
+) -> ReloadExtraOutcome {
     for _ in 0..2 {
         let (data_dir, use_ext, enabled, epoch, loaded_sig) = {
             let Ok(core) = arc.lock() else {
-                return false;
+                return ReloadExtraOutcome::Failed;
             };
             if core.closed {
-                return false;
+                return ReloadExtraOutcome::Superseded;
             }
             if let Some(want) = expected_epoch {
                 if core.extra_dict_epoch != want {
-                    return false;
+                    return ReloadExtraOutcome::Superseded;
                 }
             }
             (
@@ -100,34 +108,33 @@ fn reload_extra_dicts_off_lock(
                 core.builtin.loaded_extra_sig().to_string(),
             )
         };
-        // PERF03: Fast-path skip reparsing 15MB+ extra dicts when live on-disk signature matches already-loaded maps!
         let live_sig = xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
             &data_dir,
             use_ext,
             &enabled,
         );
         if live_sig == loaded_sig {
-            return true;
+            return ReloadExtraOutcome::Applied;
         }
-        let Ok((built_sig, by_full_py, by_joined, stats)) =
-            xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+        let (built_sig, by_full_py, by_joined, stats) =
+            match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                 &data_dir,
                 use_ext,
                 &enabled,
-            )
-        else {
-            return false;
-        };
+            ) {
+                Ok(v) => v,
+                Err(_) => return ReloadExtraOutcome::Failed,
+            };
         let outcome = {
             let Ok(mut core) = arc.lock() else {
-                return false;
+                return ReloadExtraOutcome::Failed;
             };
             if core.closed
                 || core.extra_dict_epoch != epoch
                 || core.settings.dict.use_extended_dicts != use_ext
                 || core.settings.dict.enabled_extra_dicts != enabled
             {
-                return false;
+                return ReloadExtraOutcome::Superseded;
             }
             let current_sig = xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
                 &data_dir,
@@ -140,7 +147,6 @@ fn reload_extra_dicts_off_lock(
                 let old = core
                     .builtin
                     .swap_extra_dict_maps(built_sig, by_full_py, by_joined, stats);
-                // DICT06: Clamp active page & highlighted index after candidate list changes!
                 core.clamp_builtin_page();
                 core.clear_displayed_history();
                 core.bump_revision();
@@ -149,10 +155,20 @@ fn reload_extra_dicts_off_lock(
         };
         if let Some(old_maps) = outcome {
             drop(old_maps);
-            return true;
+            return ReloadExtraOutcome::Applied;
         }
     }
-    false
+    ReloadExtraOutcome::Failed
+}
+
+fn reload_extra_dicts_off_lock(
+    arc: &Arc<Mutex<HandleSlot>>,
+    expected_epoch: Option<u64>,
+) -> bool {
+    matches!(
+        reload_extra_dicts_off_lock_ex(arc, expected_epoch),
+        ReloadExtraOutcome::Applied
+    )
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Arc<Mutex<HandleSlot>>>> {
@@ -239,6 +255,13 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
                 };
                 if let Some(w) = wake {
                     w.close_and_drain();
+                }
+                // D07: Drain any in-flight extra/custom dict disk write holding `extra_dict_io_lock()`
+                // BEFORE `xingyu_close` returns (once `slot.closed = true`, no new write can enter).
+                {
+                    let _io_drain = extra_dict_io_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                 }
                 drop(arc);
             }
@@ -2216,6 +2239,409 @@ pub extern "C" fn xingyu_list_extra_dicts_json(handle: *mut XingYuHandle) -> *mu
     })
 }
 
+fn read_disk_dict_settings_ffi(
+    data_dir: &Path,
+    fallback_u: bool,
+    fallback_en: &[String],
+) -> Result<(bool, Vec<String>), String> {
+    let settings_path = data_dir.join("settings.json");
+    match xingyu_core::extra_dicts::read_existing_file_bounded_distinguishing_missing(
+        &settings_path,
+        4 * 1024 * 1024,
+    )? {
+        Some(bytes) => {
+            let raw = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("读取设置文件编码异常: {e}"))?;
+            let parsed: xingyu_core::settings::XingYuSettings =
+                serde_json::from_str(raw).map_err(|e| format!("解析最新设置文件失败: {e}"))?;
+            Ok((
+                parsed.dict.use_extended_dicts,
+                parsed.dict.enabled_extra_dicts,
+            ))
+        }
+        None => Ok((fallback_u, fallback_en.to_vec())),
+    }
+}
+
+/// D07 + D08 + D10 + D10b + D10c + D12 + D12b + D13:
+/// Unified transactional local commit + off-lock index build + Rime deploy + conditional rollback
+/// shared by BOTH `xingyu_install_extra_dict` and `xingyu_import_custom_dict`.
+/// - Strictly avoids nesting `arc.lock()` inside `with_settings_lock()` (eliminates ABBA deadlock!)
+/// - Holds `extra_dict_io_lock()` across disk commit, build, deploy & rollback (drained by `xingyu_close`!)
+/// - Preserves old `BuiltinEngine` maps untouched until BOTH index build AND Rime deploy succeed!
+fn commit_and_load_dict_ffi(
+    arc: &Arc<Mutex<HandleSlot>>,
+    data_dir: &Path,
+    id: &str,
+    new_bytes: &[u8],
+    ensure_master_enabled: bool,
+    mut status: xingyu_core::extra_dicts::ExtraDictStatus,
+) -> *mut c_char {
+    let _io_guard = extra_dict_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let (fallback_settings, pre_commit_epoch) = {
+        let Ok(core) = arc.lock() else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
+        };
+        if core.closed {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
+        }
+        let mut base = core.settings.clone();
+        if core.session.is_some() {
+            base.dict.custom_phrases.clear();
+        }
+        (base, core.extra_dict_epoch)
+    };
+
+    let tx = match xingyu_core::extra_dicts::commit_dict_tx_on_disk(
+        data_dir,
+        id,
+        new_bytes,
+        ensure_master_enabled,
+        &fallback_settings,
+    ) {
+        Ok(t) => t,
+        Err(e) => return to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+    };
+
+    let abort_with_rollback = |reason: String,
+                               need_rime_recover: bool,
+                               pre_live_opts: Option<(bool, bool, bool, bool, bool)>|
+     -> *mut c_char {
+        let mut rb_errs: Vec<String> = Vec::new();
+        let rb_disk = tx.rollback_conditional_on_disk(data_dir);
+        let restored_dict_state = match rb_disk {
+            Ok(state) => Some(state),
+            Err(e) => {
+                rb_errs.push(e);
+                None
+            }
+        };
+        // Only rebuild maps if rollback ended up with a different disk state (e.g. concurrent process edit);
+        // verify epoch, authoritative disk `settings.json`, AND file signature before swapping!
+        if let Some((mut u_ext, mut en_ids)) = restored_dict_state {
+            let mut rb_epoch_opt: Option<u64> = None;
+            let need_rebuild = {
+                if let Ok(mut core) = arc.lock() {
+                    if !core.closed {
+                        if core.extra_dict_epoch == pre_commit_epoch {
+                            core.settings.dict.use_extended_dicts = u_ext;
+                            core.settings.dict.enabled_extra_dicts = en_ids.clone();
+                        }
+                        if need_rime_recover {
+                            if let Err(re) = core.recover_rime_after_rollback_with_live(pre_live_opts) {
+                                rb_errs.push(format!("Rime 回滚恢复失败: {re}"));
+                            }
+                        }
+                        if core.extra_dict_epoch == pre_commit_epoch {
+                            let want_sig =
+                                xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                    data_dir, u_ext, &en_ids,
+                                );
+                            if want_sig != core.builtin.loaded_extra_sig() {
+                                rb_epoch_opt = Some(core.extra_dict_epoch);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    rb_errs.push("回滚同步核心锁异常".into());
+                    false
+                }
+            };
+            if need_rebuild {
+                let expected_rb_epoch = rb_epoch_opt.unwrap_or(pre_commit_epoch);
+                let mut rebuilt_ok = false;
+                for _ in 0..3 {
+                    match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+                        data_dir, u_ext, &en_ids,
+                    ) {
+                        Ok((sig, by_py, by_joined, stats)) => {
+                            enum RbSwap {
+                                Done(Option<(
+                                    std::collections::HashMap<String, Vec<(String, u32)>>,
+                                    std::collections::HashMap<String, Vec<(String, u32)>>,
+                                )>),
+                                Retry(bool, Vec<String>),
+                                Err(String),
+                            }
+                            let swap_res = {
+                                if let Ok(mut core) = arc.lock() {
+                                    if core.closed || core.extra_dict_epoch != expected_rb_epoch {
+                                        RbSwap::Done(None) // Superseded by newer in-process update/drop
+                                    } else {
+                                        match read_disk_dict_settings_ffi(data_dir, u_ext, &en_ids) {
+                                            Err(de) => RbSwap::Err(de),
+                                            Ok((disk_u, disk_en)) => {
+                                                let cur_sig =
+                                                    xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                                        data_dir, disk_u, &disk_en,
+                                                    );
+                                                if disk_u != u_ext || disk_en != en_ids || cur_sig != sig {
+                                                    RbSwap::Retry(disk_u, disk_en)
+                                                } else {
+                                                    core.settings.dict.use_extended_dicts = disk_u;
+                                                    core.settings.dict.enabled_extra_dicts = disk_en;
+                                                    core.extra_dict_epoch =
+                                                        core.extra_dict_epoch.wrapping_add(1);
+                                                    let o = core.builtin.swap_extra_dict_maps(
+                                                        sig, by_py, by_joined, stats,
+                                                    );
+                                                    core.clamp_builtin_page();
+                                                    core.clear_displayed_history();
+                                                    core.bump_revision();
+                                                    RbSwap::Done(Some(o))
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    RbSwap::Err("回滚切换词库索引锁异常".into())
+                                }
+                            };
+                            match swap_res {
+                                RbSwap::Done(old) => {
+                                    drop(old);
+                                    rebuilt_ok = true;
+                                    break;
+                                }
+                                RbSwap::Err(msg) => {
+                                    rb_errs.push(msg);
+                                    rebuilt_ok = true;
+                                    break;
+                                }
+                                RbSwap::Retry(nu, nen) => {
+                                    u_ext = nu;
+                                    en_ids = nen;
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            rb_errs.push(format!("回滚重建词库索引失败: {e}"));
+                            rebuilt_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !rebuilt_ok {
+                    rb_errs.push("回滚重建词库索引时磁盘持续变化".into());
+                }
+            }
+        } else if need_rime_recover {
+            if let Ok(mut core) = arc.lock() {
+                if !core.closed {
+                    if let Err(re) = core.recover_rime_after_rollback_with_live(pre_live_opts) {
+                        rb_errs.push(format!("Rime 回滚恢复失败: {re}"));
+                    }
+                }
+            }
+        }
+        let msg = if rb_errs.is_empty() {
+            format!("{reason}（已完整回滚恢复原有词库与设置）")
+        } else {
+            format!("{reason}（且回滚未完全成功: {}）", rb_errs.join("; "))
+        };
+        to_c_json(&serde_json::json!({ "ok": false, "error": msg }))
+    };
+
+    // D12 + D12-1: Build new maps OFF core lock while old maps remain intact; track `deployed_rime_once`
+    // and original `first_live_opts` across attempts so ANY post-deploy abort recovers Rime cleanly!
+    let mut target_u_ext = tx.updated_use_extended;
+    let mut target_en_ids = tx.updated_enabled_ids.clone();
+    let mut final_deploy_err: Option<(String, (bool, bool, bool, bool, bool))> = None;
+    let mut deployed_rime_once = false;
+    let mut first_live_opts: Option<(bool, bool, bool, bool, bool)> = None;
+    let mut completed = false;
+    for attempt in 0..3 {
+        let (built_sig, by_full_py, by_joined, stats) =
+            match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+                data_dir,
+                target_u_ext,
+                &target_en_ids,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    return abort_with_rollback(
+                        format!("构建扩展词库索引失败: {e}"),
+                        deployed_rime_once,
+                        first_live_opts,
+                    );
+                }
+            };
+
+        enum SwapOutcome {
+            Done(Option<(
+                std::collections::HashMap<String, Vec<(String, u32)>>,
+                std::collections::HashMap<String, Vec<(String, u32)>>,
+            )>),
+            RetryDiskChanged(bool, Vec<String>, bool, Option<(bool, bool, bool, bool, bool)>),
+            DiskReadErr(String, bool, Option<(bool, bool, bool, bool, bool)>),
+            Closed,
+            DeployErr(String, (bool, bool, bool, bool, bool)),
+        }
+
+        let outcome = {
+            let Ok(mut core) = arc.lock() else {
+                return abort_with_rollback("核心锁异常".into(), deployed_rime_once, first_live_opts);
+            };
+            if core.closed {
+                SwapOutcome::Closed
+            } else if core.extra_dict_epoch != pre_commit_epoch {
+                let live_stats = core.builtin.loaded_extra_stats();
+                let (ld, tr) = live_stats.get(id).copied().unwrap_or((0, false));
+                let actually_enabled = core.settings.dict.use_extended_dicts
+                    && core.settings.dict.enabled_extra_dicts.iter().any(|x| x == id);
+                status.enabled = actually_enabled;
+                status.loaded_entries = if actually_enabled { ld } else { 0 };
+                status.truncated = if actually_enabled { tr } else { false };
+                SwapOutcome::Done(None)
+            } else {
+                match read_disk_dict_settings_ffi(data_dir, target_u_ext, &target_en_ids) {
+                    Err(de) => SwapOutcome::DiskReadErr(de, false, None),
+                    Ok((disk_u, disk_en)) => {
+                        let live_sig =
+                            xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                data_dir, disk_u, &disk_en,
+                            );
+                        if disk_u != target_u_ext || disk_en != target_en_ids || live_sig != built_sig {
+                            SwapOutcome::RetryDiskChanged(disk_u, disk_en, false, None)
+                        } else {
+                            let prev_use_ext = core.settings.dict.use_extended_dicts;
+                            let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
+                            let pre_live_opts =
+                                first_live_opts.unwrap_or_else(|| core.capture_live_runtime_state());
+                            core.settings.dict.use_extended_dicts = disk_u;
+                            core.settings.dict.enabled_extra_dicts = disk_en.clone();
+
+                            if core.rime.is_some() {
+                                if let Err(e) = core.deploy_rime_only_with_live(
+                                    Some(pre_live_opts),
+                                    true,
+                                    true,
+                                    true,
+                                ) {
+                                    core.settings.dict.use_extended_dicts = prev_use_ext;
+                                    core.settings.dict.enabled_extra_dicts = prev_enabled;
+                                    SwapOutcome::DeployErr(e, pre_live_opts)
+                                } else {
+                                    // D12-1: Re-verify disk settings & signature AFTER Rime deploy too!
+                                    match read_disk_dict_settings_ffi(data_dir, disk_u, &disk_en) {
+                                        Err(de) => SwapOutcome::DiskReadErr(de, true, Some(pre_live_opts)),
+                                        Ok((post_u, post_en)) => {
+                                            let post_sig =
+                                                xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                                    data_dir, post_u, &post_en,
+                                                );
+                                            if post_u != disk_u || post_en != disk_en || post_sig != built_sig {
+                                                SwapOutcome::RetryDiskChanged(
+                                                    post_u,
+                                                    post_en,
+                                                    true,
+                                                    Some(pre_live_opts),
+                                                )
+                                            } else {
+                                                let (ld, tr) = stats.get(id).copied().unwrap_or((0, false));
+                                                let actually_enabled = core.settings.dict.use_extended_dicts
+                                                    && core.settings.dict.enabled_extra_dicts.iter().any(|x| x == id);
+                                                status.enabled = actually_enabled;
+                                                status.loaded_entries = if actually_enabled { ld } else { 0 };
+                                                status.truncated = if actually_enabled { tr } else { false };
+                                                let old = core.builtin.swap_extra_dict_maps(
+                                                    built_sig, by_full_py, by_joined, stats,
+                                                );
+                                                core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
+                                                core.clamp_builtin_page();
+                                                core.clear_displayed_history();
+                                                core.bump_revision();
+                                                SwapOutcome::Done(Some(old))
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let (ld, tr) = stats.get(id).copied().unwrap_or((0, false));
+                                let actually_enabled = core.settings.dict.use_extended_dicts
+                                    && core.settings.dict.enabled_extra_dicts.iter().any(|x| x == id);
+                                status.enabled = actually_enabled;
+                                status.loaded_entries = if actually_enabled { ld } else { 0 };
+                                status.truncated = if actually_enabled { tr } else { false };
+                                let old = core.builtin.swap_extra_dict_maps(
+                                    built_sig, by_full_py, by_joined, stats,
+                                );
+                                core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
+                                core.clamp_builtin_page();
+                                core.clear_displayed_history();
+                                core.bump_revision();
+                                SwapOutcome::Done(Some(old))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            SwapOutcome::Done(old_maps) => {
+                drop(old_maps);
+                completed = true;
+                break;
+            }
+            SwapOutcome::Closed => {
+                return abort_with_rollback("引擎已关闭".into(), deployed_rime_once, first_live_opts);
+            }
+            SwapOutcome::DiskReadErr(de, did_deploy, opts) => {
+                if did_deploy {
+                    deployed_rime_once = true;
+                    if first_live_opts.is_none() {
+                        first_live_opts = opts;
+                    }
+                }
+                return abort_with_rollback(de, deployed_rime_once, first_live_opts);
+            }
+            SwapOutcome::DeployErr(e, opts) => {
+                final_deploy_err = Some((e, opts));
+                break;
+            }
+            SwapOutcome::RetryDiskChanged(nu, nen, did_deploy, opts) => {
+                if did_deploy {
+                    deployed_rime_once = true;
+                    if first_live_opts.is_none() {
+                        first_live_opts = opts;
+                    }
+                }
+                if attempt < 2 {
+                    target_u_ext = nu;
+                    target_en_ids = nen;
+                    continue;
+                }
+                return abort_with_rollback(
+                    "词库配置在加载期间持续变化，未能完成索引切换".into(),
+                    deployed_rime_once,
+                    first_live_opts,
+                );
+            }
+        }
+    }
+
+    if let Some((e, opts)) = final_deploy_err {
+        return abort_with_rollback(format!("Rime 热部署失败: {e}"), true, Some(opts));
+    }
+    if !completed {
+        return abort_with_rollback("未能完成词库索引切换".into(), deployed_rime_once, first_live_opts);
+    }
+
+    to_c_json(&serde_json::json!({ "ok": true, "dict": status }))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_install_extra_dict(
     handle: *mut XingYuHandle,
@@ -2239,135 +2665,26 @@ pub extern "C" fn xingyu_install_extra_dict(
             Ok(r) => r,
             Err(e) => return to_c_json(&serde_json::json!({ "ok": false, "error": e.to_string() })),
         };
-        // EXTRA03 + LOCK02: Download in memory, then serialize file backup/write under EXTRA_DICT_IO_LOCK
-        // OUTSIDE core mutex so 32 MiB disk I/O + sync_all NEVER freezes keystrokes!
         match rt.block_on(xingyu_core::extra_dicts::download_extra_dict_bytes(&id)) {
             Ok((spec, url, bytes, entries)) => {
-                let _io_guard = extra_dict_io_lock()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                {
-                    let Ok(core) = arc.lock() else {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
-                    };
-                    if core.closed {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
-                    }
-                }
-                let prev_file = xingyu_core::extra_dicts::extra_dict_path(&data_dir, &id)
-                    .map(|p| (p.clone(), p.exists(), std::fs::read(&p).ok()));
-                let mut status = match xingyu_core::extra_dicts::write_extra_dict_bytes(
-                    &data_dir,
-                    spec,
-                    url,
-                    &bytes,
-                    entries,
-                ) {
-                    Ok(st) => st,
-                    Err(e) => return to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+                let status = xingyu_core::extra_dicts::ExtraDictStatus {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    name_en: spec.name_en.to_string(),
+                    description: spec.description.to_string(),
+                    approx_size: spec.approx_size.to_string(),
+                    download_url: url,
+                    installed: true,
+                    enabled: true,
+                    size_bytes: bytes.len() as u64,
+                    entry_count: entries,
+                    loaded_entries: 0,
+                    truncated: false,
+                    source: spec.source.to_string(),
+                    license: spec.license.to_string(),
+                    is_custom: false,
                 };
-                let (expected_epoch, has_rime) = {
-                    let Ok(mut core) = arc.lock() else {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
-                    };
-                    if core.closed {
-                        if let Some((p, existed, prev_bytes)) = prev_file {
-                            if existed {
-                                if let Some(b) = prev_bytes {
-                                    let _ = xingyu_core::settings::atomic_write_bytes(&p, &b);
-                                }
-                            } else {
-                                let _ = std::fs::remove_file(&p);
-                            }
-                        }
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
-                    }
-                    // BAR03: Re-read latest on-disk settings inside settings lock, mutate ONLY target dict ID,
-                    // save atomically without clobbering concurrent processes' floating bar / theme / phrase writes!
-                    let data_dir_lock = core.data_dir.clone();
-                    let settings_path = data_dir_lock.join("settings.json");
-                    let save_res = xingyu_core::settings::with_settings_lock(&data_dir_lock, || -> Result<Vec<String>, String> {
-                        let mut disk_s = if settings_path.exists() {
-                            let raw = std::fs::read_to_string(&settings_path)
-                                .map_err(|e| format!("读取设置文件失败: {e}"))?;
-                            serde_json::from_str::<XingYuSettings>(&raw)
-                                .map_err(|e| format!("解析设置文件失败: {e}"))?
-                        } else {
-                            let mut base = core.settings.clone();
-                            if core.session.is_some() {
-                                base.dict.custom_phrases.clear();
-                            }
-                            base
-                        };
-                        if !disk_s.dict.enabled_extra_dicts.iter().any(|x| x == &id) {
-                            disk_s.dict.enabled_extra_dicts.push(id.clone());
-                        }
-                        disk_s.updated_at_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        disk_s
-                            .save_atomic(&settings_path)
-                            .map_err(|e| format!("保存词库设置失败: {e}"))?;
-                        Ok(disk_s.dict.enabled_extra_dicts)
-                    });
-                    match save_res {
-                        Ok(updated_enabled) => {
-                            core.settings.dict.enabled_extra_dicts = updated_enabled;
-                        }
-                        Err(err_msg) => {
-                            drop(core);
-                            if let Some((p, existed, prev_bytes)) = prev_file {
-                                if existed {
-                                    if let Some(b) = prev_bytes {
-                                        let _ = xingyu_core::settings::atomic_write_bytes(&p, &b);
-                                    }
-                                } else {
-                                    let _ = std::fs::remove_file(&p);
-                                }
-                            }
-                            return to_c_json(&serde_json::json!({ "ok": false, "error": err_msg }));
-                        }
-                    }
-                    core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
-                    (core.extra_dict_epoch, core.rime.is_some())
-                };
-                drop(_io_guard);
-
-                // DICT01 + DICT02 + LOCK01: Rebuild maps off-lock; if superseded by drop_extra_dicts,
-                // DO NOT call reload_from_disk (only redeploy Rime independently if attached!).
-                let swapped = reload_extra_dicts_off_lock(&arc, Some(expected_epoch));
-                {
-                    let Ok(mut core) = arc.lock() else {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
-                    };
-                    if core.closed {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
-                    }
-                    if has_rime && core.rime.is_some() {
-                        if let Err(e) = core.deploy_rime_only() {
-                            return to_c_json(&serde_json::json!({ "ok": false, "error": e }));
-                        }
-                    }
-                    // DICT03: Populate actual post-swap enabled/loaded_entries/truncated stats!
-                    let actually_enabled = core.settings.dict.use_extended_dicts
-                        && core.settings.dict.enabled_extra_dicts.iter().any(|x| x == &id);
-                    status.enabled = actually_enabled;
-                    if actually_enabled && swapped {
-                        let (ld, tr) = core
-                            .builtin
-                            .loaded_extra_stats()
-                            .get(&id)
-                            .copied()
-                            .unwrap_or((0, false));
-                        status.loaded_entries = ld;
-                        status.truncated = tr || (ld < status.entry_count && ld > 0);
-                    } else {
-                        status.loaded_entries = 0;
-                        status.truncated = false;
-                    }
-                }
-                to_c_json(&serde_json::json!({ "ok": true, "dict": status }))
+                commit_and_load_dict_ffi(&arc, &data_dir, &id, &bytes, false, status)
             }
             Err(e) => to_c_json(&serde_json::json!({ "ok": false, "error": e })),
         }
@@ -2436,6 +2753,159 @@ pub extern "C" fn xingyu_download_extra_dict_file(
     })
 }
 
+/// D06 + D07 + IC05: Stage a local custom dictionary file into an isolated unique `.stage_*.tmp`
+/// file WITHOUT touching live `extra_dicts/<id>.dict.yaml` or `settings.json`, serialized against `xingyu_close`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_stage_custom_dict_file(
+    handle: *mut XingYuHandle,
+    display_name: *const c_char,
+    file_path: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let name = cstr_arg(display_name).to_string();
+        let path_str = cstr_arg(file_path).to_string();
+        if path_str.trim().is_empty() {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "文件路径为空" }));
+        }
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
+            }
+            core.data_dir.clone()
+        };
+        match xingyu_core::extra_dicts::normalize_custom_dict_from_file(
+            &name,
+            std::path::Path::new(&path_str),
+        ) {
+            Ok((dict_id, title, bytes, entries)) => {
+                let _io_guard = extra_dict_io_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                {
+                    let Ok(core) = arc.lock() else {
+                        return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
+                    };
+                    if core.closed {
+                        return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
+                    }
+                }
+                let existed_before = xingyu_core::extra_dicts::extra_dict_path(&data_dir, &dict_id)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+                let extra_dir = xingyu_core::extra_dicts::extra_dicts_dir(&data_dir);
+                if let Err(e) = std::fs::create_dir_all(&extra_dir) {
+                    return to_c_json(&serde_json::json!({ "ok": false, "error": format!("创建词库目录失败: {e}") }));
+                }
+                let seq = EXTRA_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let stage_path = extra_dir.join(format!(".stage_{dict_id}_{}_{seq}.tmp", std::process::id()));
+                if let Err(e) = xingyu_core::settings::atomic_write_bytes(&stage_path, &bytes) {
+                    return to_c_json(&serde_json::json!({ "ok": false, "error": format!("写入暂存词库失败: {e}") }));
+                }
+                let size_bytes = bytes.len() as u64;
+                let status = xingyu_core::extra_dicts::ExtraDictStatus {
+                    id: dict_id,
+                    name: title.clone(),
+                    name_en: title,
+                    description: "本机导入的自定义词库（100% 离线本地保存，支持 Rime .dict.yaml 与中文词表）".to_string(),
+                    approx_size: if size_bytes >= 1024 * 1024 {
+                        format!("{:.1} MB", (size_bytes as f64) / (1024.0 * 1024.0))
+                    } else if size_bytes >= 1024 {
+                        format!("{} KB", (size_bytes + 512) / 1024)
+                    } else {
+                        format!("{size_bytes} B")
+                    },
+                    download_url: String::new(),
+                    installed: false,
+                    enabled: false,
+                    size_bytes,
+                    entry_count: entries,
+                    loaded_entries: 0,
+                    truncated: false,
+                    source: "custom".to_string(),
+                    license: "本地导入".to_string(),
+                    is_custom: true,
+                };
+                to_c_json(&serde_json::json!({
+                    "ok": true,
+                    "dict": status,
+                    "staged_path": stage_path.to_string_lossy(),
+                    "existed_before": existed_before,
+                }))
+            }
+            Err(e) => to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+        }
+    })
+}
+
+/// D08 + D10 + D10b + D10c + D12 + D13 + MAC01 + MAC02:
+/// Delegates to `commit_and_load_dict_ffi` after off-lock single-FD bounded read & normalization.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_import_custom_dict(
+    handle: *mut XingYuHandle,
+    display_name: *const c_char,
+    file_path: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let name = cstr_arg(display_name).to_string();
+        let path_str = cstr_arg(file_path).to_string();
+        if path_str.trim().is_empty() {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "文件路径为空" }));
+        }
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
+            }
+            core.data_dir.clone()
+        };
+        let (id, title, bytes, entries) =
+            match xingyu_core::extra_dicts::normalize_custom_dict_from_file(
+                &name,
+                std::path::Path::new(&path_str),
+            ) {
+                Ok(v) => v,
+                Err(e) => return to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+            };
+        let size_bytes = bytes.len() as u64;
+        let status = xingyu_core::extra_dicts::ExtraDictStatus {
+            id: id.clone(),
+            name: title.clone(),
+            name_en: title,
+            description: "本机导入的自定义词库（100% 离线本地保存，支持 Rime .dict.yaml 与中文词表）"
+                .to_string(),
+            approx_size: if size_bytes >= 1024 * 1024 {
+                format!("{:.1} MB", (size_bytes as f64) / (1024.0 * 1024.0))
+            } else if size_bytes >= 1024 {
+                format!("{} KB", (size_bytes + 512) / 1024)
+            } else {
+                format!("{size_bytes} B")
+            },
+            download_url: String::new(),
+            installed: true,
+            enabled: true,
+            size_bytes,
+            entry_count: entries,
+            loaded_entries: 0,
+            truncated: false,
+            source: "custom".to_string(),
+            license: "本地导入".to_string(),
+            is_custom: true,
+        };
+        commit_and_load_dict_ffi(&arc, &data_dir, &id, &bytes, true, status)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_remove_extra_dict(
     handle: *mut XingYuHandle,
@@ -2446,103 +2916,165 @@ pub extern "C" fn xingyu_remove_extra_dict(
             return ptr::null_mut();
         };
         let id = cstr_arg(dict_id).to_string();
-        if xingyu_core::extra_dicts::find_extra_dict(&id).is_none() {
+        if !xingyu_core::extra_dicts::is_valid_extra_dict_id(&id) {
             return to_c_json(&serde_json::json!({ "ok": false, "error": format!("不支持的扩展词库 ID: {id}") }));
         }
-        // LOCK01 + LOCK02: Serialize file removal under EXTRA_DICT_IO_LOCK and rebuild/drop maps OFF core lock!
+        // D07 + D10b + N01: Serialize under EXTRA_DICT_IO_LOCK; NEVER nest core lock inside settings lock;
+        // delete dict file AND update settings.json inside ONE cross-process `with_settings_lock`!
         let _io_guard = extra_dict_io_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (data_dir, was_enabled, has_rime) = {
-            let Ok(mut core) = arc.lock() else {
+        let (data_dir, fallback_settings, pre_remove_epoch) = {
+            let Ok(core) = arc.lock() else {
                 return ptr::null_mut();
             };
             if core.closed {
                 return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
             }
-            // BAR03: Re-read latest on-disk settings inside settings lock, remove ONLY target dict ID!
-            let data_dir_lock = core.data_dir.clone();
-            let settings_path = data_dir_lock.join("settings.json");
-            let save_res = xingyu_core::settings::with_settings_lock(&data_dir_lock, || -> Result<(bool, Vec<String>), String> {
-                let mut disk_s = if settings_path.exists() {
-                    let raw = std::fs::read_to_string(&settings_path)
-                        .map_err(|e| format!("读取设置文件失败: {e}"))?;
-                    serde_json::from_str::<XingYuSettings>(&raw)
-                        .map_err(|e| format!("解析设置文件失败: {e}"))?
-                } else {
-                    let mut base = core.settings.clone();
-                    if core.session.is_some() {
-                        base.dict.custom_phrases.clear();
-                    }
-                    base
-                };
-                let was_en = disk_s.dict.enabled_extra_dicts.iter().any(|x| x == &id);
-                disk_s.dict.enabled_extra_dicts.retain(|x| x != &id);
-                disk_s.updated_at_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                disk_s
-                    .save_atomic(&settings_path)
-                    .map_err(|e| format!("保存扩展词库配置失败: {e}"))?;
-                Ok((was_en, disk_s.dict.enabled_extra_dicts))
-            });
-            let was_en = match save_res {
-                Ok((w, updated_enabled)) => {
-                    core.settings.dict.enabled_extra_dicts = updated_enabled;
-                    w
-                }
-                Err(err_msg) => {
-                    return to_c_json(&serde_json::json!({ "ok": false, "error": err_msg }));
-                }
-            };
-            (core.data_dir.clone(), was_en, core.rime.is_some())
+            let mut base = core.settings.clone();
+            if core.session.is_some() {
+                base.dict.custom_phrases.clear();
+            }
+            (core.data_dir.clone(), base, core.extra_dict_epoch)
         };
-        if let Err(e) = xingyu_core::extra_dicts::remove_extra_dict(&data_dir, &id) {
-            if was_enabled {
-                if let Ok(mut core) = arc.lock() {
-                    if !core.closed {
-                        let dd = core.data_dir.clone();
-                        let sp = dd.join("settings.json");
-                        if let Ok(restored_enabled) = xingyu_core::settings::with_settings_lock(&dd, || -> Result<Vec<String>, String> {
-                            let mut disk_s = if sp.exists() {
-                                let raw = std::fs::read_to_string(&sp).map_err(|e| e.to_string())?;
-                                serde_json::from_str::<XingYuSettings>(&raw).map_err(|e| e.to_string())?
+        let (mut target_u_ext, mut target_en_ids) =
+            match xingyu_core::extra_dicts::remove_dict_tx_on_disk(
+                &data_dir,
+                &id,
+                &fallback_settings,
+            ) {
+                Ok(v) => v,
+                Err(e) => return to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+            };
+
+        // D12-2: Verify `extra_dict_epoch`, authoritative disk `settings.json`, AND file signature
+        // BEFORE and AFTER off-lock rebuild & Rime deploy so concurrent updates are NEVER overwritten!
+        let mut synced_ok = false;
+        let mut last_err: Option<String> = None;
+        for _ in 0..3 {
+            let (disk_u, disk_en) =
+                match read_disk_dict_settings_ffi(&data_dir, target_u_ext, &target_en_ids) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
+            target_u_ext = disk_u;
+            target_en_ids = disk_en;
+
+            let (built_sig, by_py, by_joined, stats) =
+                match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+                    &data_dir,
+                    target_u_ext,
+                    &target_en_ids,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "词库文件已移除，但重载剩余扩展词库失败: {e}"
+                        ));
+                        break;
+                    }
+                };
+
+            enum RmOutcome {
+                Done(Option<(
+                    HashMap<String, Vec<(String, u32)>>,
+                    HashMap<String, Vec<(String, u32)>>,
+                )>),
+                Retry(bool, Vec<String>),
+                Err(String),
+            }
+
+            let out = {
+                let Ok(mut core) = arc.lock() else {
+                    last_err = Some("核心锁异常".into());
+                    break;
+                };
+                if core.closed {
+                    RmOutcome::Err("引擎已关闭".into())
+                } else if core.extra_dict_epoch != pre_remove_epoch {
+                    // Newer in-process settings update or memory drop already took ownership; do not clobber!
+                    RmOutcome::Done(None)
+                } else {
+                    match read_disk_dict_settings_ffi(&data_dir, target_u_ext, &target_en_ids) {
+                        Err(e) => RmOutcome::Err(e),
+                        Ok((cur_u, cur_en)) => {
+                            let cur_sig =
+                                xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                    &data_dir, cur_u, &cur_en,
+                                );
+                            if cur_u != target_u_ext || cur_en != target_en_ids || cur_sig != built_sig {
+                                RmOutcome::Retry(cur_u, cur_en)
                             } else {
-                                core.settings.clone()
-                            };
-                            if !disk_s.dict.enabled_extra_dicts.iter().any(|x| x == &id) {
-                                disk_s.dict.enabled_extra_dicts.push(id.clone());
+                                core.settings.dict.use_extended_dicts = cur_u;
+                                core.settings.dict.enabled_extra_dicts = cur_en.clone();
+                                if core.rime.is_some() {
+                                    if let Err(e) = core.deploy_rime_only() {
+                                        RmOutcome::Err(e)
+                                    } else {
+                                        match read_disk_dict_settings_ffi(&data_dir, cur_u, &cur_en) {
+                                            Err(e) => RmOutcome::Err(e),
+                                            Ok((post_u, post_en)) => {
+                                                let post_sig =
+                                                    xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                                                        &data_dir, post_u, &post_en,
+                                                    );
+                                                if post_u != cur_u || post_en != cur_en || post_sig != built_sig {
+                                                    RmOutcome::Retry(post_u, post_en)
+                                                } else {
+                                                    let old = core.builtin.swap_extra_dict_maps(
+                                                        built_sig, by_py, by_joined, stats,
+                                                    );
+                                                    core.extra_dict_epoch =
+                                                        core.extra_dict_epoch.wrapping_add(1);
+                                                    core.clamp_builtin_page();
+                                                    core.clear_displayed_history();
+                                                    core.bump_revision();
+                                                    RmOutcome::Done(Some(old))
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let old = core.builtin.swap_extra_dict_maps(
+                                        built_sig, by_py, by_joined, stats,
+                                    );
+                                    core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
+                                    core.clamp_builtin_page();
+                                    core.clear_displayed_history();
+                                    core.bump_revision();
+                                    RmOutcome::Done(Some(old))
+                                }
                             }
-                            disk_s.save_atomic(&sp).map_err(|e| e.to_string())?;
-                            Ok(disk_s.dict.enabled_extra_dicts)
-                        }) {
-                            core.settings.dict.enabled_extra_dicts = restored_enabled;
                         }
                     }
                 }
-            }
-            return to_c_json(&serde_json::json!({ "ok": false, "error": e }));
-        }
-        let expected_epoch = {
-            let Ok(mut core) = arc.lock() else {
-                return to_c_json(&serde_json::json!({ "ok": false, "error": "核心锁异常" }));
             };
-            if core.closed {
-                return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
-            }
-            core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
-            core.extra_dict_epoch
-        };
-        drop(_io_guard);
 
-        let reloaded = reload_extra_dicts_off_lock(&arc, Some(expected_epoch));
-        if !reloaded {
-            // DICT04: If rebuilding remaining extra dicts failed (e.g. another dict unreadable), evict stale maps
-            // containing the removed dict and report the reload error instead of silently returning ok!
+            match out {
+                RmOutcome::Done(old) => {
+                    drop(old);
+                    synced_ok = true;
+                    break;
+                }
+                RmOutcome::Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+                RmOutcome::Retry(nu, nen) => {
+                    target_u_ext = nu;
+                    target_en_ids = nen;
+                    continue;
+                }
+            }
+        }
+
+        if !synced_ok {
             let evicted = {
                 if let Ok(mut core) = arc.lock() {
-                    if !core.closed && core.extra_dict_epoch == expected_epoch {
+                    if !core.closed && core.extra_dict_epoch == pre_remove_epoch {
                         let old = core.builtin.swap_extra_dict_maps(
                             String::new(),
                             HashMap::new(),
@@ -2563,17 +3095,8 @@ pub extern "C" fn xingyu_remove_extra_dict(
             drop(evicted);
             return to_c_json(&serde_json::json!({
                 "ok": false,
-                "error": "词库文件已移除，但重载剩余扩展词库失败，请检查其他词库文件后重试"
+                "error": last_err.unwrap_or_else(|| "词库文件已移除，但重载剩余扩展词库失败，请检查其他词库文件后重试".into())
             }));
-        }
-        if has_rime {
-            if let Ok(mut core) = arc.lock() {
-                if !core.closed && core.rime.is_some() {
-                    if let Err(e) = core.deploy_rime_only() {
-                        return to_c_json(&serde_json::json!({ "ok": false, "error": e }));
-                    }
-                }
-            }
         }
         to_c_json(&serde_json::json!({ "ok": true }))
     })
@@ -2783,6 +3306,69 @@ mod ffi_round1_tests {
         ));
         assert_eq!(no_mig["ok"], false);
         assert_eq!(no_mig["error"], "no_legacy_session");
+
+        // Custom local dict FFI round-trip: import -> list -> type -> remove -> evicted
+        let src_dict_path = dir.join("白霜测试词库.dict.yaml");
+        std::fs::write(
+            &src_dict_path,
+            "---\nname: test_frost\nversion: \"1.0\"\nsort: by_weight\n...\n星语量子测试词\txing yu liang zi ce shi ci\t9000\n",
+        )
+        .unwrap();
+        let disp_c = CString::new("白霜测试词库.dict.yaml").unwrap();
+        let path_c = CString::new(src_dict_path.to_string_lossy().as_ref()).unwrap();
+        // D06: Stage API must write into isolated `.stage_*.tmp` without touching live extra_dicts file!
+        let stg_res = take_json(xingyu_stage_custom_dict_file(h, disp_c.as_ptr(), path_c.as_ptr()));
+        assert_eq!(stg_res["ok"], true, "stage failed: {stg_res}");
+        let stg_path = stg_res["staged_path"].as_str().unwrap();
+        assert!(std::path::Path::new(stg_path).is_file(), "staged file missing: {stg_path}");
+        assert!(stg_path.contains(".stage_"), "must use isolated stage path: {stg_path}");
+        let _ = std::fs::remove_file(stg_path);
+
+        let imp_res = take_json(xingyu_import_custom_dict(h, disp_c.as_ptr(), path_c.as_ptr()));
+        assert_eq!(imp_res["ok"], true, "custom import failed: {imp_res}");
+        let custom_id = imp_res["dict"]["id"].as_str().unwrap().to_string();
+        assert!(custom_id.starts_with("custom_"));
+        assert_eq!(imp_res["dict"]["name"], "白霜测试词库");
+        assert_eq!(imp_res["dict"]["is_custom"], true);
+        assert_eq!(imp_res["dict"]["loaded_entries"], 1);
+
+        let listed = take_json(xingyu_list_extra_dicts_json(h));
+        let listed_arr = listed.as_array().unwrap();
+        assert!(
+            listed_arr.iter().any(|d| d["id"] == custom_id && d["is_custom"] == true && d["enabled"] == true),
+            "custom dict missing in list: {listed}"
+        );
+
+        xingyu_clear_composition(h);
+        for b in b"xingyuliangziceshici" {
+            let _ = take_json(xingyu_process_key(h, *b as c_int, 0));
+        }
+        let snap = take_json(xingyu_get_snapshot_json(h));
+        let cands_after = snap["snapshot"]["candidates"].as_array().unwrap();
+        assert!(
+            cands_after.iter().any(|c| c["text"] == "星语量子测试词"),
+            "imported custom word must appear in candidates: {snap}"
+        );
+        xingyu_clear_composition(h);
+
+        let id_c = CString::new(custom_id.as_str()).unwrap();
+        let rm_res = take_json(xingyu_remove_extra_dict(h, id_c.as_ptr()));
+        assert_eq!(rm_res["ok"], true, "custom remove failed: {rm_res}");
+        let listed_post = take_json(xingyu_list_extra_dicts_json(h));
+        assert!(
+            !listed_post.as_array().unwrap().iter().any(|d| d["id"] == custom_id),
+            "removed custom dict still listed"
+        );
+        for b in b"xingyuliangziceshici" {
+            let _ = take_json(xingyu_process_key(h, *b as c_int, 0));
+        }
+        let snap_post = take_json(xingyu_get_snapshot_json(h));
+        let cands_post = snap_post["snapshot"]["candidates"].as_array().unwrap();
+        assert!(
+            !cands_post.iter().any(|c| c["text"] == "星语量子测试词"),
+            "removed custom word must be evicted from candidates: {snap_post}"
+        );
+        xingyu_clear_composition(h);
 
         xingyu_close(h);
         let _ = std::fs::remove_dir_all(&dir);

@@ -745,6 +745,75 @@ async fn list_extra_dicts(state: State<'_, AppState>) -> Result<Vec<xingyu_core:
     .map_err(|e| e.to_string())?
 }
 
+type BuiltExtraMaps = (
+    String,
+    std::collections::HashMap<String, Vec<(String, u32)>>,
+    std::collections::HashMap<String, Vec<(String, u32)>>,
+    std::collections::HashMap<String, (usize, bool)>,
+);
+
+/// D11: Safe fallback settings for shared `settings.json` — refuses missing settings while signed in
+/// and strips account-private `custom_phrases` so personal phrases NEVER leak into shared `settings.json`!
+fn studio_safe_fallback_settings(
+    core_arc: &std::sync::Arc<std::sync::Mutex<xingyu_core::XingYuCore>>,
+    data_dir: &Path,
+) -> Result<XingYuSettings, String> {
+    let core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+    let signed_in = core.session.is_some() || data_dir.join("auth_session.json").exists();
+    if signed_in && !data_dir.join("settings.json").exists() {
+        return Err("已登录状态下 settings.json 缺失，为防覆盖或泄露账号配置已中止操作".to_string());
+    }
+    let mut s = core.settings.clone();
+    if signed_in {
+        s.dict.custom_phrases.clear();
+    }
+    Ok(s)
+}
+
+/// D12b + N01: Reloads fresh disk settings (propagating errors!), verifies on-disk dict signature & settings
+/// match before swapping `BuiltinEngine` maps, and rebuilds off-lock if a concurrent writer changed state!
+fn sync_studio_extra_dicts_from_disk(
+    core_arc: &std::sync::Arc<std::sync::Mutex<xingyu_core::XingYuCore>>,
+    data_dir: &Path,
+    mut prebuilt: Option<(bool, Vec<String>, BuiltExtraMaps)>,
+) -> Result<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings), String> {
+    for _ in 0..3 {
+        let next_build_target = {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取最新配置失败: {e}"))?;
+            let u_ext = core.settings.dict.use_extended_dicts;
+            let en_ids = core.settings.dict.enabled_extra_dicts.clone();
+            let live_sig = xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                data_dir, u_ext, &en_ids,
+            );
+            if live_sig == core.builtin.loaded_extra_sig() {
+                return Ok((core.list_extra_dicts(), core.settings.clone()));
+            }
+            if let Some((bu, ben, maps)) = prebuilt.take() {
+                if bu == u_ext && ben == en_ids && maps.0 == live_sig {
+                    let old = core
+                        .builtin
+                        .swap_extra_dict_maps(maps.0, maps.1, maps.2, maps.3);
+                    let res = (core.list_extra_dicts(), core.settings.clone());
+                    drop(core);
+                    drop(old);
+                    return Ok(res);
+                }
+            }
+            (u_ext, en_ids)
+        };
+        let built = xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+            data_dir,
+            next_build_target.0,
+            &next_build_target.1,
+        )
+        .map_err(|e| format!("重建扩展词库索引失败: {e}"))?;
+        prebuilt = Some((next_build_target.0, next_build_target.1, built));
+    }
+    Err("词库配置在加载期间持续变化，未能完成同步，请重试".to_string())
+}
+
 #[tauri::command]
 async fn install_extra_dict(
     state: State<'_, AppState>,
@@ -752,38 +821,53 @@ async fn install_extra_dict(
 ) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
-    let (spec, url, bytes, entries) = xingyu_core::extra_dicts::download_extra_dict_bytes(&dict_id).await?;
-    let (list, settings) = tauri::async_runtime::spawn_blocking(move || {
-        // BAR03-E: Serialize with cross-process settings lock and reload fresh disk settings BEFORE updating enabled_extra_dicts!
-        xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("读取最新配置失败: {e}"))?;
-            let prev_file = xingyu_core::extra_dicts::extra_dict_path(&data_dir, &dict_id)
-                .map(|p| (p.clone(), p.exists(), std::fs::read(&p).ok()));
-            let _ = xingyu_core::extra_dicts::write_extra_dict_bytes(&data_dir, spec, url, &bytes, entries)?;
-            let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
-            if !core.settings.dict.enabled_extra_dicts.iter().any(|x| x == &dict_id) {
-                core.settings.dict.enabled_extra_dicts.push(dict_id);
+    let (_spec, _url, bytes, _entries) = xingyu_core::extra_dicts::download_extra_dict_bytes(&dict_id).await?;
+    let (list, settings) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
+        let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk(
+            &data_dir, &dict_id, &bytes, false, &fallback,
+        )?;
+        // D12 + D12b: Fallible off-lock build BEFORE swap; roll back cleanly on error, and re-verify
+        // authoritative post-reload disk settings & file signature before swapping!
+        let built = match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+            &data_dir,
+            tx.updated_use_extended,
+            &tx.updated_enabled_ids,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None) {
+                        Ok(_) => String::new(),
+                        Err(se) => format!("（回滚同步异常: {se}）"),
+                    },
+                    Err(rb) => format!("（回滚异常: {rb}）"),
+                };
+                return Err(format!("构建扩展词库索引失败: {e}{rb_note}"));
             }
-            if let Err(e) = core.save_settings() {
-                core.settings.dict.enabled_extra_dicts = prev_enabled;
-                if let Some((p, existed, prev_bytes)) = prev_file {
-                    if existed {
-                        if let Some(b) = prev_bytes {
-                            let _ = xingyu_core::settings::atomic_write_bytes(&p, &b);
-                        }
-                    } else {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                }
-                return Err(format!("保存扩展词库配置失败: {e}"));
+        };
+        match sync_studio_extra_dicts_from_disk(
+            &core_arc,
+            &data_dir,
+            Some((
+                tx.updated_use_extended,
+                tx.updated_enabled_ids.clone(),
+                built,
+            )),
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // D12b: If post-build sync/reload fails, execute conditional rollback & re-sync cleanly!
+                let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None) {
+                        Ok(_) => String::new(),
+                        Err(se) => format!("（回滚同步异常: {se}）"),
+                    },
+                    Err(rb) => format!("（回滚异常: {rb}）"),
+                };
+                Err(format!("{e}{rb_note}"))
             }
-            let use_ext = core.settings.dict.use_extended_dicts;
-            let enabled = core.settings.dict.enabled_extra_dicts.clone();
-            core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
-            Ok((core.list_extra_dicts(), core.settings.clone()))
-        })
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -796,6 +880,235 @@ async fn install_extra_dict(
     })
 }
 
+#[cfg(target_os = "windows")]
+fn pick_custom_dict_file_dialog() -> Result<Option<PathBuf>, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> = std::ffi::OsStr::new(
+        "Rime 词库与中文词表 (*.yaml;*.yml;*.txt;*.tsv)\0*.yaml;*.yml;*.txt;*.tsv\0所有文件 (*.*)\0*.*\0\0",
+    )
+    .encode_wide()
+    .collect();
+    let title: Vec<u16> = std::ffi::OsStr::new("选择本地自定义词库 (.dict.yaml / .txt / .tsv)")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buf: Vec<u16> = vec![0u16; 32_768];
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: ptr::null_mut(),
+        h_instance: ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: ptr::null(),
+        lp_template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        let err = unsafe { CommDlgExtendedError() };
+        if err == 0 {
+            return Ok(None);
+        }
+        return Err(format!("打开文件选择框失败 (CommDlgError=0x{err:X})"));
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..nul]));
+    Ok(Some(path))
+}
+
+#[tauri::command]
+async fn pick_and_import_custom_dict(
+    state: State<'_, AppState>,
+) -> Result<
+    Option<
+        SaveOutcome<(
+            xingyu_core::extra_dicts::ExtraDictStatus,
+            Vec<xingyu_core::extra_dicts::ExtraDictStatus>,
+            XingYuSettings,
+        )>,
+    >,
+    String,
+> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        return Err("当前平台请使用原生设置界面导入自定义词库".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(picked_path) = tauri::async_runtime::spawn_blocking(pick_custom_dict_file_dialog)
+            .await
+            .map_err(|e| e.to_string())??
+        else {
+            return Ok(None);
+        };
+        let display_name = picked_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("自定义词库")
+            .to_string();
+        let (dict_id, title, bytes, entries) = tauri::async_runtime::spawn_blocking(move || {
+            xingyu_core::extra_dicts::normalize_custom_dict_from_file(&display_name, &picked_path)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let data_dir = state.data_dir.clone();
+        let core_arc = state.core.clone();
+        let (status, list, settings) =
+            tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+                let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
+                // D09 + D10 + D11 + D12b: Pure-disk atomic commit + fallible index build + conditional rollback!
+                let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk(
+                    &data_dir, &dict_id, &bytes, true, &fallback,
+                )?;
+                let built = match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+                    &data_dir,
+                    tx.updated_use_extended,
+                    &tx.updated_enabled_ids,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                            Ok(_) => {
+                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
+                                {
+                                    Ok(_) => String::new(),
+                                    Err(se) => format!("（回滚同步异常: {se}）"),
+                                }
+                            }
+                            Err(rb) => format!("（回滚异常: {rb}）"),
+                        };
+                        return Err(format!("构建自定义词库索引失败: {e}{rb_note}"));
+                    }
+                };
+                let (list, settings) = match sync_studio_extra_dicts_from_disk(
+                    &core_arc,
+                    &data_dir,
+                    Some((
+                        tx.updated_use_extended,
+                        tx.updated_enabled_ids.clone(),
+                        built,
+                    )),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // D12b: Roll back committed custom dict & forced master switch if post-build sync fails!
+                        let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                            Ok(_) => {
+                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
+                                {
+                                    Ok(_) => String::new(),
+                                    Err(se) => format!("（回滚同步异常: {se}）"),
+                                }
+                            }
+                            Err(rb) => format!("（回滚异常: {rb}）"),
+                        };
+                        return Err(format!("{e}{rb_note}"));
+                    }
+                };
+                let size_bytes = bytes.len() as u64;
+                let status = list
+                    .iter()
+                    .find(|d| d.id == dict_id)
+                    .cloned()
+                    .unwrap_or_else(|| xingyu_core::extra_dicts::ExtraDictStatus {
+                        id: dict_id.clone(),
+                        name: title.clone(),
+                        name_en: title,
+                        description: "本机导入的自定义词库（100% 离线本地保存，支持 Rime .dict.yaml 与中文词表）"
+                            .to_string(),
+                        approx_size: if size_bytes >= 1024 * 1024 {
+                            format!("{:.1} MB", (size_bytes as f64) / (1024.0 * 1024.0))
+                        } else if size_bytes >= 1024 {
+                            format!("{} KB", (size_bytes + 512) / 1024)
+                        } else {
+                            format!("{size_bytes} B")
+                        },
+                        download_url: String::new(),
+                        installed: true,
+                        enabled: settings.dict.use_extended_dicts
+                            && settings.dict.enabled_extra_dicts.iter().any(|x| x == &dict_id),
+                        size_bytes,
+                        entry_count: entries,
+                        loaded_entries: 0,
+                        truncated: false,
+                        source: "custom".to_string(),
+                        license: "本地导入".to_string(),
+                        is_custom: true,
+                    });
+                Ok((status, list, settings))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+        let reload_status = tauri::async_runtime::spawn_blocking(notify_server_reload_status)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some(SaveOutcome {
+            data: (status, list, settings),
+            reload_status,
+        }))
+    }
+}
+
 #[tauri::command]
 async fn remove_extra_dict(
     state: State<'_, AppState>,
@@ -803,28 +1116,12 @@ async fn remove_extra_dict(
 ) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
-    let (list, settings) = tauri::async_runtime::spawn_blocking(move || {
-        // BAR03-E: Reload fresh disk settings under cross-process settings lock before updating enabled_extra_dicts!
-        xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("读取最新配置失败: {e}"))?;
-            let prev_enabled = core.settings.dict.enabled_extra_dicts.clone();
-            core.settings.dict.enabled_extra_dicts.retain(|x| x != &dict_id);
-            if let Err(e) = core.save_settings() {
-                core.settings.dict.enabled_extra_dicts = prev_enabled;
-                return Err(format!("保存扩展词库配置失败: {e}"));
-            }
-            if let Err(e) = xingyu_core::extra_dicts::remove_extra_dict(&data_dir, &dict_id) {
-                core.settings.dict.enabled_extra_dicts = prev_enabled;
-                let _ = core.save_settings();
-                return Err(e);
-            }
-            let use_ext = core.settings.dict.use_extended_dicts;
-            let enabled = core.settings.dict.enabled_extra_dicts.clone();
-            core.builtin.reload_extra_dicts(&data_dir, use_ext, &enabled);
-            Ok((core.list_extra_dicts(), core.settings.clone()))
-        })
+    let (list, settings) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        // N01 + D11: Pure-disk removal via `remove_dict_tx_on_disk` (ZERO `core_arc.lock()` inside `with_settings_lock`),
+        // then fallible off-lock rebuild & verified swap!
+        let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
+        let _ = xingyu_core::extra_dicts::remove_dict_tx_on_disk(&data_dir, &dict_id, &fallback)?;
+        sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1028,6 +1325,7 @@ pub fn run() {
             reset_default_settings,
             list_extra_dicts,
             install_extra_dict,
+            pick_and_import_custom_dict,
             remove_extra_dict,
             notify_ime_reload,
             ping_ime_server,

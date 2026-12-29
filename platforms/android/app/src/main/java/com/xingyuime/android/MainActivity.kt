@@ -7,8 +7,11 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -21,6 +24,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
@@ -58,10 +62,26 @@ class MainActivity : AppCompatActivity() {
     private var extraDictsCache: JSONArray? = null
     private var extraDictsLoading: Boolean = false
     private var extraDictsContainer: LinearLayout? = null
+    private var extraDictStatusTv: TextView? = null
+    // AND04: Sticky flag ensuring Tab 0 & extraDictsCache refresh even if a regular settings save preempts reloadDataAsync!
+    private var needsExtraDictUiRefresh: Boolean = false
+    private var myCustomImportListener: ((CustomImportEvent) -> Unit)? = null
+    private val customDictPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            synchronized(customImportLock) {
+                pendingImportQueue.addLast(PendingImportReq(UUID.randomUUID().toString(), uri))
+            }
+            if (nativeHandle == 0L) {
+                toast("引擎正在初始化，稍后将自动继续导入词库…")
+            } else {
+                startPendingCustomDictImportIfAny()
+            }
+        }
+    }
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.1"
+    private var cachedAppVersion: String = "1.1.2"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -91,9 +111,63 @@ class MainActivity : AppCompatActivity() {
         val errStr: String,
     )
 
+    private data class PendingImportReq(
+        val reqId: String,
+        val uri: Uri,
+    )
+
+    private data class CustomImportEvent(
+        val seq: Long,
+        val ok: Boolean,
+        val statusText: String,
+        val toastText: String,
+        val refreshed: JSONArray?,
+        val needsUiRefresh: Boolean,
+    )
+
     companion object {
         // AND03: Process-wide lock prevents concurrent APK downloads across Activity recreation
         private val updateDownloadLock = Any()
+        // AND02A/B/C/D: Process-wide SAF I/O executor, FIFO request queue with UUIDs,
+        // and SharedPreferences-persisted completion set prevent lost picks & cross-process-death replays!
+        private val safIoExecutor = Executors.newSingleThreadExecutor()
+        private val customImportLock = Any()
+        private val pendingImportQueue = ArrayDeque<PendingImportReq>()
+        private val submittedOrDoneImportReqIds = HashSet<String>()
+        @Volatile private var activeImportReqId: String? = null
+        private var customImportSeq: Long = 0L
+        @Volatile private var pendingCustomImportEvent: CustomImportEvent? = null
+        @Volatile private var activeCustomImportListener: ((CustomImportEvent) -> Unit)? = null
+        private const val PREFS_CUSTOM_IMPORT = "xingyu_custom_import_state"
+        private const val KEY_DONE_IMPORT_IDS = "done_import_req_ids"
+        private const val KEY_PENDING_CUSTOM_IMPORT_REQS = "pending_custom_import_reqs"
+
+        private fun loadPersistedDoneImportIds(ctx: android.content.Context): MutableList<String> {
+            val raw = ctx.getSharedPreferences(PREFS_CUSTOM_IMPORT, android.content.Context.MODE_PRIVATE)
+                .getString(KEY_DONE_IMPORT_IDS, null) ?: return mutableListOf()
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return mutableListOf()
+            val out = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i)
+                if (id.isNotBlank()) out.add(id)
+            }
+            return out
+        }
+
+        private fun persistDoneImportId(ctx: android.content.Context, reqId: String): Boolean {
+            val list = loadPersistedDoneImportIds(ctx)
+            if (reqId !in list) {
+                list.add(reqId)
+                while (list.size > 64) list.removeAt(0)
+                val arr = JSONArray()
+                for (id in list) arr.put(id)
+                return ctx.getSharedPreferences(PREFS_CUSTOM_IMPORT, android.content.Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_DONE_IMPORT_IDS, arr.toString())
+                    .commit()
+            }
+            return true
+        }
         // AND14a: Process-wide migration state + sequence-guarded pending result survive tab switches & Activity recreation
         private val legacyMigrationLock = Any()
         @Volatile private var legacyMigrationInFlight: Boolean = false
@@ -131,6 +205,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // AND02A/C/D: Restore ONLY unsubmitted/unfinished pending import requests by persisted UUID
+        // so requests that completed before process death NEVER replay from a stale Bundle!
+        savedInstanceState?.getString(KEY_PENDING_CUSTOM_IMPORT_REQS)?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { JSONArray(raw) }.getOrNull()?.let { arr ->
+                val persistedDone = loadPersistedDoneImportIds(applicationContext).toHashSet()
+                synchronized(customImportLock) {
+                    submittedOrDoneImportReqIds.addAll(persistedDone)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val reqId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                        val uriStr = obj.optString("uri").takeIf { it.isNotBlank() } ?: continue
+                        val alreadyKnown = reqId in submittedOrDoneImportReqIds
+                            || reqId == activeImportReqId
+                            || pendingImportQueue.any { it.reqId == reqId }
+                        if (!alreadyKnown) {
+                            pendingImportQueue.addLast(PendingImportReq(reqId, Uri.parse(uriStr)))
+                        }
+                    }
+                }
+            }
+        }
         cachedAppVersion = computeAppVersion()
         cachedOfficialSigned = computeOfficialReleaseSigned()
 
@@ -239,6 +334,11 @@ class MainActivity : AppCompatActivity() {
                     val pendingMigrate = ensureLegacyMigrateListenerRegistered()
                     renderActiveTab()
                     refreshExtraDictsAsync()
+                    // AND02: Bind process-wide custom-import listener, replay any completed event, and resume pending URI!
+                    bindCustomImportListenerAndReplay()
+                    if (handle != 0L) {
+                        startPendingCustomDictImportIfAny()
+                    }
                     if (activeTab != 0 && pendingMigrate != null &&
                         (pendingMigrate.ok || pendingMigrate.errStr == "no_legacy_session" || pendingMigrate.errStr == "account_changed")
                     ) {
@@ -266,6 +366,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val arr = JSONArray()
+        synchronized(customImportLock) {
+            for (req in pendingImportQueue) {
+                arr.put(JSONObject().put("id", req.reqId).put("uri", req.uri.toString()))
+            }
+        }
+        if (arr.length() > 0) {
+            outState.putString(KEY_PENDING_CUSTOM_IMPORT_REQS, arr.toString())
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // AND-P1-06: Only refresh IME enabled status banner on resume so user EditText inputs are never wiped!
@@ -285,7 +398,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         myLegacyMigrateListener = null
-        // AND05: Do NOT shut down process-wide XingYuCoreHolder.coreIo so queued settings saves complete & notify IME!
+        synchronized(customImportLock) {
+            if (myCustomImportListener != null && activeCustomImportListener === myCustomImportListener) {
+                activeCustomImportListener = null
+            }
+        }
+        myCustomImportListener = null
+        // AND02 + AND05: Do NOT shut down process-wide coreIo or safIoExecutor so queued saves & SAF imports survive rotation!
         updateExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -310,6 +429,14 @@ class MainActivity : AppCompatActivity() {
                 if (applied) {
                     settingsJson = sJson!!
                     settingsAccountKey = acctKey
+                    if (needsExtraDictUiRefresh) {
+                        needsExtraDictUiRefresh = false
+                        extraDictsCache = null
+                        refreshExtraDictsAsync()
+                        if (activeTab == 0) {
+                            renderActiveTab()
+                        }
+                    }
                 }
                 builtinSkins = skins
                 onDone?.invoke(applied)
@@ -399,7 +526,11 @@ class MainActivity : AppCompatActivity() {
                     if (!isFinishing && !isDestroyed) {
                         toast("读取最新配置失败")
                         if (opGen == settingsOpGen) {
-                            renderActiveTab()
+                            if (needsExtraDictUiRefresh) {
+                                reloadDataAsync { applied -> if (applied && activeTab == 0) renderActiveTab() }
+                            } else {
+                                renderActiveTab()
+                            }
                             dispatchPendingMigrateReloadIfObserved(observedMigrateSeq)
                         }
                     }
@@ -433,12 +564,20 @@ class MainActivity : AppCompatActivity() {
                 if (ok) {
                     if (opGen == settingsOpGen && authoritativeAfter != null) {
                         settingsJson = authoritativeAfter
+                        flushPendingExtraDictUiRefresh()
                     }
                     toastMsg?.let { toast(it) }
                 } else {
-                    if (opGen == settingsOpGen && authoritativeAfter != null) {
-                        settingsJson = authoritativeAfter
-                        renderActiveTab()
+                    if (opGen == settingsOpGen) {
+                        if (authoritativeAfter != null) {
+                            settingsJson = authoritativeAfter
+                            val refreshedTab0 = flushPendingExtraDictUiRefresh()
+                            if (!refreshedTab0) {
+                                renderActiveTab()
+                            }
+                        } else if (needsExtraDictUiRefresh) {
+                            reloadDataAsync { applied -> if (applied && activeTab == 0) renderActiveTab() }
+                        }
                     }
                     toast("保存配置失败")
                 }
@@ -448,6 +587,20 @@ class MainActivity : AppCompatActivity() {
                 onDone?.invoke(ok)
             }
         }
+    }
+
+    /// AND04: Shared extra-dict & Tab 0 refresh helper used on BOTH success and failure paths of
+    /// `saveSettingsPatch` (as well as `reloadDataAsync`) when a regular save preempts post-import reload.
+    private fun flushPendingExtraDictUiRefresh(): Boolean {
+        if (!needsExtraDictUiRefresh) return false
+        needsExtraDictUiRefresh = false
+        extraDictsCache = null
+        refreshExtraDictsAsync()
+        if (activeTab == 0) {
+            renderActiveTab()
+            return true
+        }
+        return false
     }
 
     private fun dispatchPendingMigrateReloadIfObserved(observedMigrateSeq: Long) {
@@ -1093,10 +1246,10 @@ class MainActivity : AppCompatActivity() {
         }
         contentContainer.addView(fuzzyCard)
 
-        // 4. All 7 Official Wanxiang Optional Specialty Dictionaries (AND15 + AND28: isolated sub-container + master toggle)
+        // 4. Curated Open-Source Specialty Dictionaries (18 packs: Wanxiang / zhwiki / THUOCL) + Local Custom Import
         val dictObj = settingsJson.optJSONObject("dict") ?: JSONObject().also { settingsJson.put("dict", it) }
-        val extraCard = makeCard("万象官方专业扩展词库（7 大领域按需自选）")
-        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储（无需登录账号）。下方为开源官方专业词库，按需点击下载启用："))
+        val extraCard = makeCard("专业扩展词库与本地导入（18 套开源 + 自定义）")
+        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储。提供万象（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 18 套合规词库，并支持导入本地 Rime .dict.yaml（如白霜/雾凇）或纯中文词表 .txt："))
         extraCard.addView(makeSwitchRow("启用扩展专业词库总开关", dictObj.optBoolean("use_extended_dicts", true)) { v ->
             saveSettingsPatch(if (v) "已开启专业扩展词库" else "已停用专业扩展词库", onDone = { ok ->
                 if (ok) {
@@ -1108,6 +1261,25 @@ class MainActivity : AppCompatActivity() {
                     .put("use_extended_dicts", v)
             }
         })
+        extraCard.addView(makeActionButton("导入本地词库 (.dict.yaml / .txt / .tsv)", primary = true) {
+            if (nativeHandle == 0L) {
+                toast("引擎正在初始化，请稍候重试")
+            } else {
+                runCatching {
+                    customDictPicker.launch(arrayOf("*/*"))
+                }.onFailure {
+                    toast("无法打开系统文件选择器：${it.message}")
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40),
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(4)
+            }
+        })
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         extraDictsContainer = listBox
         extraCard.addView(listBox)
@@ -1115,9 +1287,263 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(extraCard)
     }
 
+    private fun resolvePickedDisplayName(uri: Uri): String {
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = c.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "自定义词库.dict.yaml"
+    }
+
+    private fun bindCustomImportListenerAndReplay() {
+        val listener: (CustomImportEvent) -> Unit = { ev ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                applyCustomImportEventOnUi(ev)
+            }
+        }
+        val buffered: CustomImportEvent?
+        synchronized(customImportLock) {
+            myCustomImportListener = listener
+            activeCustomImportListener = listener
+            buffered = pendingCustomImportEvent
+        }
+        if (buffered != null) {
+            applyCustomImportEventOnUi(buffered)
+        }
+    }
+
+    private fun applyCustomImportEventOnUi(ev: CustomImportEvent) {
+        synchronized(customImportLock) {
+            if (pendingCustomImportEvent?.seq == ev.seq) {
+                pendingCustomImportEvent = null
+            }
+        }
+        if (ev.statusText.isNotEmpty()) {
+            extraDictStatusTv?.text = ev.statusText
+        }
+        if (ev.toastText.isNotEmpty()) {
+            toast(ev.toastText)
+        }
+        if (ev.needsUiRefresh) {
+            needsExtraDictUiRefresh = true
+            reloadDataAsync { applied ->
+                if (applied) {
+                    needsExtraDictUiRefresh = false
+                    if (ev.refreshed != null) {
+                        extraDictsCache = ev.refreshed
+                    } else {
+                        extraDictsCache = null
+                        refreshExtraDictsAsync()
+                    }
+                    if (activeTab == 0) {
+                        renderActiveTab()
+                    }
+                }
+            }
+        }
+        // Check if another URI was queued while previous import was running
+        if (nativeHandle != 0L) {
+            startPendingCustomDictImportIfAny()
+        }
+    }
+
+    private fun dispatchCustomImportEvent(
+        ok: Boolean,
+        statusText: String,
+        toastText: String,
+        refreshed: JSONArray?,
+        needsUiRefresh: Boolean,
+    ) {
+        val listener: ((CustomImportEvent) -> Unit)?
+        val ev: CustomImportEvent
+        synchronized(customImportLock) {
+            customImportSeq += 1
+            ev = CustomImportEvent(
+                seq = customImportSeq,
+                ok = ok,
+                statusText = statusText,
+                toastText = toastText,
+                refreshed = refreshed,
+                needsUiRefresh = needsUiRefresh,
+            )
+            pendingCustomImportEvent = ev
+            listener = activeCustomImportListener
+        }
+        listener?.invoke(ev)
+    }
+
+    private fun startPendingCustomDictImportIfAny() {
+        val h = nativeHandle
+        if (h == 0L) return
+        val req: PendingImportReq
+        synchronized(customImportLock) {
+            if (activeImportReqId != null) return
+            val next = pendingImportQueue.firstOrNull() ?: return
+            activeImportReqId = next.reqId
+            req = next
+        }
+        val appCtx = applicationContext
+        extraDictStatusTv?.text = "正在读取所选词库文件..."
+        toast("正在读取所选词库文件...")
+        // AND01 + AND02A/B/C/D: Run SAF stream copy on process-wide safIoExecutor, persist done UUIDs to
+        // SharedPreferences upon handoff/completion, and release `activeImportReqId` once in finally before dispatch!
+        safIoExecutor.execute {
+            val maxBytes = 80L * 1024L * 1024L
+            val tmpFile = File(appCtx.cacheDir, "xy_custom_import_${System.nanoTime()}.tmp")
+            val displayName = resolvePickedDisplayName(req.uri)
+            try {
+                var total = 0L
+                val input = appCtx.contentResolver.openInputStream(req.uri)
+                    ?: throw IllegalStateException("无法打开所选文件")
+                input.use { ins ->
+                    FileOutputStream(tmpFile).use { outs ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw IllegalStateException("词库文件超过 80 MiB 限制")
+                            }
+                            outs.write(buf, 0, n)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                tmpFile.delete()
+                synchronized(customImportLock) {
+                    pendingImportQueue.removeAll { it.reqId == req.reqId }
+                    submittedOrDoneImportReqIds.add(req.reqId)
+                    persistDoneImportId(appCtx, req.reqId)
+                    if (activeImportReqId == req.reqId) activeImportReqId = null
+                }
+                val msg = e.message ?: "读取文件失败"
+                dispatchCustomImportEvent(
+                    ok = false,
+                    statusText = "❌ 导入失败：$msg",
+                    toastText = "导入失败：$msg",
+                    refreshed = null,
+                    needsUiRefresh = false,
+                )
+                return@execute
+            }
+
+            val liveListener = synchronized(customImportLock) { activeCustomImportListener }
+            if (liveListener != null) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        extraDictStatusTv?.text = "正在解析并导入「$displayName」..."
+                    }
+                }
+            }
+            val coreTask = Runnable {
+                var evOk = false
+                var evStatus = ""
+                var evToast = ""
+                var evRefreshed: JSONArray? = null
+                var evNeedsRefresh = false
+                try {
+                    // AND02D-1: Durably persist & verify reqId BEFORE invoking native import so process death
+                    // right after native import can NEVER replay the completed import from a stale Bundle!
+                    val persistedOk = synchronized(customImportLock) {
+                        submittedOrDoneImportReqIds.add(req.reqId)
+                        persistDoneImportId(appCtx, req.reqId)
+                    }
+                    if (!persistedOk) {
+                        evOk = false
+                        evStatus = "❌ 记录导入状态失败，已中止重复导入保护"
+                        evToast = "记录导入状态失败，请重试"
+                    } else {
+                        val res = runCatching {
+                            JSONObject(XingYuNative.importCustomDict(h, displayName, tmpFile.absolutePath))
+                        }.getOrNull()
+                        val ok = res?.optBoolean("ok", false) == true
+                        val dictRes = res?.optJSONObject("dict")
+                        val dictId = dictRes?.optString("id").orEmpty()
+                        val importedTitle = dictRes?.optString("name").takeUnless { it.isNullOrBlank() } ?: displayName
+                        val entryCnt = dictRes?.optInt("entry_count", 0) ?: 0
+                        val loadedCnt = dictRes?.optInt("loaded_entries", 0) ?: 0
+                        val isEnabled = dictRes?.optBoolean("enabled", false) == true
+                        if (ok) {
+                            XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                            val refreshed = runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
+                            val verifiedLoaded = isEnabled && loadedCnt > 0
+                            evOk = true
+                            evRefreshed = refreshed
+                            evNeedsRefresh = true
+                            if (verifiedLoaded) {
+                                evStatus = "✅ 已导入并启用「$importedTitle」（$loadedCnt / $entryCnt 词）"
+                                evToast = "已导入并启用「$importedTitle」（$loadedCnt / $entryCnt 词）"
+                            } else {
+                                val msg = "已导入「$importedTitle」（$entryCnt 词），但当前未加载到活动词库（ID=$dictId），请检查总开关或重试"
+                                evStatus = "⚠️ $msg"
+                                evToast = msg
+                            }
+                        } else {
+                            val errMsg = res?.optString("error").takeUnless { it.isNullOrBlank() } ?: "导入失败"
+                            evOk = false
+                            evStatus = "❌ 导入失败：$errMsg"
+                            evToast = "导入失败：$errMsg"
+                        }
+                    }
+                } finally {
+                    tmpFile.delete()
+                    // AND02B + AND02D: Persist completion & release slot strictly ONCE by matching reqId BEFORE dispatch!
+                    synchronized(customImportLock) {
+                        pendingImportQueue.removeAll { it.reqId == req.reqId }
+                        submittedOrDoneImportReqIds.add(req.reqId)
+                        persistDoneImportId(appCtx, req.reqId)
+                        if (activeImportReqId == req.reqId) activeImportReqId = null
+                    }
+                }
+                dispatchCustomImportEvent(
+                    ok = evOk,
+                    statusText = evStatus,
+                    toastText = evToast,
+                    refreshed = evRefreshed,
+                    needsUiRefresh = evNeedsRefresh,
+                )
+            }
+            // AND02A + AND02D: Submit to coreIo FIRST, and persist/remove from pending queue ONLY once accepted!
+            try {
+                XingYuCoreHolder.coreIo.execute(coreTask)
+                synchronized(customImportLock) {
+                    pendingImportQueue.removeAll { it.reqId == req.reqId }
+                    submittedOrDoneImportReqIds.add(req.reqId)
+                    persistDoneImportId(appCtx, req.reqId)
+                }
+            } catch (e: Exception) {
+                tmpFile.delete()
+                synchronized(customImportLock) {
+                    pendingImportQueue.removeAll { it.reqId == req.reqId }
+                    submittedOrDoneImportReqIds.add(req.reqId)
+                    persistDoneImportId(appCtx, req.reqId)
+                    if (activeImportReqId == req.reqId) activeImportReqId = null
+                }
+                val msg = e.message ?: "提交导入任务失败"
+                dispatchCustomImportEvent(
+                    ok = false,
+                    statusText = "❌ 导入失败：$msg",
+                    toastText = "导入失败：$msg",
+                    refreshed = null,
+                    needsUiRefresh = false,
+                )
+            }
+        }
+    }
+
     private fun populateExtraDictsCard(container: LinearLayout) {
         container.removeAllViews()
         val extraStatusTv = makeSubtitle("")
+        extraDictStatusTv = extraStatusTv
         val dictArr = extraDictsCache
         if (dictArr == null) {
             container.addView(makeSubtitle("正在读取专业词库状态..."))
@@ -1130,6 +1556,8 @@ class MainActivity : AppCompatActivity() {
                 val name = d.optString("name")
                 val desc = d.optString("description")
                 val sizeLabel = d.optString("approx_size")
+                val license = d.optString("license").takeIf { it.isNotEmpty() } ?: "CC-BY-4.0"
+                val isCustom = d.optBoolean("is_custom", false)
                 val installed = d.optBoolean("installed", false)
                 val enabled = d.optBoolean("enabled", false)
                 val entries = d.optInt("entry_count", 0)
@@ -1147,12 +1575,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 val badge = if (installed) {
                     if (enabled) {
-                        if (truncated) "已启用 · $loadedEntries/$entries 词" else "已启用 · $loadedEntries 词"
+                        if (truncated) "$license · 已启用 $loadedEntries/$entries 词" else "$license · 已启用 $loadedEntries 词"
                     } else {
-                        "已下载(未启用)"
+                        "$license · 已下载(未启用)"
                     }
                 } else {
-                    sizeLabel
+                    "$license · $sizeLabel"
                 }
                 meta.addView(TextView(this).apply {
                     text = "$name（$badge）"
@@ -1230,7 +1658,7 @@ class MainActivity : AppCompatActivity() {
                         layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
                     })
                     row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-                    row.addView(makeActionButton("卸载", primary = false, danger = true) {
+                    row.addView(makeActionButton(if (isCustom) "删除" else "卸载", primary = false, danger = true) {
                         val h = nativeHandle
                         XingYuCoreHolder.coreIo.execute {
                             val res = runCatching { JSONObject(XingYuNative.removeExtraDict(h, id)) }.getOrNull()
@@ -1244,7 +1672,7 @@ class MainActivity : AppCompatActivity() {
                                 if (ok) {
                                     reloadDataAsync {
                                         if (refreshed != null) extraDictsCache = refreshed
-                                        toast("已卸载「$name」")
+                                        toast(if (isCustom) "已删除「$name」" else "已卸载「$name」")
                                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                                     }
                                 } else {
@@ -1365,19 +1793,37 @@ class MainActivity : AppCompatActivity() {
 
         var savedOrigin = extractEndpointOrigin(aiObj.optString("endpoint_url"))
         var savedToken = aiObj.optString("api_token")
+        // AND13C + AND13C-1: Bind unsaved draft token strictly when NORMALIZED token value changes!
+        var draftTokenBoundOrigin = savedOrigin
+        var lastNormalizedDraftToken = savedToken.trim()
         val urlInput = makeFieldInput("AI 推理接口地址（如 http://192.168.1.10:18790/v1/convert）", aiObj.optString("endpoint_url"))
         val tokenInput = makeFieldInput("API Token（可选，仅本地保存绝不同步）", savedToken, password = true)
+        tokenInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val norm = s?.toString()?.trim().orEmpty()
+                if (norm.isNotEmpty() && norm != lastNormalizedDraftToken) {
+                    lastNormalizedDraftToken = norm
+                    draftTokenBoundOrigin = extractEndpointOrigin(urlInput.text.toString().trim())
+                } else if (norm.isEmpty()) {
+                    lastNormalizedDraftToken = ""
+                }
+            }
+        })
         val statusTv = makeSubtitle("")
 
         card.addView(urlInput)
         card.addView(tokenInput)
 
-        // AND13b: Serialize AI credential save & health test strictly via `aiOpInFlight` and re-verify origin/token
-        // ownership against LIVE persisted settings inside `coreIo` BEFORE committing or probing!
+        // AND13b + AND13C: Serialize AI credential save & health test strictly via `aiOpInFlight`, lock input fields
+        // during save/test, and re-verify BOTH draft-token origin binding AND live disk origin inside `coreIo`!
         var saveBtnRef: TextView? = null
         var testBtnRef: TextView? = null
         fun setAiButtonsEnabled(enabled: Boolean) {
             aiOpInFlight = !enabled
+            urlInput.isEnabled = enabled
+            tokenInput.isEnabled = enabled
             saveBtnRef?.isEnabled = enabled
             saveBtnRef?.alpha = if (enabled) 1f else 0.5f
             testBtnRef?.isEnabled = enabled
@@ -1402,9 +1848,11 @@ class MainActivity : AppCompatActivity() {
             val newOrigin = extractEndpointOrigin(newUrl)
             val rawToken = tokenInput.text.toString().trim()
 
-            // AND13b: Treat empty-to-non-empty origin (e.g. legacy originless token) as origin mismatch too!
+            // AND13b + AND13C: Enforce draft-token origin binding (so an unsaved token typed for Origin A
+            // can NEVER be sent to Origin B!) AND treat empty-to-non-empty origin as mismatch!
             val localOriginChanged = newOrigin != savedOrigin
-            val localMustClear = localOriginChanged && savedToken.isNotEmpty() && rawToken == savedToken
+            val draftBoundMismatch = rawToken.isNotEmpty() && (newOrigin != draftTokenBoundOrigin)
+            val localMustClear = draftBoundMismatch || (localOriginChanged && savedToken.isNotEmpty() && rawToken == savedToken)
             val candidateToken = if (localMustClear) "" else rawToken
             validateAiEndpointTransport(newUrl, candidateToken)?.let { err ->
                 statusTv.text = err
@@ -1487,6 +1935,8 @@ class MainActivity : AppCompatActivity() {
                         settingsJson = liveSettings
                         savedOrigin = newOrigin
                         savedToken = ""
+                        draftTokenBoundOrigin = newOrigin
+                        lastNormalizedDraftToken = ""
                         tokenInput.setText("")
                         setAiButtonsEnabled(true)
                         statusTv.text = "⚠️ 检测到 AI 节点来源已变更或存在无来源旧凭证，为防凭证泄露已清空旧 Token；如需鉴权请填写新节点 Token 后再操作"
@@ -1500,6 +1950,8 @@ class MainActivity : AppCompatActivity() {
                         settingsJson = liveSettings
                         savedOrigin = newOrigin
                         savedToken = effectiveToken
+                        draftTokenBoundOrigin = newOrigin
+                        lastNormalizedDraftToken = effectiveToken
                         setAiButtonsEnabled(true)
                         statusTv.text = "✅ 配置已保存"
                         toast("AI 混输配置已保存")
@@ -1520,6 +1972,8 @@ class MainActivity : AppCompatActivity() {
                         settingsJson = liveSettings
                         savedOrigin = newOrigin
                         savedToken = effectiveToken
+                        draftTokenBoundOrigin = newOrigin
+                        lastNormalizedDraftToken = effectiveToken
                         setAiButtonsEnabled(true)
                         statusTv.text = "⚠️ AI 配置已变更或开关已关闭，已取消本次检测"
                     }
@@ -1531,6 +1985,7 @@ class MainActivity : AppCompatActivity() {
                     settingsJson = liveSettings
                     savedOrigin = newOrigin
                     savedToken = effectiveToken
+                    draftTokenBoundOrigin = newOrigin
                     setAiButtonsEnabled(true)
                     val ok = res?.optBoolean("reachable", false) == true
                     val ms = res?.optLong("latency_ms", 0) ?: 0
@@ -1561,7 +2016,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.1"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.2"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
