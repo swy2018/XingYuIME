@@ -935,6 +935,61 @@ export default function App() {
     await task;
   };
 
+  const handleExportBackup = async () => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) return;
+    const epoch = accountEpochRef.current;
+    const task = saveChainRef.current.then(async () => {
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
+      try {
+        const savedPath = await api.exportPersonalBackupFile();
+        if (epoch !== accountEpochRef.current) return;
+        if (savedPath) {
+          showToast(`已导出个人数据备份至 ${savedPath}（可直接导入 Mac / Android / iOS）`);
+        }
+      } catch (err) {
+        if (epoch === accountEpochRef.current) showToast(`导出个人备份失败: ${err}`, true);
+      }
+    });
+    saveChainRef.current = task.catch(() => {});
+    await task;
+  };
+
+  const handleImportBackup = async (replaceSettings: boolean) => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) return;
+    const epoch = accountEpochRef.current;
+    ++prefsSeqRef.current;
+    const task = saveChainRef.current.then(async () => {
+      if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
+      try {
+        const res = await api.importPersonalBackupFile(replaceSettings);
+        if (!res) return;
+        const [rep, nextSettings, nextPrefs] = res.data;
+        if (epoch !== accountEpochRef.current) return;
+        setBoot((prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: nextSettings,
+                prefs: nextPrefs,
+                server_running: serverRunningFromReload(res.reload_status),
+              }
+            : prev
+        );
+        const missingNote =
+          rep.missing_extra_dicts.length > 0
+            ? `（另有 ${rep.missing_extra_dicts.length} 套专业词库需在下方点击下载）`
+            : "";
+        showToast(
+          `已导入个人备份：合并 ${rep.prefs_applied} 条偏好、${rep.freq_entries} 条词频、${rep.phrases_total} 条短语${missingNote}`
+        );
+      } catch (err) {
+        if (epoch === accountEpochRef.current) showToast(`导入个人备份失败: ${err}`, true);
+      }
+    });
+    saveChainRef.current = task.catch(() => {});
+    await task;
+  };
+
   const handleImportLegacy = async () => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
@@ -1365,6 +1420,8 @@ export default function App() {
             onDeleteWord={handleDeleteWord}
             onClearPref={handleClearPref}
             onImportLegacy={handleImportLegacy}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
           />
         )}
         {section === "advanced" && (

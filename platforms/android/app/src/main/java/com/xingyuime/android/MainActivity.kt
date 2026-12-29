@@ -1,6 +1,8 @@
 package com.xingyuime.android
 
+import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -11,6 +13,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
@@ -63,6 +66,25 @@ class MainActivity : AppCompatActivity() {
     private var extraDictsLoading: Boolean = false
     private var extraDictsContainer: LinearLayout? = null
     private var extraDictStatusTv: TextView? = null
+    private val busyExtraDictIds: MutableSet<String> = mutableSetOf()
+    private var activePrefsCache: JSONArray? = null
+    private var activePrefsLoading: Boolean = false
+    private var activePrefsContainer: LinearLayout? = null
+    private var backupStatusTv: TextView? = null
+    private var mainScrollView: ScrollView? = null
+    private var sandboxEditText: EditText? = null
+    private var sandboxDraftText: String = ""
+    private var lastRenderedTab: Int = -1
+    private val backupExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) exportPersonalBackupToUri(uri)
+    }
+    private val backupImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) importPersonalBackupFromUri(uri)
+    }
     // AND04: Sticky flag ensuring Tab 0 & extraDictsCache refresh even if a regular settings save preempts reloadDataAsync!
     private var needsExtraDictUiRefresh: Boolean = false
     private var myCustomImportListener: ((CustomImportEvent) -> Unit)? = null
@@ -81,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.4"
+    private var cachedAppVersion: String = "1.1.5"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -231,7 +253,7 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            setBackgroundColor(colorPageBg())
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -267,7 +289,7 @@ class MainActivity : AppCompatActivity() {
         // Navigation Tabs
         tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(colorTabBarBg())
             setPadding(dp(6), dp(6), dp(6), dp(6))
             elevation = dp(2).toFloat()
         }
@@ -281,6 +303,7 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         }
+        mainScrollView = scroll
         contentContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(28))
@@ -650,7 +673,7 @@ class MainActivity : AppCompatActivity() {
                 text = title
                 typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(if (selected) Color.WHITE else Color.parseColor("#334155"))
+                setTextColor(if (selected) Color.WHITE else colorTextSecondary())
                 gravity = Gravity.CENTER
                 setPadding(dp(4), dp(8), dp(4), dp(8))
                 background = roundedBox(
@@ -673,10 +696,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderActiveTab() {
         if (!::contentContainer.isInitialized) return
+        val preserveScrollY = if (lastRenderedTab == activeTab) (mainScrollView?.scrollY ?: 0) else 0
+        sandboxEditText?.text?.toString()?.let { sandboxDraftText = it }
+        lastRenderedTab = activeTab
         imeStatusSubtitle = null
         enableImeBtn = null
         switchImeBtn = null
         extraDictsContainer = null
+        activePrefsContainer = null
+        backupStatusTv = null
+        sandboxEditText = null
         contentContainer.removeAllViews()
         if (coreInitPending && activeTab != 3) {
             val loadingCard = makeCard("星语输入法")
@@ -698,6 +727,11 @@ class MainActivity : AppCompatActivity() {
             1 -> renderSkinsTab()
             2 -> renderAiTab()
             else -> renderPrivacyTab()
+        }
+        if (preserveScrollY > 0) {
+            mainScrollView?.post { mainScrollView?.scrollTo(0, preserveScrollY) }
+        } else {
+            mainScrollView?.scrollTo(0, 0)
         }
     }
 
@@ -1010,19 +1044,29 @@ class MainActivity : AppCompatActivity() {
         btnRow.addView(bSwitch)
         setupCard.addView(btnRow)
 
-        // Quick live test input field right inside settings (explicit dark text colors for DayNight safety!)
-        setupCard.addView(EditText(this).apply {
-            hint = "点此直接试打体验（全拼/双拼/日语/表情）…"
-            setTextColor(Color.parseColor("#0F172A"))
-            setHintTextColor(Color.parseColor("#64748B"))
+        // Quick live test input field right inside settings (DayNight adaptive + draft preserved across re-renders!)
+        val tryEdit = EditText(this).apply {
+            hint = "点此直接试打体验（全拼/双拼/日语/人名/Shift+U拆字）…"
+            if (sandboxDraftText.isNotEmpty()) setText(sandboxDraftText)
+            setTextColor(colorTextPrimary())
+            setHintTextColor(colorTextSecondary())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox(Color.parseColor("#F8FAFC"), Color.parseColor("#CBD5E1"), 8f)
+            background = roundedBox(colorInputBg(), colorInputBorder(), 8f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
-        })
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    sandboxDraftText = s?.toString() ?: ""
+                }
+            })
+        }
+        sandboxEditText = tryEdit
+        setupCard.addView(tryEdit)
         contentContainer.addView(setupCard)
 
         // 1.5 Mobile Layout & Touch Feel Card (iOS / Gboard flagship essentials)
@@ -1172,6 +1216,14 @@ class MainActivity : AppCompatActivity() {
                         .put("full_pinyin_preedit", v)
                 }
             })
+            if (scheme == "xiaohe") {
+                modeCard.addView(makeSwitchRow("小鹤形码辅助筛选（输入 / + 双形码）", inputObj.optBoolean("xiaohe_aux_enabled", true)) { v ->
+                    saveSettingsPatch { root ->
+                        (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                            .put("xiaohe_aux_enabled", v)
+                    }
+                })
+            }
         } else {
             modeCard.addView(makeSwitchRow("全拼超级简拼（如 rwkk → 让我看看）", inputObj.optBoolean("super_jianpin", true)) { v ->
                 saveSettingsPatch { root ->
@@ -1180,6 +1232,38 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
+
+        val pageSize = inputObj.optInt("page_size", 9)
+        modeCard.addView(makeSubtitle("每页候选词个数（展开面板 & 翻页）："))
+        val pageRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        listOf(5, 7, 9).forEachIndexed { i, n ->
+            if (i > 0) pageRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            pageRow.addView(makeActionButton("$n 个", primary = pageSize == n) {
+                saveSettingsPatch("每页候选词已设为 $n 个") { root ->
+                    (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                        .put("page_size", n)
+                }
+                renderActiveTab()
+            })
+        }
+        modeCard.addView(pageRow)
+
+        val apObjInInput = settingsJson.optJSONObject("appearance") ?: JSONObject().also { settingsJson.put("appearance", it) }
+        modeCard.addView(makeSwitchRow("默认展开小鹤拆字注释", inputObj.optBoolean("chaifen_default_on", false)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("chaifen_default_on", v)
+            }
+        })
+        modeCard.addView(makeSwitchRow("候选栏显示辅助码/注释徽章", apObjInInput.optBoolean("show_comment_badges", false)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) })
+                    .put("show_comment_badges", v)
+            }
+        })
 
         modeCard.addView(makeSwitchRow("末字首字母匹配（如 bir → 比如）", inputObj.optBoolean("last_initial_enabled", true)) { v ->
             saveSettingsPatch { root ->
@@ -1285,6 +1369,121 @@ class MainActivity : AppCompatActivity() {
         extraCard.addView(listBox)
         populateExtraDictsCard(listBox)
         contentContainer.addView(extraCard)
+
+        // 5. Cross-Device Personal Data Manual Export / Import (.json)
+        val backupCard = makeCard("跨设备手动同步（个人数据导出 / 导入 .json）")
+        backupCard.addView(makeSubtitle("一键导出本机全部输入设置、自定义短语、置顶/删词偏好与个人词频（自动剔除 AI 密钥），可直接导入 Windows / macOS / iOS / Android 任意设备，免账号零云端依赖。"))
+        val backupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        backupRow.addView(makeActionButton("导出个人备份 (.json)", primary = true) {
+            if (nativeHandle == 0L) {
+                toast("引擎尚未就绪")
+            } else {
+                runCatching { backupExportLauncher.launch("xingyu-personal-backup.json") }
+                    .onFailure { toast("无法打开保存对话框：${it.message}") }
+            }
+        })
+        backupRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        backupRow.addView(makeActionButton("导入个人备份 (.json)", primary = false) {
+            if (nativeHandle == 0L) {
+                toast("引擎尚未就绪")
+            } else {
+                runCatching { backupImportLauncher.launch(arrayOf("application/json", "*/*")) }
+                    .onFailure { toast("无法打开文件选择器：${it.message}") }
+            }
+        })
+        backupCard.addView(backupRow)
+        val bStatus = makeSubtitle("")
+        backupStatusTv = bStatus
+        backupCard.addView(bStatus)
+        contentContainer.addView(backupCard)
+
+        // 6. Custom Phrases CRUD Card
+        val phrasesCard = makeCard("自定义短语（免联网离线短语库）")
+        phrasesCard.addView(makeSubtitle("例如输入编码 email 快速输出邮箱地址，支持与 PC / macOS 备份互通："))
+        val abbrIn = makeFieldInput("编码（如 mymail）", "")
+        val textIn = makeFieldInput("输出短语文本", "")
+        phrasesCard.addView(abbrIn)
+        phrasesCard.addView(textIn)
+        phrasesCard.addView(makeActionButton("添加自定义短语", primary = true) {
+            val abbr = abbrIn.text.toString().trim().lowercase()
+            val textVal = textIn.text.toString().trim()
+            if (abbr.isEmpty() || textVal.isEmpty()) {
+                toast("请填写编码与短语内容")
+                return@makeActionButton
+            }
+            saveSettingsPatch("已添加短语「$abbr → $textVal」", onDone = { ok ->
+                if (ok) renderActiveTab()
+            }) { root ->
+                val d = root.optJSONObject("dict") ?: JSONObject().also { root.put("dict", it) }
+                val arr = d.optJSONArray("custom_phrases") ?: JSONArray()
+                val next = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (o.optString("abbr") == abbr && o.optString("text") == textVal) continue
+                    next.put(o)
+                }
+                next.put(JSONObject().put("abbr", abbr).put("rank", 1).put("text", textVal).put("enabled", true))
+                d.put("custom_phrases", next)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40)
+            ).apply { topMargin = dp(8) }
+        })
+        val existingPhrases = dictObj.optJSONArray("custom_phrases") ?: JSONArray()
+        if (existingPhrases.length() == 0) {
+            phrasesCard.addView(makeSubtitle("暂无自定义短语。"))
+        } else {
+            for (i in 0 until existingPhrases.length()) {
+                val p = existingPhrases.optJSONObject(i) ?: continue
+                val abbr = p.optString("abbr")
+                val txt = p.optString("text")
+                val pRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, dp(4))
+                }
+                pRow.addView(TextView(this).apply {
+                    text = "$abbr  →  $txt"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextColor(colorTextPrimary())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                pRow.addView(makeActionButton("删除", primary = false, danger = true) {
+                    saveSettingsPatch("已删除短语 $abbr", onDone = { ok ->
+                        if (ok) renderActiveTab()
+                    }) { root ->
+                        val d = root.optJSONObject("dict") ?: JSONObject().also { root.put("dict", it) }
+                        val arr = d.optJSONArray("custom_phrases") ?: JSONArray()
+                        val next = JSONArray()
+                        for (j in 0 until arr.length()) {
+                            val o = arr.optJSONObject(j) ?: continue
+                            if (o.optString("abbr") == abbr && o.optString("text") == txt) continue
+                            next.put(o)
+                        }
+                        d.put("custom_phrases", next)
+                    }
+                }.apply {
+                    setPadding(dp(8), 0, dp(8), 0)
+                    layoutParams = LinearLayout.LayoutParams(dp(60), dp(36))
+                })
+                phrasesCard.addView(pRow)
+            }
+        }
+        contentContainer.addView(phrasesCard)
+
+        // 7. Active Candidate Prefs Manager Card (pinned / reordered / deleted entries)
+        val prefsCard = makeCard("候选词置顶 / 调序 / 删词记录")
+        prefsCard.addView(makeSubtitle("长按候选词进行固定首位、前移/后移或删词隐藏后，可在此随时查看或恢复默认顺序："))
+        val prefsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        activePrefsContainer = prefsBox
+        prefsCard.addView(prefsBox)
+        populateActivePrefsCard(prefsBox)
+        contentContainer.addView(prefsCard)
     }
 
     private fun resolvePickedDisplayName(uri: Uri): String {
@@ -1586,18 +1785,21 @@ class MainActivity : AppCompatActivity() {
                     text = "$name（$badge）"
                     typeface = Typeface.DEFAULT_BOLD
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    setTextColor(Color.parseColor("#0F172A"))
+                    setTextColor(colorTextPrimary())
                 })
                 meta.addView(TextView(this).apply {
                     text = desc
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(Color.parseColor("#64748B"))
+                    setTextColor(colorTextSecondary())
                 })
                 row.addView(meta)
                 row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+                val isBusy = busyExtraDictIds.contains(id)
                 if (!installed) {
-                    row.addView(makeActionButton("下载", primary = true) {
-                        extraStatusTv.text = "正在下载「$name」($sizeLabel)..."
+                    row.addView(makeActionButton(if (isBusy) "下载中" else "下载", primary = true) {
+                        if (!busyExtraDictIds.add(id)) return@makeActionButton
+                        extraDictStatusTv?.text = "正在下载「$name」($sizeLabel)..."
+                        extraDictsContainer?.let { populateExtraDictsCard(it) }
                         val h = nativeHandle
                         XingYuCoreHolder.coreIo.execute {
                             val res = runCatching { JSONObject(XingYuNative.installExtraDict(h, id)) }.getOrNull()
@@ -1607,6 +1809,7 @@ class MainActivity : AppCompatActivity() {
                                 runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
                             } else null
                             runOnUiThread {
+                                busyExtraDictIds.remove(id)
                                 if (isFinishing || isDestroyed) return@runOnUiThread
                                 if (ok) {
                                     reloadDataAsync {
@@ -1621,15 +1824,20 @@ class MainActivity : AppCompatActivity() {
                                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                                     }
                                 } else {
-                                    extraStatusTv.text = "❌ 下载失败：${res?.optString("error")}"
+                                    extraDictsContainer?.let { populateExtraDictsCard(it) }
+                                    extraDictStatusTv?.text = "❌ 下载失败：${res?.optString("error")}"
                                 }
                             }
                         }
                     }.apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(72), dp(36))
+                        isEnabled = !isBusy
+                        alpha = if (isBusy) 0.6f else 1f
+                        setPadding(dp(6), 0, dp(6), 0)
+                        layoutParams = LinearLayout.LayoutParams(dp(74), dp(38))
                     })
                 } else {
                     row.addView(makeActionButton(if (enabled) "停用" else "启用", primary = !enabled) {
+                        if (busyExtraDictIds.contains(id)) return@makeActionButton
                         val wasMasterOff = !(settingsJson.optJSONObject("dict")?.optBoolean("use_extended_dicts", true) ?: true)
                         saveSettingsPatch(if (enabled) "已停用「$name」" else "已启用「$name」", onDone = { ok ->
                             if (ok) {
@@ -1655,10 +1863,19 @@ class MainActivity : AppCompatActivity() {
                             dictObj.put("enabled_extra_dicts", JSONArray(nextList))
                         }
                     }.apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
+                        isEnabled = !isBusy
+                        alpha = if (isBusy) 0.6f else 1f
+                        setPadding(dp(6), 0, dp(6), 0)
+                        layoutParams = LinearLayout.LayoutParams(dp(64), dp(38))
                     })
                     row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-                    row.addView(makeActionButton(if (isCustom) "删除" else "卸载", primary = false, danger = true) {
+                    row.addView(makeActionButton(
+                        if (isBusy) "处理中" else if (isCustom) "删除" else "卸载",
+                        primary = false,
+                        danger = true
+                    ) {
+                        if (!busyExtraDictIds.add(id)) return@makeActionButton
+                        extraDictsContainer?.let { populateExtraDictsCard(it) }
                         val h = nativeHandle
                         XingYuCoreHolder.coreIo.execute {
                             val res = runCatching { JSONObject(XingYuNative.removeExtraDict(h, id)) }.getOrNull()
@@ -1668,6 +1885,7 @@ class MainActivity : AppCompatActivity() {
                                 runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
                             } else null
                             runOnUiThread {
+                                busyExtraDictIds.remove(id)
                                 if (isFinishing || isDestroyed) return@runOnUiThread
                                 if (ok) {
                                     reloadDataAsync {
@@ -1676,12 +1894,16 @@ class MainActivity : AppCompatActivity() {
                                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                                     }
                                 } else {
-                                    extraStatusTv.text = "❌ 卸载失败：${res?.optString("error")}"
+                                    extraDictsContainer?.let { populateExtraDictsCard(it) }
+                                    extraDictStatusTv?.text = "❌ 卸载失败：${res?.optString("error")}"
                                 }
                             }
                         }
                     }.apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(64), dp(36))
+                        isEnabled = !isBusy
+                        alpha = if (isBusy) 0.6f else 1f
+                        setPadding(dp(6), 0, dp(6), 0)
+                        layoutParams = LinearLayout.LayoutParams(dp(64), dp(38))
                     })
                 }
                 container.addView(row)
@@ -1693,12 +1915,26 @@ class MainActivity : AppCompatActivity() {
     private fun renderSkinsTab() {
         val apObj = settingsJson.optJSONObject("appearance") ?: JSONObject().also { settingsJson.put("appearance", it) }
         val currentTheme = apObj.optString("theme", "porcelain_slate_light")
+        val darkTheme = apObj.optString("dark_theme", "porcelain_slate_dark")
+        val followSystem = apObj.optBoolean("follow_system_theme", true)
+        val nightNow = isNightMode()
+        val effectiveTheme = if (followSystem && nightNow) darkTheme else currentTheme
 
         val card = makeCard("13 套内置主题皮肤（与 Windows / macOS / iOS 同步）")
         card.addView(makeSubtitle("默认采用 Android 系统字体，点击任意皮肤立即实时生效。"))
+        card.addView(makeSwitchRow("跟随系统深色模式自动切换暗色皮肤", followSystem) { v ->
+            saveSettingsPatch(if (v) "已开启跟随系统深色模式" else "已固定使用所选皮肤") { root ->
+                val ap = root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) }
+                ap.put("follow_system_theme", v)
+            }
+            renderActiveTab()
+        })
+        if (followSystem && nightNow) {
+            card.addView(makeSubtitle("当前系统处于深色模式：点选浅色皮肤将自动关闭深色覆盖以立即生效；点选暗色皮肤将更新深色模式默认主题。"))
+        }
 
         builtinSkins.forEach { preset ->
-            val selected = preset.id == currentTheme
+            val selected = preset.id == effectiveTheme
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1714,9 +1950,23 @@ class MainActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(8) }
                 setOnClickListener {
-                    saveSettingsPatch("已切换皮肤「${preset.name}」") { root ->
+                    val isDarkPreset = preset.category == "dark" || XingYuCoreHolder.isDarkColor(preset.panelBg)
+                    val autoDisableFollow = followSystem && nightNow && !isDarkPreset
+                    val msg = if (autoDisableFollow) {
+                        "已切换皮肤「${preset.name}」（已关闭系统深色覆盖）"
+                    } else {
+                        "已切换皮肤「${preset.name}」"
+                    }
+                    saveSettingsPatch(msg) { root ->
                         val ap = root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) }
-                        ap.put("theme", preset.id)
+                        if (followSystem && nightNow && isDarkPreset) {
+                            ap.put("dark_theme", preset.id)
+                        } else {
+                            ap.put("theme", preset.id)
+                            if (autoDisableFollow) {
+                                ap.put("follow_system_theme", false)
+                            }
+                        }
                         ap.put("corner_radius", preset.cornerRadius)
                         ap.put("font_family", "system")
                     }
@@ -1798,6 +2048,9 @@ class MainActivity : AppCompatActivity() {
         var lastNormalizedDraftToken = savedToken.trim()
         val urlInput = makeFieldInput("AI 推理接口地址（如 http://192.168.1.10:18790/v1/convert）", aiObj.optString("endpoint_url"))
         val tokenInput = makeFieldInput("API Token（可选，仅本地保存绝不同步）", savedToken, password = true)
+        val timeoutInput = makeFieldInput("请求超时上限（毫秒，默认 2500，范围 500–15000）", aiObj.optInt("timeout_ms", 2500).toString()).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
         tokenInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -1815,6 +2068,7 @@ class MainActivity : AppCompatActivity() {
 
         card.addView(urlInput)
         card.addView(tokenInput)
+        card.addView(timeoutInput)
 
         // AND13b + AND13C: Serialize AI credential save & health test strictly via `aiOpInFlight`, lock input fields
         // during save/test, and re-verify BOTH draft-token origin binding AND live disk origin inside `coreIo`!
@@ -1824,6 +2078,7 @@ class MainActivity : AppCompatActivity() {
             aiOpInFlight = !enabled
             urlInput.isEnabled = enabled
             tokenInput.isEnabled = enabled
+            timeoutInput.isEnabled = enabled
             saveBtnRef?.isEnabled = enabled
             saveBtnRef?.alpha = if (enabled) 1f else 0.5f
             testBtnRef?.isEnabled = enabled
@@ -1847,6 +2102,7 @@ class MainActivity : AppCompatActivity() {
             val newUrl = urlInput.text.toString().trim()
             val newOrigin = extractEndpointOrigin(newUrl)
             val rawToken = tokenInput.text.toString().trim()
+            val parsedTimeoutMs = (timeoutInput.text.toString().trim().toIntOrNull() ?: 2500).coerceIn(500, 15000)
 
             // AND13b + AND13C: Enforce draft-token origin binding (so an unsaved token typed for Origin A
             // can NEVER be sent to Origin B!) AND treat empty-to-non-empty origin as mismatch!
@@ -1918,6 +2174,7 @@ class MainActivity : AppCompatActivity() {
 
                 liveAi.put("endpoint_url", newUrl)
                 liveAi.put("api_token", effectiveToken)
+                liveAi.put("timeout_ms", parsedTimeoutMs)
                 val savedOk = runCatching { XingYuNative.updateSettingsJson(h, liveSettings.toString()) == 1 }.getOrDefault(false)
                 if (!savedOk) {
                     runOnUiThread {
@@ -2016,7 +2273,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.4"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.5"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -2441,7 +2698,59 @@ class MainActivity : AppCompatActivity() {
         updateCard.addView(btnRow)
         contentContainer.addView(updateCard)
 
-        // 2. Privacy & Open-Source Statement Card
+        // 2. Reset Defaults Card
+        val resetCard = makeCard("恢复默认设置")
+        resetCard.addView(makeSubtitle("重置输入方案、模糊音、手势与外观主题为出厂默认配置（不会删除您的个人词频、置顶/删词记录、自定义短语与已下载扩展词库）。"))
+        resetCard.addView(makeActionButton("恢复默认设置", primary = false, danger = true) {
+            AlertDialog.Builder(this)
+                .setTitle("确认恢复默认设置？")
+                .setMessage("输入方案、键盘高度、模糊音与皮肤将恢复出厂默认，已下载词库与个人词频将完整保留。")
+                .setPositiveButton("恢复默认") { _, _ ->
+                    saveSettingsPatch("已恢复默认设置", onDone = { ok ->
+                        if (ok) renderActiveTab()
+                    }) { root ->
+                        val inp = root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) }
+                        inp.put("schema_id", "wanxiang_pro")
+                        inp.put("input_mode", "quanpin")
+                        inp.put("shuangpin_scheme", "xiaohe")
+                        inp.put("page_size", 9)
+                        inp.put("full_pinyin_preedit", true)
+                        inp.put("xiaohe_aux_enabled", true)
+                        inp.put("chaifen_default_on", false)
+                        inp.put("super_jianpin", true)
+                        inp.put("last_initial_enabled", true)
+                        inp.put("emoji_enabled", true)
+                        inp.put("smart_punct_after_number", true)
+                        inp.put("symbol_pair_completion", false)
+                        inp.put("learn_freq", true)
+                        inp.put("mobile_layout", "qwerty")
+                        inp.put("keyboard_height", "normal")
+                        inp.put("one_handed_mode", "off")
+                        inp.put("haptic_feedback", true)
+                        inp.put("key_popup_preview", true)
+                        inp.put("auto_capitalize", true)
+                        inp.put("double_space_period", true)
+                        inp.put("next_word_prediction", true)
+                        val fz = inp.optJSONObject("fuzzy") ?: JSONObject().also { inp.put("fuzzy", it) }
+                        fz.put("enabled", false)
+                        val ap = root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) }
+                        ap.put("theme", "porcelain_slate_light")
+                        ap.put("dark_theme", "porcelain_slate_dark")
+                        ap.put("follow_system_theme", true)
+                        ap.put("show_comment_badges", false)
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40)
+            ).apply { topMargin = dp(8) }
+        })
+        contentContainer.addView(resetCard)
+
+        // 3. Privacy & Open-Source Statement Card
         val card = makeCard("隐私保护与开源声明")
         card.addView(makeSubtitle(
             "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、联想词预测、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
@@ -2452,11 +2761,220 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(card)
     }
 
+    private fun exportPersonalBackupToUri(uri: Uri) {
+        val h = nativeHandle
+        if (h == 0L) return
+        val appCtx = applicationContext
+        backupStatusTv?.text = "正在生成个人数据备份..."
+        XingYuCoreHolder.coreIo.execute {
+            val raw = runCatching { XingYuNative.exportPersonalBackupJson(h) }.getOrNull()
+            val validBackup = raw != null && raw.isNotBlank() && runCatching {
+                JSONObject(raw).optInt("backup_version", 0) == 1
+            }.getOrDefault(false)
+            if (!validBackup) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        backupStatusTv?.text = "❌ 导出失败：引擎未返回有效备份内容"
+                        toast("导出备份失败")
+                    }
+                }
+                return@execute
+            }
+            val writeErr = runCatching {
+                val os = appCtx.contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IllegalStateException("无法写入目标文件")
+                os.use { it.write(raw.toByteArray(Charsets.UTF_8)) }
+            }.exceptionOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (writeErr == null) {
+                    val kb = String.format("%.1f KB", raw.toByteArray(Charsets.UTF_8).size / 1024.0)
+                    backupStatusTv?.text = "✅ 已导出个人备份（$kb），可发送到电脑或其他手机导入"
+                    toast("个人备份导出成功")
+                } else {
+                    backupStatusTv?.text = "❌ 写入备份失败：${writeErr.message}"
+                    toast("写入备份失败")
+                }
+            }
+        }
+    }
+
+    private fun importPersonalBackupFromUri(uri: Uri) {
+        val h = nativeHandle
+        if (h == 0L) return
+        val appCtx = applicationContext
+        backupStatusTv?.text = "正在读取并导入个人备份..."
+        safIoExecutor.execute {
+            val maxBytes = 16 * 1024 * 1024
+            val jsonRes = runCatching {
+                val ins = appCtx.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("无法打开所选备份文件")
+                ins.use { stream ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) throw IllegalStateException("备份文件超过 16 MiB 限制")
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+            }
+            val rawJson = jsonRes.getOrNull()
+            if (rawJson.isNullOrBlank()) {
+                val msg = jsonRes.exceptionOrNull()?.message ?: "备份文件为空"
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        backupStatusTv?.text = "❌ 读取备份失败：$msg"
+                        toast("读取备份失败")
+                    }
+                }
+                return@execute
+            }
+            XingYuCoreHolder.coreIo.execute {
+                val rep = runCatching {
+                    JSONObject(XingYuNative.importPersonalBackupJson(h, rawJson, true))
+                }.getOrNull()
+                val ok = rep?.optBoolean("ok", false) == true
+                if (ok) {
+                    XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (ok) {
+                        val repObj = rep!!
+                        val p = repObj.optInt("prefs_applied", 0)
+                        val f = repObj.optInt("freq_entries", 0)
+                        val ph = repObj.optInt("phrases_total", 0)
+                        val missing = repObj.optJSONArray("missing_extra_dicts")?.length() ?: 0
+                        val note = if (missing > 0) "（另有 $missing 套专业词库可按需点击下载）" else ""
+                        val summary = "✅ 导入成功：合并 $p 条偏好、$f 条词频、$ph 条短语$note"
+                        activePrefsCache = null
+                        extraDictsCache = null
+                        reloadDataAsync {
+                            if (activeTab == 0) renderActiveTab()
+                            backupStatusTv?.text = summary
+                            toast("个人数据导入成功")
+                        }
+                    } else {
+                        val err = rep?.optString("error").takeUnless { it.isNullOrBlank() } ?: "备份格式无效"
+                        backupStatusTv?.text = "❌ 导入失败：$err"
+                        toast("导入失败：$err")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshActivePrefsAsync() {
+        val h = nativeHandle
+        if (h == 0L || activePrefsLoading) return
+        activePrefsLoading = true
+        XingYuCoreHolder.coreIo.execute {
+            val arr = runCatching { JSONArray(XingYuNative.getActivePrefsJson(h)) }.getOrElse { JSONArray() }
+            runOnUiThread {
+                activePrefsLoading = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                activePrefsCache = arr
+                if (activeTab == 0) {
+                    activePrefsContainer?.let { populateActivePrefsCard(it) }
+                }
+            }
+        }
+    }
+
+    private fun populateActivePrefsCard(container: LinearLayout) {
+        container.removeAllViews()
+        val arr = activePrefsCache
+        if (arr == null) {
+            container.addView(makeSubtitle("正在读取候选偏好记录..."))
+            refreshActivePrefsAsync()
+            return
+        }
+        if (arr.length() == 0) {
+            container.addView(makeSubtitle("当前暂无置顶、调序或删词记录。"))
+            return
+        }
+        val appCtx = applicationContext
+        container.addView(makeSubtitle("共 ${arr.length()} 条记录："))
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val schemaId = o.optString("schema_id", "wanxiang_pro")
+            val code = o.optString("code")
+            val word = o.optString("word")
+            val opObj = o.optJSONObject("op")
+            val opKind = opObj?.optString("kind") ?: o.optString("kind")
+            val kind = when {
+                opKind == "Delete" || opKind == "delete" -> "已删"
+                opKind == "Pin" && opObj?.optInt("slot", 0) == 1 -> "置顶"
+                opKind == "pin" || opKind == "PinTop" -> "置顶"
+                else -> "调序"
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+            }
+            row.addView(TextView(this).apply {
+                text = "[$kind] $code → $word"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(colorTextPrimary())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            row.addView(makeActionButton("还原", primary = false) {
+                val h = nativeHandle
+                if (h == 0L) return@makeActionButton
+                XingYuCoreHolder.coreIo.execute {
+                    val reply = runCatching {
+                        JSONObject(XingYuNative.candidateAction(h, "clear_word", schemaId, code, word, 1, ""))
+                    }.getOrNull()
+                    val ok = reply?.optBoolean("ok", false) == true
+                    if (ok) {
+                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                    }
+                    val refreshed = runCatching { JSONArray(XingYuNative.getActivePrefsJson(h)) }.getOrElse { JSONArray() }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        activePrefsCache = refreshed
+                        activePrefsContainer?.let { populateActivePrefsCard(it) }
+                        if (ok) {
+                            toast("已还原「$word」默认排序")
+                        } else {
+                            toast("还原「$word」失败，请重试")
+                        }
+                    }
+                }
+            }.apply {
+                setPadding(dp(8), 0, dp(8), 0)
+                layoutParams = LinearLayout.LayoutParams(dp(60), dp(34))
+            })
+            container.addView(row)
+        }
+    }
+
+    private fun isNightMode(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun colorPageBg(): Int = Color.parseColor(if (isNightMode()) "#0B1120" else "#F1F5F9")
+    private fun colorTabBarBg(): Int = Color.parseColor(if (isNightMode()) "#111827" else "#FFFFFF")
+    private fun colorCardBg(): Int = Color.parseColor(if (isNightMode()) "#1E293B" else "#FFFFFF")
+    private fun colorCardBorder(): Int = Color.parseColor(if (isNightMode()) "#334155" else "#E2E8F0")
+    private fun colorInputBg(): Int = Color.parseColor(if (isNightMode()) "#0F172A" else "#F8FAFC")
+    private fun colorInputBorder(): Int = Color.parseColor(if (isNightMode()) "#475569" else "#CBD5E1")
+    private fun colorTextPrimary(): Int = Color.parseColor(if (isNightMode()) "#F1F5F9" else "#0F172A")
+    private fun colorTextSecondary(): Int = Color.parseColor(if (isNightMode()) "#94A3B8" else "#475569")
+    private fun colorBtnSecBg(): Int = Color.parseColor(if (isNightMode()) "#334155" else "#F1F5F9")
+    private fun colorBtnSecFg(): Int = Color.parseColor(if (isNightMode()) "#F1F5F9" else "#1E293B")
+    private fun colorBtnSecBorder(): Int = Color.parseColor(if (isNightMode()) "#475569" else "#CBD5E1")
+
     private fun makeCard(title: String): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundedBox(Color.WHITE, Color.parseColor("#E2E8F0"), 12f)
+            background = roundedBox(colorCardBg(), colorCardBorder(), 12f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2465,7 +2983,7 @@ class MainActivity : AppCompatActivity() {
                 text = title
                 typeface = Typeface.DEFAULT_BOLD
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                setTextColor(Color.parseColor("#0F172A"))
+                setTextColor(colorTextPrimary())
                 setPadding(0, 0, 0, dp(4))
             })
         }
@@ -2475,7 +2993,7 @@ class MainActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = textStr
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#475569"))
+            setTextColor(colorTextSecondary())
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(0, dp(4), 0, dp(2))
         }
@@ -2489,7 +3007,7 @@ class MainActivity : AppCompatActivity() {
             addView(TextView(this@MainActivity).apply {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(Color.parseColor("#1E293B"))
+                setTextColor(colorTextPrimary())
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             addView(Switch(this@MainActivity).apply {
@@ -2503,8 +3021,8 @@ class MainActivity : AppCompatActivity() {
         return EditText(this).apply {
             hint = hintText
             setText(initial)
-            setTextColor(Color.parseColor("#0F172A"))
-            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(colorTextPrimary())
+            setHintTextColor(colorTextSecondary())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             inputType = if (password) {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -2512,7 +3030,7 @@ class MainActivity : AppCompatActivity() {
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             }
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBox(Color.parseColor("#F8FAFC"), Color.parseColor("#CBD5E1"), 8f)
+            background = roundedBox(colorInputBg(), colorInputBorder(), 8f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2521,20 +3039,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun styleActionButton(btn: Button, primary: Boolean, danger: Boolean) {
+        val dark = isNightMode()
         val bg = when {
-            danger -> Color.parseColor("#FEF2F2")
+            danger -> Color.parseColor(if (dark) "#450A0A" else "#FEF2F2")
             primary -> Color.parseColor("#2563EB")
-            else -> Color.parseColor("#F1F5F9")
+            else -> colorBtnSecBg()
         }
         val fg = when {
-            danger -> Color.parseColor("#DC2626")
+            danger -> Color.parseColor(if (dark) "#FCA5A5" else "#DC2626")
             primary -> Color.WHITE
-            else -> Color.parseColor("#1E293B")
+            else -> colorBtnSecFg()
         }
         val stroke = when {
-            danger -> Color.parseColor("#FCA5A5")
+            danger -> Color.parseColor(if (dark) "#991B1B" else "#FCA5A5")
             primary -> Color.TRANSPARENT
-            else -> Color.parseColor("#CBD5E1")
+            else -> colorBtnSecBorder()
         }
         btn.setTextColor(fg)
         btn.background = roundedBox(bg, stroke, 8f)
@@ -2549,6 +3068,15 @@ class MainActivity : AppCompatActivity() {
         return Button(this).apply {
             text = label
             isAllCaps = false
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             styleActionButton(this, primary = primary, danger = danger)
             layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)

@@ -3218,6 +3218,53 @@ pub extern "C" fn xingyu_delete_account_for(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn xingyu_export_personal_backup_json(
+    handle: *mut XingYuHandle,
+    platform: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let plat = cstr_arg(platform);
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        match core.export_personal_backup_json(&plat) {
+            Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_import_personal_backup_json(
+    handle: *mut XingYuHandle,
+    json_utf8: *const c_char,
+    replace_settings: c_int,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let raw = cstr_arg(json_utf8);
+        let Ok(mut core) = arc.lock() else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎锁异常" }));
+        };
+        if core.closed {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "引擎已关闭" }));
+        }
+        match core.import_personal_backup_json(&raw, replace_settings != 0) {
+            Ok(rep) => to_c_json(&rep),
+            Err(e) => to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn xingyu_delete_account(handle: *mut XingYuHandle) -> *mut c_char {
     delete_account_inner(handle, None)
 }
@@ -3473,6 +3520,18 @@ mod ffi_round1_tests {
             "removed custom word must be evicted from candidates: {snap_post}"
         );
         xingyu_clear_composition(h);
+
+        // Personal Backup FFI round-trip
+        let plat_c = CString::new("windows").unwrap();
+        let exp_ptr = xingyu_export_personal_backup_json(h, plat_c.as_ptr());
+        assert!(!exp_ptr.is_null());
+        let exp_str = unsafe { CStr::from_ptr(exp_ptr) }.to_str().unwrap().to_string();
+        xingyu_free_string(exp_ptr);
+        let exp_val: serde_json::Value = serde_json::from_str(&exp_str).unwrap();
+        assert_eq!(exp_val["backup_version"], 1);
+        let exp_c = CString::new(exp_str).unwrap();
+        let imp_b = take_json(xingyu_import_personal_backup_json(h, exp_c.as_ptr(), 1));
+        assert_eq!(imp_b["ok"], true, "backup import FFI failed: {imp_b}");
 
         xingyu_close(h);
         let _ = std::fs::remove_dir_all(&dir);

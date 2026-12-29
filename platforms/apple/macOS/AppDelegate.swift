@@ -4,12 +4,14 @@ import SwiftUI
 
 extension Notification.Name {
     static let xingYuSettingsDidChange = Notification.Name("com.xingyuime.macos.settingsDidChange")
+    static let xingYuSettingsWindowDidOpen = Notification.Name("com.xingyuime.macos.settingsWindowDidOpen")
 }
 
 @main
 @objc(AppDelegate)
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static var retainedDelegate: AppDelegate?
+    static var shared: AppDelegate? { retainedDelegate }
     private var imkServer: IMKServer?
     private var settingsWindow: NSWindow?
     private var appearanceObservation: NSKeyValueObservation?
@@ -58,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installStandardEditMenu()
         let connName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String
             ?? "com.xingyuime.inputmethod.XingYu_Connection"
         let bundleId = Bundle.main.bundleIdentifier ?? "com.xingyuime.inputmethod.XingYu"
@@ -88,27 +91,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// P0-2: Build standard macOS AppKit mainMenu (Edit + Window) so ⌘C/⌘V/⌘X/⌘A/⌘Z/⌘W work inside MacSettingsView!
+    private func installStandardEditMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "星语输入法")
+        appMenu.addItem(withTitle: "关闭设置窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettingsWindow()
+        return true
+    }
+
     func openSettingsWindow() {
         DispatchQueue.main.async {
-            if let win = self.settingsWindow {
-                NSApp.setActivationPolicy(.regular)
-                win.makeKeyAndOrderFront(nil)
+            let activateWin: (NSWindow) -> Void = { win in
+                win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+                win.deminiaturize(nil)
+                if #available(macOS 14.0, *) {
+                    NSApp.activate()
+                }
+                NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
                 NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+                win.orderFrontRegardless()
+                NotificationCenter.default.post(name: .xingYuSettingsWindowDidOpen, object: nil)
+            }
+            if let win = self.settingsWindow {
+                activateWin(win)
                 return
             }
             let view = MacSettingsView(engine: AppDelegate.sharedEngine)
             let hosting = NSHostingController(rootView: view)
             let win = NSWindow(contentViewController: hosting)
             win.title = "星语输入法 · 设置中心 (macOS Universal)"
-            win.setContentSize(NSSize(width: 820, height: 600))
+            win.setContentSize(NSSize(width: 880, height: 640))
+            win.minSize = NSSize(width: 760, height: 540)
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             win.center()
             win.isReleasedWhenClosed = false
             win.delegate = self
             self.settingsWindow = win
-            NSApp.setActivationPolicy(.regular)
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            activateWin(win)
         }
     }
 
@@ -123,7 +166,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        // B03A: Return cleanly to .accessory (NOT .prohibited!) so NSPanel candidate UI keeps rendering
-        NSApp.setActivationPolicy(.accessory)
+        // Keep LSUIElement / IMK process cleanly in its background accessory policy without mutating activationPolicy.
     }
 }

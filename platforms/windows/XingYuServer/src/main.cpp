@@ -573,6 +573,7 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
         if (!b.empty()) st.mode_badge = Utf8ToWide(b);
     }
     if (auto* v = snap->Get("is_composing")) st.is_composing = v->AsBool(false);
+    if (auto* v = snap->Get("chaifen_active")) st.chaifen_active = v->AsBool(false);
     if (auto* v = snap->Get("highlighted_index")) st.highlighted_index = static_cast<int>(v->AsNumber(0));
     if (auto* v = snap->Get("ai_loading")) st.ai_loading = v->AsBool(false);
     if (auto* v = snap->Get("ai_status")) st.ai_status = Utf8ToWide(v->AsString());
@@ -585,7 +586,7 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
             std::string cmt = item.Get("comment") ? item.Get("comment")->AsString() : "";
             std::string kind = item.Get("kind") ? item.Get("kind")->AsString() : "";
             bool pinned = item.Get("is_pinned") ? item.Get("is_pinned")->AsBool(false) : false;
-            st.candidates.push_back({ Utf8ToWide(txt), Utf8ToWide(cmt), txt, kind == "ai_mixed", pinned });
+            st.candidates.push_back({ Utf8ToWide(txt), Utf8ToWide(cmt), txt, kind == "ai_mixed", pinned, kind == "radical" });
         }
     }
     return st;

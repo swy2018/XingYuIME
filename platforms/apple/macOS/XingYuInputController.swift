@@ -21,7 +21,7 @@ final class XingYuInputController: IMKInputController {
     /// AP-11: Prefer IMK's live `self.client()` over a cached weak reference so callbacks remain reliable.
     private func resolvedClient(_ sender: Any? = nil) -> (any IMKTextInput)? {
         if let c = sender as? (any IMKTextInput) { return c }
-        if let c = self.client() as? (any IMKTextInput) { return c }
+        if let c = self.client() { return c }
         return activeClient
     }
 
@@ -175,22 +175,33 @@ final class XingYuInputController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "星语输入法")
-        let snap = lastSnapshot
+        let snap = AppDelegate.sharedEngine.snapshot().snapshot ?? lastSnapshot
 
         let cnEnTitle = (snap?.isAsciiMode == true) ? "切换为中文输入 (Shift)" : "切换为英文直输 (Shift)"
-        menu.addItem(withTitle: cnEnTitle, action: #selector(menuToggleAscii), keyEquivalent: "")
+        menu.addItem(withTitle: cnEnTitle, action: #selector(menuToggleAscii(_:)), keyEquivalent: "")
 
-        let twItem = NSMenuItem(title: "台湾繁体模式 (⌃⇧F)", action: #selector(menuToggleTw), keyEquivalent: "")
+        let punctItem = NSMenuItem(title: (snap?.isAsciiPunct == true) ? "切换为中文标点" : "切换为英文半角标点", action: #selector(menuTogglePunct(_:)), keyEquivalent: "")
+        menu.addItem(punctItem)
+
+        let shapeItem = NSMenuItem(title: "全角字符模式", action: #selector(menuToggleFullShape(_:)), keyEquivalent: "")
+        shapeItem.state = (snap?.isFullShape == true) ? .on : .off
+        menu.addItem(shapeItem)
+
+        menu.addItem(.separator())
+
+        let twItem = NSMenuItem(title: "台湾繁体模式 (⌃⇧F)", action: #selector(menuToggleTw(_:)), keyEquivalent: "")
         twItem.state = (snap?.isTraditional == true) ? .on : .off
         menu.addItem(twItem)
 
-        let jaItem = NSMenuItem(title: "完整日语输入法 (⌃⇧J)", action: #selector(menuToggleJa), keyEquivalent: "")
+        let jaItem = NSMenuItem(title: "完整日语输入法 (⌃⇧J)", action: #selector(menuToggleJa(_:)), keyEquivalent: "")
         jaItem.state = (snap?.isJaMode == true) ? .on : .off
         menu.addItem(jaItem)
 
-        menu.addItem(withTitle: "变音欧洲字母选择器 (⌃⇧')", action: #selector(menuToggleAccent), keyEquivalent: "")
+        menu.addItem(withTitle: "人名模式 (⌃⇧R)", action: #selector(menuToggleNameMode(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "拆字与五笔画反查 (⇧U)", action: #selector(menuToggleRadicalMode(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "变音欧洲字母选择器 (⌃⇧')", action: #selector(menuToggleAccent(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "打开星语设置中心…", action: #selector(menuOpenSettings), keyEquivalent: "")
+        menu.addItem(withTitle: "打开星语设置中心…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
         return menu
     }
 
@@ -214,32 +225,68 @@ final class XingYuInputController: IMKInputController {
         return true
     }
 
-    @objc private func menuToggleAscii() {
+    @objc func menuToggleAscii(_ sender: Any?) {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(0)
+        lastSnapshot = res.snapshot
         if let c = resolvedClient() { applyState(res, to: c) }
     }
 
-    @objc private func menuToggleTw() {
+    @objc func menuTogglePunct(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        let res = AppDelegate.sharedEngine.toggleMode(3)
+        lastSnapshot = res.snapshot
+        if let c = resolvedClient() { applyState(res, to: c) }
+    }
+
+    @objc func menuToggleFullShape(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        let res = AppDelegate.sharedEngine.toggleMode(5)
+        lastSnapshot = res.snapshot
+        if let c = resolvedClient() { applyState(res, to: c) }
+    }
+
+    @objc func menuToggleTw(_ sender: Any?) {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(1)
+        lastSnapshot = res.snapshot
         if let c = resolvedClient() { applyState(res, to: c) }
     }
 
-    @objc private func menuToggleJa() {
+    @objc func menuToggleJa(_ sender: Any?) {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(2)
+        lastSnapshot = res.snapshot
         if let c = resolvedClient() { applyState(res, to: c) }
     }
 
-    @objc private func menuToggleAccent() {
+    @objc func menuToggleNameMode(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        let res = AppDelegate.sharedEngine.toggleMode(6)
+        lastSnapshot = res.snapshot
+        if let c = resolvedClient() { applyState(res, to: c) }
+    }
+
+    @objc func menuToggleRadicalMode(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        let res = AppDelegate.sharedEngine.toggleMode(7)
+        lastSnapshot = res.snapshot
+        if let c = resolvedClient() { applyState(res, to: c) }
+    }
+
+    @objc func menuToggleAccent(_ sender: Any?) {
         guard !clearOnSecureInputIfNeeded() else { return }
         let res = AppDelegate.sharedEngine.toggleMode(4)
+        lastSnapshot = res.snapshot
         if let c = resolvedClient() { applyState(res, to: c) }
     }
 
-    @objc private func menuOpenSettings() {
-        (NSApp.delegate as? AppDelegate)?.openSettingsWindow()
+    @objc func menuOpenSettings(_ sender: Any?) {
+        AppDelegate.shared?.openSettingsWindow()
+    }
+
+    @objc override func showPreferences(_ sender: Any!) {
+        AppDelegate.shared?.openSettingsWindow()
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -312,7 +359,6 @@ final class XingYuInputController: IMKInputController {
         let renderedSnap = AppDelegate.candidatePanel.presentedSnapshot ?? lastSnapshot
         let renderedRev = (AppDelegate.candidatePanel.presentedSnapshot != nil) ? AppDelegate.candidatePanel.presentedRevision : lastRevision
         let noCtrlAlt = (mask & ((1 << 2) | (1 << 3))) == 0
-        let noShiftCtrlAlt = (mask & ((1 << 0) | (1 << 2) | (1 << 3))) == 0
         if noCtrlAlt, let snap = renderedSnap, snap.isComposing {
             if keycode == 0x20 { // Space / Shift+Space -> select rendered highlighted candidate at rendered revision
                 if !snap.candidates.isEmpty {
@@ -322,7 +368,8 @@ final class XingYuInputController: IMKInputController {
                 }
                 return true
             }
-            if keycode >= 0x31 && keycode <= 0x39 { // Digits 1-9 (incl. CapsLock / AZERTY Shift+1..9)
+            let isUrlRaw = snap.rawInput.contains("://") || snap.rawInput.hasPrefix("www.") || snap.rawInput.contains("@")
+            if keycode >= 0x31 && keycode <= 0x39 && !isUrlRaw && !(snap.modeBadge == "拆" && snap.rawInput == "U") { // Digits 1-9 (skip URL & U+digit anti-acronym!)
                 let idx = Int(keycode - 0x31)
                 if idx < snap.candidates.count {
                     let res = AppDelegate.sharedEngine.selectCandidate(index: idx, revision: renderedRev)
@@ -331,28 +378,8 @@ final class XingYuInputController: IMKInputController {
                 // Consume out-of-bounds digit cleanly instead of falling back to unversioned processKey!
                 return true
             }
-            if noShiftCtrlAlt && (keycode == 0x5B || keycode == 0x5D) && snap.rawInput != "/ac" {
-                let partialBrackets = AppDelegate.cachedPartialCommitBrackets
-                let pageBrackets = AppDelegate.cachedPageBrackets
-                if partialBrackets && !pageBrackets {
-                    if !snap.candidates.isEmpty {
-                        let hi = min(max(0, snap.highlightedIndex), snap.candidates.count - 1)
-                        let text = snap.candidates[hi].text
-                        let chosen = (keycode == 0x5B) ? text.firstGrapheme : text.lastGrapheme
-                        if !chosen.isEmpty {
-                            let myGen = activationGen
-                            wasComposing = false
-                            lastSnapshot = nil
-                            client.insertText(chosen, replacementRange: NSRange(location: NSNotFound, length: 0))
-                            guard ownsSharedSession(myGen) else { return true }
-                            AppDelegate.sharedEngine.clearComposition()
-                            let res = AppDelegate.sharedEngine.snapshot()
-                            applyState(res, to: client)
-                        }
-                    }
-                    return true
-                }
-            }
+            // Note: `[` / `]` (partial_commit_brackets vs page_brackets) route straight to core processKey below
+            // so Rust precedence AND frequency/bigram learning stay 100% consistent with Windows!
         }
 
         let res = AppDelegate.sharedEngine.processKey(keycode: keycode, mask: mask, sensitive: false)
@@ -362,12 +389,32 @@ final class XingYuInputController: IMKInputController {
 
     private func handleFlagsChanged(_ event: NSEvent, client: any IMKTextInput) -> Bool {
         let mode = AppDelegate.cachedCnEnSwitch
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let kc = event.keyCode
+        if mode == "ctrl" {
+            guard kc == 59 || kc == 62 else {
+                shiftPressedAlone = false
+                return false
+            }
+            if flags.contains(.control) && !flags.contains(.command) && !flags.contains(.shift) && !flags.contains(.option) {
+                shiftPressedAlone = true
+                shiftDownKeyCode = kc
+                shiftDownTime = event.timestamp
+                return false
+            }
+            if !flags.contains(.control) && shiftPressedAlone && shiftDownKeyCode == kc {
+                shiftPressedAlone = false
+                if (event.timestamp - shiftDownTime) < 0.45 {
+                    let res = AppDelegate.sharedEngine.toggleMode(0)
+                    applyState(res, to: client)
+                }
+            }
+            return false
+        }
         guard mode == "shift" || mode == "lshift" || mode == "rshift" else {
             shiftPressedAlone = false
             return false
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let kc = event.keyCode
         let isAllowedShift: Bool = switch mode {
         case "lshift": kc == 56
         case "rshift": kc == 60
@@ -403,16 +450,20 @@ final class XingYuInputController: IMKInputController {
 
         switch Int(event.keyCode) {
         case kVK_Delete: return (0xFF08, mask)
+        case kVK_ForwardDelete: return (0xFFFF, mask)
         case kVK_Return, kVK_ANSI_KeypadEnter: return (0xFF0D, mask)
         case kVK_Escape: return (0xFF1B, mask)
         case kVK_Tab: return (0xFF09, mask)
         case kVK_Space: return (0x20, mask)
+        case kVK_Home: return (0xFF50, mask)
+        case kVK_End: return (0xFF57, mask)
         case kVK_LeftArrow: return (0xFF51, mask)
         case kVK_UpArrow: return (0xFF52, mask)
         case kVK_RightArrow: return (0xFF53, mask)
         case kVK_DownArrow: return (0xFF54, mask)
         case kVK_PageUp: return (0xFF55, mask)
         case kVK_PageDown: return (0xFF56, mask)
+        case kVK_F2: return (0xFFBF, mask)
         case kVK_F6: return (0xFFC3, mask)
         case kVK_F7: return (0xFFC4, mask)
         case kVK_F8: return (0xFFC5, mask)
@@ -437,6 +488,9 @@ final class XingYuInputController: IMKInputController {
 
     private func bindPanelCallbacks() {
         let boundGen = activationGen
+        AppDelegate.candidatePanel.onOpenSettings = {
+            AppDelegate.shared?.openSettingsWindow()
+        }
         AppDelegate.candidatePanel.onSelectCandidate = { [weak self] idx, renderedRev in
             guard let self = self,
                   AppDelegate.activeController === self,

@@ -61,6 +61,8 @@ int xingyu_validate_settings_json(const char* json_utf8);
 char* xingyu_active_profile_info_json(XingYuHandle* handle);
 char* xingyu_get_active_prefs_json(XingYuHandle* handle);
 int xingyu_import_legacy_rime_prefs(XingYuHandle* handle, const char* rime_dir);
+char* xingyu_export_personal_backup_json(XingYuHandle* handle, const char* platform);
+char* xingyu_import_personal_backup_json(XingYuHandle* handle, const char* json_utf8, int replace_settings);
 
 char* xingyu_trigger_ai(XingYuHandle* handle, const char* context_utf8);
 char* xingyu_ai_health(XingYuHandle* handle);

@@ -66,6 +66,8 @@ object XingYuNative {
     @JvmStatic external fun installExtraDict(handle: Long, dictId: String): String
     @JvmStatic external fun removeExtraDict(handle: Long, dictId: String): String
     @JvmStatic external fun importCustomDict(handle: Long, displayName: String, filePath: String): String
+    @JvmStatic external fun exportPersonalBackupJson(handle: Long): String
+    @JvmStatic external fun importPersonalBackupJson(handle: Long, json: String, replaceSettings: Boolean): String
 }
 
 data class CandidateItem(
@@ -81,8 +83,10 @@ data class CompositionSnapshot(
     val isComposing: Boolean,
     val isAsciiMode: Boolean,
     val isAsciiPunct: Boolean,
+    val isFullShape: Boolean = false,
     val isTraditional: Boolean,
     val isJaMode: Boolean,
+    val chaifenActive: Boolean = false,
     val preedit: String,
     val rawInput: String,
     val pageSize: Int,
@@ -419,8 +423,10 @@ object XingYuCoreHolder {
             isComposing = s.optBoolean("is_composing", false),
             isAsciiMode = s.optBoolean("is_ascii_mode", false),
             isAsciiPunct = s.optBoolean("is_ascii_punct", false),
+            isFullShape = s.optBoolean("is_full_shape", false),
             isTraditional = s.optBoolean("is_traditional", false),
             isJaMode = s.optBoolean("is_ja_mode", false),
+            chaifenActive = s.optBoolean("chaifen_active", false),
             preedit = s.optString("preedit"),
             rawInput = s.optString("raw_input"),
             pageSize = s.optInt("page_size", 9),

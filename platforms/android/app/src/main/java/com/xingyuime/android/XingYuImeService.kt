@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -38,7 +39,9 @@ import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.text.BreakIterator
 
@@ -67,6 +70,12 @@ class XingYuImeService : InputMethodService() {
     private var lastNoPersonalizedLearning: Boolean = false
     private var aiEnabledInSettings: Boolean = false
     private var shiftCommitAscii: Boolean = true
+    private var partialCommitBrackets: Boolean = true
+    private var showCommentBadges: Boolean = false
+    private var symbolPairCompletion: Boolean = false
+    private var hwShiftDownAlone: Boolean = false
+    private var hwShiftDownKeyCode: Int = 0
+    private var hwShiftDownTimeMs: Long = 0L
     private var activeAccountKey: String? = null
     private var inputModeLabel: String = "全拼"
     private var mobileLayout: String = "qwerty" // "qwerty" | "t9"
@@ -369,8 +378,8 @@ class XingYuImeService : InputMethodService() {
         val changed = (nextLand != isLandscape) || (nextDark != lastSystemDark)
         isLandscape = nextLand
         lastSystemDark = nextDark
-        if (::rootContainer.isInitialized) {
-            ViewCompat.requestApplyInsets(rootContainer)
+        if (::outerRoot.isInitialized) {
+            ViewCompat.requestApplyInsets(outerRoot)
         }
         if (changed && ::rootContainer.isInitialized) {
             if (nativeHandle != 0L) {
@@ -436,17 +445,11 @@ class XingYuImeService : InputMethodService() {
             )
             setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
         }
-        // AND-P1-05 + AND16: Respect edge-to-edge gesture/navigation bar & landscape display-cutout insets
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            if (bars.left != leftInsetPx || bars.right != rightInsetPx || bars.bottom != bottomInsetPx) {
-                leftInsetPx = bars.left
-                rightInsetPx = bars.right
-                bottomInsetPx = bars.bottom
-                v.setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
-            }
+        // AND-P1-05 + AND16 + Android 15/16 HyperOS bottom IME chin fix:
+        // Listen on outerRoot so edge-to-edge IME navigation bar (hide chevron ∨ + gesture pill + switcher)
+        // sits cleanly inside our keyboard bottom chin with matching skin background and zero key overlap!
+        ViewCompat.setOnApplyWindowInsetsListener(outerRoot) { _, insets ->
+            applyWindowInsetsCompat(insets)
             insets
         }
 
@@ -500,7 +503,61 @@ class XingYuImeService : InputMethodService() {
         applySkinToContainers()
         refreshSnapshotFromNative()
         rebuildBody()
+        ViewCompat.requestApplyInsets(outerRoot)
         return outerRoot
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        if (::outerRoot.isInitialized) {
+            applySkinToContainers()
+            syncInsetsFromWindow()
+        }
+    }
+
+    private fun applyWindowInsetsCompat(insets: WindowInsetsCompat) {
+        val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+        val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+        val gestures = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures())
+        val tappable = insets.getInsets(WindowInsetsCompat.Type.tappableElement())
+        val navIgnore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            androidx.core.graphics.Insets.NONE
+        }
+        val nextLeft = maxOf(nav.left, cutout.left)
+        val nextRight = maxOf(nav.right, cutout.right)
+        val rawBottom = maxOf(nav.bottom, gestures.bottom, tappable.bottom, navIgnore.bottom)
+        // On Android 10-16 gesture-navigation phones (notably Xiaomi HyperOS / MIUI), navigationBars().bottom
+        // may report only the thin ~16-24dp gesture pill while SystemUI still draws the ∨ hide-IME and
+        // keyboard-switcher buttons in a ~44dp bottom chin. Reserve at least 44dp whenever a bottom system
+        // navigation bar is present in portrait so keys never overlap ∨ / switcher and outerRoot's kbBg
+        // seamlessly encloses the bottom system bar inside the keyboard chin.
+        val imeChinFloor = if (rawBottom > 0 && !isLandscape && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            dp(44)
+        } else {
+            0
+        }
+        val nextBottom = maxOf(rawBottom, imeChinFloor)
+        if (nextLeft != leftInsetPx || nextRight != rightInsetPx || nextBottom != bottomInsetPx) {
+            leftInsetPx = nextLeft
+            rightInsetPx = nextRight
+            bottomInsetPx = nextBottom
+            if (::rootContainer.isInitialized) {
+                rootContainer.setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
+            }
+        }
+    }
+
+    private fun syncInsetsFromWindow() {
+        if (!::outerRoot.isInitialized) return
+        val w = window?.window
+        val rootInsets = ViewCompat.getRootWindowInsets(outerRoot)
+            ?: w?.decorView?.let { ViewCompat.getRootWindowInsets(it) }
+        if (rootInsets != null) {
+            applyWindowInsetsCompat(rootInsets)
+        }
+        ViewCompat.requestApplyInsets(outerRoot)
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -575,6 +632,10 @@ class XingYuImeService : InputMethodService() {
                 currentSnapshot = res.snapshot
                 currentRevision = res.revision
             }
+        }
+        if (::outerRoot.isInitialized) {
+            applySkinToContainers()
+            syncInsetsFromWindow()
         }
         renderTopArea()
         if (sensitiveField) {
@@ -747,7 +808,11 @@ class XingYuImeService : InputMethodService() {
         // AND24: shift_commit_ascii lives under settings.hotkeys!
         val hotkeysObj = settingsObj?.optJSONObject("hotkeys")
         shiftCommitAscii = hotkeysObj?.optBoolean("shift_commit_ascii", true) ?: true
+        val apObj = settingsObj?.optJSONObject("appearance")
+        showCommentBadges = apObj?.optBoolean("show_comment_badges", false) ?: false
         val inpObj = settingsObj?.optJSONObject("input")
+        partialCommitBrackets = inpObj?.optBoolean("partial_commit_brackets", true) ?: true
+        symbolPairCompletion = inpObj?.optBoolean("symbol_pair_completion", false) ?: false
         mobileLayout = inpObj?.optString("mobile_layout", "qwerty") ?: "qwerty"
         keyboardHeightMode = inpObj?.optString("keyboard_height", "normal") ?: "normal"
         oneHandedMode = inpObj?.optString("one_handed_mode", "off") ?: "off"
@@ -840,8 +905,23 @@ class XingYuImeService : InputMethodService() {
         } else {
             ColorUtils.blendARGB(skin.panelBg, Color.parseColor("#CBD5E1"), 0.24f)
         }
+        if (::outerRoot.isInitialized) {
+            outerRoot.setBackgroundColor(kbBg)
+        }
         rootContainer.setBackgroundColor(kbBg)
         topHeaderBar.setBackgroundColor(skin.panelBg)
+        window?.window?.let { w ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+            } else {
+                @Suppress("DEPRECATION")
+                w.navigationBarColor = kbBg
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                w.isNavigationBarContrastEnforced = false
+            }
+            WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightNavigationBars = !skin.isDark
+        }
     }
 
     private fun buildIdleToolbar(): LinearLayout {
@@ -856,7 +936,23 @@ class XingYuImeService : InputMethodService() {
             setPadding(dp(4), dp(2), dp(4), dp(2))
         }
 
-        modeBadgeBtn = makeToolbarPill("中") { if (!sensitiveField) toggleModeCmd(0) }
+        modeBadgeBtn = makeToolbarPill("中") {
+            if (!sensitiveField) {
+                when (currentSnapshot?.modeBadge) {
+                    "名" -> toggleModeCmd(6)
+                    "拆" -> toggleModeCmd(7)
+                    else -> toggleModeCmd(0)
+                }
+            }
+        }.apply {
+            setOnLongClickListener {
+                if (!sensitiveField) {
+                    performHaptic(it)
+                    showQuickModeMenu()
+                }
+                true
+            }
+        }
         twBadgeBtn = makeToolbarPill("繁") { if (!sensitiveField) toggleModeCmd(1) }
         jaBadgeBtn = makeToolbarPill("あ") { if (!sensitiveField) toggleModeCmd(2) }
         val layBtn = makeToolbarPill(if (mobileLayout == "t9") "26" else "九") {
@@ -1237,7 +1333,9 @@ class XingYuImeService : InputMethodService() {
         preeditTextView = TextView(this).apply {
             typeface = Typeface.DEFAULT
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            isSingleLine = true
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         selectFirstBtn = makeBoundPartialChip("首字", '[')
@@ -1434,7 +1532,7 @@ class XingYuImeService : InputMethodService() {
         preeditTextView.setTextColor(skin.preeditText)
 
         val isJa = snap.isJaMode
-        val cnChipVis = if (isJa) View.GONE else View.VISIBLE
+        val cnChipVis = if (!isJa && partialCommitBrackets) View.VISIBLE else View.GONE
         val jaChipVis = if (isJa) View.VISIBLE else View.GONE
         if (selectFirstBtn.visibility != cnChipVis) selectFirstBtn.visibility = cnChipVis
         if (selectLastBtn.visibility != cnChipVis) selectLastBtn.visibility = cnChipVis
@@ -1540,14 +1638,10 @@ class XingYuImeService : InputMethodService() {
             if (idx < cands.size) {
                 val cand = cands[idx]
                 val isHi = idx == snap.highlightedIndex
-                val label = buildString {
-                    append(cand.text)
-                    if (cand.isPinned) append("•")
-                    if (cand.comment.isNotBlank()) {
-                        append(" ")
-                        append(cand.comment)
-                    }
-                }
+                val showComment = cand.comment.isNotBlank() && (
+                    showCommentBadges || snap.chaifenActive || cand.kind == "ai_mixed" || cand.kind == "radical" || cand.kind == "ja_convert"
+                )
+                val label = if (showComment) "${cand.text} ${cand.comment}" else cand.text
                 if (revChanged || st.lastText != label) {
                     st.downValid = false
                 }
@@ -1614,7 +1708,12 @@ class XingYuImeService : InputMethodService() {
         val isEn = sensitiveField || (snap?.isAsciiMode == true)
         val isTw = !isEn && (snap?.isTraditional == true) && (snap?.isJaMode != true)
         val isJa = !isEn && (snap?.isJaMode == true)
-        modeBadgeBtn.text = if (isEn) "英" else "中"
+        modeBadgeBtn.text = when {
+            isEn -> "英"
+            snap?.modeBadge == "名" -> "名"
+            snap?.modeBadge == "拆" -> "拆"
+            else -> "中"
+        }
         layoutTogglePill?.text = if (mobileLayout == "t9") "26" else "九"
         oneHandTogglePill?.text = when {
             isLandscape -> "单手"
@@ -1677,6 +1776,11 @@ class XingYuImeService : InputMethodService() {
                 setOnClickListener {
                     performHaptic(it)
                     commitDirectText(acc)
+                    if (shiftState == 1) {
+                        shiftState = 0
+                        shiftIsAuto = false
+                        updateLettersKeyboardDynamicLabels()
+                    }
                     inlineAccentTarget = null
                     renderInlineAccentStrip()
                 }
@@ -1875,7 +1979,7 @@ class XingYuImeService : InputMethodService() {
                     isSpecial = isKey1,
                     cornerHint = digit.toString(),
                     showPopup = !isKey1,
-                    onLongPress = { commitDirectText(digit.toString()) }
+                    onLongPress = { handleEngineDigitKey(('0'.code + digit).toChar()) }
                 ) {
                     if (isKey1) {
                         if (currentSnapshot?.isComposing == true) {
@@ -1966,6 +2070,10 @@ class XingYuImeService : InputMethodService() {
         t9EnterBtn?.let { btn ->
             val lbl = resolveEnterLabel()
             if (!btn.text.contentEquals(lbl)) btn.text = lbl
+        }
+        spaceKeyBtn?.let { btn ->
+            val spLbl = if (snap?.isTraditional == true) "星语 · 九宫格(繁)" else "星语 · 九宫格"
+            if (!btn.text.contentEquals(spLbl)) btn.text = spLbl
         }
         val list = t9SidebarList ?: return
         list.removeAllViews()
@@ -2097,7 +2205,7 @@ class XingYuImeService : InputMethodService() {
         val renderedRev = currentRevision
         snap.candidates.forEachIndexed { idx, cand ->
             val cell = TextView(this).apply {
-                text = if (cand.isPinned) "${cand.text}•" else cand.text
+                text = cand.text
                 typeface = Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
@@ -2295,17 +2403,9 @@ class XingYuImeService : InputMethodService() {
         rows.forEach { r ->
             box.addView(makeKeyRow().apply {
                 r.forEach { sym ->
+                    val explicitHalfWidthOnZh = numbersAsciiSubPage || (!isEn && (sym == "." || sym == ":"))
                     addView(makeKeyButton(sym, 1f) {
-                        // AND02 + AUX01C: Route ';' and '\'' while composing, '-' only in Japanese mode,
-                        // and '/' while composing in Shuangpin for Xiaohe aux shape filtering (`ui/o`)!
-                        val snap = currentSnapshot
-                        val routeToEngine = !sensitiveField && snap?.isComposing == true &&
-                            (sym == ";" || sym == "'" || sym == "/" || (sym == "-" && snap.isJaMode))
-                        if (routeToEngine) {
-                            sendNativeKey(sym[0].code, 0, fallbackText = sym)
-                        } else {
-                            commitDirectText(sym)
-                        }
+                        handleNumbersSymbolKey(sym, explicitHalfWidthOnZh)
                     })
                 }
             })
@@ -2349,26 +2449,38 @@ class XingYuImeService : InputMethodService() {
             })
         }
         box.addView(makeKeyRow().apply {
-            addView(makeKeyButton("返回键盘", 1.8f, isPrimary = true) {
+            addView(makeKeyButton("返回", 1.3f, isPrimary = true) {
                 panelMode = PanelMode.LETTERS
                 rebuildBody()
             })
-            addView(makeKeyButton("123", 1.2f, isSpecial = true) {
+            addView(makeKeyButton("123", 1.0f, isSpecial = true) {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
+            addView(makeKeyButton("人名", 1.05f, isSpecial = true) {
+                if (!sensitiveField) {
+                    panelMode = PanelMode.LETTERS
+                    toggleModeCmd(6)
+                }
+            })
+            addView(makeKeyButton("U拆", 1.05f, isSpecial = true) {
+                if (!sensitiveField) {
+                    panelMode = PanelMode.LETTERS
+                    toggleModeCmd(7)
+                }
+            })
             // AND12: Direct entry to full native accented-letter picker (ă, ě, ı, ű, é, ö, ü, ñ, ß...)
-            addView(makeKeyButton("变音 é", 1.4f, isSpecial = true) {
+            addView(makeKeyButton("变音é", 1.15f, isSpecial = true) {
                 if (!sensitiveField) {
                     panelMode = PanelMode.LETTERS
                     toggleModeCmd(4)
                 }
             })
-            addView(makeKeyButton("😊 表情", 1.5f, isSpecial = true) {
+            addView(makeKeyButton("😊", 0.9f, isSpecial = true) {
                 panelMode = PanelMode.EMOJI
                 rebuildBody()
             })
-            addView(makeBackspaceButton(1.3f))
+            addView(makeBackspaceButton(1.1f))
         })
         return box
     }
@@ -2435,7 +2547,7 @@ class XingYuImeService : InputMethodService() {
         // on a/c/n/s long-press, long-press "符", and the "变音 é" button inside the symbols panel!
         val longAction: (() -> Unit)? = when {
             topDigit != null -> {
-                { commitDirectText(topDigit) }
+                { handleEngineDigitKey(topDigit[0]) }
             }
             hasAccent -> {
                 {
@@ -2444,7 +2556,7 @@ class XingYuImeService : InputMethodService() {
                 }
             }
             longSym != null -> {
-                { commitDirectText(longSym) }
+                { handleNumbersSymbolKey(longSym, false) }
             }
             else -> null
         }
@@ -2812,6 +2924,232 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
+    private fun handleEngineDigitKey(digit: Char) {
+        mainHandler.removeCallbacks(aiPoller)
+        if (nativeHandle == 0L || sensitiveField) {
+            commitDirectText(digit.toString())
+            return
+        }
+        val isT9Chinese = (mobileLayout == "t9") &&
+            (currentSnapshot?.isAsciiMode != true) &&
+            (currentSnapshot?.isJaMode != true)
+        if (!flushComposingBeforeDirect()) return
+        if (isT9Chinese) {
+            lastEnSpaceMs = 0L
+            lastEnSpacePos = -1
+            lastEnSpaceContext = null
+            expectedSelfSpaceSel = -1
+            expectedSelfCommitSels.clear()
+            safeIc { it.commitText(digit.toString(), 1) }
+            val raw = runCatching {
+                XingYuNative.candidateAction(nativeHandle, "literal_digit", "", "", "", 1, "")
+            }.getOrNull()
+            if (raw != null) {
+                val res = XingYuCoreHolder.parseKeyResult(raw)
+                if (res.snapshot != null) {
+                    currentSnapshot = res.snapshot
+                    if (res.revision > 0L) currentRevision = res.revision
+                    renderTopArea()
+                }
+            }
+            return
+        }
+        sendNativeKey(digit.code, 0, fallbackText = digit.toString())
+    }
+
+    private fun handleNumbersSymbolKey(sym: String, explicitHalfWidthOnZh: Boolean) {
+        mainHandler.removeCallbacks(aiPoller)
+        if (sym.isEmpty()) return
+        if (nativeHandle == 0L || sensitiveField) {
+            commitDirectText(sym)
+            return
+        }
+        val snap = currentSnapshot
+        if (snap?.isComposing == true &&
+            (sym == ";" || sym == "'" || sym == "/" || (sym == "-" && snap.isJaMode))
+        ) {
+            sendNativeKey(sym[0].code, 0, fallbackText = sym)
+            return
+        }
+        if (sym.length == 1 && sym[0] in '0'..'9') {
+            handleEngineDigitKey(sym[0])
+            return
+        }
+        if (explicitHalfWidthOnZh || snap?.isAsciiMode == true) {
+            commitDirectText(sym)
+            return
+        }
+        if (sym == "「") {
+            commitDirectText(if (symbolPairCompletion) "「」" else "「")
+            return
+        }
+        val trig: Char? = when (sym) {
+            "，", "," -> ','
+            "。", "." -> '.'
+            "？", "?" -> '?'
+            "！", "!" -> '!'
+            "：", ":" -> ':'
+            "；", ";" -> ';'
+            "（", "(" -> '('
+            "【", "[" -> '['
+            "《", "<" -> '<'
+            "“", "\"" -> '"'
+            "、" -> '\\'
+            else -> null
+        }
+        if (trig != null) {
+            if (!flushComposingBeforeDirect()) return
+            sendNativeKey(trig.code, 0, fallbackText = sym)
+            return
+        }
+        commitDirectText(sym)
+    }
+
+    private fun showQuickModeMenu() {
+        if (sensitiveField || !::rootContainer.isInitialized || !rootContainer.isAttachedToWindow || !isInputViewShown) return
+        val snap = currentSnapshot
+        val entries = listOf(
+            (if (snap?.modeBadge == "名") "✓ 退出人名模式" else "👤 人名模式（搜狗式）") to { toggleModeCmd(6) },
+            (if (snap?.modeBadge == "拆") "✓ 退出 U 拆字/笔画模式" else "🔎 U 拆字 / 笔画反查") to { toggleModeCmd(7) },
+            (if (snap?.isAsciiPunct == true) "标点：当前半角 → 切为中文全角" else "标点：当前全角 → 切为英文半角") to { toggleModeCmd(3) },
+            (if (snap?.isFullShape == true) "字符：当前全角 → 切为半角" else "字符：当前半角 → 切为全角") to { toggleModeCmd(5) },
+            "变音字母面板 (é / ü / ñ)" to { toggleModeCmd(4) },
+        )
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("星语快捷模式")
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which ->
+                entries.getOrNull(which)?.second?.invoke()
+            }
+            .create()
+        safeDismissCandidateDialog()
+        val token = rootContainer.windowToken ?: window?.window?.attributes?.token
+        if (token != null) {
+            dialog.window?.let { w ->
+                val lp = w.attributes
+                lp.token = token
+                lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG
+                w.attributes = lp
+                w.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+            }
+            dialog.setOnDismissListener { if (activeCandidateDialog === dialog) activeCandidateDialog = null }
+            activeCandidateDialog = dialog
+            runCatching { dialog.show() }.onFailure { activeCandidateDialog = null }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event == null || nativeHandle == 0L || sensitiveField) {
+            return super.onKeyDown(keyCode, event)
+        }
+        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+            if (event.repeatCount == 0 && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                hwShiftDownAlone = true
+                hwShiftDownKeyCode = keyCode
+                hwShiftDownTimeMs = SystemClock.uptimeMillis()
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+        hwShiftDownAlone = false
+
+        val ctrl = event.isCtrlPressed
+        val shift = event.isShiftPressed
+        val capsLock = event.isCapsLockOn
+        val alt = event.isAltPressed
+        val meta = event.isMetaPressed
+        if (meta || alt) return super.onKeyDown(keyCode, event)
+
+        val snap = currentSnapshot
+        val composing = snap?.isComposing == true
+        if (ctrl && shift) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_R -> { toggleModeCmd(6); return true }
+                KeyEvent.KEYCODE_F -> { toggleModeCmd(1); return true }
+                KeyEvent.KEYCODE_J -> { toggleModeCmd(2); return true }
+                KeyEvent.KEYCODE_APOSTROPHE -> { toggleModeCmd(4); return true }
+            }
+        }
+        if (ctrl && !shift && keyCode == KeyEvent.KEYCODE_SPACE) {
+            toggleModeCmd(0)
+            return true
+        }
+        if (ctrl && !shift && keyCode == KeyEvent.KEYCODE_PERIOD) {
+            toggleModeCmd(3)
+            return true
+        }
+        if (ctrl && !shift && composing && keyCode == KeyEvent.KEYCODE_C &&
+            !snap!!.isJaMode && snap.rawInput != "/ac" &&
+            snap.modeBadge != "名" && snap.modeBadge != "拆"
+        ) {
+            val mask = (1 shl 2) or (if (capsLock) (1 shl 1) else 0)
+            val raw = runCatching { XingYuNative.processKey(nativeHandle, 'c'.code, mask, false) }.getOrNull()
+            if (raw != null) {
+                val res = XingYuCoreHolder.parseKeyResult(raw)
+                if (res.handled) {
+                    applyKeyResult(res)
+                    return true
+                }
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+        if (ctrl) return super.onKeyDown(keyCode, event)
+
+        when (keyCode) {
+            KeyEvent.KEYCODE_TAB -> if (composing && aiEnabledInSettings && !noPersonalizedLearning) {
+                triggerAiMixedInput()
+                return true
+            }
+            KeyEvent.KEYCODE_SPACE -> if (composing) {
+                handleSpaceKey(snap, currentRevision)
+                return true
+            }
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (composing) {
+                sendNativeKey(0xFF0D, 0)
+                return true
+            }
+            KeyEvent.KEYCODE_DEL -> if (composing) {
+                sendNativeKey(0xFF08, 0)
+                return true
+            }
+            KeyEvent.KEYCODE_ESCAPE -> if (composing) {
+                sendNativeKey(0xFF1B, 0)
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> if (composing) { sendNativeKey(0xFF51, 0); return true }
+            KeyEvent.KEYCODE_DPAD_UP -> if (composing) { sendNativeKey(0xFF52, 0); return true }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> if (composing) { sendNativeKey(0xFF53, 0); return true }
+            KeyEvent.KEYCODE_DPAD_DOWN -> if (composing) { sendNativeKey(0xFF54, 0); return true }
+            KeyEvent.KEYCODE_PAGE_UP -> if (composing) { sendNativeKey(0xFF55, 0); return true }
+            KeyEvent.KEYCODE_PAGE_DOWN -> if (composing) { sendNativeKey(0xFF56, 0); return true }
+        }
+        val uni = event.unicodeChar
+        if (uni in 0x21..0x7E) {
+            if (snap?.isAsciiMode == true && !composing) {
+                return super.onKeyDown(keyCode, event)
+            }
+            val mask = (if (shift) 1 else 0) or (if (capsLock) 2 else 0)
+            sendNativeKey(uni, mask, fallbackText = uni.toChar().toString())
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && nativeHandle != 0L && !sensitiveField &&
+            (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT)
+        ) {
+            val wasAlone = hwShiftDownAlone && keyCode == hwShiftDownKeyCode &&
+                (SystemClock.uptimeMillis() - hwShiftDownTimeMs) < 400L
+            hwShiftDownAlone = false
+            if (wasAlone) {
+                val raw = runCatching { XingYuNative.shiftTap(nativeHandle) }.getOrNull()
+                if (raw != null) {
+                    applyKeyResult(XingYuCoreHolder.parseKeyResult(raw))
+                }
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     private fun handleLetterTap(ch: Char) {
         mainHandler.removeCallbacks(aiPoller)
         inlineAccentTarget = null
@@ -2828,7 +3166,7 @@ class XingYuImeService : InputMethodService() {
             }
             return
         }
-        val mask = if (ch.isUpperCase()) 1 else 0
+        val mask = if (shiftState == 2) (1 shl 1) else if (ch.isUpperCase()) 1 else 0
         // AND01: Safe direct fallback when native engine leaves printable ASCII unhandled (e.g. Shift+A idle or 64-byte cap)
         sendNativeKey(ch.code, mask, fallbackText = ch.toString())
         if (shiftState == 1) {

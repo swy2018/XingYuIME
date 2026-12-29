@@ -87,6 +87,7 @@ pub enum CandidateSource {
     Ai(String),
     CustomPhrase(String),
     Accent(String),
+    SpecialOverlay(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +101,8 @@ pub struct CompositionSnapshot {
     pub is_full_shape: bool,
     pub is_traditional: bool,
     pub is_ja_mode: bool,
+    #[serde(default)]
+    pub chaifen_active: bool,
     pub preedit: String,
     pub raw_input: String,
     pub cursor_pos: i32,
@@ -552,6 +555,7 @@ impl RimeEngine {
         rime_is_last_page: bool,
         page_minus_equal: bool,
         page_comma_period: bool,
+        page_brackets: bool,
         is_ja_mode: bool,
     ) -> bool {
         if native_page_no == 0 {
@@ -646,6 +650,7 @@ impl RimeEngine {
                     rime_is_last_page,
                     false,
                     false,
+                    false,
                     is_ja_mode,
                 )
             }
@@ -662,6 +667,22 @@ impl RimeEngine {
                     overflow_pages,
                     native_page_no,
                     rime_is_last_page,
+                    false,
+                    false,
+                    false,
+                    is_ja_mode,
+                )
+            }
+            k if page_brackets && (k == b'[' as i32 || k == b']' as i32) => {
+                let nav = if k == b'[' as i32 { 0xFF55 } else { 0xFF56 };
+                self.handle_display_nav(
+                    nav,
+                    page_size,
+                    cur_page_len,
+                    overflow_pages,
+                    native_page_no,
+                    rime_is_last_page,
+                    false,
                     false,
                     false,
                     is_ja_mode,
@@ -1202,6 +1223,7 @@ impl RimeEngine {
                     is_full_shape: false,
                     is_traditional: false,
                     is_ja_mode: false,
+                    chaifen_active: false,
                     preedit: String::new(),
                     raw_input: String::new(),
                     cursor_pos: 0,
@@ -1276,6 +1298,7 @@ impl RimeEngine {
                     is_full_shape,
                     is_traditional,
                     is_ja_mode,
+                    chaifen_active: false,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
                     raw_input: "/ac".into(),
                     cursor_pos: 0,
@@ -1448,6 +1471,7 @@ impl RimeEngine {
                 is_full_shape,
                 is_traditional,
                 is_ja_mode,
+                chaifen_active: self.get_option("chaifen_switch"),
                 preedit,
                 raw_input: raw_code,
                 cursor_pos,

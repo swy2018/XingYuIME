@@ -32,6 +32,10 @@
     <string>AppDelegate</string>
     <key>TICapsLockLanguageSwitchCapable</key>
     <true/>
+    <key>TISIconIsTemplate</key>
+    <true/>
+    <key>tsInputMethodIconFileKey</key>
+    <string>XingYuIcon.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>

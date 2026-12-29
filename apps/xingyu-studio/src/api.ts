@@ -27,6 +27,19 @@ export const api = {
     invoke<SaveOutcome<PrefRecord[]>>("clear_pref", { schemaId, code, word }),
   importLegacyRimePrefs: () =>
     invoke<SaveOutcome<[number, PrefRecord[]]>>("import_legacy_rime_prefs"),
+  exportPersonalBackupFile: () =>
+    invoke<string | null>("export_personal_backup_file"),
+  importPersonalBackupFile: (replaceSettings: boolean) =>
+    invoke<SaveOutcome<[{
+      ok: boolean;
+      prefs_applied: number;
+      prefs_ignored: number;
+      freq_entries: number;
+      bigram_entries: number;
+      phrases_total: number;
+      settings_applied: boolean;
+      missing_extra_dicts: string[];
+    }, XingYuSettings, PrefRecord[]]> | null>("import_personal_backup_file", { replaceSettings }),
   testAiHealth: (endpointUrl: string, apiToken: string) =>
     invoke<AiHealthReport>("test_ai_health", { endpointUrl, apiToken }),
   launchDirect2dDemo: () => invoke<string>("launch_direct2d_demo"),

@@ -31,8 +31,10 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let isComposing: Bool
     public let isAsciiMode: Bool
     public let isAsciiPunct: Bool
+    public let isFullShape: Bool
     public let isTraditional: Bool
     public let isJaMode: Bool
+    public let chaifenActive: Bool
     public let preedit: String
     public let rawInput: String
     public let cursorPos: Int
@@ -55,8 +57,10 @@ public struct CompositionSnapshot: Codable, Equatable {
         case isComposing = "is_composing"
         case isAsciiMode = "is_ascii_mode"
         case isAsciiPunct = "is_ascii_punct"
+        case isFullShape = "is_full_shape"
         case isTraditional = "is_traditional"
         case isJaMode = "is_ja_mode"
+        case chaifenActive = "chaifen_active"
         case preedit
         case rawInput = "raw_input"
         case cursorPos = "cursor_pos"
@@ -81,8 +85,10 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.isComposing = try c.decode(Bool.self, forKey: .isComposing)
         self.isAsciiMode = try c.decode(Bool.self, forKey: .isAsciiMode)
         self.isAsciiPunct = try c.decode(Bool.self, forKey: .isAsciiPunct)
+        self.isFullShape = (try? c.decode(Bool.self, forKey: .isFullShape)) ?? false
         self.isTraditional = try c.decode(Bool.self, forKey: .isTraditional)
         self.isJaMode = try c.decode(Bool.self, forKey: .isJaMode)
+        self.chaifenActive = (try? c.decode(Bool.self, forKey: .chaifenActive)) ?? false
         self.preedit = try c.decode(String.self, forKey: .preedit)
         self.rawInput = try c.decode(String.self, forKey: .rawInput)
         self.cursorPos = try c.decode(Int.self, forKey: .cursorPos)
@@ -139,7 +145,9 @@ public struct KeyResult: Codable {
 public struct ResolvedSkin: Codable, Equatable {
     public let id: String
     public let name: String
+    public let mode: String
     public let fillStyle: String
+    public let gradientAngle: Double
     public let panelBg: String
     public let panelBg2: String
     public let panelBorder: String
@@ -154,17 +162,35 @@ public struct ResolvedSkin: Codable, Equatable {
     public let hiliteText: String
     public let hiliteLabel: String
     public let accentColor: String
+    public let pillBg: String
+    public let pillBorder: String
+    public let pillHoverBg: String
     public let highlightStyle: String
     public let cornerRadius: Double
     public let highlightRadius: Double
     public let borderWidth: Double
     public let panelOpacity: Double
+    public let shadowStrength: Double
+    public let paddingX: Double
+    public let paddingY: Double
+    public let orientation: String
+    public let fontFamily: String
+    public let englishFontFamily: String
+    public let fontSize: Double
+    public let fontWeight: Int
+    public let labelSameSize: Bool
+    public let labelSpacing: Double
+    public let candidateSpacing: Double
+    public let hoverToolbarEnabled: Bool
+    public let hoverDelayMs: Int
+    public let showCommentBadges: Bool
 
     // B14B: Rust ResolvedSkin serializes "skin_id" (not "id")
     enum CodingKeys: String, CodingKey {
         case id = "skin_id"
-        case name
+        case name, mode
         case fillStyle = "fill_style"
+        case gradientAngle = "gradient_angle"
         case panelBg = "panel_bg"
         case panelBg2 = "panel_bg2"
         case panelBorder = "panel_border"
@@ -179,11 +205,103 @@ public struct ResolvedSkin: Codable, Equatable {
         case hiliteText = "hilite_text"
         case hiliteLabel = "hilite_label"
         case accentColor = "accent_color"
+        case pillBg = "pill_bg"
+        case pillBorder = "pill_border"
+        case pillHoverBg = "pill_hover_bg"
         case highlightStyle = "highlight_style"
         case cornerRadius = "corner_radius"
         case highlightRadius = "highlight_radius"
         case borderWidth = "border_width"
         case panelOpacity = "panel_opacity"
+        case shadowStrength = "shadow_strength"
+        case paddingX = "padding_x"
+        case paddingY = "padding_y"
+        case orientation
+        case fontFamily = "font_family"
+        case englishFontFamily = "english_font_family"
+        case fontSize = "font_size"
+        case fontWeight = "font_weight"
+        case labelSameSize = "label_same_size"
+        case labelSpacing = "label_spacing"
+        case candidateSpacing = "candidate_spacing"
+        case hoverToolbarEnabled = "hover_toolbar_enabled"
+        case hoverDelayMs = "hover_delay_ms"
+        case showCommentBadges = "show_comment_badges"
+    }
+
+    public init(
+        id: String, name: String, mode: String = "light", fillStyle: String, gradientAngle: Double = 135,
+        panelBg: String, panelBg2: String, panelBorder: String, dividerColor: String, dividerVisible: Bool,
+        preeditText: String, textColor: String, labelColor: String, commentColor: String,
+        hiliteBg: String, hiliteBorder: String, hiliteText: String, hiliteLabel: String,
+        accentColor: String, pillBg: String = "#FFFFFF", pillBorder: String = "#CBD5E1", pillHoverBg: String = "#EFF6FF",
+        highlightStyle: String, cornerRadius: Double, highlightRadius: Double, borderWidth: Double,
+        panelOpacity: Double, shadowStrength: Double = 0.2, paddingX: Double = 12, paddingY: Double = 9,
+        orientation: String = "horizontal", fontFamily: String = "system", englishFontFamily: String = "system",
+        fontSize: Double = 14.5, fontWeight: Int = 400, labelSameSize: Bool = false,
+        labelSpacing: Double = 3, candidateSpacing: Double = 8,
+        hoverToolbarEnabled: Bool = true, hoverDelayMs: Int = 140, showCommentBadges: Bool = false
+    ) {
+        self.id = id; self.name = name; self.mode = mode; self.fillStyle = fillStyle; self.gradientAngle = gradientAngle
+        self.panelBg = panelBg; self.panelBg2 = panelBg2; self.panelBorder = panelBorder
+        self.dividerColor = dividerColor; self.dividerVisible = dividerVisible
+        self.preeditText = preeditText; self.textColor = textColor; self.labelColor = labelColor; self.commentColor = commentColor
+        self.hiliteBg = hiliteBg; self.hiliteBorder = hiliteBorder; self.hiliteText = hiliteText; self.hiliteLabel = hiliteLabel
+        self.accentColor = accentColor; self.pillBg = pillBg; self.pillBorder = pillBorder; self.pillHoverBg = pillHoverBg
+        self.highlightStyle = highlightStyle; self.cornerRadius = cornerRadius; self.highlightRadius = highlightRadius
+        self.borderWidth = borderWidth; self.panelOpacity = panelOpacity; self.shadowStrength = shadowStrength
+        self.paddingX = paddingX; self.paddingY = paddingY; self.orientation = orientation
+        self.fontFamily = fontFamily; self.englishFontFamily = englishFontFamily
+        self.fontSize = fontSize; self.fontWeight = fontWeight; self.labelSameSize = labelSameSize
+        self.labelSpacing = labelSpacing; self.candidateSpacing = candidateSpacing
+        self.hoverToolbarEnabled = hoverToolbarEnabled; self.hoverDelayMs = hoverDelayMs
+        self.showCommentBadges = showCommentBadges
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fb = ResolvedSkin.fallback
+        self.id = (try? c.decode(String.self, forKey: .id)) ?? fb.id
+        self.name = (try? c.decode(String.self, forKey: .name)) ?? fb.name
+        self.mode = (try? c.decode(String.self, forKey: .mode)) ?? fb.mode
+        self.fillStyle = (try? c.decode(String.self, forKey: .fillStyle)) ?? fb.fillStyle
+        self.gradientAngle = (try? c.decode(Double.self, forKey: .gradientAngle)) ?? fb.gradientAngle
+        self.panelBg = (try? c.decode(String.self, forKey: .panelBg)) ?? fb.panelBg
+        self.panelBg2 = (try? c.decode(String.self, forKey: .panelBg2)) ?? fb.panelBg2
+        self.panelBorder = (try? c.decode(String.self, forKey: .panelBorder)) ?? fb.panelBorder
+        self.dividerColor = (try? c.decode(String.self, forKey: .dividerColor)) ?? fb.dividerColor
+        self.dividerVisible = (try? c.decode(Bool.self, forKey: .dividerVisible)) ?? fb.dividerVisible
+        self.preeditText = (try? c.decode(String.self, forKey: .preeditText)) ?? fb.preeditText
+        self.textColor = (try? c.decode(String.self, forKey: .textColor)) ?? fb.textColor
+        self.labelColor = (try? c.decode(String.self, forKey: .labelColor)) ?? fb.labelColor
+        self.commentColor = (try? c.decode(String.self, forKey: .commentColor)) ?? fb.commentColor
+        self.hiliteBg = (try? c.decode(String.self, forKey: .hiliteBg)) ?? fb.hiliteBg
+        self.hiliteBorder = (try? c.decode(String.self, forKey: .hiliteBorder)) ?? fb.hiliteBorder
+        self.hiliteText = (try? c.decode(String.self, forKey: .hiliteText)) ?? fb.hiliteText
+        self.hiliteLabel = (try? c.decode(String.self, forKey: .hiliteLabel)) ?? fb.hiliteLabel
+        self.accentColor = (try? c.decode(String.self, forKey: .accentColor)) ?? fb.accentColor
+        self.pillBg = (try? c.decode(String.self, forKey: .pillBg)) ?? self.panelBg
+        self.pillBorder = (try? c.decode(String.self, forKey: .pillBorder)) ?? self.panelBorder
+        self.pillHoverBg = (try? c.decode(String.self, forKey: .pillHoverBg)) ?? self.hiliteBg
+        self.highlightStyle = (try? c.decode(String.self, forKey: .highlightStyle)) ?? fb.highlightStyle
+        self.cornerRadius = (try? c.decode(Double.self, forKey: .cornerRadius)) ?? fb.cornerRadius
+        self.highlightRadius = (try? c.decode(Double.self, forKey: .highlightRadius)) ?? fb.highlightRadius
+        self.borderWidth = (try? c.decode(Double.self, forKey: .borderWidth)) ?? fb.borderWidth
+        self.panelOpacity = (try? c.decode(Double.self, forKey: .panelOpacity)) ?? fb.panelOpacity
+        self.shadowStrength = (try? c.decode(Double.self, forKey: .shadowStrength)) ?? fb.shadowStrength
+        self.paddingX = (try? c.decode(Double.self, forKey: .paddingX)) ?? fb.paddingX
+        self.paddingY = (try? c.decode(Double.self, forKey: .paddingY)) ?? fb.paddingY
+        self.orientation = (try? c.decode(String.self, forKey: .orientation)) ?? fb.orientation
+        self.fontFamily = (try? c.decode(String.self, forKey: .fontFamily)) ?? fb.fontFamily
+        self.englishFontFamily = (try? c.decode(String.self, forKey: .englishFontFamily)) ?? fb.englishFontFamily
+        self.fontSize = (try? c.decode(Double.self, forKey: .fontSize)) ?? fb.fontSize
+        self.fontWeight = (try? c.decode(Int.self, forKey: .fontWeight)) ?? fb.fontWeight
+        self.labelSameSize = (try? c.decode(Bool.self, forKey: .labelSameSize)) ?? fb.labelSameSize
+        self.labelSpacing = (try? c.decode(Double.self, forKey: .labelSpacing)) ?? fb.labelSpacing
+        self.candidateSpacing = (try? c.decode(Double.self, forKey: .candidateSpacing)) ?? fb.candidateSpacing
+        self.hoverToolbarEnabled = (try? c.decode(Bool.self, forKey: .hoverToolbarEnabled)) ?? fb.hoverToolbarEnabled
+        self.hoverDelayMs = (try? c.decode(Int.self, forKey: .hoverDelayMs)) ?? fb.hoverDelayMs
+        self.showCommentBadges = (try? c.decode(Bool.self, forKey: .showCommentBadges)) ?? fb.showCommentBadges
     }
 
     public static let fallback = ResolvedSkin(
@@ -238,6 +356,9 @@ public struct ResolvedSkinPalette: Equatable {
     public let hiliteLabel: Color
     public let accentColor: Color
     public let accentBadgeBg: Color
+    public let pillBg: Color
+    public let pillBorder: Color
+    public let pillHoverBg: Color
     public let keyboardShellBg: Color
     public let keyCapNormal: Color
     public let keyCapSpecial: Color
@@ -264,6 +385,9 @@ public struct ResolvedSkinPalette: Equatable {
         self.hiliteLabel = HexColor.swiftUI(skin.hiliteLabel)
         self.accentColor = HexColor.swiftUI(skin.accentColor)
         self.accentBadgeBg = HexColor.swiftUI(skin.accentColor, opacityMultiplier: 0.14)
+        self.pillBg = HexColor.swiftUI(skin.pillBg, opacityMultiplier: skin.panelOpacity)
+        self.pillBorder = HexColor.swiftUI(skin.pillBorder)
+        self.pillHoverBg = HexColor.swiftUI(skin.pillHoverBg)
         self.keyboardShellBg = dark
             ? opaqueBg.opacity(0.95)
             : Color(.sRGB, red: 0.84, green: 0.86, blue: 0.90, opacity: 1.0)
@@ -677,6 +801,37 @@ public final class XingYuEngine {
     public func aiHealth() -> [String: Any] {
         guard let h = handle else { return ["reachable": false] }
         return decodeJsonDict(xingyu_ai_health(h))
+    }
+
+    public func activePrefsList() -> [[String: Any]] {
+        guard let h = handle else { return [] }
+        return Self.withCStringData(xingyu_get_active_prefs_json(h), default: []) { data in
+            (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        }
+    }
+
+    public func importLegacyRimePrefs(dir: String) -> Int {
+        guard let h = handle else { return -1 }
+        return dir.withCString { cstr in
+            Int(xingyu_import_legacy_rime_prefs(h, cstr))
+        }
+    }
+
+    public func exportPersonalBackupJson(platform: String) -> String? {
+        guard let h = handle else { return nil }
+        guard let ptr = platform.withCString({ p in xingyu_export_personal_backup_json(h, p) }) else {
+            return nil
+        }
+        defer { xingyu_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func importPersonalBackupJson(_ json: String, replaceSettings: Bool = true) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "引擎未初始化"] }
+        let ptr = json.withCString { cstr in
+            xingyu_import_personal_backup_json(h, cstr, replaceSettings ? 1 : 0)
+        }
+        return decodeJsonDict(ptr)
     }
 
     public func syncNow() -> [String: Any] {

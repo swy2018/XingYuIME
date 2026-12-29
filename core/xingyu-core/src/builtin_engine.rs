@@ -1402,7 +1402,7 @@ fn decode_shuangpin_pair(scheme: &str, c1: char, c2: char) -> Option<String> {
 }
 
 /// SP05/SP06: Segment Shuangpin respecting explicit `'` separators and tracking exact decoded byte spans.
-fn decode_shuangpin(
+pub(crate) fn decode_shuangpin(
     scheme: &str,
     raw: &str,
     last_initial_enabled: bool,
@@ -1452,7 +1452,7 @@ fn decode_shuangpin(
 
 /// QP01: Dynamic-programming optimal Quanpin syllable segmenter.
 /// Guarantees complete valid syllable paths win over greedy traps (e.g. `yinguo` -> `yin guo`, never `ying u o`).
-fn segment_quanpin(raw: &str) -> Vec<String> {
+pub(crate) fn segment_quanpin(raw: &str) -> Vec<String> {
     let lex = lexicon();
     let clean: String = raw
         .chars()
@@ -1703,6 +1703,17 @@ fn to_full_width(ch: char) -> char {
     }
 }
 
+pub(crate) struct UserFreqStateSnapshot {
+    user_freq: HashMap<String, u32>,
+    user_freq_updated_at_ms: i64,
+    dirty_freq: bool,
+    pending_freq_writes: u32,
+    user_bigrams: HashMap<String, u32>,
+    dirty_bigrams: bool,
+    async_bigrams_pending: bool,
+    async_bigrams_seq: u64,
+}
+
 pub struct BuiltinEngine {
     raw_buffer: String,
     /// T905: Explicitly tracks whether the active `raw_buffer` was composed via T9 9-key input.
@@ -1714,6 +1725,7 @@ pub struct BuiltinEngine {
     is_full_shape: bool,
     is_traditional: bool,
     is_ja_mode: bool,
+    chaifen_on: bool,
     accent_mode: bool,
     accent_filter: Option<char>,
     accent_restore_ascii: bool,
@@ -1835,6 +1847,7 @@ impl BuiltinEngine {
             is_full_shape: false,
             is_traditional: false,
             is_ja_mode: false,
+            chaifen_on: false,
             accent_mode: false,
             accent_filter: None,
             accent_restore_ascii: false,
@@ -2342,12 +2355,116 @@ impl BuiltinEngine {
         self.highlighted_index = 0;
     }
 
+    pub fn toggle_chaifen(&mut self) -> bool {
+        self.chaifen_on = !self.chaifen_on;
+        self.chaifen_on
+    }
+
+    pub(crate) fn top_single_chars_for_syllable(&self, syl: &str, max_chars: usize) -> Vec<String> {
+        let lex = lexicon();
+        let mut out = Vec::new();
+        if let Some(list) = lex.by_full_py.get(syl) {
+            for (t, _) in list {
+                if t.chars().count() == 1 {
+                    let s = (*t).to_string();
+                    if !out.contains(&s) {
+                        out.push(s);
+                        if out.len() >= max_chars {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn user_freq_for(&self, word: &str) -> u32 {
+        self.user_freq.get(word).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn export_user_freq_and_bigrams(
+        &self,
+    ) -> (std::collections::BTreeMap<String, u32>, std::collections::BTreeMap<String, u32>) {
+        let freq = self
+            .user_freq
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        let bigrams = self
+            .user_bigrams
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        (freq, bigrams)
+    }
+
+    pub(crate) fn merge_user_freq_and_bigrams(
+        &mut self,
+        freq: &std::collections::BTreeMap<String, u32>,
+        bigrams: &std::collections::BTreeMap<String, u32>,
+    ) -> (usize, usize) {
+        let mut freq_added = 0usize;
+        for (k, &v) in freq {
+            if k.is_empty() || k.len() > MAX_USER_FREQ_KEY_BYTES || v == 0 {
+                continue;
+            }
+            let cur = self.user_freq.entry(k.clone()).or_insert(0);
+            let next = (*cur).max(v).min(50_000);
+            if next != *cur {
+                *cur = next;
+                freq_added += 1;
+            }
+        }
+        if self.user_freq.len() > MAX_USER_FREQ_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = self.user_freq.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_FREQ_ENTRIES);
+            self.user_freq = pairs.into_iter().collect();
+        }
+        if freq_added > 0 {
+            self.dirty_freq = true;
+            self.user_freq_updated_at_ms = self
+                .user_freq_updated_at_ms
+                .max(chrono::Utc::now().timestamp_millis());
+        }
+        let mut bg_added = 0usize;
+        let incoming_bg = Self::normalize_user_bigrams_map(
+            bigrams.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        );
+        for (k, v) in incoming_bg {
+            let cur = self.user_bigrams.entry(k).or_insert(0);
+            let next = (*cur).max(v).min(50_000);
+            if next != *cur {
+                *cur = next;
+                bg_added += 1;
+            }
+        }
+        if self.user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = self.user_bigrams.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_BIGRAM_ENTRIES);
+            self.user_bigrams = pairs.into_iter().collect();
+        }
+        if bg_added > 0 {
+            self.dirty_bigrams = true;
+            self.async_bigrams_pending = true;
+            self.async_bigrams_seq = 0;
+        }
+        (freq_added, bg_added)
+    }
+
+    pub fn is_chaifen_on(&self) -> bool {
+        self.chaifen_on
+    }
+
     pub fn apply_settings(&mut self, settings: &XingYuSettings, preserved_ascii: Option<bool>) {
         let prev_ja = self.is_ja_mode;
         self.is_ascii_punct = settings.input.ascii_punct_default;
         self.is_full_shape = settings.input.full_shape_default;
         self.is_traditional = settings.input.schema_id == "wanxiang_pro_tw";
         self.is_ja_mode = settings.input.schema_id == "jaroomaji";
+        self.chaifen_on = settings.input.chaifen_default_on;
         if self.is_ja_mode != prev_ja {
             self.last_committed_word.clear();
             self.last_committed_learnable = false;
@@ -2379,6 +2496,9 @@ impl BuiltinEngine {
         }
         if prev.input.full_shape_default != next.input.full_shape_default {
             self.is_full_shape = next.input.full_shape_default;
+        }
+        if prev.input.chaifen_default_on != next.input.chaifen_default_on {
+            self.chaifen_on = next.input.chaifen_default_on;
         }
         if prev.input.schema_id != next.input.schema_id {
             let prev_ja = self.is_ja_mode;
@@ -2913,6 +3033,163 @@ impl BuiltinEngine {
 
     pub fn user_freq_path(&self) -> &Path {
         &self.user_freq_path
+    }
+
+    pub fn user_bigrams_path(&self) -> &Path {
+        &self.user_bigrams_path
+    }
+
+    pub(crate) fn snapshot_user_freq_state(&self) -> UserFreqStateSnapshot {
+        UserFreqStateSnapshot {
+            user_freq: self.user_freq.clone(),
+            user_freq_updated_at_ms: self.user_freq_updated_at_ms,
+            dirty_freq: self.dirty_freq,
+            pending_freq_writes: self.pending_freq_writes,
+            user_bigrams: self.user_bigrams.clone(),
+            dirty_bigrams: self.dirty_bigrams,
+            async_bigrams_pending: self.async_bigrams_pending,
+            async_bigrams_seq: self.async_bigrams_seq,
+        }
+    }
+
+    pub(crate) fn restore_user_freq_state(&mut self, snap: UserFreqStateSnapshot) {
+        self.user_freq = snap.user_freq;
+        self.user_freq_updated_at_ms = snap.user_freq_updated_at_ms;
+        self.dirty_freq = snap.dirty_freq;
+        self.pending_freq_writes = snap.pending_freq_writes;
+        self.user_bigrams = snap.user_bigrams;
+        self.dirty_bigrams = snap.dirty_bigrams;
+        self.async_bigrams_pending = snap.async_bigrams_pending;
+        self.async_bigrams_seq = snap.async_bigrams_seq;
+    }
+
+    /// Codex R3 B03b: Snapshot, strictly validate, merge, and flush `builtin_user_freq.json` +
+    /// `builtin_user_bigrams.json` under a single `user_freq_disk_lock` hold, rolling back ONLY
+    /// files actually written by this transaction (plus in-memory state) on any error.
+    pub(crate) fn merge_and_flush_user_freq_tx(
+        &mut self,
+        freq: &std::collections::BTreeMap<String, u32>,
+        bigrams: &std::collections::BTreeMap<String, u32>,
+    ) -> Result<(usize, usize), String> {
+        let mut flushed = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let read_opt = |p: &Path| -> Result<Option<Vec<u8>>, String> {
+            match std::fs::read(p) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("读取 {} 失败，已中止导入: {e}", p.display())),
+            }
+        };
+        let bak_freq = read_opt(&self.user_freq_path)?;
+        let bak_bigrams = read_opt(&self.user_bigrams_path)?;
+        let disk_freq: std::collections::BTreeMap<String, u32> = match &bak_freq {
+            Some(b) => serde_json::from_slice(b)
+                .map_err(|e| format!("本地 builtin_user_freq.json 损坏，已中止导入: {e}"))?,
+            None => std::collections::BTreeMap::new(),
+        };
+        let disk_bigrams: std::collections::BTreeMap<String, u32> = match &bak_bigrams {
+            Some(b) => serde_json::from_slice(b)
+                .map_err(|e| format!("本地 builtin_user_bigrams.json 损坏，已中止导入: {e}"))?,
+            None => std::collections::BTreeMap::new(),
+        };
+
+        let prev_state = self.snapshot_user_freq_state();
+        if !disk_freq.is_empty() || !disk_bigrams.is_empty() {
+            let _ = self.merge_user_freq_and_bigrams(&disk_freq, &disk_bigrams);
+        }
+        let (f_cnt, b_cnt) = self.merge_user_freq_and_bigrams(freq, bigrams);
+
+        let clear_pending = |path: &Path, seq: u64| {
+            #[cfg(not(target_os = "ios"))]
+            if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+                if let Ok(mut pending) = q.state.lock() {
+                    if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
+                        pending.remove(path);
+                    }
+                }
+            }
+            #[cfg(target_os = "ios")]
+            let _ = (path, seq);
+        };
+        let write_locked = |flushed: &mut HashMap<PathBuf, u64>, path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            clear_pending(path, seq);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::settings::atomic_write_bytes(path, bytes)?;
+            flushed.insert(path.to_path_buf(), seq);
+            Ok(())
+        };
+        let restore_locked =
+            |flushed: &mut HashMap<PathBuf, u64>, path: &Path, bak: &Option<Vec<u8>>| -> std::io::Result<()> {
+                match bak {
+                    Some(bytes) => write_locked(flushed, path, bytes),
+                    None => {
+                        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                        clear_pending(path, seq);
+                        match std::fs::remove_file(path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                        flushed.insert(path.to_path_buf(), seq);
+                        Ok(())
+                    }
+                }
+            };
+
+        let mut wrote_freq = false;
+        if self.dirty_freq {
+            let bytes = match serde_json::to_vec(&self.user_freq) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.restore_user_freq_state(prev_state);
+                    return Err(format!("序列化个人词频失败: {e}"));
+                }
+            };
+            if let Err(e) = write_locked(&mut flushed, &self.user_freq_path, &bytes) {
+                self.restore_user_freq_state(prev_state);
+                return Err(format!("保存个人词频失败: {e}"));
+            }
+            wrote_freq = true;
+            self.dirty_freq = false;
+            self.pending_freq_writes = 0;
+        }
+        if self.dirty_bigrams {
+            let bg_bytes = match serde_json::to_vec(&self.user_bigrams) {
+                Ok(b) => b,
+                Err(e) => {
+                    let rb_err = if wrote_freq {
+                        restore_locked(&mut flushed, &self.user_freq_path, &bak_freq).err()
+                    } else {
+                        None
+                    };
+                    self.restore_user_freq_state(prev_state);
+                    return Err(match rb_err {
+                        Some(re) => format!("序列化二元联想失败: {e}（回滚词频失败: {re}）"),
+                        None => format!("序列化二元联想失败: {e}"),
+                    });
+                }
+            };
+            if let Err(e) = write_locked(&mut flushed, &self.user_bigrams_path, &bg_bytes) {
+                let rb_err = if wrote_freq {
+                    restore_locked(&mut flushed, &self.user_freq_path, &bak_freq).err()
+                } else {
+                    None
+                };
+                self.restore_user_freq_state(prev_state);
+                return Err(match rb_err {
+                    Some(re) => format!("保存二元联想失败: {e}（回滚词频失败: {re}）"),
+                    None => format!("保存二元联想失败: {e}"),
+                });
+            }
+            self.dirty_bigrams = false;
+            self.async_bigrams_pending = false;
+            self.async_bigrams_seq = 0;
+        }
+        Ok((f_cnt, b_cnt))
     }
 
     pub fn commit_staged_user_freq(&mut self, next: HashMap<String, u32>, next_ts: i64) {
@@ -3771,6 +4048,34 @@ impl BuiltinEngine {
             }
         }
 
+        drop(push_cand);
+        // 6b. Passive Sogou-style Chinese Name assist (tier 2) when 2-3 syllables start with a surname
+        // and no exact full dictionary phrase matched (never displaces real dictionary words!).
+        if !self.is_ja_mode
+            && (syllables.len() == 2 || syllables.len() == 3)
+            && crate::special_modes::is_common_surname_syllable(&syllables[0])
+            && !scored.iter().any(|(_, tier, _, _)| *tier >= 6)
+        {
+            let passive_names = crate::special_modes::generate_ranked_names(
+                &syllables,
+                self,
+                self.is_traditional,
+                2,
+            );
+            for (ni, name) in passive_names.into_iter().enumerate() {
+                if !seen.contains_key(&name) {
+                    let boost = self.user_freq.get(&name).copied().unwrap_or(0) as u64 * 50_000;
+                    seen.insert(name.clone(), scored.len());
+                    scored.push((
+                        name,
+                        2,
+                        400_000u64.saturating_sub(ni as u64 * 10_000).saturating_add(boost),
+                        match_consume,
+                    ));
+                }
+            }
+        }
+
         // QP01/QP02/QP04: Sort strictly by (tier desc, score desc), apply Xiaohe aux shape filtering (AUX01B)
         // when trailing uppercase or `/` aux letters are supplied, keep up to 96, and preserve raw ASCII fallback!
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
@@ -3807,14 +4112,24 @@ impl BuiltinEngine {
                 .collect();
             scored = filtered;
         }
+        let show_chaifen = self.chaifen_on;
         let mut items: Vec<(CandidateItem, usize)> = scored
             .into_iter()
             .take(96)
             .map(|(text, _, _, consumed)| {
+                let comment = if show_chaifen && text.chars().count() == 1 {
+                    text.chars()
+                        .next()
+                        .and_then(|ch| lex.xiaohe_aux.get(&ch))
+                        .map(|codes| codes.split(',').next().unwrap_or(codes).to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 (
                     CandidateItem {
                         text,
-                        comment: String::new(),
+                        comment,
                         kind: "native".into(),
                         is_pinned: false,
                     },
@@ -4003,8 +4318,21 @@ impl BuiltinEngine {
                 _ => {}
             }
 
-            // JP04: In Japanese mode, '-' is the katakana long-vowel mark 'ー' (ko-hi- -> コーヒー), NOT Page_Up!
-            if settings.hotkeys.page_minus_equal
+            let ch_opt = if (0x21..=0x7E).contains(&keycode) {
+                Some((keycode as u8) as char)
+            } else {
+                None
+            };
+            let is_url_cont_paging_guard = ch_opt
+                .map(|c| {
+                    settings.input.url_email_completion
+                        && crate::looks_like_url_or_email(&self.raw_buffer, c)
+                })
+                .unwrap_or(false);
+
+            // JP04 + B06: In Japanese mode, '-' is 'ー'; in URL/email continuation, '-'/'='/'.' are literal!
+            if !is_url_cont_paging_guard
+                && settings.hotkeys.page_minus_equal
                 && ((keycode == b'-' as i32 && !self.is_ja_mode) || keycode == b'=' as i32)
             {
                 if keycode == b'-' as i32 && self.page_no > 0 {
@@ -4019,7 +4347,8 @@ impl BuiltinEngine {
                 }
                 return (true, None);
             }
-            if settings.hotkeys.page_comma_period
+            if !is_url_cont_paging_guard
+                && settings.hotkeys.page_comma_period
                 && (keycode == b',' as i32 || keycode == b'.' as i32)
             {
                 if keycode == b',' as i32 && self.page_no > 0 {
@@ -4034,6 +4363,23 @@ impl BuiltinEngine {
                         return (true, None);
                     }
                 }
+            }
+            if !is_url_cont_paging_guard
+                && settings.hotkeys.page_brackets
+                && !settings.input.partial_commit_brackets
+                && (keycode == b'[' as i32 || keycode == b']' as i32)
+            {
+                if keycode == b'[' as i32 && self.page_no > 0 {
+                    self.page_no -= 1;
+                    self.highlighted_index = 0;
+                } else if keycode == b']' as i32 {
+                    let total = total_len();
+                    if (self.page_no + 1) * page_size < total {
+                        self.page_no += 1;
+                        self.highlighted_index = 0;
+                    }
+                }
+                return (true, None);
             }
         }
 
@@ -4093,9 +4439,14 @@ impl BuiltinEngine {
 
         if (0x21..=0x7E).contains(&keycode) {
             let ch = (keycode as u8) as char;
+            let is_url_cont = settings.input.url_email_completion
+                && !self.raw_buffer.is_empty()
+                && (crate::looks_like_url_or_email(&self.raw_buffer, ch)
+                    || (ch.is_ascii_digit() && crate::is_active_url_prefix(&self.raw_buffer)));
             if ch.is_ascii_alphabetic()
                 || is_sp_semi
                 || is_xiaohe_slash_aux
+                || is_url_cont
                 || (ch == '\'' && !self.raw_buffer.is_empty())
                 || (self.is_ja_mode && ch == '-' && !self.raw_buffer.is_empty())
             {
@@ -4336,6 +4687,7 @@ impl BuiltinEngine {
                     is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
+                    chaifen_active: false,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
                     raw_input: "/ac".into(),
                     cursor_pos: 0,
@@ -4371,6 +4723,7 @@ impl BuiltinEngine {
                     is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
+                    chaifen_active: false,
                     preedit: String::new(),
                     raw_input: String::new(),
                     cursor_pos: 0,
@@ -4452,6 +4805,7 @@ impl BuiltinEngine {
                 is_full_shape: self.is_full_shape,
                 is_traditional: self.is_traditional,
                 is_ja_mode: self.is_ja_mode,
+                chaifen_active: self.chaifen_on,
                 preedit: if preedit.is_empty() {
                     self.raw_buffer.clone()
                 } else {

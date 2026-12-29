@@ -699,6 +699,185 @@ async fn launch_direct2d_demo() -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open_windows_backup_dialog(is_save: bool) -> Result<Option<PathBuf>, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ptr;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter: Vec<u16> = std::ffi::OsStr::new(
+        "星语个人数据备份 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
+    )
+    .encode_wide()
+    .collect();
+    let title_str = if is_save {
+        "导出星语输入法个人数据备份 (.json)"
+    } else {
+        "导入星语输入法个人数据备份 (.json)"
+    };
+    let title: Vec<u16> = std::ffi::OsStr::new(title_str)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let def_ext: Vec<u16> = std::ffi::OsStr::new("json")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut buf: Vec<u16> = vec![0u16; 32_768];
+    if is_save {
+        let default_name: Vec<u16> = std::ffi::OsStr::new("xingyu-personal-backup.json")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        buf[..default_name.len()].copy_from_slice(&default_name);
+    }
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: ptr::null_mut(),
+        h_instance: ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: if is_save {
+            OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_EXPLORER
+        } else {
+            OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER
+        },
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: ptr::null(),
+        lp_template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe {
+        if is_save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        let err = unsafe { CommDlgExtendedError() };
+        if err == 0 {
+            return Ok(None);
+        }
+        return Err(format!("打开文件对话框失败 (0x{err:X})"));
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..nul]))))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_windows_backup_dialog(_is_save: bool) -> Result<Option<PathBuf>, String> {
+    Err("当前平台请使用对应原生设置中心的导出/导入功能".into())
+}
+
+#[tauri::command]
+async fn export_personal_backup_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let Some(dst) = open_windows_backup_dialog(true)? else {
+            return Ok(None);
+        };
+        let json = {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取最新磁盘配置失败: {e}"))?;
+            core.export_personal_backup_json("windows")?
+        };
+        xingyu_core::settings::atomic_write_bytes(&dst, json.as_bytes())
+            .map_err(|e| format!("写入备份文件失败: {e}"))?;
+        Ok(Some(dst.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_personal_backup_file(
+    state: State<'_, AppState>,
+    replace_settings: bool,
+) -> Result<Option<SaveOutcome<(xingyu_core::special_modes::PersonalBackupImportReport, XingYuSettings, Vec<PrefRecord>)>>, String> {
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let Some(src) = open_windows_backup_dialog(false)? else {
+            return Ok(None);
+        };
+        let meta = std::fs::metadata(&src).map_err(|e| format!("无法读取备份文件信息: {e}"))?;
+        if meta.len() > xingyu_core::special_modes::MAX_PERSONAL_BACKUP_BYTES as u64 {
+            return Err("备份文件超过 16 MB 大小限制".into());
+        }
+        let raw = std::fs::read_to_string(&src)
+            .map_err(|e| format!("读取备份文件失败: {e}"))?;
+        let (rep, settings, prefs) = {
+            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+            core.reload_from_disk_ex(false)
+                .map_err(|e| format!("读取最新磁盘配置失败: {e}"))?;
+            let rep = core.import_personal_backup_json(&raw, replace_settings)?;
+            (rep, core.settings.clone(), core.prefs.active_records())
+        };
+        let reload_status = notify_server_reload_status();
+        Ok(Some(SaveOutcome {
+            data: (rep, settings, prefs),
+            reload_status,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn reset_default_settings(state: State<'_, AppState>) -> Result<SaveOutcome<XingYuSettings>, String> {
     let core_arc = state.core.clone();
@@ -1320,6 +1499,8 @@ pub fn run() {
             delete_word,
             clear_pref,
             import_legacy_rime_prefs,
+            export_personal_backup_file,
+            import_personal_backup_file,
             test_ai_health,
             launch_direct2d_demo,
             reset_default_settings,

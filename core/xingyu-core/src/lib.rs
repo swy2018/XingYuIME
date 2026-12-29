@@ -8,6 +8,7 @@ pub mod rime_engine;
 pub mod schema_compiler;
 pub mod settings;
 pub mod skins;
+pub mod special_modes;
 pub mod sync_client;
 pub mod updater;
 
@@ -356,6 +357,8 @@ pub struct XingYuCore {
     ephemeral_no_learn: bool,
     /// Active Japanese F6-F10 script conversion override: (keycode, cycle, converted_text, badge)
     ja_override: Option<(i32, u8, String, &'static str)>,
+    /// Unified cross-platform special overlay mode (Sogou-style Name Mode / Shift+U Radical & Stroke Lookup)
+    special_mode: special_modes::SpecialOverlayMode,
     /// WIN04: True while xingyu_attach_rime is warming up librime off-lock; suppresses concurrent Rime init/deploy.
     rime_attaching: bool,
 }
@@ -438,6 +441,7 @@ impl XingYuCore {
             last_was_digit: false,
             ephemeral_no_learn: false,
             ja_override: None,
+            special_mode: special_modes::SpecialOverlayMode::None,
             rime_attaching: false,
         })
     }
@@ -1423,6 +1427,7 @@ impl XingYuCore {
             } else {
                 self.builtin.clear();
             }
+            self.special_mode = special_modes::SpecialOverlayMode::None;
             self.builtin.reset_prediction_context();
             self.ja_override = None;
             self.clear_ai_state();
@@ -1480,6 +1485,17 @@ impl XingYuCore {
             return None;
         }
         let mut commit = None;
+        if self.special_mode.is_active() {
+            let special_raw = match &self.special_mode {
+                special_modes::SpecialOverlayMode::Name { raw, .. } => raw.clone(),
+                special_modes::SpecialOverlayMode::Radical { raw, .. } => format!("U{raw}"),
+                special_modes::SpecialOverlayMode::None => String::new(),
+            };
+            self.special_mode = special_modes::SpecialOverlayMode::None;
+            if !special_raw.is_empty() && self.settings.hotkeys.shift_commit_ascii {
+                commit = Some(special_raw);
+            }
+        }
         let next_ascii = if let Some(r) = self.rime.as_mut() {
             // KEY02: Explicitly exit accent picker before toggling ASCII mode so ordinary keys aren't swallowed!
             if r.is_accent_mode() {
@@ -1523,8 +1539,12 @@ impl XingYuCore {
         commit
     }
 
-    /// Mode commands: 0=toggle CN/EN, 1=toggle Taiwan Traditional, 2=toggle Full Japanese, 3=toggle CN/EN punct, 4=accent picker, 5=toggle full/half shape
+    /// Mode commands: 0=CN/EN, 1=Taiwan Traditional, 2=Full Japanese, 3=CN/EN punct,
+    /// 4=accent picker, 5=full/half shape, 6=Name Mode (Ctrl+Shift+R), 7=Radical/Stroke Mode (Shift+U), 8=Chaifen hint (Ctrl+C)
     pub fn toggle_mode(&mut self, cmd: u32) {
+        if cmd != 6 && cmd != 7 {
+            self.special_mode = special_modes::SpecialOverlayMode::None;
+        }
         match cmd {
             0 => {
                 let next = if let Some(r) = self.rime.as_mut() {
@@ -1648,6 +1668,70 @@ impl XingYuCore {
                     self.builtin.set_option("full_shape", next);
                 }
             }
+            6 => {
+                // Toggle Class Sogou Chinese Name Mode (`Ctrl+Shift+R`)
+                if self.special_mode.is_name() {
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                } else {
+                    let carry = self.active_raw_input();
+                    if let Some(r) = self.rime.as_mut() {
+                        r.clear();
+                        r.set_option("ascii_mode", false);
+                        if r.current_schema_id() == "jaroomaji" {
+                            r.select_schema("wanxiang_pro");
+                            r.set_option(
+                                "abbrev",
+                                self.settings.input.input_mode != "shuangpin"
+                                    && self.settings.input.super_jianpin,
+                            );
+                        }
+                    } else {
+                        self.builtin.clear();
+                        self.builtin.set_option("ascii_mode", false);
+                        if self.builtin.current_schema_id() == "jaroomaji" {
+                            self.builtin.select_schema("wanxiang_pro");
+                        }
+                    }
+                    let seed: String = carry
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+                        .take(32)
+                        .collect();
+                    self.special_mode = special_modes::SpecialOverlayMode::Name {
+                        raw: seed,
+                        page_no: 0,
+                        highlighted: 0,
+                    };
+                }
+            }
+            7 => {
+                // Toggle `Shift+U` Radical & 5-Stroke Lookup Mode
+                if self.special_mode.is_radical() {
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                } else {
+                    if let Some(r) = self.rime.as_mut() {
+                        r.clear();
+                        r.set_option("ascii_mode", false);
+                    } else {
+                        self.builtin.clear();
+                        self.builtin.set_option("ascii_mode", false);
+                    }
+                    self.special_mode = special_modes::SpecialOverlayMode::Radical {
+                        raw: String::new(),
+                        page_no: 0,
+                        highlighted: 0,
+                    };
+                }
+            }
+            8 => {
+                // Toggle Chaifen hint (`Ctrl+C`) across both librime and BuiltinEngine
+                if let Some(r) = self.rime.as_mut() {
+                    let next = !r.get_option("chaifen_switch");
+                    r.set_option("chaifen_switch", next);
+                } else {
+                    let _ = self.builtin.toggle_chaifen();
+                }
+            }
             _ => {}
         }
         self.builtin.reset_prediction_context();
@@ -1732,6 +1816,7 @@ impl XingYuCore {
     pub fn clear_composition_and_history(&mut self) {
         self.last_was_digit = false;
         self.ja_override = None;
+        self.special_mode = special_modes::SpecialOverlayMode::None;
         if let Some(r) = self.rime.as_mut() {
             r.clear();
         }
@@ -1969,7 +2054,9 @@ impl XingYuCore {
                     .unwrap_or(&[]);
                 let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
                 let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-                let (mut snap, mut srcs) = if let Some(r) = self.rime.as_ref() {
+                let (mut snap, mut srcs) = if let Some((s, src)) = self.special_mode_snapshot() {
+                    (s, src)
+                } else if let Some(r) = self.rime.as_ref() {
                     let (s, src, _) =
                         r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status);
                     (s, src)
@@ -2018,6 +2105,20 @@ impl XingYuCore {
                 self.clear_ai_state();
                 Some(text)
             }
+            Some(CandidateSource::SpecialOverlay(text)) => {
+                self.special_mode = special_modes::SpecialOverlayMode::None;
+                if self.rime.is_none() || text.chars().count() >= 2 {
+                    self.builtin.record_external_commit(
+                        &text,
+                        self.settings.input.learn_freq,
+                        self.settings.input.learn_new_word,
+                    );
+                }
+                self.last_was_digit = false;
+                self.ja_override = None;
+                self.clear_ai_state();
+                Some(text)
+            }
             Some(CandidateSource::Rime(native_idx)) => {
                 let commit = if let Some(r) = self.rime.as_mut() {
                     r.select_candidate_on_page(native_idx)
@@ -2057,6 +2158,7 @@ impl XingYuCore {
         // composition, accent picker (Rime or Builtin), AI overlay, and displayed candidate history.
         if sensitive {
             let needs_clear = !self.active_raw_input().is_empty()
+                || self.special_mode.is_active()
                 || self.builtin.is_accent_mode()
                 || self.rime.as_ref().map(|r| r.is_accent_mode()).unwrap_or(false)
                 || !self.displayed_history.is_empty()
@@ -2078,7 +2180,7 @@ impl XingYuCore {
         let ctrl = (mask & (1 << 2)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
-        // Global Ctrl+Shift shortcuts (Taiwan Traditional / Full Japanese / Accent Picker)
+        // Global Ctrl+Shift shortcuts (Taiwan Traditional / Full Japanese / Name Mode)
         if !is_release && ctrl && shift && !alt {
             if keycode == b'F' as i32 || keycode == b'f' as i32 {
                 self.toggle_mode(1);
@@ -2087,6 +2189,20 @@ impl XingYuCore {
             if keycode == b'J' as i32 || keycode == b'j' as i32 {
                 self.toggle_mode(2);
                 return (true, None);
+            }
+            if keycode == b'R' as i32 || keycode == b'r' as i32 {
+                self.toggle_mode(6);
+                return (true, None);
+            }
+        }
+
+        // Handle active Special Overlay Mode (Sogou-style Name Mode / Shift+U Radical & Stroke Mode)
+        if self.special_mode.is_active() {
+            if is_release {
+                return (true, None);
+            }
+            if !ctrl && !alt {
+                return self.handle_special_mode_key(keycode, shift, lock);
             }
         }
 
@@ -2104,6 +2220,48 @@ impl XingYuCore {
                 .as_ref()
                 .map(|r| r.is_composing_fast())
                 .unwrap_or(false);
+
+        // Ctrl+C while composing Chinese pinyin toggles chaifen split-code hint
+        // (never intercepts Copy when idle, in Accent picker, in Japanese mode, or in Special Overlay!)
+        if !is_release
+            && ctrl
+            && !shift
+            && !alt
+            && (keycode == b'c' as i32 || keycode == b'C' as i32)
+            && was_composing
+            && !in_accent
+            && before_schema != "jaroomaji"
+        {
+            self.toggle_mode(8);
+            return (true, None);
+        }
+
+        // Idle `Shift+U` enters Radical & 5-Stroke Reverse Lookup Mode in Chinese input (Quanpin & Shuangpin).
+        // Typing a second uppercase letter/digit right after `U` seamlessly commits `"U<ch>"` so `USB`/`UI`/`URL` never break!
+        if !is_release
+            && !was_composing
+            && !ctrl
+            && !alt
+            && !lock
+            && before_schema != "jaroomaji"
+            && keycode == b'U' as i32
+        {
+            let is_ascii_now = self
+                .rime
+                .as_ref()
+                .map(|r| r.get_option("ascii_mode"))
+                .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
+            if !is_ascii_now {
+                self.special_mode = special_modes::SpecialOverlayMode::Radical {
+                    raw: String::new(),
+                    page_no: 0,
+                    highlighted: 0,
+                };
+                self.displayed_history.clear();
+                self.bump_revision();
+                return (true, None);
+            }
+        }
 
         // CAPS01 / ACC01: While already composing (outside accent picker), strip CapsLock (`Lock` bit 1<<1)
         // and normalize ASCII letter case strictly by Shift state so librime's `good_old_caps_lock`
@@ -2327,10 +2485,12 @@ impl XingYuCore {
                 // KEY01: Handle Rime display-layer paging & navigation BEFORE the 0-displayed-candidate guard
                 // so when every candidate on the current Rime page was deleted, paging keys (`=` / `.` / PageDown)
                 // can still advance to subsequent pages!
+                let bracket_paging = self.settings.hotkeys.page_brackets
+                    && !self.settings.input.partial_commit_brackets;
                 let is_display_nav_key = matches!(
                     effective_keycode,
                     0xFF51..=0xFF56 | 0x2D | 0x3D | 0x2C | 0x2E
-                );
+                ) || (bracket_paging && matches!(effective_keycode, 0x5B | 0x5D));
                 if snap.is_composing
                     && is_display_nav_key
                     && self.rime.is_some()
@@ -2362,6 +2522,7 @@ impl XingYuCore {
                         rime_last,
                         self.settings.hotkeys.page_minus_equal,
                         self.settings.hotkeys.page_comma_period,
+                        bracket_paging,
                         snap.is_ja_mode,
                     );
                     if handled_nav {
@@ -2395,11 +2556,12 @@ impl XingYuCore {
                         {
                             return (true, None);
                         }
-                        // URL01: When already inside a recognized URL prefix on librime, apply URL rules FIRST
-                        // (allowing IPv6 '[' / ']' and matrix ';' before blocking brackets!).
-                        let is_url_cont =
-                            self.rime.is_some() && looks_like_url_or_email(&before_raw, ch);
-                        if !is_url_cont && (ch == '[' || ch == ']') {
+                        // URL01: When already inside a recognized URL prefix (both librime and BuiltinEngine),
+                        // apply URL rules FIRST before blocking brackets or punctuation!
+                        let is_url_cont = (self.rime.is_some()
+                            || self.settings.input.url_email_completion)
+                            && looks_like_url_or_email(&before_raw, ch);
+                        if !is_url_cont && !bracket_paging && (ch == '[' || ch == ']') {
                             return (true, None);
                         }
                         // PUNC01: Preserve ';' in Shuangpin schemes where ';' is a valid speller final (ing)
@@ -2421,10 +2583,11 @@ impl XingYuCore {
                                 || matches!(ch, '/' | '\\' | '\'' | '`' | '@' | '-' | '_')
                                 || is_url_cont
                         } else {
-                            // PUNC01: BuiltinEngine only accepts alnum, speller ';', Xiaohe '/', "'", and JA '-'
+                            // PUNC01: BuiltinEngine accepts alnum, speller ';', Xiaohe '/', "'", JA '-', and URL/email continuations
                             ch.is_ascii_alphanumeric()
                                 || is_sp_semicolon
                                 || is_xiaohe_slash
+                                || is_url_cont
                                 || ch == '\''
                                 || (snap.is_ja_mode && ch == '-')
                         };
@@ -2472,8 +2635,28 @@ impl XingYuCore {
                         }
                     }
 
+                    let is_sp_semi_slot = effective_keycode == b';' as i32
+                        && !snap.is_ja_mode
+                        && self.settings.input.input_mode == "shuangpin"
+                        && matches!(
+                            self.settings.input.shuangpin_scheme.as_str(),
+                            "ms" | "sogou" | "ziguang"
+                        )
+                        && snap.raw_input.rsplit('\'').next().map(|t| t.len() % 2 == 1).unwrap_or(false);
+
                     let selected_idx = if effective_keycode == 0x20 {
                         Some(snap.highlighted_index.max(0) as usize)
+                    } else if self.settings.hotkeys.second_third_cand_key == "semicolon_quote"
+                        && effective_keycode == b';' as i32
+                        && !is_sp_semi_slot
+                        && snap.candidates.len() >= 2
+                    {
+                        Some(1)
+                    } else if self.settings.hotkeys.second_third_cand_key == "semicolon_quote"
+                        && effective_keycode == b'\'' as i32
+                        && snap.candidates.len() >= 3
+                    {
+                        Some(2)
                     } else if !is_t9_active && (0x21..=0x7E).contains(&effective_keycode) {
                         let ch = (effective_keycode as u8) as char;
                         let effective_keys = if select_keys.is_empty() {
@@ -2521,7 +2704,9 @@ impl XingYuCore {
                     && self.settings.input.input_mode == "shuangpin"
                     && self.settings.input.shuangpin_scheme == "xiaohe"
                     && self.settings.input.xiaohe_aux_enabled;
-                let is_url_cont = self.rime.is_some() && looks_like_url_or_email(&before_raw, ch);
+                let is_url_cont = (self.rime.is_some()
+                    || self.settings.input.url_email_completion)
+                    && looks_like_url_or_email(&before_raw, ch);
                 // PERF02: Check `ch.is_ascii_digit()` FIRST so Shift+A..Z Xiaohe aux codes never call RimeGetContext!
                 let rime_hidden_select = ch.is_ascii_digit()
                     && self
@@ -2539,6 +2724,7 @@ impl XingYuCore {
                         ch.is_ascii_alphanumeric()
                             || is_sp_semicolon
                             || is_xiaohe_slash
+                            || is_url_cont
                             || ch == '\''
                             || (is_ja && ch == '-')
                     };
@@ -2592,7 +2778,7 @@ impl XingYuCore {
             && !in_accent
             && matches!(
                 effective_keycode,
-                0xFF53 | 0xFF54 | 0xFF56 | 0x3D | 0x2E
+                0xFF53 | 0xFF54 | 0xFF56 | 0x3D | 0x2E | 0x5D
             );
         let builtin_merged_total = if self.rime.is_none() && needs_builtin_total {
             let custom_phrases = self.current_custom_phrases();
@@ -2855,6 +3041,11 @@ impl XingYuCore {
     /// Captures snapshot, candidate source mapping, and state_revision atomically under overlay lock
     /// so async AI completions cannot tear revision vs candidates (IPC04).
     pub fn snapshot_atomic(&mut self) -> (u64, Option<CompositionSnapshot>) {
+        if let Some((snap, sources)) = self.special_mode_snapshot() {
+            let rev = self.state_revision.load(Ordering::Acquire);
+            self.record_displayed_sources(rev, sources);
+            return (rev, Some(snap));
+        }
         let custom_phrases = self.current_custom_phrases();
         let overlay = self.ai_overlay.lock().ok();
         let rev = self.state_revision.load(Ordering::Acquire);
@@ -2883,6 +3074,9 @@ impl XingYuCore {
     }
 
     pub fn snapshot(&self) -> Option<CompositionSnapshot> {
+        if let Some((snap, _)) = self.special_mode_snapshot() {
+            return Some(snap);
+        }
         let custom_phrases = self.current_custom_phrases();
         let overlay = self.ai_overlay.lock().ok();
         let ai_cands = overlay
@@ -2905,6 +3099,568 @@ impl XingYuCore {
         };
         self.apply_ja_override(&mut snap, &mut sources);
         Some(snap)
+    }
+
+    fn special_mode_snapshot(&self) -> Option<(CompositionSnapshot, Vec<CandidateSource>)> {
+        let is_traditional = self
+            .rime
+            .as_ref()
+            .map(|r| r.get_option("s2tw"))
+            .unwrap_or_else(|| self.builtin.get_option("s2tw"));
+        let is_ascii_punct = self
+            .rime
+            .as_ref()
+            .map(|r| r.get_option("ascii_punct"))
+            .unwrap_or_else(|| self.builtin.get_option("ascii_punct"));
+        let is_full_shape = self
+            .rime
+            .as_ref()
+            .map(|r| r.get_option("full_shape"))
+            .unwrap_or_else(|| self.builtin.get_option("full_shape"));
+        let page_size = self.settings.input.page_size.clamp(3, 9) as usize;
+
+        let (mode_badge, preedit, raw_input, all_items, page_no, highlighted) =
+            match &self.special_mode {
+                special_modes::SpecialOverlayMode::None => return None,
+                special_modes::SpecialOverlayMode::Name {
+                    raw,
+                    page_no,
+                    highlighted,
+                } => {
+                    let (pre, items) = special_modes::decode_name_mode(
+                        raw,
+                        &self.settings.input,
+                        &self.builtin,
+                        is_traditional,
+                        64,
+                    );
+                    ("名".to_string(), pre, raw.clone(), items, *page_no, *highlighted)
+                }
+                special_modes::SpecialOverlayMode::Radical {
+                    raw,
+                    page_no,
+                    highlighted,
+                } => {
+                    let pre = if raw.is_empty() {
+                        "U 〔拆字/笔画：输部件拼音或 hspzn，大写/回车直出英文〕".to_string()
+                    } else {
+                        format!("U'{} 〔拆字/笔画〕", raw)
+                    };
+                    let items = special_modes::lookup_radical_candidates(raw, is_traditional, 64);
+                    (
+                        "拆".to_string(),
+                        pre,
+                        format!("U{raw}"),
+                        items,
+                        *page_no,
+                        *highlighted,
+                    )
+                }
+            };
+
+        let total = all_items.len();
+        let max_page = total.saturating_sub(1) / page_size;
+        let cur_page = page_no.min(max_page);
+        let start = cur_page * page_size;
+        let end = (start + page_size).min(total);
+        let page_items: Vec<CandidateItem> = if start < end {
+            all_items[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let hi = if page_items.is_empty() {
+            0
+        } else {
+            highlighted.min(page_items.len() - 1)
+        };
+        let sources: Vec<CandidateSource> = page_items
+            .iter()
+            .map(|c| CandidateSource::SpecialOverlay(c.text.clone()))
+            .collect();
+        let n = page_items.len();
+        let snap = CompositionSnapshot {
+            schema_id: self.active_schema_id(),
+            mode_badge,
+            is_composing: true,
+            is_ascii_mode: false,
+            is_ascii_punct,
+            is_full_shape,
+            is_traditional,
+            is_ja_mode: false,
+            chaifen_active: false,
+            cursor_pos: preedit.len() as i32,
+            preedit,
+            raw_input,
+            page_size: page_size as i32,
+            page_no: cur_page as i32,
+            is_last_page: end >= total,
+            highlighted_index: hi as i32,
+            candidates: page_items,
+            commit_text: None,
+            ai_loading: false,
+            ai_status: String::new(),
+            candidate_native_ranks: vec![0; n],
+            candidate_prev_words: vec![None; n],
+            candidate_next_words: vec![None; n],
+            t9_syllables: Vec::new(),
+            next_word_predictions: Vec::new(),
+        };
+        Some((snap, sources))
+    }
+
+    fn handle_special_mode_key(
+        &mut self,
+        keycode: i32,
+        shift: bool,
+        lock: bool,
+    ) -> (bool, Option<String>) {
+        // Escape exits special mode cleanly
+        if keycode == 0xFF1B {
+            self.special_mode = special_modes::SpecialOverlayMode::None;
+            self.displayed_history.clear();
+            self.bump_revision();
+            return (true, None);
+        }
+
+        // Anti-acronym protection in `Shift+U` mode when query is still empty:
+        // Typing a second uppercase letter (`UI`, `USB`, `URL`), digit (`U2`), or symbol (`U-`, `U_`)
+        // immediately exits Radical Mode and commits `"U<ch>"` cleanly!
+        if let special_modes::SpecialOverlayMode::Radical { raw, .. } = &self.special_mode {
+            if raw.is_empty() && (0x21..=0x7E).contains(&keycode) {
+                let ch = (keycode as u8) as char;
+                if ch.is_ascii_uppercase()
+                    || (shift && ch.is_ascii_alphabetic())
+                    || ch.is_ascii_digit()
+                    || matches!(ch, '-' | '_' | '.' | '/' | ':' | '+')
+                {
+                    let emit = if shift && ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                    return (true, Some(format!("U{emit}")));
+                }
+            }
+        }
+
+        // Enter commits raw buffer (or "U" in empty Radical mode) and exits
+        if keycode == 0xFF0D {
+            let out = match &self.special_mode {
+                special_modes::SpecialOverlayMode::Name { raw, .. } => {
+                    if raw.is_empty() { None } else { Some(raw.clone()) }
+                }
+                special_modes::SpecialOverlayMode::Radical { raw, .. } => {
+                    Some(format!("U{raw}"))
+                }
+                special_modes::SpecialOverlayMode::None => None,
+            };
+            self.special_mode = special_modes::SpecialOverlayMode::None;
+            self.displayed_history.clear();
+            self.bump_revision();
+            return (true, out);
+        }
+
+        // Backspace trims query or exits if empty
+        if keycode == 0xFF08 {
+            match &mut self.special_mode {
+                special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted } => {
+                    if raw.is_empty() {
+                        self.special_mode = special_modes::SpecialOverlayMode::None;
+                    } else {
+                        raw.pop();
+                        *page_no = 0;
+                        *highlighted = 0;
+                    }
+                }
+                special_modes::SpecialOverlayMode::None => {}
+            }
+            self.displayed_history.clear();
+            self.bump_revision();
+            return (true, None);
+        }
+
+        let Some((snap, sources)) = self.special_mode_snapshot() else {
+            return (false, None);
+        };
+        let page_size = self.settings.input.page_size.clamp(3, 9) as usize;
+        let is_traditional = snap.is_traditional;
+        let total = match &self.special_mode {
+            special_modes::SpecialOverlayMode::Name { raw, .. } => {
+                special_modes::decode_name_mode(raw, &self.settings.input, &self.builtin, is_traditional, 64)
+                    .1
+                    .len()
+            }
+            special_modes::SpecialOverlayMode::Radical { raw, .. } => {
+                special_modes::lookup_radical_candidates(raw, is_traditional, 64).len()
+            }
+            special_modes::SpecialOverlayMode::None => 0,
+        };
+
+        // Space or 1..9 selects candidate and exits
+        let select_idx = if keycode == 0x20 {
+            if snap.candidates.is_empty() {
+                None
+            } else {
+                Some(snap.highlighted_index.max(0) as usize)
+            }
+        } else if !shift && (b'1' as i32..=b'9' as i32).contains(&keycode) {
+            Some((keycode - b'1' as i32) as usize)
+        } else {
+            None
+        };
+        if let Some(idx) = select_idx {
+            if idx < snap.candidates.len() {
+                let rev = self.state_revision.load(Ordering::Acquire);
+                self.record_displayed_sources(rev, sources);
+                let commit = self.select_displayed_candidate_at_revision(idx, Some(rev));
+                return (true, commit);
+            }
+            return (true, None);
+        }
+
+        // Arrow & paging navigation
+        let is_prev_page = keycode == 0xFF55
+            || (self.settings.hotkeys.page_minus_equal && keycode == b'-' as i32)
+            || (self.settings.hotkeys.page_comma_period && keycode == b',' as i32);
+        let is_next_page = keycode == 0xFF56
+            || (self.settings.hotkeys.page_minus_equal && keycode == b'=' as i32)
+            || (self.settings.hotkeys.page_comma_period && keycode == b'.' as i32);
+        if matches!(keycode, 0xFF51..=0xFF54) || is_prev_page || is_next_page {
+            let max_page = total.saturating_sub(1) / page_size;
+            let page_len = snap.candidates.len();
+            if let special_modes::SpecialOverlayMode::Name { page_no, highlighted, .. }
+            | special_modes::SpecialOverlayMode::Radical { page_no, highlighted, .. } =
+                &mut self.special_mode
+            {
+                if is_prev_page {
+                    if *page_no > 0 {
+                        *page_no -= 1;
+                        *highlighted = 0;
+                    }
+                } else if is_next_page {
+                    if *page_no < max_page {
+                        *page_no += 1;
+                        *highlighted = 0;
+                    }
+                } else if keycode == 0xFF51 || keycode == 0xFF52 {
+                    if *highlighted > 0 {
+                        *highlighted -= 1;
+                    } else if *page_no > 0 {
+                        *page_no -= 1;
+                        *highlighted = page_size.saturating_sub(1);
+                    }
+                } else if keycode == 0xFF53 || keycode == 0xFF54 {
+                    if *highlighted + 1 < page_len {
+                        *highlighted += 1;
+                    } else if *page_no < max_page {
+                        *page_no += 1;
+                        *highlighted = 0;
+                    }
+                }
+            }
+            self.displayed_history.clear();
+            self.bump_revision();
+            return (true, None);
+        }
+
+        // Alphabetic query input (and `'` separator / scheme-legal `;` in Name mode)
+        if (0x21..=0x7E).contains(&keycode) {
+            let mut ch = (keycode as u8) as char;
+            if lock && !shift && ch.is_ascii_uppercase() {
+                ch = ch.to_ascii_lowercase();
+            }
+            let allow_semi_in_name = self.special_mode.is_name()
+                && ch == ';'
+                && self.settings.input.input_mode == "shuangpin"
+                && matches!(
+                    self.settings.input.shuangpin_scheme.as_str(),
+                    "ms" | "sogou" | "ziguang"
+                );
+            if ch.is_ascii_alphabetic()
+                || allow_semi_in_name
+                || (self.special_mode.is_name() && ch == '\'')
+            {
+                let lc = ch.to_ascii_lowercase();
+                if let special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted } =
+                    &mut self.special_mode
+                {
+                    if raw.len() < 32 {
+                        raw.push(lc);
+                        *page_no = 0;
+                        *highlighted = 0;
+                    }
+                }
+                self.displayed_history.clear();
+                self.bump_revision();
+                return (true, None);
+            }
+        }
+        (true, None)
+    }
+
+    /// Exports all portable personal data (settings with device-local AI/sync secrets redacted,
+    /// custom phrases, CRDT candidate prefs, builtin user frequencies & bigrams) into a portable JSON backup.
+    pub fn export_personal_backup_json(&mut self, platform: &str) -> Result<String, String> {
+        let _ = self.builtin.flush_user_freq();
+        let (freq, bigrams) = self.builtin.export_user_freq_and_bigrams();
+        let mut portable_settings = self.settings.clone();
+        // B01: Strictly strip device-local AI secrets/endpoints and LAN sync credentials before export!
+        portable_settings.ai.enabled = false;
+        portable_settings.ai.endpoint_url.clear();
+        portable_settings.ai.api_token.clear();
+        portable_settings.sync.server_url.clear();
+        portable_settings.sync.allow_lan_http = false;
+        let backup = special_modes::PersonalBackupV1 {
+            backup_version: special_modes::PERSONAL_BACKUP_VERSION,
+            exported_at_ms: chrono::Utc::now().timestamp_millis(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: platform.trim().to_string(),
+            settings: portable_settings,
+            candidate_prefs: self.prefs.all_records(),
+            builtin_user_freq: freq,
+            builtin_user_bigrams: bigrams,
+        };
+        let json = serde_json::to_string_pretty(&backup)
+            .map_err(|e| format!("序列化个人数据备份失败: {e}"))?;
+        if json.len() > special_modes::MAX_PERSONAL_BACKUP_BYTES {
+            return Err("导出内容超过 16 MB 限制，请先精简自定义短语或偏好记录".into());
+        }
+        Ok(json)
+    }
+
+    /// Imports a portable JSON personal backup (CRDT-merging prefs, union-merging custom phrases
+    /// & word frequencies/bigrams, and optionally replacing portable settings with OS-safe adaptation
+    /// while strictly preserving device-local AI, sync, and non-inline host compatibility configs).
+    pub fn import_personal_backup_json(
+        &mut self,
+        raw_json: &str,
+        replace_settings: bool,
+    ) -> Result<special_modes::PersonalBackupImportReport, String> {
+        if raw_json.len() > special_modes::MAX_PERSONAL_BACKUP_BYTES {
+            return Err("备份文件超过 16 MB 大小限制".into());
+        }
+        let backup: special_modes::PersonalBackupV1 = serde_json::from_str(raw_json)
+            .map_err(|e| format!("备份文件格式无效: {e}"))?;
+        if backup.backup_version != special_modes::PERSONAL_BACKUP_VERSION {
+            return Err(format!(
+                "不支持的备份格式版本 v{}（当前支持 v{}）",
+                backup.backup_version,
+                special_modes::PERSONAL_BACKUP_VERSION
+            ));
+        }
+        if replace_settings && (backup.settings.input.page_size < 1 || backup.settings.input.page_size > 12) {
+            return Err("备份中的设置参数超出合法范围".into());
+        }
+
+        let pdir = profile_dir_for(&self.data_dir, self.session.as_ref());
+        std::fs::create_dir_all(&pdir)
+            .map_err(|e| format!("创建个人数据目录失败: {e}"))?;
+
+        let data_dir = self.data_dir.clone();
+        let prefs_path = pdir.join("candidate_prefs.json");
+        let phrases_path = pdir.join("custom_phrases.json");
+        let settings_path = data_dir.join("settings.json");
+
+        // Codex B01/B02/B03: Strictly read & snapshot ALL target files inside with_settings_lock
+        // (only NotFound maps to None; I/O or JSON corruption fails closed without clobbering local
+        // AI/sync credentials), track written files, and atomically roll back ONLY written files
+        // plus in-memory user_freq/user_bigrams state on any write error while surfacing rollback errors.
+        let prev_settings = self.settings.clone();
+        let (next_settings, staged_prefs, merge_stats, freq_entries, bigram_entries) =
+            settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let read_opt_strict = |path: &Path| -> Result<Option<Vec<u8>>, String> {
+                    match std::fs::read(path) {
+                        Ok(bytes) => Ok(Some(bytes)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(format!("读取 {} 失败，已中止导入: {e}", path.display())),
+                    }
+                };
+
+                // 1. Strictly snapshot settings/phrases/prefs BEFORE any mutation
+                let bak_settings = read_opt_strict(&settings_path)?;
+                let bak_phrases = read_opt_strict(&phrases_path)?;
+                let bak_prefs = read_opt_strict(&prefs_path)?;
+
+                let mut base_settings = match &bak_settings {
+                    Some(bytes) => serde_json::from_slice::<settings::XingYuSettings>(bytes)
+                        .map_err(|e| format!("本地 settings.json 损坏，已中止导入以保护本机配置: {e}"))?,
+                    None => self.settings.clone(),
+                };
+                match &bak_phrases {
+                    Some(bytes) => {
+                        base_settings.dict.custom_phrases =
+                            serde_json::from_slice::<Vec<settings::CustomPhraseEntry>>(bytes)
+                                .map_err(|e| format!("本地 custom_phrases.json 损坏，已中止导入: {e}"))?;
+                    }
+                    None if self.session.is_some() => {
+                        base_settings.dict.custom_phrases = self.settings.dict.custom_phrases.clone();
+                    }
+                    None => {}
+                }
+
+                let mut merged_settings = if replace_settings {
+                    let mut s = backup.settings.clone();
+                    // Strictly preserve device-local AI, sync, and non_inline_apps!
+                    s.ai = base_settings.ai.clone();
+                    s.sync = base_settings.sync.clone();
+                    s.app_compat.non_inline_apps = base_settings.app_compat.non_inline_apps.clone();
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        if s.appearance.font_family.eq_ignore_ascii_case("DengXian")
+                            || s.appearance.font_family.eq_ignore_ascii_case("Microsoft YaHei")
+                        {
+                            s.appearance.font_family = "system".into();
+                            s.appearance.english_font_family = "system".into();
+                            s.appearance.override_skin_font = false;
+                        }
+                    }
+                    for app in &base_settings.app_compat.english_default_apps {
+                        if !s.app_compat.english_default_apps.contains(app) {
+                            s.app_compat.english_default_apps.push(app.clone());
+                        }
+                    }
+                    let mut clean_phrases = Vec::new();
+                    special_modes::merge_custom_phrases(
+                        &mut clean_phrases,
+                        &backup.settings.dict.custom_phrases,
+                    );
+                    special_modes::merge_custom_phrases(
+                        &mut clean_phrases,
+                        &base_settings.dict.custom_phrases,
+                    );
+                    s.dict.custom_phrases = clean_phrases;
+                    s
+                } else {
+                    let mut s = base_settings;
+                    special_modes::merge_custom_phrases(
+                        &mut s.dict.custom_phrases,
+                        &backup.settings.dict.custom_phrases,
+                    );
+                    s
+                };
+                if merged_settings.input.page_size < 1
+                    || merged_settings.input.page_size > 12
+                    || merged_settings.dict.custom_phrases.len() > 2000
+                {
+                    return Err("备份中的设置参数超出合法范围".into());
+                }
+                merged_settings.updated_at_ms = chrono::Utc::now().timestamp_millis();
+
+                let mut disk_prefs = prefs::CandidatePrefStore::load_strict(&prefs_path)
+                    .map_err(|e| format!("本地候选词偏好文件异常，已中止导入: {e}"))?;
+                let _ = disk_prefs.merge_remote(&self.prefs.all_records());
+                let m_stats = disk_prefs.merge_remote(&backup.candidate_prefs);
+
+                let phrases_bytes = serde_json::to_vec_pretty(&merged_settings.dict.custom_phrases)
+                    .map_err(|e| format!("序列化自定义短语失败: {e}"))?;
+
+                let rollback_written = |written: &[(&Path, &Option<Vec<u8>>)]| -> Vec<String> {
+                    let mut errs = Vec::new();
+                    for &(path, bak) in written.iter().rev() {
+                        let res = match bak {
+                            Some(bytes) => settings::atomic_write_bytes(path, bytes),
+                            None => match std::fs::remove_file(path) {
+                                Ok(()) => Ok(()),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                Err(e) => Err(e),
+                            },
+                        };
+                        if let Err(e) = res {
+                            errs.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                    errs
+                };
+                let fail_with_rollback =
+                    |msg: String, written: &[(&Path, &Option<Vec<u8>>)]| -> String {
+                        let rb_errs = rollback_written(written);
+                        if rb_errs.is_empty() {
+                            msg
+                        } else {
+                            format!("{msg}（回滚告警: {}）", rb_errs.join("; "))
+                        }
+                    };
+
+                // 2. Write prefs -> phrases -> settings, tracking ONLY successfully written files
+                let mut written: Vec<(&Path, &Option<Vec<u8>>)> = Vec::new();
+                if let Err(e) = disk_prefs.save_atomic(&prefs_path) {
+                    return Err(fail_with_rollback(format!("保存候选词偏好失败: {e}"), &written));
+                }
+                written.push((&prefs_path, &bak_prefs));
+
+                if let Err(e) = settings::atomic_write_bytes(&phrases_path, &phrases_bytes) {
+                    return Err(fail_with_rollback(format!("写入自定义短语失败: {e}"), &written));
+                }
+                written.push((&phrases_path, &bak_phrases));
+
+                let mut disk_s = merged_settings.clone();
+                if self.session.is_some() {
+                    disk_s.dict.custom_phrases.clear();
+                }
+                if let Err(e) = disk_s.save_atomic(&settings_path) {
+                    return Err(fail_with_rollback(format!("写入 settings.json 失败: {e}"), &written));
+                }
+                written.push((&settings_path, &bak_settings));
+
+                // 3. Atomically snapshot, validate, merge & flush user_freq/bigrams under a single
+                // user_freq_disk_lock hold; roll back ONLY written files on any error.
+                let (f_cnt, b_cnt) = match self.builtin.merge_and_flush_user_freq_tx(
+                    &backup.builtin_user_freq,
+                    &backup.builtin_user_bigrams,
+                ) {
+                    Ok(counts) => counts,
+                    Err(e) => {
+                        return Err(fail_with_rollback(e, &written));
+                    }
+                };
+
+                Ok((merged_settings, disk_prefs, m_stats, f_cnt, b_cnt))
+            })?;
+
+        self.prefs = staged_prefs;
+        self.special_mode = special_modes::SpecialOverlayMode::None;
+        self.settings = next_settings;
+        self.apply_settings_delta(&prev_settings);
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
+        self.builtin.reload_extra_dicts(
+            &self.data_dir,
+            self.settings.dict.use_extended_dicts,
+            &self.settings.dict.enabled_extra_dicts,
+        );
+        if self.rime_user_dir.is_some() {
+            let _ = self.deploy_rime_only_with_live(None, true, true, true);
+        }
+        self.displayed_history.clear();
+        self.bump_revision();
+
+        let missing_extra_dicts: Vec<String> = self
+            .settings
+            .dict
+            .enabled_extra_dicts
+            .iter()
+            .filter(|id| {
+                extra_dicts::extra_dict_path(&self.data_dir, id)
+                    .map(|p| !p.is_file())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+
+        Ok(special_modes::PersonalBackupImportReport {
+            ok: true,
+            prefs_applied: merge_stats.applied,
+            prefs_ignored: merge_stats.ignored,
+            freq_entries,
+            bigram_entries,
+            phrases_total: self.settings.dict.custom_phrases.len(),
+            settings_applied: replace_settings,
+            missing_extra_dicts,
+        })
     }
 
     pub fn register_blocking(
@@ -5008,5 +5764,225 @@ mod grapheme_tests {
 
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v115_name_mode_shift_u_radical_backup_and_builtin_parity() {
+        let dir1 = std::env::temp_dir().join(format!("xy_v115_src_{}", uuid::Uuid::new_v4()));
+        let dir2 = std::env::temp_dir().join(format!("xy_v115_dst_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir1).unwrap();
+
+        // 1. Shift+U Radical & 5-Stroke Lookup (Quanpin & Shuangpin) + anti-acronym protection
+        assert_eq!(core.process_key_mapped(b'U' as i32, 1 << 0), (true, None));
+        let (_, r_snap) = core.snapshot_atomic();
+        let r_snap = r_snap.unwrap();
+        assert_eq!(r_snap.mode_badge, "拆");
+        assert_eq!(r_snap.candidates.first().map(|c| c.text.as_str()), Some("U"));
+
+        // Anti-acronym: `U` followed immediately by uppercase `S` commits `"US"` and exits!
+        assert_eq!(
+            core.process_key_mapped(b'S' as i32, 1 << 0),
+            (true, Some("US".into()))
+        );
+        assert!(!core.special_mode.is_active());
+
+        // Radical decomposition: `Shift+U` + `huohuohuo` -> `焱` with reading `yàn`
+        assert_eq!(core.process_key_mapped(b'U' as i32, 1 << 0), (true, None));
+        for ch in "huohuohuo".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        let (_, yan_snap) = core.snapshot_atomic();
+        let yan_snap = yan_snap.unwrap();
+        assert_eq!(yan_snap.candidates.first().map(|c| c.text.as_str()), Some("焱"));
+        assert!(yan_snap.candidates[0].comment.contains("yàn"), "got {:?}", yan_snap.candidates[0]);
+        let (_, commit_yan) = core.process_key_mapped(0x20, 0);
+        assert_eq!(commit_yan.as_deref(), Some("焱"));
+        assert!(!core.special_mode.is_active());
+
+        // 5-stroke lookup: `Shift+U` + `szhhpzhh` -> `明`
+        assert_eq!(core.process_key_mapped(b'U' as i32, 1 << 0), (true, None));
+        for ch in "szhhpzhh".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        let (_, ming_snap) = core.snapshot_atomic();
+        let ming_snap = ming_snap.unwrap();
+        assert!(
+            ming_snap.candidates.iter().any(|c| c.text == "明"),
+            "5-stroke szhhpzhh missing 明: {:?}",
+            ming_snap.candidates
+        );
+        assert_eq!(core.process_key_mapped(0xFF1B, 0), (true, None));
+
+        // 2. Sogou-style Name Mode (`Ctrl+Shift+R`) in Quanpin & Xiaohe Shuangpin
+        assert_eq!(core.process_key_mapped(b'R' as i32, (1 << 2) | (1 << 0)), (true, None));
+        for ch in "ouyangmingyue".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        let (_, nm_snap) = core.snapshot_atomic();
+        let nm_snap = nm_snap.unwrap();
+        assert_eq!(nm_snap.mode_badge, "名");
+        assert!(
+            nm_snap.candidates.iter().any(|c| c.text == "欧阳明月"),
+            "Name mode missing 欧阳明月: {:?}",
+            nm_snap.candidates
+        );
+        assert_eq!(core.process_key_mapped(0xFF1B, 0), (true, None));
+
+        // Xiaohe Shuangpin Name Mode: `whhcyu` (`wang hao yu` -> 王浩宇)
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.toggle_mode(6);
+        for ch in "whhcyu".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        let (_, sp_nm) = core.snapshot_atomic();
+        let sp_nm = sp_nm.unwrap();
+        assert_eq!(sp_nm.candidates.first().map(|c| c.text.as_str()), Some("王浩宇"));
+        let (_, commit_nm) = core.process_key_mapped(0x20, 0);
+        assert_eq!(commit_nm.as_deref(), Some("王浩宇"));
+        assert!(!core.special_mode.is_active());
+
+        // 3. BuiltinEngine parity: Ctrl+C chaifen toggle, semicolon_quote 2nd/3rd, page_brackets, URL continuation
+        core.settings.input.input_mode = "quanpin".into();
+        core.settings.input.partial_commit_brackets = false;
+        core.settings.hotkeys.page_brackets = true;
+        core.settings.hotkeys.second_third_cand_key = "semicolon_quote".into();
+        for ch in "shi".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        assert_eq!(core.process_key_mapped(b'c' as i32, 1 << 2), (true, None));
+        let (_, cf_snap) = core.snapshot_atomic();
+        let cf_snap = cf_snap.unwrap();
+        assert!(cf_snap.chaifen_active, "B09: chaifen_active must be true after Ctrl+C");
+        assert!(
+            cf_snap.candidates.iter().any(|c| !c.comment.is_empty()),
+            "Ctrl+C chaifen toggle must show Xiaohe aux comments in BuiltinEngine"
+        );
+        // `]` pages forward when partial_commit_brackets=false & page_brackets=true
+        assert_eq!(core.process_key_mapped(b']' as i32, 0), (true, None));
+        assert_eq!(core.snapshot_atomic().1.unwrap().page_no, 1);
+        assert_eq!(core.process_key_mapped(b'[' as i32, 0), (true, None));
+        assert_eq!(core.snapshot_atomic().1.unwrap().page_no, 0);
+        // `;` picks 2nd candidate when semicolon_quote is enabled
+        let second_word = core.snapshot_atomic().1.unwrap().candidates[1].text.clone();
+        let (_, semi_commit) = core.process_key_mapped(b';' as i32, 0);
+        assert_eq!(semi_commit.as_deref(), Some(second_word.as_str()));
+
+        // B06: URL continuation in BuiltinEngine with '-', '=', '.', and digits (`www.163-a.com?x=1`)
+        for ch in "www.163-a.com?x=1".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0, "URL char {ch} failed");
+        }
+        assert_eq!(core.active_raw_input(), "www.163-a.com?x=1");
+        core.clear_composition_and_history();
+
+        // R03: Sensitive/password field clears active special_mode immediately
+        core.toggle_mode(6);
+        assert!(core.special_mode.is_active());
+        assert_eq!(core.process_key_mapped_ex(b'a' as i32, 0, true), (false, None));
+        assert!(!core.special_mode.is_active());
+
+        // B04: focus_app and handle_shift_tap must clear active special_mode
+        core.toggle_mode(6);
+        assert!(core.special_mode.is_active());
+        core.focus_app("other.exe");
+        assert!(!core.special_mode.is_active());
+        assert!(core.process_key_mapped(b'U' as i32, 1).0);
+        assert!(core.special_mode.is_active());
+        let shift_out = core.handle_shift_tap();
+        assert!(!core.special_mode.is_active());
+        assert_eq!(shift_out.as_deref(), Some("U"));
+        core.handle_shift_tap(); // back to Chinese
+
+        // 4. B01/B02: Personal Backup Export redacts AI/sync secrets & Import preserves local AI/sync/non_inline_apps
+        core.settings.ai.enabled = true;
+        core.settings.ai.endpoint_url = "https://secret-ai.example.com/v1/convert".into();
+        core.settings.ai.api_token = "sk-super-secret-token".into();
+        core.settings.sync.server_url = "http://192.168.1.9:8765".into();
+        core.settings.sync.allow_lan_http = true;
+        core.prefs.pin_top("wanxiang_pro", "nihao", "你好啊", 1, "dev1");
+        core.settings.dict.custom_phrases.push(crate::settings::CustomPhraseEntry {
+            abbr: "xytest".into(),
+            text: "星语备份测试".into(),
+            rank: 1,
+            enabled: true,
+        });
+        let exported = core.export_personal_backup_json("windows").unwrap();
+        assert!(!exported.contains("sk-super-secret-token"), "B01: AI token leaked in backup!");
+        assert!(!exported.contains("secret-ai.example.com"), "B01: AI endpoint leaked in backup!");
+        assert!(!exported.contains("192.168.1.9"), "B01: sync server leaked in backup!");
+
+        let mut core2 = XingYuCore::open(&dir2).unwrap();
+        core2.settings.ai.enabled = true;
+        core2.settings.ai.endpoint_url = "https://local-ai.internal/v1/convert".into();
+        core2.settings.ai.api_token = "local-token-keep".into();
+        core2.settings.app_compat.non_inline_apps = vec!["my-special-game.exe".into()];
+        core2.save_settings().unwrap();
+        let rep = core2.import_personal_backup_json(&exported, true).unwrap();
+        assert!(rep.ok);
+        assert!(rep.prefs_applied >= 1);
+        assert!(rep.phrases_total >= 1);
+        assert_eq!(core2.settings.ai.api_token, "local-token-keep", "B02: local AI token clobbered!");
+        assert_eq!(core2.settings.ai.endpoint_url, "https://local-ai.internal/v1/convert");
+        assert!(core2.settings.ai.enabled);
+        assert!(core2.settings.app_compat.non_inline_apps.contains(&"my-special-game.exe".to_string()));
+        assert!(core2
+            .settings
+            .dict
+            .custom_phrases
+            .iter()
+            .any(|p| p.abbr == "xytest" && p.text == "星语备份测试"));
+        assert!(core2
+            .prefs
+            .all_records()
+            .iter()
+            .any(|r| r.code == "nihao" && r.word == "你好啊"));
+
+        // 5. Codex R2 B02/B03: Fail closed on corrupt settings.json & full disk+memory rollback on bigram flush failure
+        let dir3 = std::env::temp_dir().join(format!("xingyu_special_r2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        let mut core3 = XingYuCore::open(&dir3).unwrap();
+        core3.settings.ai.api_token = "must-not-clobber".into();
+        core3.save_settings().unwrap();
+        // Inject corrupt settings.json -> import must abort before mutating anything
+        std::fs::write(dir3.join("settings.json"), b"{corrupt").unwrap();
+        assert!(core3.import_personal_backup_json(&exported, true).is_err());
+        assert_eq!(std::fs::read(dir3.join("settings.json")).unwrap(), b"{corrupt");
+        assert!(!dir3.join("candidate_prefs.json").exists());
+
+        // Restore valid settings & seed existing user freq; inject a backup containing both freq + bigrams
+        // while blocking builtin_user_bigrams.json with a directory so flush_user_freq fails mid-way!
+        core3.save_settings().unwrap();
+        let mut seed_freq = std::collections::BTreeMap::new();
+        seed_freq.insert("原词频".to_string(), 7u32);
+        let _ = core3.builtin.merge_user_freq_and_bigrams(&seed_freq, &std::collections::BTreeMap::new());
+        core3.builtin.flush_user_freq().unwrap();
+        let orig_settings_bytes = std::fs::read(dir3.join("settings.json")).unwrap();
+        let orig_freq_bytes = std::fs::read(core3.builtin.user_freq_path()).unwrap();
+
+        let mut backup_obj: crate::special_modes::PersonalBackupV1 = serde_json::from_str(&exported).unwrap();
+        backup_obj.builtin_user_freq.insert("新导入词".into(), 99);
+        backup_obj.builtin_user_bigrams.insert("cn\t你好\t世界".into(), 5);
+        let backup_with_bg = serde_json::to_string(&backup_obj).unwrap();
+
+        // Replace bigrams path with a directory so write_user_freq_atomic_serialized fails after freq write
+        let bg_path = core3.builtin.user_bigrams_path().to_path_buf();
+        let _ = std::fs::remove_file(&bg_path);
+        std::fs::create_dir_all(&bg_path).unwrap();
+        // Snapshot will fail-closed if bg_path is unreadable as a file; remove dir after checking fail-closed!
+        assert!(core3.import_personal_backup_json(&backup_with_bg, true).is_err());
+        assert_eq!(std::fs::read(dir3.join("settings.json")).unwrap(), orig_settings_bytes);
+        assert_eq!(std::fs::read(core3.builtin.user_freq_path()).unwrap(), orig_freq_bytes);
+        let (f_after, bg_after) = core3.builtin.export_user_freq_and_bigrams();
+        assert_eq!(f_after.get("原词频"), Some(&7));
+        assert!(!f_after.contains_key("新导入词"));
+        assert!(bg_after.is_empty());
+        let _ = std::fs::remove_dir_all(&bg_path);
+
+        drop(core);
+        drop(core2);
+        drop(core3);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }

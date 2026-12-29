@@ -2112,14 +2112,14 @@ bool XingYuTextService::ShouldEatKeyDown(
         return eat;
     };
 
-    // Global XingYu mode hotkeys (Ctrl+Shift+F / J / ' / E)
+    // Global XingYu mode hotkeys (Ctrl+Shift+F / J / ' / E / R)
     if (ctrl && shift) {
-        if (vk == 'F' || vk == 'J' || vk == VK_OEM_7 || vk == 'E') return finish(true);
+        if (vk == 'F' || vk == 'J' || vk == VK_OEM_7 || vk == 'E' || vk == 'R') return finish(true);
         return false;
     }
 
     if (cached_composing_) {
-        if (ctrl) return finish(vk == 'C');
+        if (ctrl) return finish(vk == 'C' && !cached_ja_mode_);
         if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return finish(true);
         switch (vk) {
         case VK_SPACE: case VK_RETURN: case VK_BACK: case VK_ESCAPE: case VK_TAB:
@@ -2148,6 +2148,8 @@ bool XingYuTextService::ShouldEatKeyDown(
         return finish(!focus_synced_ && !shift && vk >= 'A' && vk <= 'Z');
     }
     if (!shift && vk >= 'A' && vk <= 'Z') return finish(true);
+    // Idle Shift+U -> Radical & 5-Stroke Lookup Mode (core auto-commits "U<ch>" on acronyms like USB/UI)
+    if (shift && !cached_ja_mode_ && vk == 'U') return finish(true);
     if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return finish(true);
     if (cached_full_shape_) {
         // TSF02: Route ALL printable ASCII/OEM keys (including Shift+[ / Shift+] / Shift+\) to full-width converter

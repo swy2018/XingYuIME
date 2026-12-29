@@ -18,6 +18,7 @@ struct CandidateView {
     std::string raw_text_utf8;
     bool is_ai = false;
     bool is_pinned = false;
+    bool is_radical = false;
 };
 
 struct VisualTheme {
@@ -75,6 +76,7 @@ struct RenderState {
     std::wstring mode_badge = L"中";
     int highlighted_index = 0;
     bool is_composing = false;
+    bool chaifen_active = false;
     bool ai_loading = false;
     std::wstring ai_status;
     std::vector<CandidateView> candidates;

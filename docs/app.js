@@ -173,7 +173,7 @@ let lang = 'zh';
 let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.4';
+let hydratedTag = 'v1.1.5';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -456,7 +456,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.4';
+      : 'v1.1.5';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');
@@ -475,7 +475,8 @@ async function hydrateLatestRelease() {
     const winSetup = findExact(winSetupName);
     const winSha = findExact(`${winSetupName}.sha256`);
     const winZip = findExact(`XingYuIME-${ver}-Windows-Portable-x64-x86.zip`);
-    const macZip = findAsset(/^XingYuIME-macOS-Universal2-.*\.zip$/i);
+    const macDmg = findAsset(/^XingYuIME-.*macOS-Universal2-.*\.dmg$/i);
+    const macZip = findAsset(/^XingYuIME-.*macOS-Universal2-.*\.zip$/i);
     // WEB07: Strictly match the official persistent-signed Android APK (never match ephemeral -community.apk)
     const androidApk = findExact(androidApkName);
     const androidSha = findExact(`${androidApkName}.sha256`);
@@ -526,11 +527,15 @@ async function hydrateLatestRelease() {
       if (androidShaEl) androidShaEl.hidden = true;
     }
 
-    const macUrl = safeGitHubReleaseUrl(macZip?.browser_download_url);
-    if (macZip && macUrl) {
-      hydratedSizes.mac = `${(macZip.size / (1024 * 1024)).toFixed(1)} MB`;
+    const macPrimary = macDmg || macZip;
+    const macUrl = safeGitHubReleaseUrl(macPrimary?.browser_download_url);
+    if (macPrimary && macUrl) {
+      hydratedSizes.mac = `${(macPrimary.size / (1024 * 1024)).toFixed(1)} MB`;
       $('#dl-mac').href = macUrl;
     }
+    const macZipUrl = safeGitHubReleaseUrl(macZip?.browser_download_url);
+    const macZipEl = $('#dl-mac-zip');
+    if (macZipEl && macZipUrl) macZipEl.href = macZipUrl;
     renderReleaseLine();
 
     const checksumsUrl = safeGitHubReleaseUrl(checksums?.browser_download_url);

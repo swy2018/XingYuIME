@@ -6,10 +6,12 @@
 use crate::{
     XingYuHandle, xingyu_ai_health, xingyu_auth_login, xingyu_auth_logout, xingyu_auth_register,
     xingyu_candidate_action, xingyu_clear_composition, xingyu_close, xingyu_delete_account,
-    xingyu_delete_account_for, xingyu_drop_extra_dicts, xingyu_flush_user_freq, xingyu_focus_app,
+    xingyu_delete_account_for, xingyu_drop_extra_dicts, xingyu_export_personal_backup_json,
+    xingyu_flush_user_freq, xingyu_focus_app,
     xingyu_free_string, xingyu_get_active_prefs_json, xingyu_get_builtin_skins_json,
     xingyu_get_resolved_skin_for_mode_json, xingyu_get_resolved_skin_json, xingyu_get_session_json,
     xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_import_custom_dict,
+    xingyu_import_personal_backup_json,
     xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
     xingyu_reload_settings, xingyu_remove_extra_dict, xingyu_select_candidate_rev,
     xingyu_set_ephemeral_mode,
@@ -513,5 +515,33 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_importCustomDict(
     let name = jstr_to_cstring(&mut env, display_name);
     let path = jstr_to_cstring(&mut env, file_path);
     let ptr = xingyu_import_custom_dict(handle as *mut XingYuHandle, name.as_ptr(), path.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_exportPersonalBackupJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let plat = CString::new("android").unwrap();
+    let ptr = xingyu_export_personal_backup_json(handle as *mut XingYuHandle, plat.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_importPersonalBackupJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    json_str: JString,
+    replace_settings: jboolean,
+) -> jstring {
+    let raw = jstr_to_cstring(&mut env, json_str);
+    let ptr = xingyu_import_personal_backup_json(
+        handle as *mut XingYuHandle,
+        raw.as_ptr(),
+        if replace_settings != 0 { 1 } else { 0 },
+    );
     cptr_to_jstring(&mut env, ptr)
 }

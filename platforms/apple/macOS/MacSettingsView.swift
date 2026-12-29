@@ -2,23 +2,81 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct CustomPhraseRow: Identifiable, Equatable {
+    let id = UUID()
+    var abbr: String
+    var rank: Int
+    var text: String
+    var enabled: Bool
+}
+
 struct MacSettingsView: View {
     let engine: XingYuEngine
 
     @State private var selectedTab: Int = 0
+    // 1. Input settings (1:1 parity with Windows Studio)
+    @State private var schemaId: String = "wanxiang_pro"
     @State private var inputMode: String = "quanpin"
     @State private var shuangpinScheme: String = "xiaohe"
+    @State private var initialChinese: Bool = true
+    @State private var asciiPunctDefault: Bool = false
+    @State private var fullShapeDefault: Bool = false
+    @State private var pageSize: Int = 9
+    @State private var xiaoheAuxEnabled: Bool = true
+    @State private var chaifenDefaultOn: Bool = false
     @State private var fullPinyinPreedit: Bool = true
     @State private var superJianpin: Bool = true
     @State private var lastInitial: Bool = true
     @State private var emojiEnabled: Bool = true
-    @State private var smartPunct: Bool = true
+    @State private var learnFreq: Bool = true
+    @State private var learnNewWord: Bool = true
+    @State private var brandCaseAutocorrect: Bool = true
+    @State private var smartPunct: Bool = false
     @State private var pairCompletion: Bool = false
+    @State private var urlEmailCompletion: Bool = true
+    @State private var partialCommitBrackets: Bool = true
     @State private var fuzzyEnabled: Bool = false
+    @State private var fuzzyGroups: [String: Bool] = [:]
+
+    // 2. Hotkey settings (1:1 parity with Windows Studio KeysPage)
+    @State private var cnEnSwitch: String = "shift"
+    @State private var shiftCommitAscii: Bool = true
+    @State private var enterKeyBehavior: String = "commit_raw"
+    @State private var secondThirdCandKey: String = "none"
+    @State private var pageCommaPeriod: Bool = true
+    @State private var pageMinusEqual: Bool = true
+    @State private var pageBrackets: Bool = false
+
+    // 3. Appearance & Skins (fixes Dark Mode light-skin lockout + full layout controls)
     @State private var themeId: String = "porcelain_slate_light"
+    @State private var darkThemeId: String = "porcelain_slate_dark"
+    @State private var followSystemTheme: Bool = true
+    @State private var orientation: String = "horizontal"
+    @State private var fontSize: Double = 14.5
+    @State private var candidateSpacing: Double = 12.0
+    @State private var cornerRadius: Double = 10.0
+    @State private var hoverToolbarEnabled: Bool = true
+    @State private var hoverDelayMs: Double = 140
+    @State private var showCommentBadges: Bool = false
+
+    // 4. Dicts, Custom Phrases, Prefs & Personal Backup
+    @State private var useExtendedDicts: Bool = true
+    @State private var enabledExtraDicts: [String] = []
+    @State private var extraDicts: [[String: Any]] = []
+    @State private var dictBusyId: String? = nil
+    @State private var dictStatus: String = ""
+    @State private var customPhrases: [CustomPhraseRow] = []
+    @State private var newPhraseAbbr: String = ""
+    @State private var newPhraseText: String = ""
+    @State private var newPhraseRank: Int = 1
+    @State private var activePrefs: [[String: Any]] = []
+    @State private var newPrefCode: String = ""
+    @State private var newPrefWord: String = ""
+    @State private var backupStatus: String = ""
+
+    // 5. AI & Per-App Compatibility
     @State private var aiEnabled: Bool = false
-    // B12A: Isolate uncommitted AI draft fields from committed settings so toggling unrelated switches
-    // can NEVER save an unconfirmed AI URL together with the previous origin's API token!
+    @State private var aiTimeoutMs: Double = 8000
     @State private var draftAiUrl: String = ""
     @State private var draftAiToken: String = ""
     @State private var lastNormalizedDraftToken: String = ""
@@ -30,13 +88,17 @@ struct MacSettingsView: View {
     @State private var aiDraftEditGen: UInt64 = 0
     @State private var aiBusy: Bool = false
     @State private var aiHealthText: String = ""
-    @State private var extraDicts: [[String: Any]] = []
-    @State private var dictBusyId: String? = nil
-    @State private var dictStatus: String = ""
+    @State private var perAppStateMemory: Bool = true
+    @State private var englishDefaultApps: [String] = []
+    @State private var newEnglishApp: String = ""
+
+    // 6. State & Updater
     @State private var isLoading: Bool = false
+    @State private var backupBusy: Bool = false
+    @State private var resetStatus: String = ""
     @StateObject private var updater = MacUpdater()
-    // MAC01: Dedicated background serial queue serializing ALL settings.json mutations (persistSettings,
-    // official dict install, custom dict import, and dict removal) without EVER blocking the main thread!
+
+    // MAC01: Dedicated background serial queue serializing ALL settings.json mutations without blocking UI.
     private static let settingsTxQueue = DispatchQueue(label: "com.xingyuime.macos.settings.tx", qos: .userInitiated)
 
     private let skins: [SkinPresetItem] = XingYuEngine.builtinSkins()
@@ -44,38 +106,103 @@ struct MacSettingsView: View {
         ("xiaohe", "小鹤双拼"), ("ziranma", "自然码"), ("sogou", "搜狗双拼"), ("ms", "微软双拼"),
         ("abc", "智能 ABC"), ("ziguang", "紫光双拼"), ("pyjj", "拼音加加"), ("gb", "国标双拼"),
     ]
+    private let fuzzySpecs: [(String, String)] = [
+        ("z_zh", "z ↔ zh"), ("c_ch", "c ↔ ch"), ("s_sh", "s ↔ sh"),
+        ("l_n", "l ↔ n"), ("f_h", "f ↔ h"), ("r_l", "r ↔ l"),
+        ("an_ang", "an ↔ ang"), ("en_eng", "en ↔ eng"), ("in_ing", "in ↔ ing"),
+        ("ian_iang", "ian ↔ iang"), ("uan_uang", "uan ↔ uang"),
+    ]
+
+    private let sidebarItems: [(id: Int, title: String, icon: String)] = [
+        (0, "输入方案", "keyboard"),
+        (1, "快捷键", "command"),
+        (2, "外观皮肤", "paintbrush"),
+        (3, "词库与数据", "books.vertical"),
+        (4, "AI 与应用", "sparkles"),
+        (5, "更新与关于", "arrow.triangle.2.circlepath.circle"),
+    ]
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            inputTab
-                .tabItem { Label("输入方案", systemImage: "keyboard") }
-                .tag(0)
-            dictsTab
-                .tabItem { Label("专业词库", systemImage: "books.vertical") }
-                .tag(1)
-            skinsTab
-                .tabItem { Label("13套皮肤", systemImage: "paintbrush") }
-                .tag(2)
-            aiTab
-                .tabItem { Label("AI 混输", systemImage: "sparkles") }
-                .tag(3)
-            privacyTab
-                .tabItem { Label("更新与关于", systemImage: "arrow.triangle.2.circlepath.circle") }
-                .tag(4)
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("星")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 24, height: 24)
+                        .background(Color.accentColor)
+                        .cornerRadius(6)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("星语输入法")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("偏好设置")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+                ForEach(sidebarItems, id: \.id) { item in
+                    let active = selectedTab == item.id
+                    Button {
+                        selectedTab = item.id
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: 18)
+                            Text(item.title)
+                                .font(.system(size: 13, weight: active ? .semibold : .regular))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .foregroundColor(active ? .white : .primary)
+                        .background(active ? Color.accentColor : Color.clear)
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                }
+                Spacer()
+            }
+            .frame(width: 168)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            Group {
+                switch selectedTab {
+                case 0: inputTab
+                case 1: hotkeysTab
+                case 2: skinsTab
+                case 3: dictsTab
+                case 4: aiTab
+                default: privacyTab
+                }
+            }
+            .disabled(backupBusy)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(16)
-        .onAppear(perform: loadFromEngine)
+        .onAppear { loadFromEngine() }
+        .onReceive(NotificationCenter.default.publisher(for: .xingYuSettingsWindowDidOpen)) { _ in
+            if !backupBusy { loadFromEngine() }
+        }
     }
+
+    // MARK: - Tab 1: Input Scheme & Fuzzy Pinyin (PC Parity)
 
     private var inputTab: some View {
         Form {
-            Section("拼音输入方案（默认全拼 · 支持全 8 套双拼秒切）") {
+            Section("拼音输入方案与初始状态") {
                 Picker("输入模式", selection: $inputMode) {
-                    Text("全拼模式（默认）").tag("quanpin")
+                    Text("全拼模式").tag("quanpin")
                     Text("双拼模式").tag("shuangpin")
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: inputMode) { _ in _ = persistSettings() }
+                .onChange(of: inputMode) { _ in persistSettings() }
 
                 if inputMode == "shuangpin" {
                     Picker("双拼方案", selection: $shuangpinScheme) {
@@ -83,232 +210,246 @@ struct MacSettingsView: View {
                             Text(label).tag(id)
                         }
                     }
-                    .onChange(of: shuangpinScheme) { _ in _ = persistSettings() }
+                    .onChange(of: shuangpinScheme) { _ in persistSettings() }
                     Toggle("双拼预输入展开全拼提示 [wo'shi]", isOn: $fullPinyinPreedit)
-                        .onChange(of: fullPinyinPreedit) { _ in _ = persistSettings() }
+                        .onChange(of: fullPinyinPreedit) { _ in persistSettings() }
+                    if shuangpinScheme == "xiaohe" {
+                        Toggle("启用小鹤双拼辅码筛选（大写或 / 触发）", isOn: $xiaoheAuxEnabled)
+                            .onChange(of: xiaoheAuxEnabled) { _ in persistSettings() }
+                    }
                 } else {
                     Toggle("全拼超级简拼（如 rwkk → 让我看看）", isOn: $superJianpin)
-                        .onChange(of: superJianpin) { _ in _ = persistSettings() }
+                        .onChange(of: superJianpin) { _ in persistSettings() }
                 }
 
+                Picker("每页候选词个数", selection: $pageSize) {
+                    Text("5 个").tag(5)
+                    Text("7 个").tag(7)
+                    Text("9 个（默认）").tag(9)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: pageSize) { _ in persistSettings() }
+
+                Picker("默认语言方案", selection: $schemaId) {
+                    Text("简体中文（默认）").tag("wanxiang_pro")
+                    Text("台湾正体中文").tag("wanxiang_pro_tw")
+                    Text("完整日语输入法").tag("jaroomaji")
+                }
+                .onChange(of: schemaId) { _ in persistSettings() }
+
+                Toggle("启动时默认中文状态", isOn: $initialChinese)
+                    .onChange(of: initialChinese) { _ in persistSettings() }
+                Toggle("默认使用英文半角标点", isOn: $asciiPunctDefault)
+                    .onChange(of: asciiPunctDefault) { _ in persistSettings() }
+                Toggle("默认全角字符", isOn: $fullShapeDefault)
+                    .onChange(of: fullShapeDefault) { _ in persistSettings() }
+            }
+
+            Section("智能输入、词频学习与标点") {
                 Toggle("末字首字母匹配（如 bir → 比如）", isOn: $lastInitial)
-                    .onChange(of: lastInitial) { _ in _ = persistSettings() }
-                Toggle("模糊音容错（11 组声韵母）", isOn: $fuzzyEnabled)
-                    .onChange(of: fuzzyEnabled) { _ in _ = persistSettings() }
-            }
-
-            Section("三语专业特性与智能标点") {
+                    .onChange(of: lastInitial) { _ in persistSettings() }
+                Toggle("默认展开小鹤拆字提示（平时可按 Ctrl+C 临时开关）", isOn: $chaifenDefaultOn)
+                    .onChange(of: chaifenDefaultOn) { _ in persistSettings() }
+                Toggle("自动记忆个人词频", isOn: $learnFreq)
+                    .onChange(of: learnFreq) { _ in persistSettings() }
+                Toggle("自动学习新词与二元联想", isOn: $learnNewWord)
+                    .onChange(of: learnNewWord) { _ in persistSettings() }
+                Toggle("品牌与专业词大小写规范（如 iPhone / GitHub）", isOn: $brandCaseAutocorrect)
+                    .onChange(of: brandCaseAutocorrect) { _ in persistSettings() }
                 Toggle("展示 Emoji 候选", isOn: $emojiEnabled)
-                    .onChange(of: emojiEnabled) { _ in _ = persistSettings() }
+                    .onChange(of: emojiEnabled) { _ in persistSettings() }
                 Toggle("数字后智能半角标点（如 3.14 / 12:30）", isOn: $smartPunct)
-                    .onChange(of: smartPunct) { _ in _ = persistSettings() }
+                    .onChange(of: smartPunct) { _ in persistSettings() }
                 Toggle("中文括号/引号成对自动补全", isOn: $pairCompletion)
-                    .onChange(of: pairCompletion) { _ in _ = persistSettings() }
-                Text("快捷键：Shift 轻触切中/英 · ⌃⇧F 切台湾繁体 · ⌃⇧J 切完整日语（组词时 F6 平假名 / F7 片假名 / F8 半角片假名 / F9 全角英数 / F10 半角英数）· ⌃⇧' 欧洲变音字母 · [ / ] 以词定字 · Tab 触发 AI 混输")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var dictsTab: some View {
-        let customItems = extraDicts.filter { ($0["is_custom"] as? Bool) == true || ($0["source"] as? String) == "custom" }
-        let wanxiangItems = extraDicts.filter { ($0["source"] as? String ?? "wanxiang") == "wanxiang" }
-        let zhwikiItems = extraDicts.filter { ($0["source"] as? String) == "zhwiki" }
-        let thuoclItems = extraDicts.filter { ($0["source"] as? String) == "thuocl" }
-
-        return Form {
-            Section("个人词库 100% 本地离线存储") {
-                Text("macOS 端无需登录联网账号：您的个人常用词频、二元联想记忆、置顶与删词偏好 100% 仅保存在本机目录，绝不上传至任何服务器；公开开源仓库不含任何个人词库。")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+                    .onChange(of: pairCompletion) { _ in persistSettings() }
+                Toggle("网址与邮箱续打识别（www. / https:// / @）", isOn: $urlEmailCompletion)
+                    .onChange(of: urlEmailCompletion) { _ in persistSettings() }
             }
 
-            Section("本机导入自定义词库（支持白霜 / 雾凇 / 万象 .dict.yaml 与中文词表 .txt）") {
-                HStack {
-                    Button("导入本地词库 (.dict.yaml / .txt / .tsv)") {
-                        pickAndImportCustomDict()
-                    }
-                    .disabled(dictBusyId != nil)
-                    Spacer()
-                    Text("已导入 \(customItems.count) 套")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                if customItems.isEmpty {
-                    Text("尚未导入自定义词库。导入的文件仅保存在本机，不上传任何服务器。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(customItems.enumerated()), id: \.offset) { _, item in
-                        extraDictRow(item)
-                    }
-                }
-                if !dictStatus.isEmpty {
-                    Text(dictStatus).font(.footnote).foregroundColor(.secondary)
-                }
-            }
-
-            Section("万象官方专业词库（7 套 · CC-BY-4.0）") {
-                if extraDicts.isEmpty {
-                    Text("正在读取词库目录…").font(.footnote).foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(wanxiangItems.enumerated()), id: \.offset) { _, item in
-                        extraDictRow(item)
-                    }
-                }
-            }
-
-            Section("维基百科与维基词典（3 套 · Unlicense）") {
-                ForEach(Array(zhwikiItems.enumerated()), id: \.offset) { _, item in
-                    extraDictRow(item)
-                }
-            }
-
-            Section("清华开放中文词库 THUOCL（8 套 · MIT）") {
-                ForEach(Array(thuoclItems.enumerated()), id: \.offset) { _, item in
-                    extraDictRow(item)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    @ViewBuilder
-    private func extraDictRow(_ item: [String: Any]) -> some View {
-        let id = (item["id"] as? String) ?? ""
-        let name = (item["name"] as? String) ?? id
-        let desc = (item["description"] as? String) ?? ""
-        let approx = (item["approx_size"] as? String) ?? ""
-        let license = (item["license"] as? String) ?? "CC-BY-4.0"
-        let isCustom = (item["is_custom"] as? Bool) ?? false
-        let installed = (item["installed"] as? Bool) ?? false
-        let count = (item["entry_count"] as? Int) ?? 0
-
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(name).font(.system(size: 13.5, weight: .semibold))
-                    Text(installed ? "\(license) · 已装 \(count) 词" : "\(license) · \(approx)")
-                        .font(.caption)
-                        .foregroundColor(installed ? .green : .secondary)
-                }
-                Text(desc)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            Spacer()
-            if installed {
-                Button(isCustom ? "删除" : "移除", role: .destructive) {
-                    toggleExtraDict(id: id, install: false)
-                }
-                .buttonStyle(.borderless)
-                .disabled(dictBusyId != nil)
-            } else {
-                Button(dictBusyId == id ? "下载中..." : "下载安装") {
-                    toggleExtraDict(id: id, install: true)
-                }
-                .buttonStyle(.borderless)
-                .disabled(dictBusyId != nil)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private func pickAndImportCustomDict() {
-        let panel = NSOpenPanel()
-        panel.title = "选择本地自定义词库 (.dict.yaml / .txt / .tsv)"
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        var allowed: [UTType] = [.plainText, .data]
-        if let yamlType = UTType(filenameExtension: "yaml") { allowed.insert(yamlType, at: 0) }
-        if let ymlType = UTType(filenameExtension: "yml") { allowed.insert(ymlType, at: 1) }
-        panel.allowedContentTypes = allowed
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let displayName = url.lastPathComponent
-        let path = url.path
-        dictBusyId = "__custom_import__"
-        dictStatus = "正在解析并导入「\(displayName)」..."
-        Self.settingsTxQueue.async {
-            // MAC01 + MAC02: Serialized on settingsTxQueue; Rust FFI atomically writes dict + enables master switch + reloads.
-            let res = engine.importCustomDict(name: displayName, filePath: path)
-            let updated = engine.listExtraDicts()
-            DispatchQueue.main.async {
-                dictBusyId = nil
-                extraDicts = updated
-                if (res["ok"] as? Bool) == true {
-                    let info = res["dict"] as? [String: Any]
-                    let title = (info?["name"] as? String) ?? displayName
-                    let cnt = (info?["entry_count"] as? Int) ?? 0
-                    let loaded = (info?["loaded_entries"] as? Int) ?? 0
-                    let isEnabled = (info?["enabled"] as? Bool) ?? false
-                    if isEnabled && loaded > 0 {
-                        dictStatus = "✅ 已导入并启用「\(title)」（\(loaded) / \(cnt) 词）"
-                    } else {
-                        dictStatus = "⚠️ 已导入「\(title)」（\(cnt) 词），但当前未加载到活动词库，请检查设置后重试"
-                    }
-                    NotificationCenter.default.post(
-                        name: .xingYuSettingsDidChange,
-                        object: nil,
-                        userInfo: ["needsDiskReload": false]
-                    )
-                } else {
-                    dictStatus = "❌ \((res["error"] as? String) ?? "导入失败")"
-                }
-            }
-        }
-    }
-
-    private func toggleExtraDict(id: String, install: Bool) {
-        dictBusyId = id
-        dictStatus = install ? "正在从 GitHub 下载词库 \(id)..." : "正在移除词库 \(id)..."
-        // MAC01 + MAC02: Serialize ALL dict installs/removals on settingsTxQueue and verify enabled + loaded_entries!
-        Self.settingsTxQueue.async {
-            let res = install ? engine.installExtraDict(id) : engine.removeExtraDict(id)
-            let updated = engine.listExtraDicts()
-            DispatchQueue.main.async {
-                dictBusyId = nil
-                extraDicts = updated
-                if (res["ok"] as? Bool) == true {
-                    if install {
-                        let info = res["dict"] as? [String: Any]
-                        let cnt = (info?["entry_count"] as? Int) ?? 0
-                        let loaded = (info?["loaded_entries"] as? Int) ?? 0
-                        let isEnabled = (info?["enabled"] as? Bool) ?? false
-                        if isEnabled && loaded > 0 {
-                            dictStatus = "✅ 词库安装完成并已即时生效（\(loaded) / \(cnt) 词）"
-                        } else {
-                            dictStatus = "⚠️ 词库已下载（\(cnt) 词），但未启用或未加载到活动词库，请检查总开关后重试"
+            Section("模糊音容错（11 组独立勾选）") {
+                Toggle("启用模糊音总开关", isOn: $fuzzyEnabled)
+                    .onChange(of: fuzzyEnabled) { _ in persistSettings() }
+                if fuzzyEnabled {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], alignment: .leading, spacing: 6) {
+                        ForEach(fuzzySpecs, id: \.0) { key, label in
+                            Toggle(label, isOn: Binding(
+                                get: { fuzzyGroups[key] ?? false },
+                                set: { val in
+                                    fuzzyGroups[key] = val
+                                    persistSettings()
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
                         }
-                    } else {
-                        dictStatus = "✅ 词库已移除"
                     }
-                    NotificationCenter.default.post(
-                        name: .xingYuSettingsDidChange,
-                        object: nil,
-                        userInfo: ["needsDiskReload": false]
-                    )
-                } else {
-                    dictStatus = "❌ \((res["error"] as? String) ?? "操作失败")"
+                    .padding(.vertical, 4)
                 }
             }
         }
+        .formStyle(.grouped)
     }
+
+    // MARK: - Tab 2: Hotkeys (PC KeysPage Parity)
+
+    private var hotkeysTab: some View {
+        Form {
+            Section("中英文切换与回车行为") {
+                Picker("中英文切换键", selection: $cnEnSwitch) {
+                    Text("Shift（默认）").tag("shift")
+                    Text("仅左 Shift").tag("lshift")
+                    Text("仅右 Shift").tag("rshift")
+                    Text("Control 轻触").tag("ctrl")
+                    Text("无（仅系统切换）").tag("none")
+                }
+                .onChange(of: cnEnSwitch) { _ in persistSettings() }
+
+                Toggle("按 Shift 切英文时自动将已输入编码上屏", isOn: $shiftCommitAscii)
+                    .onChange(of: shiftCommitAscii) { _ in persistSettings() }
+
+                Picker("输入编码时按 Enter 回车键", selection: $enterKeyBehavior) {
+                    Text("直接上屏英文编码（默认）").tag("commit_raw")
+                    Text("上屏第一候选词").tag("commit_first")
+                    Text("清空当前编码").tag("clear")
+                }
+                .onChange(of: enterKeyBehavior) { _ in persistSettings() }
+            }
+
+            Section("翻页、以词定字与二三候选") {
+                Toggle("逗号 / 句号（, .）翻页", isOn: $pageCommaPeriod)
+                    .onChange(of: pageCommaPeriod) { _ in persistSettings() }
+                Toggle("减号 / 等号（- =）翻页", isOn: $pageMinusEqual)
+                    .onChange(of: pageMinusEqual) { _ in persistSettings() }
+                Toggle("方括号（[ ]）以词定字（取首字 / 尾字）", isOn: $partialCommitBrackets)
+                    .onChange(of: partialCommitBrackets) { _ in persistSettings() }
+                Toggle("方括号（[ ]）翻页（需关闭上方「以词定字」）", isOn: $pageBrackets)
+                    .disabled(partialCommitBrackets)
+                    .onChange(of: pageBrackets) { _ in persistSettings() }
+
+                Picker("第二、三候选词快捷键", selection: $secondThirdCandKey) {
+                    Text("无（仅数字键 1–9）").tag("none")
+                    Text("分号 ; 选第 2 候选 · 单引号 ' 选第 3 候选").tag("semicolon_quote")
+                }
+                .onChange(of: secondThirdCandKey) { _ in persistSettings() }
+            }
+
+            Section("星语全平台统一内置快捷键") {
+                shortcutRow("Tab", "AI 混输改写（需先在「AI 与应用」页启用）")
+                shortcutRow("Ctrl + Shift + R", "类搜狗人名模式（百家姓+人名用字，全拼/双拼通用，选定自动记忆）")
+                shortcutRow("Shift + U（空闲时）", "拆字与五笔画反查（附读音注释；连打 USB/UI 等大写自动直出英文）")
+                shortcutRow("Ctrl + C（组词中）", "临时展开 / 收起拆字提示（平时不干扰复制）")
+                shortcutRow("Ctrl + Shift + F", "切换台湾正体中文")
+                shortcutRow("Ctrl + Shift + J", "切换完整日语模式（组词时 F6–F10 转换假名与全半角）")
+                shortcutRow("Ctrl + Shift + '", "呼出欧洲变音字母选择器（é / è / ç / ñ / ü）")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func shortcutRow(_ key: String, _ desc: String) -> some View {
+        HStack {
+            Text(key)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.12))
+                .cornerRadius(5)
+            Text(desc)
+                .font(.callout)
+                .foregroundColor(.secondary)
+            Spacer()
+        }
+    }
+
+    // MARK: - Tab 3: Appearance & 13 Skins (Fixes Dark Mode Light-Skin Lockout!)
 
     private var skinsTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("13 套全端统一皮肤（默认跟随 macOS 系统字体）")
+        let darkSkins = skins.filter { HexColor.luminance(of: $0.panelBg) < 0.45 }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                GroupBox("主题模式与布局（与 Windows 设置中心一致）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle("跟随 macOS 系统浅色 / 深色自动切换皮肤", isOn: $followSystemTheme)
+                            .onChange(of: followSystemTheme) { _ in persistSettings() }
+                        if followSystemTheme {
+                            Picker("系统深色模式时使用的皮肤", selection: $darkThemeId) {
+                                ForEach(darkSkins) { s in
+                                    Text(s.name).tag(s.id)
+                                }
+                            }
+                            .onChange(of: darkThemeId) { _ in persistSettings() }
+                        }
+                        HStack(spacing: 16) {
+                            Picker("候选栏排列", selection: $orientation) {
+                                Text("横排").tag("horizontal")
+                                Text("竖排").tag("vertical")
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 200)
+                            .onChange(of: orientation) { _ in persistSettings() }
+
+                            Spacer()
+                            Toggle("悬停微操作条", isOn: $hoverToolbarEnabled)
+                                .onChange(of: hoverToolbarEnabled) { _ in persistSettings() }
+                            Toggle("显示注释角标", isOn: $showCommentBadges)
+                                .onChange(of: showCommentBadges) { _ in persistSettings() }
+                        }
+                        HStack(spacing: 16) {
+                            HStack {
+                                Text("字号 \(String(format: "%.1f", fontSize))pt").frame(width: 82, alignment: .leading)
+                                Slider(value: $fontSize, in: 11...20, step: 0.5)
+                                    .onChange(of: fontSize) { _ in persistSettings() }
+                            }
+                            HStack {
+                                Text("间距 \(Int(candidateSpacing))px").frame(width: 68, alignment: .leading)
+                                Slider(value: $candidateSpacing, in: 4...24, step: 1)
+                                    .onChange(of: candidateSpacing) { _ in persistSettings() }
+                            }
+                            HStack {
+                                Text("圆角 \(Int(cornerRadius))px").frame(width: 68, alignment: .leading)
+                                Slider(value: $cornerRadius, in: 0...18, step: 1)
+                                    .onChange(of: cornerRadius) { _ in persistSettings() }
+                            }
+                        }
+                        if hoverToolbarEnabled {
+                            HStack {
+                                Text("悬停弹出延迟 \(Int(hoverDelayMs))ms").frame(width: 148, alignment: .leading)
+                                Slider(value: $hoverDelayMs, in: 0...400, step: 20)
+                                    .onChange(of: hoverDelayMs) { _ in persistSettings() }
+                            }
+                        }
+                    }
+                    .padding(8)
+                }
+
+                Text(followSystemTheme
+                     ? "13 套全端统一皮肤（提示：当前已开启深色自动跟随，点击浅色皮肤将自动关闭跟随以便立即生效）"
+                     : "13 套全端统一皮肤")
                     .font(.headline)
+
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                     ForEach(skins) { skin in
-                        let active = skin.id == themeId
+                        let isLightSkin = HexColor.luminance(of: skin.panelBg) >= 0.45
+                        let active = followSystemTheme && AppDelegate.isSystemDarkMode()
+                            ? (skin.id == darkThemeId)
+                            : (skin.id == themeId)
                         Button {
-                            themeId = skin.id
-                            _ = persistSettings()
+                            if isLightSkin {
+                                themeId = skin.id
+                                // P0-3: If user explicitly picks a light skin while macOS is in Dark Mode,
+                                // disable follow_system_theme so the chosen light skin takes effect immediately!
+                                if followSystemTheme && AppDelegate.isSystemDarkMode() {
+                                    followSystemTheme = false
+                                }
+                            } else {
+                                // Codex B13: When following system dark mode, preserve daytime `themeId`!
+                                if followSystemTheme && AppDelegate.isSystemDarkMode() {
+                                    darkThemeId = skin.id
+                                } else {
+                                    themeId = skin.id
+                                    darkThemeId = skin.id
+                                }
+                            }
+                            persistSettings()
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -340,24 +481,223 @@ struct MacSettingsView: View {
                     }
                 }
             }
-            .padding(4)
+            .padding(6)
         }
     }
+
+    // MARK: - Tab 4: Dicts, Custom Phrases, Prefs & Personal Backup (PC DictPage Parity)
+
+    private var dictsTab: some View {
+        let customItems = extraDicts.filter { ($0["is_custom"] as? Bool) == true || ($0["source"] as? String) == "custom" }
+        let wanxiangItems = extraDicts.filter { ($0["source"] as? String ?? "wanxiang") == "wanxiang" }
+        let zhwikiItems = extraDicts.filter { ($0["source"] as? String) == "zhwiki" }
+        let thuoclItems = extraDicts.filter { ($0["source"] as? String) == "thuocl" }
+
+        return Form {
+            Section("跨设备个人数据手动备份与导入（PC / Mac / Android / iOS 通用）") {
+                HStack(spacing: 10) {
+                    Button("导出个人备份 (.json)") { exportPersonalBackup() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(backupBusy)
+                    Button("导入个人备份 (.json)") { importPersonalBackup(replaceSettings: true) }
+                        .disabled(backupBusy)
+                    Button("导入 ~/Library/Rime 旧词频") { importLegacyMacRime() }
+                        .disabled(backupBusy)
+                    Spacer()
+                    Button("在 Finder 中打开数据目录") {
+                        NSWorkspace.shared.open(XingYuSharedStorage.hostPrimaryDirectory())
+                    }
+                }
+                if !backupStatus.isEmpty {
+                    Text(backupStatus)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Text("导出文件包含您的输入设置、自定义短语、置顶/删词偏好、个人词频与二元联想（纯本地文件，无需登录账号）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("自定义短语（支持 $year / $month / $day / $hour / $minute / $weekday）") {
+                HStack(spacing: 8) {
+                    TextField("触发码（如 rq）", text: $newPhraseAbbr)
+                        .frame(width: 110)
+                    TextField("短语内容（如 $year-$month-$day）", text: $newPhraseText)
+                    Stepper("位次 \(newPhraseRank)", value: $newPhraseRank, in: 1...9)
+                        .frame(width: 110)
+                    Button("添加") {
+                        let a = newPhraseAbbr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let t = newPhraseText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !a.isEmpty, !t.isEmpty else { return }
+                        customPhrases.removeAll { $0.abbr == a && $0.text == t }
+                        customPhrases.insert(CustomPhraseRow(abbr: a, rank: newPhraseRank, text: t, enabled: true), at: 0)
+                        newPhraseAbbr = ""
+                        newPhraseText = ""
+                        persistSettingsAsync(overrideAi: nil, writeCustomPhrases: true, completion: nil)
+                    }
+                }
+                if customPhrases.isEmpty {
+                    Text("尚未添加自定义短语。").font(.caption).foregroundColor(.secondary)
+                } else {
+                    ForEach(customPhrases) { row in
+                        HStack {
+                            Text(row.abbr)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .frame(width: 80, alignment: .leading)
+                            Text(row.text).lineLimit(1)
+                            Spacer()
+                            Text("#\(row.rank)").font(.caption).foregroundColor(.secondary)
+                            Button("删除") {
+                                customPhrases.removeAll { $0.id == row.id }
+                                persistSettingsAsync(overrideAi: nil, writeCustomPhrases: true, completion: nil)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundColor(.red)
+                        }
+                    }
+                }
+            }
+
+            Section("候选词置顶与删词偏好（已保存 \(activePrefs.count) 条）") {
+                HStack(spacing: 8) {
+                    TextField("编码（如 nihao）", text: $newPrefCode).frame(width: 120)
+                    TextField("词条（如 你好）", text: $newPrefWord)
+                    Button("固定首位") { applyManualPref(action: "pin") }
+                    Button("屏蔽删词") { applyManualPref(action: "delete") }
+                }
+                if activePrefs.isEmpty {
+                    Text("暂无手动置顶或删词记录（打字时悬停候选词也可一键操作）。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(activePrefs.enumerated()), id: \.offset) { _, rec in
+                        let sc = (rec["schema_id"] as? String) ?? "wanxiang_pro"
+                        let code = (rec["code"] as? String) ?? ""
+                        let word = (rec["word"] as? String) ?? ""
+                        let opDict = rec["op"] as? [String: Any]
+                        let kind = (opDict?["kind"] as? String) ?? ""
+                        HStack {
+                            Text(kind == "Delete" ? "已删" : "置顶")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((kind == "Delete" ? Color.red : Color.accentColor).opacity(0.14))
+                                .cornerRadius(4)
+                            Text(code).font(.system(size: 12, design: .monospaced))
+                            Text("→ \(word)")
+                            Spacer()
+                            Button("恢复") {
+                                guard !backupBusy else { return }
+                                Self.settingsTxQueue.async {
+                                    _ = engine.candidateAction(action: "clear_word", schemaId: sc, code: code, word: word, fromPos: 1)
+                                    let fresh = engine.activePrefsList()
+                                    DispatchQueue.main.async { activePrefs = fresh }
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+
+            Section("专业扩展词库与本地自定义导入") {
+                Toggle("启用扩展专业词库总开关", isOn: $useExtendedDicts)
+                    .onChange(of: useExtendedDicts) { _ in
+                        persistSettingsAsync(overrideAi: nil) { _, _ in
+                            refreshExtraDicts()
+                        }
+                    }
+                HStack {
+                    Button("导入本地词库 (.dict.yaml / .txt / .tsv)") { pickAndImportCustomDict() }
+                        .disabled(dictBusyId != nil)
+                    Spacer()
+                    Text("已导入 \(customItems.count) 套").font(.caption).foregroundColor(.secondary)
+                }
+                if !dictStatus.isEmpty {
+                    Text(dictStatus).font(.footnote).foregroundColor(.secondary)
+                }
+                ForEach(Array(customItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
+            }
+
+            Section("万象官方专业词库（7 套 · CC-BY-4.0）") {
+                ForEach(Array(wanxiangItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
+            }
+            Section("维基百科与维基词典（3 套 · Unlicense）") {
+                ForEach(Array(zhwikiItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
+            }
+            Section("清华开放中文词库 THUOCL（8 套 · MIT）") {
+                ForEach(Array(thuoclItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func extraDictRow(_ item: [String: Any]) -> some View {
+        let id = (item["id"] as? String) ?? ""
+        let name = (item["name"] as? String) ?? id
+        let desc = (item["description"] as? String) ?? ""
+        let approx = (item["approx_size"] as? String) ?? ""
+        let license = (item["license"] as? String) ?? "CC-BY-4.0"
+        let isCustom = (item["is_custom"] as? Bool) ?? false
+        let installed = (item["installed"] as? Bool) ?? false
+        let enabled = (item["enabled"] as? Bool) ?? false
+        let count = (item["entry_count"] as? Int) ?? 0
+
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(name).font(.system(size: 13.5, weight: .semibold))
+                    if installed {
+                        Text(enabled ? "\(license) · 已启用 \(count) 词" : "\(license) · 已下载(未启用)")
+                            .font(.caption)
+                            .foregroundColor(enabled ? .green : .orange)
+                    } else {
+                        Text("\(license) · \(approx)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Text(desc).font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            if dictBusyId == id {
+                ProgressView().controlSize(.small)
+            } else if installed {
+                Button(enabled ? "停用" : "启用") {
+                    toggleExtraDictEnabled(id: id, name: name, nextEnabled: !enabled)
+                }
+                .disabled(dictBusyId != nil)
+                Button(isCustom ? "删除" : "卸载") {
+                    removeExtraDict(id: id, name: name)
+                }
+                .foregroundColor(.red)
+                .disabled(dictBusyId != nil)
+            } else {
+                Button("下载安装") {
+                    installExtraDict(id: id, name: name)
+                }
+                .disabled(dictBusyId != nil)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Tab 5: AI & Per-App Compatibility
 
     private var aiTab: some View {
         Form {
             Section("中·英·日 AI 混输（按需 Tab 触发 · 默认关闭零联网）") {
                 Toggle("启用 Tab 键触发 AI 混输", isOn: $aiEnabled)
-                    .onChange(of: aiEnabled) { _ in _ = persistSettings() }
+                    .onChange(of: aiEnabled) { _ in persistSettings() }
                 TextField("推理接口地址（自托管 NAS / Ollama / OpenAI 兼容）", text: $draftAiUrl)
                     .disabled(aiBusy)
                     .onChange(of: draftAiUrl) { _ in
                         if !isLoading { aiDraftEditGen &+= 1 }
                     }
-                SecureField("API Token（仅本地保存，绝不上传同步服务器）", text: $draftAiToken)
+                SecureField("API Token（仅本地保存）", text: $draftAiToken)
                     .disabled(aiBusy)
                     .onChange(of: draftAiToken) { newVal in
-                        // MAC04 + MAC04C-1: Only rebind draft token origin when the NORMALIZED token value actually changes!
                         if !isLoading {
                             aiDraftEditGen &+= 1
                             let norm = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -370,12 +710,16 @@ struct MacSettingsView: View {
                         }
                     }
                 HStack {
+                    Text("请求超时 \(Int(aiTimeoutMs)) ms").frame(width: 130, alignment: .leading)
+                    Slider(value: $aiTimeoutMs, in: 1500...20000, step: 500)
+                        .onChange(of: aiTimeoutMs) { _ in persistSettings() }
+                }
+                HStack {
                     Button("保存配置") {
                         saveAiDraftWithOriginGuard(holdBusyOnSuccess: false) { ok, msg in
                             aiHealthText = msg ?? (ok ? "✅ 已保存" : "❌ 保存配置失败")
                         }
                     }
-                    .buttonStyle(.borderless)
                     .disabled(aiBusy)
                     Button("检测连通性") {
                         saveAiDraftWithOriginGuard(holdBusyOnSuccess: true) { ok, msg in
@@ -397,16 +741,44 @@ struct MacSettingsView: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderless)
                     .disabled(aiBusy)
                     if !aiHealthText.isEmpty {
                         Text(aiHealthText).font(.footnote).foregroundColor(.secondary)
                     }
                 }
             }
+
+            Section("分应用输入状态记忆与默认英文 App") {
+                Toggle("按应用分别记忆中/英文状态", isOn: $perAppStateMemory)
+                    .onChange(of: perAppStateMemory) { _ in persistSettings() }
+                HStack {
+                    TextField("输入 Bundle ID（如 com.apple.Terminal）", text: $newEnglishApp)
+                    Button("添加") {
+                        let bid = newEnglishApp.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !bid.isEmpty, !englishDefaultApps.contains(bid) else { return }
+                        englishDefaultApps.append(bid)
+                        newEnglishApp = ""
+                        persistSettings()
+                    }
+                }
+                ForEach(englishDefaultApps, id: \.self) { app in
+                    HStack {
+                        Text(app).font(.system(size: 12, design: .monospaced))
+                        Spacer()
+                        Button("移除") {
+                            englishDefaultApps.removeAll { $0 == app }
+                            persistSettings()
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundColor(.red)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
     }
+
+    // MARK: - Tab 6: Updates, Reset & About
 
     private var privacyTab: some View {
         Form {
@@ -429,41 +801,51 @@ struct MacSettingsView: View {
                 if let info = updater.updateInfo, info.hasUpdate {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
-                            Text("新版本 v\(info.latestVersion)")
-                                .font(.subheadline.bold())
-                            Button("校验并一键安装更新") {
-                                updater.downloadAndInstallUpdate()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(updater.isBusy)
+                            Text("新版本 v\(info.latestVersion)").font(.subheadline.bold())
+                            Button("校验并一键安装更新") { updater.downloadAndInstallUpdate() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(updater.isBusy)
                             if let url = URL(string: info.releaseUrl) {
-                                Link("查看发布说明", destination: url)
-                                    .font(.caption)
+                                Link("查看发布说明", destination: url).font(.caption)
                             }
                         }
                         if !info.releaseNotes.isEmpty {
-                            Text(info.releaseNotes)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(5)
+                            Text(info.releaseNotes).font(.caption).foregroundColor(.secondary).lineLimit(5)
                         }
                     }
-                    .padding(.vertical, 2)
                 }
 
                 if let progress = updater.downloadProgress {
                     ProgressView(value: progress)
                 }
-
                 if !updater.statusText.isEmpty {
-                    Text(updater.statusText)
-                        .font(.footnote)
+                    Text(updater.statusText).font(.footnote).foregroundColor(.secondary)
+                }
+            }
+
+            Section("恢复默认与本机诊断") {
+                HStack {
+                    Text("数据目录：\(XingYuSharedStorage.hostPrimaryDirectory().path)")
+                        .font(.caption)
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("打开目录") {
+                        NSWorkspace.shared.open(XingYuSharedStorage.hostPrimaryDirectory())
+                    }
+                    Button("恢复默认设置") {
+                        resetToSafeDefaults()
+                    }
+                    .foregroundColor(.red)
+                }
+                if !resetStatus.isEmpty {
+                    Text(resetStatus).font(.footnote).foregroundColor(.secondary)
                 }
             }
 
             Section("隐私保护与开源许可") {
-                Text("• 零遥测、零广告、完全离线优先：全拼、8 套双拼、离线 Viterbi 整句、完整日语（含 F6–F10 平/片/半角/英数转换）、台湾繁体、欧洲变音字母和本地词频记忆 100% 本机完成。\n• 个人数据纯本地存储：macOS 端无需登录联网账号，全部词频与偏好仅保存在本机。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• 分发与许可：macOS / Windows / Android 端以 Apache-2.0 协议永久免费开源；iPhone / iPad 版请前往 Apple App Store 购买下载（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
+                Text("• 零遥测、零广告、完全离线优先：全拼、8 套双拼、离线 Viterbi 整句、人名模式、Shift+U 拆字/笔画、完整日语、台湾正体、欧洲变音字母和本地词频记忆 100% 本机完成。\n• 个人数据纯本地存储：支持一键导出/导入 `.json` 备份与 Windows / Android / iOS 互通。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• Apache-2.0 永久开源（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
                     .font(.body)
                     .foregroundColor(.secondary)
             }
@@ -471,28 +853,80 @@ struct MacSettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func loadFromEngine() {
-        // AP-17: Suppress .onChange feedback storm while populating SwiftUI @State from engine.
+    // MARK: - Actions & Persistence
+
+    private func loadFromEngine(clearBackupBusy: Bool = false) {
         isLoading = true
         let s = engine.settingsDict()
         if let inp = s["input"] as? [String: Any] {
+            schemaId = (inp["schema_id"] as? String) ?? "wanxiang_pro"
             inputMode = (inp["input_mode"] as? String) ?? "quanpin"
             shuangpinScheme = (inp["shuangpin_scheme"] as? String) ?? "xiaohe"
+            initialChinese = (inp["initial_chinese"] as? Bool) ?? true
+            asciiPunctDefault = (inp["ascii_punct_default"] as? Bool) ?? false
+            fullShapeDefault = (inp["full_shape_default"] as? Bool) ?? false
+            pageSize = (inp["page_size"] as? Int) ?? 9
+            xiaoheAuxEnabled = (inp["xiaohe_aux_enabled"] as? Bool) ?? true
+            chaifenDefaultOn = (inp["chaifen_default_on"] as? Bool) ?? false
             fullPinyinPreedit = (inp["full_pinyin_preedit"] as? Bool) ?? true
             superJianpin = (inp["super_jianpin"] as? Bool) ?? true
             lastInitial = (inp["last_initial_enabled"] as? Bool) ?? true
             emojiEnabled = (inp["emoji_enabled"] as? Bool) ?? true
-            smartPunct = (inp["smart_punct_after_number"] as? Bool) ?? true
+            learnFreq = (inp["learn_freq"] as? Bool) ?? true
+            learnNewWord = (inp["learn_new_word"] as? Bool) ?? true
+            brandCaseAutocorrect = (inp["brand_case_autocorrect"] as? Bool) ?? true
+            smartPunct = (inp["smart_punct_after_number"] as? Bool) ?? false
             pairCompletion = (inp["symbol_pair_completion"] as? Bool) ?? false
+            urlEmailCompletion = (inp["url_email_completion"] as? Bool) ?? true
+            partialCommitBrackets = (inp["partial_commit_brackets"] as? Bool) ?? true
             if let fz = inp["fuzzy"] as? [String: Any] {
                 fuzzyEnabled = (fz["enabled"] as? Bool) ?? false
+                var map: [String: Bool] = [:]
+                for (k, _) in fuzzySpecs { map[k] = (fz[k] as? Bool) ?? false }
+                fuzzyGroups = map
             }
+        }
+        if let hk = s["hotkeys"] as? [String: Any] {
+            cnEnSwitch = (hk["cn_en_switch"] as? String) ?? "shift"
+            shiftCommitAscii = (hk["shift_commit_ascii"] as? Bool) ?? true
+            enterKeyBehavior = (hk["enter_key_behavior"] as? String) ?? "commit_raw"
+            secondThirdCandKey = (hk["second_third_cand_key"] as? String) ?? "none"
+            pageCommaPeriod = (hk["page_comma_period"] as? Bool) ?? true
+            pageMinusEqual = (hk["page_minus_equal"] as? Bool) ?? true
+            pageBrackets = (hk["page_brackets"] as? Bool) ?? false
         }
         if let ap = s["appearance"] as? [String: Any] {
             themeId = (ap["theme"] as? String) ?? "porcelain_slate_light"
+            darkThemeId = (ap["dark_theme"] as? String) ?? "porcelain_slate_dark"
+            followSystemTheme = (ap["follow_system_theme"] as? Bool) ?? true
+            orientation = (ap["orientation"] as? String) ?? "horizontal"
+            fontSize = (ap["font_size"] as? Double) ?? 14.5
+            candidateSpacing = (ap["candidate_spacing"] as? Double) ?? 12.0
+            cornerRadius = (ap["corner_radius"] as? Double) ?? 10.0
+            hoverToolbarEnabled = (ap["hover_toolbar_enabled"] as? Bool) ?? true
+            hoverDelayMs = Double((ap["hover_delay_ms"] as? Int) ?? 140)
+            showCommentBadges = (ap["show_comment_badges"] as? Bool) ?? false
+        }
+        if let dict = s["dict"] as? [String: Any] {
+            useExtendedDicts = (dict["use_extended_dicts"] as? Bool) ?? true
+            enabledExtraDicts = (dict["enabled_extra_dicts"] as? [String]) ?? []
+            if let arr = dict["custom_phrases"] as? [[String: Any]] {
+                customPhrases = arr.compactMap { item in
+                    guard let a = item["abbr"] as? String, let t = item["text"] as? String else { return nil }
+                    return CustomPhraseRow(
+                        abbr: a,
+                        rank: (item["rank"] as? Int) ?? 1,
+                        text: t,
+                        enabled: (item["enabled"] as? Bool) ?? true
+                    )
+                }
+            } else {
+                customPhrases = []
+            }
         }
         if let ai = s["ai"] as? [String: Any] {
             aiEnabled = (ai["enabled"] as? Bool) ?? false
+            aiTimeoutMs = Double((ai["timeout_ms"] as? Int) ?? 8000)
             let url = (ai["endpoint_url"] as? String) ?? ""
             let tok = (ai["api_token"] as? String) ?? ""
             committedAiUrl = url
@@ -503,13 +937,283 @@ struct MacSettingsView: View {
             savedAiOrigin = Self.endpointOrigin(url)
             draftTokenBoundOrigin = savedAiOrigin
         }
+        if let compat = s["app_compat"] as? [String: Any] {
+            perAppStateMemory = (compat["per_app_state_memory"] as? Bool) ?? true
+            englishDefaultApps = (compat["english_default_apps"] as? [String]) ?? []
+        }
         DispatchQueue.main.async {
             isLoading = false
+            if clearBackupBusy { backupBusy = false }
         }
+        refreshExtraDicts()
+        refreshActivePrefs()
+    }
+
+    private func refreshExtraDicts() {
         DispatchQueue.global(qos: .userInitiated).async {
             let list = engine.listExtraDicts()
+            DispatchQueue.main.async { extraDicts = list }
+        }
+    }
+
+    private func refreshActivePrefs() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let list = engine.activePrefsList()
+            DispatchQueue.main.async { activePrefs = list }
+        }
+    }
+
+    private func applyManualPref(action: String) {
+        let code = newPrefCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let word = newPrefWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, !word.isEmpty else { return }
+        _ = engine.candidateAction(action: action, schemaId: schemaId, code: code, word: word, fromPos: 1)
+        newPrefCode = ""
+        newPrefWord = ""
+        refreshActivePrefs()
+    }
+
+    private func exportPersonalBackup() {
+        guard !backupBusy else { return }
+        let panel = NSSavePanel()
+        panel.title = "导出星语输入法个人数据备份"
+        panel.nameFieldStringValue = "xingyu-personal-backup.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dst = panel.url else { return }
+        backupBusy = true
+        backupStatus = "正在导出…"
+        Self.settingsTxQueue.async {
+            guard let json = engine.exportPersonalBackupJson(platform: "macos"),
+                  json.contains("\"backup_version\""),
+                  let data = json.data(using: .utf8) else {
+                DispatchQueue.main.async {
+                    backupBusy = false
+                    backupStatus = "❌ 导出失败"
+                }
+                return
+            }
+            do {
+                try data.write(to: dst, options: .atomic)
+                DispatchQueue.main.async {
+                    backupBusy = false
+                    backupStatus = "✅ 已导出个人备份至 \(dst.lastPathComponent)（可直接导入 PC / Android / iOS）"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    backupBusy = false
+                    backupStatus = "❌ 写入失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func importPersonalBackup(replaceSettings: Bool) {
+        guard !backupBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择星语个人数据备份 (.json)"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let src = panel.url else { return }
+        // Codex B06: Lock editing & block persistSettingsAsync until import AND loadFromEngine finish!
+        backupBusy = true
+        backupStatus = "正在导入…"
+        Self.settingsTxQueue.async {
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: src.path)
+                if let fsize = (attrs[.size] as? NSNumber)?.int64Value, fsize > 16 * 1024 * 1024 {
+                    DispatchQueue.main.async {
+                        backupBusy = false
+                        backupStatus = "❌ 备份文件超过 16 MB 限制"
+                    }
+                    return
+                }
+                let raw = try String(contentsOf: src, encoding: .utf8)
+                let res = engine.importPersonalBackupJson(raw, replaceSettings: replaceSettings)
+                let ok = (res["ok"] as? Bool) == true
+                DispatchQueue.main.async {
+                    if ok {
+                        let p = (res["prefs_applied"] as? Int) ?? 0
+                        let f = (res["freq_entries"] as? Int) ?? 0
+                        let ph = (res["phrases_total"] as? Int) ?? 0
+                        let missing = (res["missing_extra_dicts"] as? [String]) ?? []
+                        let note = missing.isEmpty ? "" : "（另有 \(missing.count) 套专业词库需点击下载）"
+                        backupStatus = "✅ 导入成功：合并 \(p) 条偏好、\(f) 条词频、\(ph) 条短语\(note)"
+                        NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil, userInfo: ["needsDiskReload": false])
+                        loadFromEngine(clearBackupBusy: true)
+                    } else {
+                        backupBusy = false
+                        backupStatus = "❌ 导入失败：\((res["error"] as? String) ?? "未知错误")"
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    backupBusy = false
+                    backupStatus = "❌ 读取失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func importLegacyMacRime() {
+        guard !backupBusy else { return }
+        let rimeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Rime")
+        guard FileManager.default.fileExists(atPath: rimeDir.path) else {
+            backupStatus = "未在本机找到 ~/Library/Rime 目录"
+            return
+        }
+        backupBusy = true
+        Self.settingsTxQueue.async {
+            let count = engine.importLegacyRimePrefs(dir: rimeDir.path)
             DispatchQueue.main.async {
-                extraDicts = list
+                backupBusy = false
+                if count >= 0 {
+                    backupStatus = "✅ 已从 ~/Library/Rime 导入 \(count) 条词频与偏好"
+                    refreshActivePrefs()
+                } else {
+                    backupStatus = "❌ 导入 ~/Library/Rime 失败"
+                }
+            }
+        }
+    }
+
+    private func toggleExtraDictEnabled(id: String, name: String, nextEnabled: Bool) {
+        var list = enabledExtraDicts.filter { $0 != id }
+        if nextEnabled {
+            list.append(id)
+            useExtendedDicts = true
+        }
+        enabledExtraDicts = list
+        dictStatus = nextEnabled ? "✅ 已启用「\(name)」" : "已停用「\(name)」"
+        persistSettingsAsync(overrideAi: nil, writeExtraDicts: true) { _, _ in
+            refreshExtraDicts()
+        }
+    }
+
+    private func installExtraDict(id: String, name: String) {
+        dictBusyId = id
+        dictStatus = "正在下载「\(name)」…"
+        Self.settingsTxQueue.async {
+            let res = engine.installExtraDict(id)
+            let ok = (res["ok"] as? Bool) == true
+            let freshList = engine.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBusyId = nil
+                extraDicts = freshList
+                if ok {
+                    dictStatus = "✅ 已安装并启用「\(name)」"
+                    loadFromEngine()
+                } else {
+                    dictStatus = "❌ 安装失败：\((res["error"] as? String) ?? "未知错误")"
+                }
+            }
+        }
+    }
+
+    private func removeExtraDict(id: String, name: String) {
+        dictBusyId = id
+        dictStatus = "正在移除「\(name)」…"
+        Self.settingsTxQueue.async {
+            let res = engine.removeExtraDict(id)
+            let ok = (res["ok"] as? Bool) == true
+            let freshList = engine.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBusyId = nil
+                extraDicts = freshList
+                if ok {
+                    dictStatus = "✅ 已移除「\(name)」"
+                    loadFromEngine()
+                } else {
+                    dictStatus = "❌ 移除失败：\((res["error"] as? String) ?? "未知错误")"
+                }
+            }
+        }
+    }
+
+    private func pickAndImportCustomDict() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地词库 (.dict.yaml / .txt / .tsv)"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "yaml") ?? .plainText,
+            UTType(filenameExtension: "yml") ?? .plainText,
+            .plainText,
+            .tabSeparatedText,
+        ]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        dictBusyId = "__import__"
+        dictStatus = "正在导入 \(url.lastPathComponent)…"
+        Self.settingsTxQueue.async {
+            let res = engine.importCustomDict(name: url.lastPathComponent, filePath: url.path)
+            let ok = (res["ok"] as? Bool) == true
+            let freshList = engine.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBusyId = nil
+                extraDicts = freshList
+                if ok {
+                    dictStatus = "✅ 已导入本地词库 \(url.lastPathComponent)"
+                    loadFromEngine()
+                } else {
+                    dictStatus = "❌ 导入失败：\((res["error"] as? String) ?? "未知错误")"
+                }
+            }
+        }
+    }
+
+    private func resetToSafeDefaults() {
+        guard !backupBusy else { return }
+        backupBusy = true
+        Self.settingsTxQueue.async {
+            let cur = engine.settingsDict()
+            let keepPhrases = (cur["dict"] as? [String: Any])?["custom_phrases"]
+            let keepExtra = (cur["dict"] as? [String: Any])?["enabled_extra_dicts"]
+            let keepAi = cur["ai"]
+            var fresh: [String: Any] = [
+                "schema_version": 1,
+                "input": [
+                    "schema_id": "wanxiang_pro", "input_mode": "quanpin", "shuangpin_scheme": "xiaohe",
+                    "initial_chinese": true, "ascii_punct_default": false, "full_shape_default": false,
+                    "page_size": 9, "xiaohe_aux_enabled": true, "chaifen_default_on": false,
+                    "super_jianpin": true, "last_initial_enabled": true, "partial_commit_brackets": true,
+                    "emoji_enabled": true, "full_pinyin_preedit": true, "learn_freq": true,
+                    "learn_new_word": true, "brand_case_autocorrect": true,
+                    "smart_punct_after_number": false, "symbol_pair_completion": false, "url_email_completion": true,
+                    "fuzzy": ["enabled": false],
+                ],
+                "appearance": [
+                    "theme": "porcelain_slate_light", "dark_theme": "porcelain_slate_dark",
+                    "follow_system_theme": true, "orientation": "horizontal",
+                    "font_family": "system", "english_font_family": "system",
+                    "font_size": 14.5, "candidate_spacing": 12.0, "corner_radius": 10.0,
+                    "hover_toolbar_enabled": true, "hover_delay_ms": 140, "show_comment_badges": false,
+                ],
+                "hotkeys": [
+                    "cn_en_switch": "shift", "shift_commit_ascii": true, "enter_key_behavior": "commit_raw",
+                    "second_third_cand_key": "none", "page_comma_period": true,
+                    "page_minus_equal": true, "page_brackets": false,
+                ],
+                "app_compat": [
+                    "per_app_state_memory": true,
+                    "english_default_apps": ["com.apple.Terminal", "com.googlecode.iterm2", "com.microsoft.VSCode"],
+                ],
+            ]
+            var dictObj: [String: Any] = ["use_extended_dicts": true]
+            if let kp = keepPhrases { dictObj["custom_phrases"] = kp }
+            if let ke = keepExtra { dictObj["enabled_extra_dicts"] = ke }
+            fresh["dict"] = dictObj
+            if let ka = keepAi { fresh["ai"] = ka }
+
+            let ok = engine.updateSettingsDict(fresh)
+            DispatchQueue.main.async {
+                if ok {
+                    resetStatus = "✅ 已恢复默认设置（已保留自定义短语、已选词库与 AI 配置）"
+                    NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil, userInfo: ["needsDiskReload": false])
+                    loadFromEngine(clearBackupBusy: true)
+                } else {
+                    backupBusy = false
+                    resetStatus = "❌ 恢复默认失败"
+                }
             }
         }
     }
@@ -525,11 +1229,6 @@ struct MacSettingsView: View {
         return "\(scheme)://\(host):\(port)"
     }
 
-    // B12A + MAC01 + MAC04 + MAC04B:
-    // - Prevents concurrent double-submit across Save & Health Check via `aiBusy`
-    // - Forbids saving a non-empty token when endpoint origin is empty (`MAC04B`)
-    // - Binds draft token to `draftTokenBoundOrigin` AND checks live disk origin (including empty -> non-empty)
-    //   strictly inside serial `settingsTxQueue`, promoting committed state ONLY on latest succeeded seq!
     private func saveAiDraftWithOriginGuard(
         holdBusyOnSuccess: Bool = false,
         completion: @escaping (Bool, String?) -> Void
@@ -566,62 +1265,146 @@ struct MacSettingsView: View {
         }
     }
 
-    @discardableResult
-    private func persistSettings() -> Bool {
+    private func persistSettings() {
         persistSettingsAsync(overrideAi: nil, completion: nil)
-        return true
     }
 
     private func persistSettingsAsync(
         overrideAi: (url: String, token: String, boundOrigin: String, reqSeq: UInt64, editGen: UInt64)? = nil,
+        writeExtraDicts: Bool = false,
+        writeCustomPhrases: Bool = false,
         completion: ((Bool, Bool) -> Void)?
     ) {
-        if isLoading {
+        if isLoading || backupBusy {
             completion?(overrideAi == nil, false)
             return
         }
+        let snapSchemaId = schemaId
         let snapInputMode = inputMode
         let snapShuangpin = shuangpinScheme
+        let snapInitCn = initialChinese
+        let snapAsciiPunct = asciiPunctDefault
+        let snapFullShape = fullShapeDefault
+        let snapPageSize = pageSize
+        let snapXiaoheAux = xiaoheAuxEnabled
+        let snapChaifen = chaifenDefaultOn
         let snapFullPreedit = fullPinyinPreedit
         let snapSuperJianpin = superJianpin
         let snapLastInitial = lastInitial
         let snapEmoji = emojiEnabled
+        let snapLearnFreq = learnFreq
+        let snapLearnNew = learnNewWord
+        let snapBrandCase = brandCaseAutocorrect
         let snapSmartPunct = smartPunct
         let snapPairCompletion = pairCompletion
+        let snapUrlComp = urlEmailCompletion
+        let snapPartialBrackets = partialCommitBrackets
         let snapFuzzy = fuzzyEnabled
+        let snapFuzzyGroups = fuzzyGroups
+
+        let snapCnEn = cnEnSwitch
+        let snapShiftCommit = shiftCommitAscii
+        let snapEnter = enterKeyBehavior
+        let snapSecondThird = secondThirdCandKey
+        let snapPageCP = pageCommaPeriod
+        let snapPageME = pageMinusEqual
+        let snapPageBr = pageBrackets
+
         let snapThemeId = themeId
+        let snapDarkThemeId = darkThemeId
+        let snapFollowSys = followSystemTheme
+        let snapOrientation = orientation
+        let snapFontSize = fontSize
+        let snapCandSpacing = candidateSpacing
+        let snapCornerRadius = cornerRadius
+        let snapHoverEnabled = hoverToolbarEnabled
+        let snapHoverDelay = Int(hoverDelayMs)
+        let snapShowBadges = showCommentBadges
+
+        let snapUseExt = useExtendedDicts
+        let snapEnabledExt = enabledExtraDicts
+        let snapPhrases: [[String: Any]] = customPhrases.map {
+            ["abbr": $0.abbr, "rank": $0.rank, "text": $0.text, "enabled": $0.enabled]
+        }
+
         let snapAiEnabled = aiEnabled
+        let snapAiTimeout = Int(aiTimeoutMs)
+        let snapPerApp = perAppStateMemory
+        let snapEnApps = englishDefaultApps
         let eng = engine
 
         Self.settingsTxQueue.async {
             var s = eng.settingsDict()
             var inp = (s["input"] as? [String: Any]) ?? [:]
+            inp["schema_id"] = snapSchemaId
             inp["input_mode"] = snapInputMode
             inp["shuangpin_scheme"] = snapShuangpin
+            inp["initial_chinese"] = snapInitCn
+            inp["ascii_punct_default"] = snapAsciiPunct
+            inp["full_shape_default"] = snapFullShape
+            inp["page_size"] = snapPageSize
+            inp["xiaohe_aux_enabled"] = snapXiaoheAux
+            inp["chaifen_default_on"] = snapChaifen
             inp["full_pinyin_preedit"] = snapFullPreedit
             inp["super_jianpin"] = snapSuperJianpin
             inp["last_initial_enabled"] = snapLastInitial
             inp["emoji_enabled"] = snapEmoji
+            inp["learn_freq"] = snapLearnFreq
+            inp["learn_new_word"] = snapLearnNew
+            inp["brand_case_autocorrect"] = snapBrandCase
             inp["smart_punct_after_number"] = snapSmartPunct
             inp["symbol_pair_completion"] = snapPairCompletion
+            inp["url_email_completion"] = snapUrlComp
+            inp["partial_commit_brackets"] = snapPartialBrackets
             var fz = (inp["fuzzy"] as? [String: Any]) ?? [:]
             fz["enabled"] = snapFuzzy
-            let fuzzyKeys = ["z_zh", "c_ch", "s_sh", "l_n", "f_h", "r_l", "an_ang", "en_eng", "in_ing", "ian_iang", "uan_uang"]
-            if snapFuzzy && !fuzzyKeys.contains(where: { (fz[$0] as? Bool) == true }) {
-                for k in fuzzyKeys { fz[k] = true }
-            }
+            for (k, v) in snapFuzzyGroups { fz[k] = v }
             inp["fuzzy"] = fz
             s["input"] = inp
 
+            var hk = (s["hotkeys"] as? [String: Any]) ?? [:]
+            hk["cn_en_switch"] = snapCnEn
+            hk["shift_commit_ascii"] = snapShiftCommit
+            hk["enter_key_behavior"] = snapEnter
+            hk["second_third_cand_key"] = snapSecondThird
+            hk["page_comma_period"] = snapPageCP
+            hk["page_minus_equal"] = snapPageME
+            hk["page_brackets"] = snapPageBr
+            s["hotkeys"] = hk
+
             var ap = (s["appearance"] as? [String: Any]) ?? [:]
             ap["theme"] = snapThemeId
-            ap["font_family"] = "system"
+            ap["dark_theme"] = snapDarkThemeId
+            ap["follow_system_theme"] = snapFollowSys
+            ap["orientation"] = snapOrientation
+            ap["font_size"] = snapFontSize
+            ap["candidate_spacing"] = snapCandSpacing
+            ap["corner_radius"] = snapCornerRadius
+            ap["hover_toolbar_enabled"] = snapHoverEnabled
+            ap["hover_delay_ms"] = snapHoverDelay
+            ap["show_comment_badges"] = snapShowBadges
             s["appearance"] = ap
 
-            // MAC04 + MAC04B: Regular non-AI saves preserve existing live `endpoint_url` / `api_token` untouched;
-            // explicit AI saves enforce BOTH draft-token origin binding AND live disk origin change (including empty -> non-empty)!
+            var dictObj = (s["dict"] as? [String: Any]) ?? [:]
+            dictObj["use_extended_dicts"] = snapUseExt
+            // Codex B06: Only write enabled_extra_dicts / custom_phrases when explicitly modified so
+            // unrelated setting toggles never overwrite a concurrent dict install or backup import!
+            if writeExtraDicts {
+                dictObj["enabled_extra_dicts"] = snapEnabledExt
+            }
+            if writeCustomPhrases {
+                dictObj["custom_phrases"] = snapPhrases
+            }
+            s["dict"] = dictObj
+
+            var compat = (s["app_compat"] as? [String: Any]) ?? [:]
+            compat["per_app_state_memory"] = snapPerApp
+            compat["english_default_apps"] = snapEnApps
+            s["app_compat"] = compat
+
             var ai = (s["ai"] as? [String: Any]) ?? [:]
             ai["enabled"] = snapAiEnabled
+            ai["timeout_ms"] = snapAiTimeout
             var clearedTok = false
             var committedOut: (url: String, token: String, origin: String, reqSeq: UInt64, editGen: UInt64)? = nil
             if let ov = overrideAi {
@@ -651,7 +1434,6 @@ struct MacSettingsView: View {
                         committedAiUrl = co.url
                         committedAiToken = co.token
                         savedAiOrigin = co.origin
-                        // MAC04C: Only touch draft binding / draft token if the draft was NOT edited since submit!
                         if co.editGen == aiDraftEditGen {
                             draftTokenBoundOrigin = co.origin
                             lastNormalizedDraftToken = co.token

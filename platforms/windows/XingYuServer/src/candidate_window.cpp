@@ -508,9 +508,8 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
-            if (settings_.show_comment_badges || c.is_ai || c.is_pinned) {
-                std::wstring cmt = c.is_pinned ? (L"📌" + c.comment) : c.comment;
-                csz = measure_layout(cmt, fmt_comment_.Get(), cl.comment);
+            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical) && !c.comment.empty()) {
+                csz = measure_layout(c.comment, fmt_comment_.Get(), cl.comment);
             }
             cand_layouts_.push_back(std::move(cl));
 
@@ -540,9 +539,8 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
-            if (settings_.show_comment_badges || c.is_ai || c.is_pinned) {
-                std::wstring cmt = c.is_pinned ? (L"📌" + c.comment) : c.comment;
-                csz = measure_layout(cmt, fmt_comment_.Get(), cl.comment);
+            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical) && !c.comment.empty()) {
+                csz = measure_layout(c.comment, fmt_comment_.Get(), cl.comment);
             }
             cand_layouts_.push_back(std::move(cl));
 

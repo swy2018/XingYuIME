@@ -1,9 +1,43 @@
 import AppKit
 import SwiftUI
 
+/// P0-1: Always accept first-mouse clicks inside `.nonactivatingPanel` so tapping a candidate,
+/// the settings gear, or hover pill buttons NEVER drops the first click!
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 struct PanelPresentation: Equatable {
     let snapshot: CompositionSnapshot
     let revision: UInt64
+}
+
+struct HoverActionPayload: Equatable {
+    let snapshot: CompositionSnapshot
+    let revision: UInt64
+    let index: Int
+    let candidate: CandidateItem
+    let hasPrev: Bool
+    let hasNext: Bool
+}
+
+private struct PanelMeasuredSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
+private struct CandidateRectsKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
 }
 
 final class CandidatePanelState: ObservableObject {
@@ -12,16 +46,32 @@ final class CandidatePanelState: ObservableObject {
     // AP-07: Precomputed palette eliminates per-keystroke hex parsing inside SwiftUI body.
     @Published var palette: ResolvedSkinPalette = .fallback
     @Published var hoveredIndex: Int? = nil
-    var onHoverLayoutChange: (() -> Void)?
+
+    var candidateRects: [Int: CGRect] = [:]
+    var onMeasuredSize: ((CGSize) -> Void)?
+    var onHoverCandidate: ((Int, Bool) -> Void)?
 }
 
-/// Non-activating borderless NSPanel rendering all 13 XingYu skins with macOS System Default Font
-/// and hover micro-toolbar (Pin / Move Left / Move Right / Delete).
+final class HoverPillState: ObservableObject {
+    @Published var payload: HoverActionPayload? = nil
+    @Published var palette: ResolvedSkinPalette = .fallback
+    var onPillHoverChanged: ((Bool) -> Void)?
+}
+
+/// Non-activating borderless NSPanel rendering all 13 XingYu skins (horizontal & vertical, all 5 highlight styles,
+/// full font/spacing/padding/gradient/shadow parity with Windows) and a separate zero-jitter floating hover pill.
 final class CandidatePanelController {
     private let state = CandidatePanelState()
+    private let hoverState = HoverPillState()
     private let panel: NSPanel
-    private let hosting: NSHostingView<CandidatePanelView>
+    private let hosting: FirstMouseHostingView<CandidatePanelView>
+    private let hoverPanel: NSPanel
+    private let hoverHosting: FirstMouseHostingView<HoverActionPillView>
     private var lastCaretRect: NSRect = .zero
+    private var lastMeasuredSize: CGSize = .zero
+    private var isPointerOnPill: Bool = false
+    private var showHoverWork: DispatchWorkItem?
+    private var hideHoverWork: DispatchWorkItem?
 
     // B09B: Track the exact snapshot & revision currently presented in the panel synchronously on main thread
     private(set) var presentedSnapshot: CompositionSnapshot?
@@ -30,14 +80,15 @@ final class CandidatePanelController {
     // B09B: Callbacks carry the exact rendered (snapshot, revision, candidate) so async AI updates never hit the wrong word!
     var onSelectCandidate: ((Int, UInt64) -> Void)?
     var onCandidateAction: ((String, CompositionSnapshot, UInt64, Int, CandidateItem) -> Void)?
+    var onOpenSettings: (() -> Void)?
 
     init() {
         let view = CandidatePanelView(
             state: state,
             onSelect: { _, _ in },
-            onAction: { _, _, _, _, _ in }
+            onOpenSettings: {}
         )
-        hosting = NSHostingView(rootView: view)
+        hosting = FirstMouseHostingView(rootView: view)
         hosting.sizingOptions = [.intrinsicContentSize]
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 76),
@@ -45,25 +96,69 @@ final class CandidatePanelController {
             backing: .buffered,
             defer: false
         )
-        // AP-09: Float above pop-up menus and fullscreen overlays.
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
+        // AP-09 + P0-1: Float above pop-up menus/fullscreen overlays and NEVER auto-hide on app deactivate!
+        let baseLevel = Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1
+        panel.level = NSWindow.Level(rawValue: baseLevel)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.contentView = hosting
-        state.onHoverLayoutChange = { [weak self] in
-            self?.refitToLastCaret()
+
+        let pillView = HoverActionPillView(state: hoverState, onAction: { _, _, _, _, _ in })
+        hoverHosting = FirstMouseHostingView(rootView: pillView)
+        hoverHosting.sizingOptions = [.intrinsicContentSize]
+        hoverPanel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 136, height: 28),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        hoverPanel.level = NSWindow.Level(rawValue: baseLevel + 1)
+        hoverPanel.isOpaque = false
+        hoverPanel.backgroundColor = .clear
+        hoverPanel.hasShadow = true
+        hoverPanel.hidesOnDeactivate = false
+        hoverPanel.ignoresMouseEvents = false
+        hoverPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        hoverPanel.contentView = hoverHosting
+
+        state.onMeasuredSize = { [weak self] size in
+            guard let self = self else { return }
+            self.lastMeasuredSize = size
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.panel.isVisible, self.presentedSnapshot != nil else { return }
+                self.updatePanelFrame(caretRect: self.lastCaretRect, measuredSize: size)
+            }
         }
-        rebuildRootView()
+        state.onHoverCandidate = { [weak self] idx, hovering in
+            self?.handleCandidateHover(index: idx, hovering: hovering)
+        }
+        hoverState.onPillHoverChanged = { [weak self] inside in
+            guard let self = self else { return }
+            self.isPointerOnPill = inside
+            if inside {
+                self.hideHoverWork?.cancel()
+                self.hideHoverWork = nil
+            } else {
+                self.scheduleHoverHide()
+            }
+        }
+        rebuildRootViews()
     }
 
-    private func rebuildRootView() {
+    private func rebuildRootViews() {
         hosting.rootView = CandidatePanelView(
             state: state,
             onSelect: { [weak self] idx, rev in self?.onSelectCandidate?(idx, rev) },
+            onOpenSettings: { [weak self] in self?.onOpenSettings?() }
+        )
+        hoverHosting.rootView = HoverActionPillView(
+            state: hoverState,
             onAction: { [weak self] act, snap, rev, idx, cand in
+                self?.hideHoverPillImmediately()
                 self?.onCandidateAction?(act, snap, rev, idx, cand)
             }
         )
@@ -74,6 +169,14 @@ final class CandidatePanelController {
         let apply = {
             if self.state.palette != newPalette {
                 self.state.palette = newPalette
+            }
+            if self.hoverState.palette != newPalette {
+                self.hoverState.palette = newPalette
+            }
+            self.panel.hasShadow = skin.shadowStrength > 0.01
+            self.hoverPanel.hasShadow = skin.shadowStrength > 0.01
+            if !skin.hoverToolbarEnabled {
+                self.hideHoverPillImmediately()
             }
         }
         if Thread.isMainThread {
@@ -104,13 +207,24 @@ final class CandidatePanelController {
         } ?? NSScreen.main
     }
 
-    private func updatePanelFrame(caretRect: NSRect) {
-        hosting.layoutSubtreeIfNeeded()
-        let fit = hosting.fittingSize
-        let size = NSSize(width: max(220, ceil(fit.width)), height: max(68, ceil(fit.height)))
-
+    private func updatePanelFrame(caretRect: NSRect, measuredSize: CGSize? = nil) {
         let visible = Self.nearestScreen(for: caretRect)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let rawSize: CGSize
+        if let m = measuredSize, m.width > 1, m.height > 1 {
+            rawSize = m
+        } else {
+            hosting.invalidateIntrinsicContentSize()
+            hosting.layoutSubtreeIfNeeded()
+            let fit = hosting.fittingSize
+            rawSize = (fit.width > 1 && fit.height > 1) ? fit : lastMeasuredSize
+        }
+        let maxW = max(260, visible.width - 16)
+        let size = NSSize(
+            width: min(maxW, max(200, ceil(rawSize.width) + 2)),
+            height: max(64, ceil(rawSize.height) + 2)
+        )
 
         var originX = caretRect.minX
         var originY = caretRect.minY - size.height - 6
@@ -131,21 +245,169 @@ final class CandidatePanelController {
             || abs(cur.origin.y - targetFrame.origin.y) > 0.5
             || abs(cur.size.width - targetFrame.size.width) > 0.5
             || abs(cur.size.height - targetFrame.size.height) > 0.5 {
-            // AP-08: display: false avoids synchronous double CoreAnimation flush per keystroke.
-            panel.setFrame(targetFrame, display: false)
+            panel.setFrame(targetFrame, display: true)
+            hosting.frame = NSRect(origin: .zero, size: size)
         }
     }
 
-    private func refitToLastCaret() {
-        guard panel.isVisible, presentedSnapshot != nil else { return }
+    private func handleCandidateHover(index idx: Int, hovering: Bool) {
+        let skin = state.palette.skin
+        guard skin.hoverToolbarEnabled else {
+            hideHoverPillImmediately()
+            return
+        }
+        if hovering {
+            hideHoverWork?.cancel()
+            hideHoverWork = nil
+            showHoverWork?.cancel()
+            showHoverWork = nil
+            guard panel.isVisible,
+                  let snap = presentedSnapshot,
+                  idx >= 0, idx < snap.candidates.count else { return }
+            let cand = snap.candidates[idx]
+            guard cand.kind == "native" else {
+                hideHoverPillImmediately()
+                return
+            }
+            if state.hoveredIndex != idx {
+                state.hoveredIndex = idx
+            }
+            let delaySec = hoverPanel.isVisible ? 0.0 : Double(min(max(skin.hoverDelayMs, 0), 600)) / 1000.0
+            let showBlock = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      self.panel.isVisible,
+                      self.state.hoveredIndex == idx,
+                      let liveSnap = self.presentedSnapshot,
+                      idx < liveSnap.candidates.count else { return }
+                let liveCand = liveSnap.candidates[idx]
+                let hasPrev = idx < liveSnap.candidatePrevWords.count && liveSnap.candidatePrevWords[idx] != nil
+                let hasNext = idx < liveSnap.candidateNextWords.count && liveSnap.candidateNextWords[idx] != nil
+                let payload = HoverActionPayload(
+                    snapshot: liveSnap,
+                    revision: self.presentedRevision,
+                    index: idx,
+                    candidate: liveCand,
+                    hasPrev: hasPrev,
+                    hasNext: hasNext
+                )
+                if self.hoverState.payload != payload {
+                    self.hoverState.payload = payload
+                }
+                self.positionAndShowHoverPill(forIndex: idx)
+            }
+            showHoverWork = showBlock
+            if delaySec <= 0.005 {
+                showBlock.perform()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delaySec, execute: showBlock)
+            }
+        } else {
+            if state.hoveredIndex == idx {
+                showHoverWork?.cancel()
+                showHoverWork = nil
+                scheduleHoverHide()
+            }
+        }
+    }
+
+    private func positionAndShowHoverPill(forIndex idx: Int) {
+        guard panel.isVisible else { return }
+        hoverHosting.invalidateIntrinsicContentSize()
+        hoverHosting.layoutSubtreeIfNeeded()
+        let fit = hoverHosting.fittingSize
+        let pillSize = NSSize(width: max(96, ceil(fit.width) + 2), height: max(26, ceil(fit.height) + 2))
+        let visible = Self.nearestScreen(for: panel.frame)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let isVertical = state.palette.skin.orientation == "vertical"
+        let pillX: CGFloat
+        let pillY: CGFloat
+        let centerX: CGFloat
+        if isVertical {
+            // B11: In vertical orientation, anchor the hover pill beside the hovered row's vertical midpoint!
+            let rowMidY: CGFloat
+            if let rect = state.candidateRects[idx] {
+                rowMidY = panel.frame.maxY - rect.midY
+            } else {
+                rowMidY = panel.frame.midY
+            }
+            var xRight = panel.frame.maxX - 4
+            if xRight + pillSize.width > visible.maxX - 6 {
+                xRight = panel.frame.minX - pillSize.width + 4
+            }
+            pillX = max(visible.minX + 6, min(xRight, visible.maxX - pillSize.width - 6))
+            pillY = max(visible.minY + 6, min(rowMidY - pillSize.height / 2.0, visible.maxY - pillSize.height - 6))
+            centerX = pillX + pillSize.width / 2.0
+        } else {
+            if let rect = state.candidateRects[idx] {
+                // P0-1: `rect` is measured in `"panelRoot"` coordinate space (including any min-width centering!).
+                let contentOffsetX = max(0, (panel.frame.width - lastMeasuredSize.width) / 2.0)
+                centerX = panel.frame.minX + contentOffsetX + rect.midX
+            } else {
+                centerX = panel.frame.midX
+            }
+            var xHoriz = centerX - pillSize.width / 2.0
+            xHoriz = max(visible.minX + 6, min(xHoriz, visible.maxX - pillSize.width - 6))
+            var yHoriz = panel.frame.maxY - 6
+            if yHoriz + pillSize.height > visible.maxY - 4 {
+                yHoriz = panel.frame.minY - pillSize.height + 6
+            }
+            pillX = xHoriz
+            pillY = yHoriz
+        }
+
+        let targetFrame = NSRect(origin: NSPoint(x: pillX, y: pillY), size: pillSize)
+        hoverPanel.setFrame(targetFrame, display: true)
+        hoverHosting.frame = NSRect(origin: .zero, size: pillSize)
+        if !hoverPanel.isVisible {
+            hoverPanel.orderFrontRegardless()
+        }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.panel.isVisible, self.presentedSnapshot != nil else { return }
-            self.updatePanelFrame(caretRect: self.lastCaretRect)
+            guard let self = self, self.hoverPanel.isVisible, self.state.hoveredIndex == idx else { return }
+            self.hoverHosting.invalidateIntrinsicContentSize()
+            self.hoverHosting.layoutSubtreeIfNeeded()
+            let f2 = self.hoverHosting.fittingSize
+            let s2 = NSSize(width: max(96, ceil(f2.width) + 2), height: max(26, ceil(f2.height) + 2))
+            if abs(self.hoverPanel.frame.width - s2.width) > 1 || abs(self.hoverPanel.frame.height - s2.height) > 1 {
+                var x2 = isVertical ? pillX : (centerX - s2.width / 2.0)
+                x2 = max(visible.minX + 6, min(x2, visible.maxX - s2.width - 6))
+                let frame2 = NSRect(origin: NSPoint(x: x2, y: pillY), size: s2)
+                self.hoverPanel.setFrame(frame2, display: true)
+                self.hoverHosting.frame = NSRect(origin: .zero, size: s2)
+            }
+        }
+    }
+
+    private func scheduleHoverHide() {
+        hideHoverWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isPointerOnPill else { return }
+            self.hideHoverPillImmediately()
+        }
+        hideHoverWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    }
+
+    private func hideHoverPillImmediately() {
+        showHoverWork?.cancel()
+        showHoverWork = nil
+        hideHoverWork?.cancel()
+        hideHoverWork = nil
+        isPointerOnPill = false
+        if state.hoveredIndex != nil {
+            state.hoveredIndex = nil
+        }
+        if hoverState.payload != nil {
+            hoverState.payload = nil
+        }
+        if hoverPanel.isVisible {
+            hoverPanel.orderOut(nil)
         }
     }
 
     func show(snapshot: CompositionSnapshot, revision: UInt64, caretRect: NSRect) {
         let apply = {
+            self.hideHoverPillImmediately()
             let next = PanelPresentation(snapshot: snapshot, revision: revision)
             if self.state.presentation != next {
                 self.state.presentation = next
@@ -153,12 +415,13 @@ final class CandidatePanelController {
             self.presentedSnapshot = snapshot
             self.presentedRevision = revision
             self.lastCaretRect = caretRect
-            if self.state.hoveredIndex != nil {
-                self.state.hoveredIndex = nil
-            }
             self.updatePanelFrame(caretRect: caretRect)
             if !self.panel.isVisible {
                 self.panel.orderFrontRegardless()
+            }
+            DispatchQueue.main.async {
+                guard self.panel.isVisible, self.presentedRevision == revision else { return }
+                self.updatePanelFrame(caretRect: self.lastCaretRect, measuredSize: self.lastMeasuredSize)
             }
         }
         if Thread.isMainThread {
@@ -170,9 +433,7 @@ final class CandidatePanelController {
 
     func hide() {
         let clear = {
-            if self.state.hoveredIndex != nil {
-                self.state.hoveredIndex = nil
-            }
+            self.hideHoverPillImmediately()
             self.presentedSnapshot = nil
             self.presentedRevision = 0
             if self.panel.isVisible {
@@ -185,46 +446,97 @@ final class CandidatePanelController {
             DispatchQueue.main.async(execute: clear)
         }
     }
+
+    /// Testing helper: exposes active NSPanel frame for automated macOS geometry verification.
+    func debugPanelFrame() -> NSRect { panel.frame }
+    func debugHoverPanelFrame() -> NSRect { hoverPanel.frame }
+    func debugHostingView() -> NSView { hosting }
 }
 
 struct CandidatePanelView: View {
     @ObservedObject var state: CandidatePanelState
     let onSelect: (Int, UInt64) -> Void
-    let onAction: (String, CompositionSnapshot, UInt64, Int, CandidateItem) -> Void
+    let onOpenSettings: () -> Void
+
+    private func swiftFont(size: CGFloat, weight: Font.Weight, family: String) -> Font {
+        let f = family.trimmingCharacters(in: .whitespacesAndNewlines)
+        if f.isEmpty || f.caseInsensitiveCompare("system") == .orderedSame {
+            return .system(size: size, weight: weight)
+        }
+        return .custom(f, size: size).weight(weight)
+    }
+
+    private func resolvedWeight(_ w: Int, highlighted: Bool) -> Font.Weight {
+        if highlighted {
+            return w >= 600 ? .bold : .semibold
+        }
+        switch w {
+        case ..<350: return .light
+        case 350..<475: return .regular
+        case 475..<575: return .medium
+        case 575..<675: return .semibold
+        default: return .bold
+        }
+    }
 
     var body: some View {
         let pal = state.palette
         let skin = pal.skin
+        let baseFontSize = CGFloat(min(max(skin.fontSize, 11.0), 22.0))
+        let labelFontSize = skin.labelSameSize ? baseFontSize : max(11.0, baseFontSize - 1.5)
+        let padX = CGFloat(min(max(skin.paddingX, 6.0), 24.0))
+        let padY = CGFloat(min(max(skin.paddingY, 5.0), 20.0))
+        let candGap = CGFloat(min(max(skin.candidateSpacing * 0.65, 3.0), 18.0))
+        let labelGap = CGFloat(min(max(skin.labelSpacing, 1.0), 10.0))
+        let isVertical = skin.orientation == "vertical"
+
         if let pres = state.presentation, pres.snapshot.isComposing {
             let snap = pres.snapshot
             let renderedRev = pres.revision
             VStack(alignment: .leading, spacing: 6) {
-                // Preedit + Mode Badge + AI status
+                // Preedit + Mode Badge + quick Settings gear
                 HStack(spacing: 8) {
                     Text(snap.preedit)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(swiftFont(size: max(12.0, baseFontSize - 1.0), weight: .medium, family: skin.fontFamily))
                         .foregroundColor(pal.preeditText)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: true)
 
                     if snap.aiLoading {
                         Text(snap.aiStatus.isEmpty ? "✨ AI 思考中..." : snap.aiStatus)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(pal.accentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: true)
                     } else if !snap.aiStatus.isEmpty {
                         Text(snap.aiStatus)
                             .font(.system(size: 11))
                             .foregroundColor(pal.commentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: true)
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 10)
 
                     Text(snap.modeBadge)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(pal.accentColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: true)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(pal.accentBadgeBg)
                         .cornerRadius(5)
+
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(pal.labelColor)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开星语设置中心")
                 }
 
                 if skin.dividerVisible {
@@ -233,80 +545,41 @@ struct CandidatePanelView: View {
                         .frame(height: 1)
                 }
 
-                // Candidates row with non-clipping hover pin / move / delete pill
-                HStack(spacing: 6) {
-                    ForEach(Array(snap.candidates.enumerated()), id: \.offset) { idx, cand in
-                        let isHi = idx == snap.highlightedIndex
-                        VStack(spacing: 3) {
-                            if state.hoveredIndex == idx && cand.kind == "native" {
-                                let hasPrev = idx < snap.candidatePrevWords.count && snap.candidatePrevWords[idx] != nil
-                                let hasNext = idx < snap.candidateNextWords.count && snap.candidateNextWords[idx] != nil
-                                HStack(spacing: 4) {
-                                    microBtn("置顶", color: pal.textColor) { onAction("pin", snap, renderedRev, idx, cand) }
-                                    if hasPrev {
-                                        microBtn("◀", color: pal.textColor) { onAction("up", snap, renderedRev, idx, cand) }
-                                    }
-                                    if hasNext {
-                                        microBtn("▶", color: pal.textColor) { onAction("down", snap, renderedRev, idx, cand) }
-                                    }
-                                    microBtn("删词", color: .red) { onAction("delete", snap, renderedRev, idx, cand) }
-                                }
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(pal.panelBg)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(pal.panelBorder, lineWidth: 1)
-                                )
-                                .cornerRadius(6)
-                            }
-
-                            HStack(spacing: 3) {
-                                if isHi && skin.highlightStyle == "bar" {
-                                    RoundedRectangle(cornerRadius: 2)
-                                        .fill(pal.accentColor)
-                                        .frame(width: 3, height: 15)
-                                }
-                                Text("\(idx + 1).")
-                                    .font(.system(size: 13.5, weight: .regular))
-                                    .foregroundColor(isHi ? pal.hiliteLabel : pal.labelColor)
-                                Text(cand.text)
-                                    .font(.system(size: 15.5, weight: isHi ? .medium : .regular))
-                                    .foregroundColor(isHi ? pal.hiliteText : pal.textColor)
-                                if cand.isPinned {
-                                    Text("•")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(pal.accentColor)
-                                }
-                                if !cand.comment.isEmpty {
-                                    Text(cand.comment)
-                                        .font(.system(size: 11))
-                                        .foregroundColor(pal.commentColor)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(isHi ? pal.hiliteBg : Color.clear)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: skin.highlightRadius)
-                                    .stroke(isHi ? pal.hiliteBorder : Color.clear, lineWidth: 1)
+                // Candidates container (horizontal OR vertical, honoring all ResolvedSkin fields)
+                if snap.candidates.isEmpty {
+                    Text("按 Enter 上屏原文 · Tab 触发 AI")
+                        .font(.system(size: 12))
+                        .foregroundColor(pal.commentColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(.vertical, 3)
+                } else if isVertical {
+                    VStack(alignment: .leading, spacing: max(3, candGap * 0.45)) {
+                        ForEach(Array(snap.candidates.enumerated()), id: \.offset) { idx, cand in
+                            candidateRowItem(
+                                idx: idx, cand: cand, snap: snap, renderedRev: renderedRev,
+                                pal: pal, skin: skin, baseFontSize: baseFontSize,
+                                labelFontSize: labelFontSize, labelGap: labelGap, fullWidth: true
                             )
-                            .cornerRadius(skin.highlightRadius)
-                            .contentShape(Rectangle())
-                            .onTapGesture { onSelect(idx, renderedRev) }
-                        }
-                        .onHover { hovering in
-                            let nextHover = hovering ? idx : (state.hoveredIndex == idx ? nil : state.hoveredIndex)
-                            if state.hoveredIndex != nextHover {
-                                state.hoveredIndex = nextHover
-                                state.onHoverLayoutChange?()
-                            }
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: true)
+                } else {
+                    HStack(spacing: candGap) {
+                        ForEach(Array(snap.candidates.enumerated()), id: \.offset) { idx, cand in
+                            candidateRowItem(
+                                idx: idx, cand: cand, snap: snap, renderedRev: renderedRev,
+                                pal: pal, skin: skin, baseFontSize: baseFontSize,
+                                labelFontSize: labelFontSize, labelGap: labelGap, fullWidth: false
+                            )
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: true)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, padX)
+            .padding(.vertical, padY)
             .background(panelBackground(pal))
             .overlay(
                 RoundedRectangle(cornerRadius: skin.cornerRadius)
@@ -314,27 +587,187 @@ struct CandidatePanelView: View {
             )
             .cornerRadius(skin.cornerRadius)
             .padding(6)
+            .coordinateSpace(name: "panelRoot")
+            .fixedSize(horizontal: true, vertical: true)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: PanelMeasuredSizeKey.self, value: geo.size)
+                }
+            )
+            .onPreferenceChange(PanelMeasuredSizeKey.self) { size in
+                if size.width > 1 && size.height > 1 {
+                    state.onMeasuredSize?(size)
+                }
+            }
+            .onPreferenceChange(CandidateRectsKey.self) { rects in
+                state.candidateRects = rects
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func candidateRowItem(
+        idx: Int,
+        cand: CandidateItem,
+        snap: CompositionSnapshot,
+        renderedRev: UInt64,
+        pal: ResolvedSkinPalette,
+        skin: ResolvedSkin,
+        baseFontSize: CGFloat,
+        labelFontSize: CGFloat,
+        labelGap: CGFloat,
+        fullWidth: Bool
+    ) -> some View {
+        let isHi = idx == snap.highlightedIndex
+        let isHovered = state.hoveredIndex == idx
+        let showComment = !cand.comment.isEmpty
+            && (skin.showCommentBadges || snap.chaifenActive || cand.kind == "ai_mixed" || cand.kind == "radical")
+        let radius: CGFloat = (skin.highlightStyle == "pill") ? 999 : CGFloat(skin.highlightRadius)
+        let bgColor: Color = {
+            if isHi {
+                return (skin.highlightStyle == "outline" || skin.highlightStyle == "underline")
+                    ? Color.clear
+                    : pal.hiliteBg
+            }
+            return isHovered ? pal.hiliteBg.opacity(0.45) : Color.clear
+        }()
+        let borderColor: Color = {
+            if !isHi { return Color.clear }
+            switch skin.highlightStyle {
+            case "outline": return pal.accentColor
+            case "underline": return Color.clear
+            default: return pal.hiliteBorder
+            }
+        }()
+
+        HStack(spacing: labelGap) {
+            if isHi && skin.highlightStyle == "bar" {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(pal.accentColor)
+                    .frame(width: 3, height: max(14, baseFontSize))
+            }
+            Text("\(idx + 1).")
+                .font(swiftFont(size: labelFontSize, weight: .regular, family: skin.fontFamily))
+                .foregroundColor(isHi ? pal.hiliteLabel : pal.labelColor)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
+            Text(cand.text)
+                .font(swiftFont(size: baseFontSize, weight: resolvedWeight(skin.fontWeight, highlighted: isHi), family: skin.fontFamily))
+                .foregroundColor(isHi ? pal.hiliteText : pal.textColor)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
+            if showComment {
+                Text(cand.comment)
+                    .font(.system(size: max(10.5, baseFontSize - 3.5)))
+                    .foregroundColor(pal.commentColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            if fullWidth {
+                Spacer(minLength: 8)
+            }
+        }
+        .fixedSize(horizontal: !fullWidth, vertical: true)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(bgColor)
+        .overlay(
+            RoundedRectangle(cornerRadius: radius)
+                .stroke(borderColor, lineWidth: skin.highlightStyle == "outline" ? 1.5 : 1)
+        )
+        .overlay(alignment: .bottom) {
+            if isHi && skin.highlightStyle == "underline" {
+                Rectangle()
+                    .fill(pal.accentColor)
+                    .frame(height: 2)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .cornerRadius(radius)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: CandidateRectsKey.self,
+                    value: [idx: geo.frame(in: .named("panelRoot"))]
+                )
+            }
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { onSelect(idx, renderedRev) }
+        .onHover { hovering in
+            state.onHoverCandidate?(idx, hovering)
         }
     }
 
     @ViewBuilder
     private func panelBackground(_ pal: ResolvedSkinPalette) -> some View {
         if pal.skin.fillStyle == "linear" {
+            let rad = pal.skin.gradientAngle * .pi / 180.0
+            let dx = cos(rad) * 0.5
+            let dy = sin(rad) * 0.5
             LinearGradient(
                 colors: [pal.panelBgFill, pal.panelBg2Fill],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+                startPoint: UnitPoint(x: 0.5 - dx, y: 0.5 - dy),
+                endPoint: UnitPoint(x: 0.5 + dx, y: 0.5 + dy)
             )
         } else {
             pal.panelBgFill
+        }
+    }
+}
+
+private struct HoverActionPillView: View {
+    @ObservedObject var state: HoverPillState
+    let onAction: (String, CompositionSnapshot, UInt64, Int, CandidateItem) -> Void
+
+    var body: some View {
+        let pal = state.palette
+        if let p = state.payload {
+            HStack(spacing: 6) {
+                microBtn("置顶", color: pal.textColor) {
+                    onAction("pin", p.snapshot, p.revision, p.index, p.candidate)
+                }
+                if p.hasPrev {
+                    microBtn("◀", color: pal.textColor) {
+                        onAction("up", p.snapshot, p.revision, p.index, p.candidate)
+                    }
+                }
+                if p.hasNext {
+                    microBtn("▶", color: pal.textColor) {
+                        onAction("down", p.snapshot, p.revision, p.index, p.candidate)
+                    }
+                }
+                microBtn("恢复", color: pal.labelColor) {
+                    onAction("reset", p.snapshot, p.revision, p.index, p.candidate)
+                }
+                microBtn("删词", color: .red) {
+                    onAction("delete", p.snapshot, p.revision, p.index, p.candidate)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(pal.pillBg)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(pal.pillBorder, lineWidth: 1)
+            )
+            .cornerRadius(7)
+            .padding(2)
+            .fixedSize(horizontal: true, vertical: true)
+            .onHover { inside in
+                state.onPillHoverChanged?(inside)
+            }
         }
     }
 
     private func microBtn(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundColor(color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
         }
         .buttonStyle(.plain)
     }

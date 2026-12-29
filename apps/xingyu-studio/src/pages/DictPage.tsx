@@ -21,6 +21,8 @@ interface DictPageProps {
   onDeleteWord: (schemaId: string, code: string, word: string) => Promise<void>;
   onClearPref: (schemaId: string, code: string, word: string) => Promise<void>;
   onImportLegacy: () => Promise<void>;
+  onExportBackup: () => Promise<void>;
+  onImportBackup: (replaceSettings: boolean) => Promise<void>;
 }
 
 export const DictPage: React.FC<DictPageProps> = ({
@@ -34,6 +36,8 @@ export const DictPage: React.FC<DictPageProps> = ({
   onDeleteWord,
   onClearPref,
   onImportLegacy,
+  onExportBackup,
+  onImportBackup,
 }) => {
   const dict = settings.dict;
   const [query, setQuery] = useState("");
@@ -201,7 +205,40 @@ export const DictPage: React.FC<DictPageProps> = ({
             管理专业扩展词库、自定义短语与本机置顶/删词偏好（所有个人数据 100% 离线保存在本机）。
           </p>
         </div>
-        <div className="page-actions">
+        <div className="page-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onExportBackup();
+              } finally {
+                setBusy(false);
+              }
+            }}
+            disabled={busy}
+          >
+            <Download size={15} />
+            导出个人备份 (.json)
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await onImportBackup(true);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            disabled={busy}
+            title="从 PC / Mac / Android / iOS 导出的备份文件恢复设置、短语、置顶删词与词频"
+          >
+            <FileUp size={15} />
+            导入个人备份
+          </button>
           <button
             type="button"
             className="btn"
@@ -209,7 +246,7 @@ export const DictPage: React.FC<DictPageProps> = ({
             disabled={busy}
           >
             <Download size={15} />
-            导入外部词频记忆
+            导入旧版 Rime 词频
           </button>
         </div>
       </div>
