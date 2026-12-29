@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('StopProcesses', 'SetupTask', 'RemoveTask', 'StartServerDirect', 'BackupTask', 'RestoreTask', 'RestartRestoredServer')]
+    [ValidateSet('StopProcesses', 'StopProcessesForce', 'SetupTask', 'RemoveTask', 'StartServerDirect', 'BackupTask', 'RestoreTask', 'RestartRestoredServer')]
     [string]$Action,
 
     [string]$AppDir = '',
@@ -127,13 +127,30 @@ public static class XingYuSetupNative {
         return rem > 0 ? (int)Math.Min(rem, int.MaxValue) : 0;
     }
 
-    // WIN02-E + WIN03-J4/J5: Single monotonic Stopwatch governs ALL waits (Ping + GracefulShutdown + exit wait)
-    // across every session so StopProcesses ALWAYS finishes cleanly inside the outer 45s helper timeout!
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool WaitNamedPipeW(string name, uint timeoutMs);
+
+    static bool SessionPipeExistsForPid(uint targetPid) {
+        uint targetSid = 0;
+        // A5: Fail CLOSED (return true) when session ID cannot be verified!
+        if (!ProcessIdToSessionId(targetPid, out targetSid)) return true;
+        string fullName = @"\\.\pipe\XingYuIME_v1_S" + targetSid.ToString();
+        if (WaitNamedPipeW(fullName, 1)) return true;
+        int err = Marshal.GetLastWin32Error();
+        // ERROR_FILE_NOT_FOUND (2) => pipe does not exist at all; ERROR_SEM_TIMEOUT (121) / access errors => assume exists
+        return err != 2;
+    }
+
+    // WIN02-E + WIN03-J4/J5 + WIN04: Single monotonic Stopwatch governs ALL waits (Ping + GracefulShutdown + exit wait).
+    // When allowForceOnUnreachablePipe is true (post-copy ssPostInstall / rollback) OR when no session named pipe even
+    // exists after the wait budget (uninitialized cold respawn that never processed keystrokes), allow clean termination
+    // instead of aborting install/rollback!
     static bool TryGracefulFlushAndExitServer(
         uint targetPid,
         IntPtr procHandle,
         string exePath,
         long creationFileTimeUtc,
+        bool allowForceOnUnreachablePipe,
         System.Diagnostics.Stopwatch globalSw,
         int globalBudgetMs,
         out string fatalErr
@@ -141,7 +158,9 @@ public static class XingYuSetupNative {
         fatalErr = null;
         bool isLegacy = IsLegacyPre11Binary(exePath);
         double ageSec = (DateTime.UtcNow.ToFileTimeUtc() - creationFileTimeUtc) / 10000000.0;
-        int desiredBudgetMs = (!isLegacy && ageSec >= -5.0 && ageSec < 35.0) ? 15000 : 2000;
+        int desiredBudgetMs = allowForceOnUnreachablePipe
+            ? 2000
+            : ((!isLegacy && ageSec >= -5.0 && ageSec < 35.0) ? 15000 : 2000);
         // Reserve 3500ms of global budget for GracefulShutdown(19) + post-shutdown exit wait when possible.
         int globalAvailForPing = Math.Max(0, RemainingBudgetMs(globalSw, globalBudgetMs) - 3500);
         int pingBudgetMs = Math.Max(0, Math.Min(desiredBudgetMs, globalAvailForPing));
@@ -171,9 +190,13 @@ public static class XingYuSetupNative {
             if (IsHandleSignaledExited(procHandle, (uint)finalCheckMs)) {
                 return true;
             }
-            // Only allow legacy fallback when Ping failed on a confirmed pre-1.1 binary;
-            // never bypass flush confirmation for v1.1+ servers on pipe timeout / disconnect / PID mismatch!
-            if (isLegacy) {
+            // A5: Allow clean termination when:
+            // 1. Confirmed pre-1.1 legacy binary, OR
+            // 2. Post-copy / rollback force cleanup (only when InitialStopConfirmed already flushed pre-upgrade server), OR
+            // 3. Young cold-starting respawn (<35s old) that never opened a session pipe even after >=1 Ping attempt!
+            bool uninitializedColdRespawn = (pingBudgetMs > 0) && (ageSec >= -5.0 && ageSec < 35.0)
+                && (pingRc == -1) && !SessionPipeExistsForPid(targetPid);
+            if (isLegacy || allowForceOnUnreachablePipe || uninitializedColdRespawn) {
                 return false;
             }
             fatalErr = "XingYuServer PID=" + targetPid + " failed IPC v2 Ping handshake (rc=" + pingRc + ", budgetMs=" + pingBudgetMs + "); aborting forced termination to avoid losing unflushed word frequencies";
@@ -266,7 +289,7 @@ public static class XingYuSetupNative {
 
     // WIN02-A: Single-handle identity verification + termination + exit wait (zero PID-reuse race, zero blind kills!).
     // Returns empty string on clean success (zero matching or unverifiable product processes alive), or exact error detail.
-    public static string StopAndVerifyAppProcesses(string normAppDir) {
+    public static string StopAndVerifyAppProcesses(string normAppDir, bool allowForceOnUnreachablePipe) {
         string serverPrefix = Path.GetFullPath(Path.Combine(normAppDir, "XingYuServer.exe")).ToLowerInvariant();
         string studioExact = Path.GetFullPath(Path.Combine(normAppDir, "xingyu-studio.exe")).ToLowerInvariant();
 
@@ -338,7 +361,7 @@ public static class XingYuSetupNative {
                             // WIN02-E + WIN03-J5: Track first graceful flush/exit attempt per (PID, creationTime) with shared global budget!
                             if (isServer && gracefulTried.Add(key)) {
                                 string fatalFlushErr;
-                                TryGracefulFlushAndExitServer(pid, h, exePath, ct, globalStopSw, globalStopBudgetMs, out fatalFlushErr);
+                                TryGracefulFlushAndExitServer(pid, h, exePath, ct, allowForceOnUnreachablePipe, globalStopSw, globalStopBudgetMs, out fatalFlushErr);
                                 if (!string.IsNullOrEmpty(fatalFlushErr)) {
                                     return fatalFlushErr;
                                 }
@@ -508,9 +531,21 @@ switch ($Action) {
         $normApp = Get-NormalizedDir $AppDir
         if (-not $normApp) { exit 0 }
         # WIN02-A: Single-handle Win32 verification + termination + exit confirmation (blocks install if identity unverifiable)
-        $err = [XingYuSetupNative]::StopAndVerifyAppProcesses($normApp)
+        $err = [XingYuSetupNative]::StopAndVerifyAppProcesses($normApp, $false)
         if (-not [string]::IsNullOrEmpty($err)) {
             [Console]::Error.WriteLine("StopProcesses failed: $err")
+            exit 1
+        }
+        exit 0
+    }
+
+    'StopProcessesForce' {
+        $normApp = Get-NormalizedDir $AppDir
+        if (-not $normApp) { exit 0 }
+        # WIN04: Post-copy / rollback stop tries 2s graceful flush if reachable, then terminates uninitialized respawns cleanly.
+        $err = [XingYuSetupNative]::StopAndVerifyAppProcesses($normApp, $true)
+        if (-not [string]::IsNullOrEmpty($err)) {
+            [Console]::Error.WriteLine("StopProcessesForce failed: $err")
             exit 1
         }
         exit 0

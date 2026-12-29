@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.2"
+  #define MyAppVersion "1.1.3"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.1.2"
+  #define MyAppNumericVersion "1.1.3"
 #endif
 
 #ifndef StagingDir
@@ -148,6 +148,7 @@ Type: files; Name: "{app}\.xingyu_install.lock"
 
 [Code]
 const
+  MOVEFILE_REPLACE_EXISTING = 1;
   MOVEFILE_DELAY_UNTIL_REBOOT = 4;
   CREATE_NO_WINDOW = $08000000;
   STARTF_USESHOWWINDOW = $00000001;
@@ -244,6 +245,7 @@ var
   TaskBackedUp: Boolean;
   TaskModified: Boolean;
   PrevServerNeedsRestart: Boolean;
+  InitialStopConfirmed: Boolean;
   // WIN02-B / WIN03-D/E/F/G/H: Independent transaction state covering ALL files, partial registrations,
   // task definitions, and server launches across BOTH fresh installs AND upgrades!
   AttemptedRegX64: Boolean;
@@ -270,33 +272,50 @@ begin
   end;
 end;
 
-// WIN01-A / WIN01-B: Write installer PID + CreationTime into .xingyu_install.lock so TSF honors the lock
-// for the entire lifetime of Setup (including long copies or error dialogs) and clears instantly on exit!
-function AcquireOrRenewInstallLock(const AppDir: String): Boolean;
+// WIN01-A / WIN01-B / WIN04: Write installer PID + CreationTime into .xingyu_install.lock so BOTH TSF and
+// XingYuServer.exe itself honor the lock throughout install/rollback; set AllowElevated=True ONLY immediately
+// before authorized elevated SetupTask / StartServerDirect / RestartRestoredServer launch!
+function AcquireOrRenewInstallLockEx(const AppDir: String; const AllowElevated: Boolean): Boolean;
 var
-  LockPath, Payload: String;
+  LockPath, TmpPath, Payload: String;
   Pid: DWORD;
   Ct, Ex, Kr, Us: TXingYuFileTime;
+  Attempt: Integer;
 begin
   Result := True;
   if (AppDir = '') or (not DirExists(AppDir)) then
     Exit;
   LockPath := AddBackslash(AppDir) + '.xingyu_install.lock';
+  TmpPath := LockPath + '.tmp.' + IntToStr(GetCurrentProcessId());
   Pid := GetCurrentProcessId();
   Payload := 'pid=' + IntToStr(Pid);
   if GetProcessTimes(GetCurrentProcess(), Ct, Ex, Kr, Us) then
     Payload := Payload + ';ct=' + Format('%u:%u', [Ct.dwHighDateTime, Ct.dwLowDateTime]);
+  if AllowElevated then
+    Payload := Payload + ';allow_elevated=1';
   Payload := Payload + ';ts=' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
-  if SaveStringToFile(LockPath, Payload, False) then
+  // A6: Atomic write via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) avoids SaveStringToFile sharing contention!
+  Result := False;
+  for Attempt := 1 to 5 do
   begin
-    InstallLockPath := LockPath;
-    Result := True;
-  end
-  else
-  begin
-    Log('ERROR: Failed to write install lock file: ' + LockPath);
-    Result := False;
+    if SaveStringToFile(TmpPath, Payload, False) then
+    begin
+      if MoveFileExW(TmpPath, LockPath, MOVEFILE_REPLACE_EXISTING) then
+      begin
+        InstallLockPath := LockPath;
+        Result := True;
+        Exit;
+      end;
+      DeleteFile(TmpPath);
+    end;
+    Sleep(15);
   end;
+  Log('ERROR: Failed to atomically update install lock file: ' + LockPath);
+end;
+
+function AcquireOrRenewInstallLock(const AppDir: String): Boolean;
+begin
+  Result := AcquireOrRenewInstallLockEx(AppDir, False);
 end;
 
 procedure ReleaseInstallLock();
@@ -409,10 +428,10 @@ begin
   Result := RunHelperScriptEx(ScriptPath, ActionName, AppDir, '');
 end;
 
-// WIN01-A / WIN02-B: Renew install lock (aborting if lock write fails!) and verify zero running app processes!
-function EnsureProcessesStopped(const HelperScript, AppDir: String; var OutCode: Integer): Boolean;
+// WIN01-A / WIN02-B / WIN04: Renew strict install lock (blocking ALL server respawns) and verify zero running processes!
+function EnsureProcessesStoppedEx(const HelperScript, AppDir: String; const ForceUnreachable: Boolean; var OutCode: Integer): Boolean;
 begin
-  if not AcquireOrRenewInstallLock(AppDir) then
+  if not AcquireOrRenewInstallLockEx(AppDir, False) then
   begin
     OutCode := -6;
     Result := False;
@@ -424,8 +443,16 @@ begin
     Result := False;
     Exit;
   end;
-  OutCode := RunHelperScript(HelperScript, 'StopProcesses', AppDir);
+  if ForceUnreachable then
+    OutCode := RunHelperScript(HelperScript, 'StopProcessesForce', AppDir)
+  else
+    OutCode := RunHelperScript(HelperScript, 'StopProcesses', AppDir);
   Result := (OutCode = 0);
+end;
+
+function EnsureProcessesStopped(const HelperScript, AppDir: String; var OutCode: Integer): Boolean;
+begin
+  Result := EnsureProcessesStoppedEx(HelperScript, AppDir, False, OutCode);
 end;
 
 function RunRegSvr32(const SysDir, DllPath: String; const Unregister: Boolean): Integer;
@@ -556,7 +583,9 @@ begin
   if (ActiveHelper = '') or (not FileExists(ActiveHelper)) then
     ActiveHelper := HelperScript;
 
-  StopOk := EnsureProcessesStopped(ActiveHelper, AppDir, RcStop);
+  // A1: Pass InitialStopConfirmed (NEVER hardcoded True!) so if PrepareToInstall aborted to protect unflushed
+  // user_freq, DeinitializeSetup rollback will NEVER force-kill the live pre-upgrade server!
+  StopOk := EnsureProcessesStoppedEx(ActiveHelper, AppDir, InitialStopConfirmed, RcStop);
   if StopOk then
     // WIN03-H: Clear StartedNewServer once confirmed exited so DeinitializeSetup never re-runs rollback redundantly!
     StartedNewServer := False
@@ -661,7 +690,12 @@ begin
       begin
         if (ActiveHelper <> '') and FileExists(ActiveHelper) and (TaskBackupFile <> '') and FileExists(TaskBackupFile) then
         begin
-          if RunHelperScriptEx(ActiveHelper, 'RestartRestoredServer', AppDir, TaskBackupFile) = 0 then
+          // A6: Require atomic allow_elevated=1 lock update BEFORE RestartRestoredServer, and revert to False on failure!
+          if not AcquireOrRenewInstallLockEx(AppDir, True) then
+          begin
+            Result := False;
+          end
+          else if RunHelperScriptEx(ActiveHelper, 'RestartRestoredServer', AppDir, TaskBackupFile) = 0 then
           begin
             PrevServerNeedsRestart := False;
             TaskBackedUp := False;
@@ -670,7 +704,10 @@ begin
             HadOldDll32 := False;
           end
           else
+          begin
+            AcquireOrRenewInstallLockEx(AppDir, False);
             Result := False;
+          end;
         end
         else
           Result := False;
@@ -764,18 +801,22 @@ begin
       Exit;
     end;
     TaskBackedUp := True;
-    PrevServerNeedsRestart := WasUpgradeInstall;
+    InitialStopConfirmed := False;
+    PrevServerNeedsRestart := False;
   end;
 
-  // WIN02-B: Stop processes BEFORE retrying any prior interrupted rollback!
+  // WIN02-B + A1: Stop processes cleanly BEFORE arming InitialStopConfirmed or PrevServerNeedsRestart!
   if not EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
   begin
+    InitialStopConfirmed := False;
     if TrackedCount = 0 then
       ReleaseInstallLock();
     Result := '未能停止旧版星语服务进程（错误码 ' + IntToStr(RcStop) +
               '），为防止覆盖损坏已中止安装。请先关闭星语设置中心并切换至其他输入法后重试。';
     Exit;
   end;
+  InitialStopConfirmed := True;
+  PrevServerNeedsRestart := WasUpgradeInstall;
 
   if TrackedCount > 0 then
   begin
@@ -837,6 +878,7 @@ begin
         end
         else
         begin
+          InitialStopConfirmed := False;
           Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
                     '且未能停止星语服务（错误码 ' + IntToStr(RcStop) + '），已保留备份文件，请重启后恢复。';
         end;
@@ -870,6 +912,7 @@ begin
       begin
         if not EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
         begin
+          InitialStopConfirmed := False;
           Result := '旧版星语服务进程未能彻底退出（错误码 ' + IntToStr(RcStop) + '），已中止覆盖安装并保留备份。请重启后重试。';
           Exit;
         end;
@@ -949,8 +992,9 @@ begin
       Exit;
     end;
 
-    // WIN02-C: Confirm zero stale servers remain BEFORE starting the new elevated Server!
-    if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+    // WIN02-C / WIN04: Confirm zero stale/respawned servers remain BEFORE starting the new elevated Server!
+    // Old server was already cleanly flushed in PrepareToInstall; ForceUnreachable cleans any accidental uninitialized respawn.
+    if not EnsureProcessesStoppedEx(HelperPath, AppDir, True, RcStop) then
     begin
       RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
       RollbackCleanResult := RecoveryClean;
@@ -978,16 +1022,25 @@ begin
       Exit;
     end;
 
-    // WIN03-D/E / WIN02-C: Configure or cleanly remove elevated task, and STRICTLY verify final server launch!
+    // WIN03-D/E / WIN02-C / WIN04: Configure or cleanly remove elevated task, and STRICTLY verify final server launch!
     if WizardIsTaskSelected('autostart') then
     begin
       TaskModified := True;
       StartedNewServer := True;
+      if not AcquireOrRenewInstallLockEx(AppDir, True) then
+      begin
+        RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        RollbackCleanResult := RecoveryClean;
+        if RecoveryClean then ReleaseInstallLock();
+        MsgBox('无法更新升级锁状态，已中止提交并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。', mbCriticalError, MB_OK);
+        InstallFailureCode := 5;
+        Exit;
+      end;
       RcTask := RunHelperScript(HelperPath, 'SetupTask', AppDir);
       if RcTask <> 0 then
       begin
         // WIN02-C: Re-verify zero residual half-started processes BEFORE trying direct fallback launch!
-        if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+        if not EnsureProcessesStoppedEx(HelperPath, AppDir, True, RcStop) then
         begin
           RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
           RollbackCleanResult := RecoveryClean;
@@ -997,6 +1050,15 @@ begin
             '），已中止提交并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请重启后重试。',
             mbCriticalError, MB_OK);
           InstallFailureCode := 4;
+          Exit;
+        end;
+        if not AcquireOrRenewInstallLockEx(AppDir, True) then
+        begin
+          RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+          RollbackCleanResult := RecoveryClean;
+          if RecoveryClean then ReleaseInstallLock();
+          MsgBox('无法更新升级锁状态，已中止直接启动并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。', mbCriticalError, MB_OK);
+          InstallFailureCode := 5;
           Exit;
         end;
         RcDirect := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
@@ -1052,7 +1114,7 @@ begin
         Exit;
       end;
       // WIN02-C: Re-verify zero processes before direct launch!
-      if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
+      if not EnsureProcessesStoppedEx(HelperPath, AppDir, True, RcStop) then
       begin
         RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
         RollbackCleanResult := RecoveryClean;
@@ -1065,6 +1127,15 @@ begin
         Exit;
       end;
       StartedNewServer := True;
+      if not AcquireOrRenewInstallLockEx(AppDir, True) then
+      begin
+        RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        RollbackCleanResult := RecoveryClean;
+        if RecoveryClean then ReleaseInstallLock();
+        MsgBox('无法更新升级锁状态，已中止直接启动并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。', mbCriticalError, MB_OK);
+        InstallFailureCode := 5;
+        Exit;
+      end;
       RcDirect := RunHelperScript(HelperPath, 'StartServerDirect', AppDir);
       if RcDirect <> 0 then
       begin

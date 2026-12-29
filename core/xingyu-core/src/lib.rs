@@ -29,6 +29,13 @@ use std::thread::ThreadId;
 use tokio::runtime::Runtime;
 use unicode_segmentation::UnicodeSegmentation;
 
+pub struct PreparedRimeAttach {
+    engine: RimeEngine,
+    dll_path: PathBuf,
+    shared_dir: PathBuf,
+    user_dir: PathBuf,
+}
+
 pub type WakeCallbackFn = extern "C" fn(*mut c_void, u64);
 
 #[derive(Default)]
@@ -349,6 +356,8 @@ pub struct XingYuCore {
     ephemeral_no_learn: bool,
     /// Active Japanese F6-F10 script conversion override: (keycode, cycle, converted_text, badge)
     ja_override: Option<(i32, u8, String, &'static str)>,
+    /// WIN04: True while xingyu_attach_rime is warming up librime off-lock; suppresses concurrent Rime init/deploy.
+    rime_attaching: bool,
 }
 
 impl XingYuCore {
@@ -429,6 +438,7 @@ impl XingYuCore {
             last_was_digit: false,
             ephemeral_no_learn: false,
             ja_override: None,
+            rime_attaching: false,
         })
     }
 
@@ -887,6 +897,95 @@ impl XingYuCore {
         self.bump_revision();
     }
 
+    pub fn begin_rime_attach(&mut self) {
+        self.rime = None;
+        self.clear_ai_state();
+        self.displayed_history.clear();
+        self.rime_attaching = true;
+        self.bump_revision();
+    }
+
+    pub fn abort_rime_attach(&mut self, dll_path: PathBuf, shared_dir: PathBuf, user_dir: PathBuf) {
+        self.rime_attaching = false;
+        self.rime_dll_path = Some(dll_path);
+        self.rime_shared_dir = Some(shared_dir);
+        self.rime_user_dir = Some(user_dir);
+    }
+
+    pub fn rime_attach_inputs(&self) -> (PathBuf, XingYuSettings, u64) {
+        (
+            self.data_dir.clone(),
+            self.settings.clone(),
+            self.extra_dict_epoch,
+        )
+    }
+
+    pub fn rime_settings_changed_since(
+        &self,
+        snapshot_extra_epoch: u64,
+        snapshot_settings: &XingYuSettings,
+    ) -> bool {
+        self.extra_dict_epoch != snapshot_extra_epoch
+            || serde_json::to_string(&self.settings.input).ok()
+                != serde_json::to_string(&snapshot_settings.input).ok()
+            || serde_json::to_string(&self.settings.dict).ok()
+                != serde_json::to_string(&snapshot_settings.dict).ok()
+            || serde_json::to_string(&self.settings.hotkeys).ok()
+                != serde_json::to_string(&snapshot_settings.hotkeys).ok()
+    }
+
+    pub fn init_rime_engine_off_lock(
+        data_dir: &Path,
+        dll_path: &Path,
+        shared_dir: &Path,
+        user_dir: &Path,
+        prep: &schema_compiler::PreparedSchemaConfig,
+    ) -> Result<PreparedRimeAttach, EngineError> {
+        let has_dicts = shared_dir.join("dicts").is_dir() || user_dir.join("dicts").is_dir();
+        let log_dir = data_dir.join("logs");
+        let mut engine = RimeEngine::initialize(dll_path, shared_dir, user_dir, &log_dir)?;
+        if prep.needs_deploy && has_dicts {
+            if schema_compiler::restore_cached_build(user_dir, &prep.hash)
+                && engine.reinit_session().is_ok()
+                && engine.has_valid_session()
+            {
+                schema_compiler::mark_deployed_hash(user_dir, &prep.hash)
+                    .map_err(|e| EngineError::InitFailed(format!("保存部署标记失败: {e}")))?;
+            } else {
+                engine
+                    .deploy_workspace(true)
+                    .map_err(|e| EngineError::InitFailed(format!("部署方案失败: {e}")))?;
+                if !engine.has_valid_session() {
+                    return Err(EngineError::InitFailed("部署后会话失效".into()));
+                }
+                let _ = schema_compiler::save_cached_build(user_dir, &prep.hash);
+                schema_compiler::mark_deployed_hash(user_dir, &prep.hash)
+                    .map_err(|e| EngineError::InitFailed(format!("保存部署标记失败: {e}")))?;
+            }
+        } else if has_dicts && !schema_compiler::has_cached_build(user_dir, &prep.hash) {
+            let _ = schema_compiler::save_cached_build(user_dir, &prep.hash);
+        }
+        Ok(PreparedRimeAttach {
+            engine,
+            dll_path: dll_path.to_path_buf(),
+            shared_dir: shared_dir.to_path_buf(),
+            user_dir: user_dir.to_path_buf(),
+        })
+    }
+
+    pub fn finish_rime_attach(&mut self, prepared: PreparedRimeAttach) {
+        let live_now = self.capture_live_runtime_state();
+        self.clear_ai_state();
+        self.displayed_history.clear();
+        self.rime_dll_path = Some(prepared.dll_path);
+        self.rime_shared_dir = Some(prepared.shared_dir);
+        self.rime_user_dir = Some(prepared.user_dir);
+        self.rime = Some(prepared.engine);
+        self.rime_attaching = false;
+        self.restore_rebuilt_rime_state(live_now, true, true, true);
+        self.bump_revision();
+    }
+
     pub fn attach_rime(
         &mut self,
         dll_path: &Path,
@@ -950,6 +1049,9 @@ impl XingYuCore {
         &mut self,
         pre_captured_live: Option<(bool, bool, bool, bool, bool)>,
     ) -> Result<(), String> {
+        if self.rime_attaching {
+            return Ok(());
+        }
         let Some(user_dir) = self.rime_user_dir.clone() else {
             return Ok(());
         };
@@ -997,6 +1099,9 @@ impl XingYuCore {
         preserve_punct: bool,
         preserve_full_shape: bool,
     ) -> Result<bool, String> {
+        if self.rime_attaching {
+            return Ok(false);
+        }
         let Some(user_dir) = self.rime_user_dir.clone() else {
             return Ok(false);
         };
@@ -1119,9 +1224,11 @@ impl XingYuCore {
                 .map_err(|e| format!("切换个人词频目录前刷盘失败: {e}"))?;
         }
 
-        // RUST04B: If a previous deploy failure dropped self.rime, re-initialize it so reload can recover!
+        // RUST04B + WIN04: If a previous deploy failure dropped self.rime (and no off-lock attach is active),
+        // re-initialize it so reload can recover! While rime_attaching is true, skip Rime init/deploy cleanly
+        // because the active attach loop will observe the updated settings/epoch and re-deploy off-lock.
         let mut rime_reinitialized = false;
-        if self.rime.is_none() {
+        if !self.rime_attaching && self.rime.is_none() {
             if let (Some(dll), Some(shared), Some(user)) = (
                 self.rime_dll_path.clone(),
                 self.rime_shared_dir.clone(),
@@ -1135,7 +1242,7 @@ impl XingYuCore {
             }
         }
 
-        if let Some(user_dir) = self.rime_user_dir.clone() {
+        if let Some(user_dir) = (!self.rime_attaching).then(|| self.rime_user_dir.clone()).flatten() {
             let has_dicts = user_dir.join("dicts").is_dir()
                 || self
                     .rime_shared_dir

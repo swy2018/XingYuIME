@@ -131,6 +131,152 @@ std::wstring GetCurrentUserSidString() {
     return owner_sid;
 }
 
+bool IsCurrentProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION elev{};
+    DWORD ret = 0;
+    bool ok = (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &ret) != FALSE) &&
+        (elev.TokenIsElevated != 0);
+    CloseHandle(tok);
+    return ok;
+}
+
+// WIN04: Mirror TSF install-lock verification at XingYuServer entry so even pre-v1.1 TSF DLLs loaded in
+// long-running apps cannot auto-spawn XingYuServer mid-install or mid-rollback. Permits launch only when
+// no active lock exists OR when Setup explicitly authorizes elevated launch via `allow_elevated=1`.
+bool ShouldYieldToInstallLock(const std::wstring& app_dir) {
+    std::wstring lock_path = app_dir + L"\\.xingyu_install.lock";
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    DWORD open_err = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        hf = CreateFileW(lock_path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        open_err = GetLastError();
+        if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) {
+            return false;
+        }
+        if (open_err == ERROR_SHARING_VIOLATION) {
+            Sleep(10);
+            continue;
+        }
+        // A6: Fail closed on persistent sharing/access errors so concurrent installer lock updates never bypass yield!
+        return true;
+    }
+    if (hf == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    LARGE_INTEGER fsize{};
+    bool got_size = (GetFileSizeEx(hf, &fsize) != FALSE);
+    char buf[256] = {};
+    DWORD rd = 0;
+    bool full_read_ok = got_size && fsize.QuadPart > 0 && fsize.QuadPart <= static_cast<LONGLONG>(sizeof(buf) - 1) &&
+        (ReadFile(hf, buf, static_cast<DWORD>(fsize.QuadPart), &rd, nullptr) != FALSE) &&
+        (rd == static_cast<DWORD>(fsize.QuadPart));
+    FILETIME ft_write{};
+    bool got_time = (GetFileTime(hf, nullptr, nullptr, &ft_write) != FALSE);
+    CloseHandle(hf);
+
+    auto parse_strict_u32 = [](const std::string& s, size_t start, uint32_t& out, size_t& end_pos) -> bool {
+        if (start >= s.size()) return false;
+        uint64_t val = 0;
+        size_t i = start;
+        while (i < s.size()) {
+            unsigned char ch = static_cast<unsigned char>(s[i]);
+            if (ch < '0' || ch > '9') break;
+            val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+            if (val > 0xFFFFFFFFULL) return false;
+            ++i;
+        }
+        if (i == start) return false;
+        out = static_cast<uint32_t>(val);
+        end_pos = i;
+        return true;
+    };
+    auto is_field_delim = [](const std::string& s, size_t pos) -> bool {
+        return pos == s.size() || s[pos] == ';' || s[pos] == '\r' || s[pos] == '\n';
+    };
+
+    std::string payload = (full_read_ok && rd > 0) ? std::string(buf, rd) : std::string();
+    bool lock_active = false;
+    bool liveness_decided = false;
+
+    if (!payload.empty()) {
+        auto ppos = payload.find("pid=");
+        if (ppos != std::string::npos && (ppos == 0 || payload[ppos - 1] == ';' || payload[ppos - 1] == '\n')) {
+            uint32_t parsed_pid = 0;
+            size_t pid_end = 0;
+            if (parse_strict_u32(payload, ppos + 4, parsed_pid, pid_end) &&
+                parsed_pid > 0 && is_field_delim(payload, pid_end)) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(parsed_pid));
+                if (hp) {
+                    DWORD ec = 0;
+                    bool got_ec = (GetExitCodeProcess(hp, &ec) != FALSE);
+                    if (got_ec && ec != STILL_ACTIVE) {
+                        CloseHandle(hp);
+                        return false;
+                    }
+                    bool ct_verified = false;
+                    bool ct_match = false;
+                    if (got_ec && ec == STILL_ACTIVE) {
+                        auto cpos = payload.find("ct=");
+                        if (cpos != std::string::npos && (cpos == 0 || payload[cpos - 1] == ';' || payload[cpos - 1] == '\n')) {
+                            uint32_t hi = 0, lo = 0;
+                            size_t hi_end = 0, lo_end = 0;
+                            if (parse_strict_u32(payload, cpos + 3, hi, hi_end) &&
+                                hi_end < payload.size() && payload[hi_end] == ':' &&
+                                parse_strict_u32(payload, hi_end + 1, lo, lo_end) &&
+                                is_field_delim(payload, lo_end)) {
+                                FILETIME ct{}, ex{}, kr{}, us{};
+                                if (GetProcessTimes(hp, &ct, &ex, &kr, &us)) {
+                                    ct_verified = true;
+                                    ct_match = (ct.dwHighDateTime == hi && ct.dwLowDateTime == lo);
+                                }
+                            }
+                        }
+                    }
+                    CloseHandle(hp);
+                    if (ct_verified) {
+                        lock_active = ct_match;
+                        liveness_decided = true;
+                    }
+                } else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (!liveness_decided) {
+        if (!got_time) return false;
+        FILETIME now_ft{};
+        GetSystemTimeAsFileTime(&now_ft);
+        ULARGE_INTEGER now_u{}, mod_u{};
+        now_u.LowPart = now_ft.dwLowDateTime;
+        now_u.HighPart = now_ft.dwHighDateTime;
+        mod_u.LowPart = ft_write.dwLowDateTime;
+        mod_u.HighPart = ft_write.dwHighDateTime;
+        if (mod_u.QuadPart > now_u.QuadPart) return false;
+        if ((now_u.QuadPart - mod_u.QuadPart) > 300ULL * 10000000ULL) return false;
+        lock_active = true;
+    }
+
+    if (!lock_active) return false;
+
+    auto apos = payload.find("allow_elevated=1");
+    bool allow_elev = (apos != std::string::npos) &&
+        (apos == 0 || payload[apos - 1] == ';' || payload[apos - 1] == '\n') &&
+        is_field_delim(payload, apos + 16);
+    if (allow_elev && IsCurrentProcessElevated()) {
+        return false;
+    }
+    return true;
+}
+
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -783,6 +929,7 @@ struct AppContext {
     uint64_t next_mouse_commit_seq = ((GetTickCount64() & 0xFFFFFFFFULL) << 32) | 1ULL;
     uint32_t last_policy_rev = 0;
     uint32_t last_published_rev = 0;
+    std::atomic<uint32_t> last_published_rev_atomic{ 0 };
     uint32_t pending_state_rev = 0;
     uint32_t last_rendered_rev = 0;
     xingyu::ipc::UiPolicy last_rendered_pol = xingyu::ipc::UiPolicy::Unknown;
@@ -800,6 +947,7 @@ struct AppContext {
     std::atomic<bool> wake_pending{ false };
     std::atomic<bool> open_settings_pending{ false };
     std::atomic<bool> shutting_down{ false };
+    std::atomic<bool> rime_init_done{ true };
     ULONGLONG last_studio_launch_tick = 0;
 
     static std::string ToLowerAscii(std::string s) {
@@ -1223,7 +1371,10 @@ struct AppContext {
                     uint32_t flags = ComputeStateFlags(snap_val, shift_sw, cn_en);
                     // IPC07: Monotonic revision guard prevents out-of-order overwrites
                     if (rev == 0 || rev >= last_published_rev) {
-                        if (rev > 0) last_published_rev = rev;
+                        if (rev > 0) {
+                            last_published_rev = rev;
+                            last_published_rev_atomic.store(rev, std::memory_order_release);
+                        }
                         shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id, active_owner_pid);
                         std::lock_guard<std::mutex> lk(state_mu);
                         is_demo = demo_mode;
@@ -1578,6 +1729,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_ENDSESSION:
         if (wp != 0) {
+            app->shutting_down.store(true, std::memory_order_release);
             app->ShutdownCoreSafely();
             PostQuitMessage(0);
         }
@@ -1623,6 +1775,12 @@ void OnCoreWake(void* userdata, uint64_t) {
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // WIN04: Yield immediately (<1ms) if Setup holds .xingyu_install.lock and has not authorized elevated launch,
+    // blocking premature respawns from older in-memory TSF DLLs before touching mutex, FFI, Rime, or pipe.
+    if (ShouldYieldToInstallLock(GetExeDir())) {
+        return 0;
+    }
 
     // P0-03: Enforce single instance across Medium-IL and elevated instances using owner-SID + Low-IL DACL
     // AND fail closed when ERROR_ACCESS_DENIED indicates an elevated instance already holds the mutex!
@@ -1676,28 +1834,30 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
         exit_code = 2;
     } else {
-    // Attach bundled BSD-3-Clause librime.dll from XingYu runtime dir if present (zero coupling to GPL Weasel)
+    // WIN04: Resolve optional bundled BSD-3-Clause librime.dll path up front, but mount it on a background thread
+    // AFTER Named Pipe startup so Ping / GracefulShutdown / built-in Rust IME are live in <0.4s even on heavy Rime upgrades!
+    std::string rime_dll_utf8;
+    std::string rime_shared_utf8;
+    std::string rime_user_utf8;
     if (app.core && app.ffi.attach_rime) {
-            std::wstring rime_dll = ResolveBundledFile(app.exe_dir, {
-                L"runtime\\rime.dll",
-                L"rime.dll",
-            });
-            if (rime_dll.empty()) {
-                std::wstring local_rime = local_data + L"\\runtime\\rime.dll";
-                if (std::filesystem::is_regular_file(local_rime)) {
-                    rime_dll = local_rime;
-                }
+        std::wstring rime_dll = ResolveBundledFile(app.exe_dir, {
+            L"runtime\\rime.dll",
+            L"rime.dll",
+        });
+        if (rime_dll.empty()) {
+            std::wstring local_rime = local_data + L"\\runtime\\rime.dll";
+            if (std::filesystem::is_regular_file(local_rime)) {
+                rime_dll = local_rime;
             }
-            if (!rime_dll.empty()) {
-                std::filesystem::path rime_dir = std::filesystem::path(rime_dll).parent_path();
-                std::wstring shared_dir = (rime_dir / L"data").wstring();
-                std::wstring user_dir = local_data + L"\\rime_user";
-                app.ffi.attach_rime(
-                    app.core,
-                    WideToUtf8(rime_dll).c_str(),
-                    WideToUtf8(shared_dir).c_str(),
-                    WideToUtf8(user_dir).c_str());
-            }
+        }
+        if (!rime_dll.empty()) {
+            std::filesystem::path rime_dir = std::filesystem::path(rime_dll).parent_path();
+            std::wstring shared_dir = (rime_dir / L"data").wstring();
+            std::wstring user_dir = local_data + L"\\rime_user";
+            rime_dll_utf8 = WideToUtf8(rime_dll);
+            rime_shared_utf8 = WideToUtf8(shared_dir);
+            rime_user_utf8 = WideToUtf8(user_dir);
+        }
     }
 
     // Hidden top-level host window (receives WM_DISPLAYCHANGE / WM_SETTINGCHANGE / WM_ENDSESSION cleanly, zero tray/taskbar UI)
@@ -2256,7 +2416,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
         // IPC07: Monotonic publication under tx_mu guarantees zero out-of-order overwrites!
         if (force_publish || out.state_revision == 0 || out.state_revision >= app.last_published_rev) {
-            if (out.state_revision > 0) app.last_published_rev = out.state_revision;
+            if (out.state_revision > 0) {
+                app.last_published_rev = out.state_revision;
+                app.last_published_rev_atomic.store(out.state_revision, std::memory_order_release);
+            }
             app.shared_state.Publish(out.state_flags, out.is_composing, out.state_revision, app.active_owner_session_id, app.active_owner_pid);
             std::lock_guard<std::mutex> lk(app.state_mu);
             app.demo_mode = false;
@@ -2280,12 +2443,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         auto type = static_cast<xingyu::ipc::MsgType>(hdr.type);
         // Admin/Studio control messages permitted with session_id == 0
         if (type == xingyu::ipc::MsgType::Ping) {
-            std::lock_guard<std::mutex> tx(app.tx_mu);
+            // WIN04: Completely lock-free Ping guarantees <1ms installer/health responsiveness even during Rime warmup!
             out.handled = true;
             out.state_flags |= xingyu::ipc::kRespFlagCapGracefulFlush;
-            if (app.core && app.ffi.get_state_revision) {
-                out.state_revision = static_cast<uint32_t>(app.ffi.get_state_revision(app.core));
-            }
+            out.state_revision = app.last_published_rev_atomic.load(std::memory_order_acquire);
             return out;
         }
         if (type == xingyu::ipc::MsgType::ShowDemo) {
@@ -2848,9 +3009,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     });
 
+    std::thread rime_init_thread;
     if (!pipe_ok) {
         exit_code = 1;
     } else {
+        // WIN04: Mount librime asynchronously off-lock now that the Named Pipe & builtin Rust IME are already live!
+        if (!rime_dll_utf8.empty() && app.core && app.ffi.attach_rime && !app.shutting_down.load(std::memory_order_acquire)) {
+            app.rime_init_done.store(false, std::memory_order_release);
+            XingYuHandle* core_for_rime = app.core;
+            auto attach_fn = app.ffi.attach_rime;
+            rime_init_thread = std::thread([&app, core_for_rime, attach_fn,
+                dll = std::move(rime_dll_utf8),
+                shared = std::move(rime_shared_utf8),
+                user = std::move(rime_user_utf8)]() {
+                if (!app.shutting_down.load(std::memory_order_acquire)) {
+                    attach_fn(core_for_rime, dll.c_str(), shared.c_str(), user.c_str());
+                }
+                app.rime_init_done.store(true, std::memory_order_release);
+                if (!app.shutting_down.load(std::memory_order_acquire)) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                    }
+                }
+            });
+        }
+
         if (cmdline && wcsstr(cmdline, L"--demo") != nullptr) {
             app.ShowInteractiveDemo();
         }
@@ -2880,14 +3063,30 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     }
 
-    // WIN17: Unified cleanup ensures AppContext & all COM D2D/D3D/DComp resources destruct BEFORE CoUninitialize!
+    // WIN17 + WIN04: Unified cleanup; if shutting down while background librime deploy is still running,
+    // wait briefly, flush & close core safely (off-lock flush takes <1ms), and ExitProcess without stalling 25s!
     if (fg_hook) UnhookWinEvent(fg_hook);
     if (move_hook) UnhookWinEvent(move_hook);
     if (loc_hook) UnhookWinEvent(loc_hook);
     g_win_event_app = nullptr;
+    app.shutting_down.store(true, std::memory_order_release);
     app.ShutdownCoreSafely();
     if (HWND h = app.host_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
         DestroyWindow(h);
+    }
+    if (rime_init_thread.joinable()) {
+        for (int i = 0; i < 40 && !app.rime_init_done.load(std::memory_order_acquire); ++i) {
+            Sleep(10);
+        }
+        if (app.rime_init_done.load(std::memory_order_acquire)) {
+            rime_init_thread.join();
+        } else {
+            // A4: Core has already flushed user_freq & closed cleanly; use TerminateProcess (NOT ExitProcess!)
+            // so DllMain(DLL_PROCESS_DETACH)/C++ static destructors never deadlock on abandoned rime.dll locks!
+            rime_init_thread.detach();
+            if (single_mutex) CloseHandle(single_mutex);
+            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
+        }
     }
     } // end else (ffi_ok && app.core)
     } // AppContext & all COM D2D/D3D/DComp resources destroyed BEFORE CoUninitialize!

@@ -173,7 +173,7 @@ let lang = 'zh';
 let activeScenario = 'quanpin';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.2';
+let hydratedTag = 'v1.1.3';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -456,7 +456,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.2';
+      : 'v1.1.3';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

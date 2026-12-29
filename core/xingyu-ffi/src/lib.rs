@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -269,6 +269,8 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
     }
 }
 
+static RIME_ATTACH_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_attach_rime(
     handle: *mut XingYuHandle,
@@ -280,20 +282,122 @@ pub extern "C" fn xingyu_attach_rime(
         let Some(arc) = lookup_handle(handle) else {
             return 0;
         };
-        let Ok(mut core) = arc.lock() else {
-            return 0;
+        let dll = PathBuf::from(cstr_arg(dll_path));
+        let shared = PathBuf::from(cstr_arg(shared_dir));
+        let user = PathBuf::from(cstr_arg(user_dir));
+        // A2/A3: Serialize process-global librime singleton attach, clear prior core.rime & set rime_attaching
+        // under lock BEFORE any off-lock RimeEngine::initialize/deploy, and loop off-lock if settings/hotkeys/dicts changed!
+        let _serial = RIME_ATTACH_SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let Ok(mut core) = arc.lock() else {
+                return 0;
+            };
+            if core.closed {
+                return 0;
+            }
+            core.begin_rime_attach();
+        }
+        struct AttachResetGuard {
+            arc: Arc<Mutex<HandleSlot>>,
+            dll: PathBuf,
+            shared: PathBuf,
+            user: PathBuf,
+            completed: bool,
+        }
+        impl Drop for AttachResetGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    if let Ok(mut core) = self.arc.lock() {
+                        core.abort_rime_attach(
+                            self.dll.clone(),
+                            self.shared.clone(),
+                            self.user.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        let mut guard = AttachResetGuard {
+            arc: Arc::clone(&arc),
+            dll: dll.clone(),
+            shared: shared.clone(),
+            user: user.clone(),
+            completed: false,
         };
-        if core.closed {
-            return 0;
+
+        for attempt in 0..3 {
+            // Lock order strictly matches extra_dict mutations: extra_dict_io_lock -> arc.lock() (D07 safe!)
+            let (data_dir, snapshot_settings, snapshot_epoch, prep) = {
+                let _io = extra_dict_io_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (data_dir, snapshot_settings, snapshot_epoch) = {
+                    let Ok(core) = arc.lock() else {
+                        return 0;
+                    };
+                    if core.closed {
+                        return 0;
+                    }
+                    core.rime_attach_inputs()
+                };
+                let prep = match xingyu_core::schema_compiler::prepare_rime_user_config_with_extras(
+                    &user,
+                    &snapshot_settings,
+                    Some(&data_dir),
+                    Some(&shared),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return 0,
+                };
+                (data_dir, snapshot_settings, snapshot_epoch, prep)
+            };
+
+            let prepared = match XingYuCore::init_rime_engine_off_lock(
+                &data_dir, &dll, &shared, &user, &prep,
+            ) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            };
+
+            enum InstallDecision {
+                Installed,
+                Closed(xingyu_core::PreparedRimeAttach),
+                Retry(xingyu_core::PreparedRimeAttach),
+            }
+            let decision = {
+                let Ok(mut core) = arc.lock() else {
+                    drop(prepared);
+                    return 0;
+                };
+                if core.closed {
+                    InstallDecision::Closed(prepared)
+                } else if attempt < 2
+                    && core.rime_settings_changed_since(snapshot_epoch, &snapshot_settings)
+                {
+                    InstallDecision::Retry(prepared)
+                } else {
+                    core.finish_rime_attach(prepared);
+                    InstallDecision::Installed
+                }
+            };
+            match decision {
+                InstallDecision::Installed => {
+                    guard.completed = true;
+                    return 1;
+                }
+                InstallDecision::Closed(stale) => {
+                    drop(stale);
+                    return 0;
+                }
+                InstallDecision::Retry(stale) => {
+                    drop(stale);
+                }
+            }
         }
-        match core.attach_rime(
-            Path::new(cstr_arg(dll_path)),
-            Path::new(cstr_arg(shared_dir)),
-            Path::new(cstr_arg(user_dir)),
-        ) {
-            Ok(()) => 1,
-            Err(_) => 0,
-        }
+        0
     })
 }
 
