@@ -3,8 +3,11 @@
 #include "pipe_server.h"
 #include "xingyu_core.h"
 #include <windows.h>
+#include <exdisp.h>
+#include <oleauto.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <shldisp.h>
 #include <shlobj.h>
 #include <algorithm>
 #include <atomic>
@@ -30,6 +33,7 @@ constexpr UINT WM_XINGYU_ARM_GRACE = WM_APP + 7;
 constexpr UINT WM_XINGYU_DISARM_GRACE = WM_APP + 8;
 constexpr UINT WM_XINGYU_OPEN_SETTINGS = WM_APP + 9;
 constexpr UINT WM_XINGYU_BAR_MAYBE_HIDE = WM_APP + 10;
+constexpr UINT WM_XINGYU_SHOW_TRAY_MENU = WM_APP + 11;
 constexpr UINT_PTR kDisconnectGraceTimerId = 502;
 constexpr UINT_PTR kUiRetryTimerId = 503;
 constexpr UINT_PTR kBarInactiveTimerId = 504;
@@ -884,7 +888,7 @@ struct AppContext {
     XingYuHandle* core = nullptr;
     // Lock hierarchy: ALWAYS acquire tx_mu BEFORE state_mu!
     std::mutex tx_mu;    // Serializes ownership checks, FFI mutations, and state publication (IPC01B/IPC07)
-    std::mutex state_mu; // Short UI paint snapshot lock
+    mutable std::mutex state_mu; // Short UI paint snapshot lock
     xingyu::ui::CandidateWindow cand_win;
     xingyu::ui::FloatingBarWindow float_bar;
     bool cand_ready = false;
@@ -945,8 +949,15 @@ struct AppContext {
     bool cached_fullscreen_fg = false;
     bool cached_fullscreen_valid = false;
     std::vector<std::string> game_whitelist;
+    DWORD cached_non_inline_pid = 0;
+    bool cached_non_inline_result = false;
     std::atomic<bool> wake_pending{ false };
     std::atomic<bool> open_settings_pending{ false };
+    std::atomic<bool> tray_menu_pending{ false };
+    bool in_tray_menu = false;
+    HWND tray_menu_hwnd = nullptr;
+    POINT pending_tray_pt{};
+    std::mutex tray_pt_mu;
     std::atomic<bool> shutting_down{ false };
     std::atomic<bool> rime_init_done{ true };
     ULONGLONG last_studio_launch_tick = 0;
@@ -1163,6 +1174,7 @@ struct AppContext {
         // Check whitelisted game executables (covers windowed, borderless, and exclusive games)
         std::string proc_lower = GetWindowProcessBasenameLower(fg);
         if (!proc_lower.empty()) {
+            std::lock_guard<std::mutex> lk(state_mu);
             for (const auto& g : game_whitelist) {
                 if (g == proc_lower) return true;
             }
@@ -1218,8 +1230,36 @@ struct AppContext {
         float_bar.SetSuppressed(ShouldSuppressFloatingBar(pol, is_demo, ime_active, force_recheck));
     }
 
-    static uint32_t ComputeStateFlags(const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}) {
-        uint32_t flags = 0u;
+    // WIN01: Thread-safe non_inline_apps matcher (respects tx_mu -> state_mu lock hierarchy; caches per PID!)
+    bool IsPidInNonInlineApps(DWORD pid) {
+        if (pid == 0) return false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            if (game_whitelist.empty()) return false;
+            if (cached_non_inline_pid == pid) return cached_non_inline_result;
+        }
+        std::string proc_lower = GetPidProcessBasenameLower(pid);
+        std::lock_guard<std::mutex> lk(state_mu);
+        bool matched = false;
+        if (!proc_lower.empty()) {
+            for (const auto& g : game_whitelist) {
+                if (g == proc_lower) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        cached_non_inline_pid = pid;
+        cached_non_inline_result = matched;
+        return matched;
+    }
+
+    static uint32_t ComputeStateFlags(
+        const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}, bool no_inline_preedit = false) {
+        uint32_t flags = xingyu::ipc::kRespFlagCapKeyWithCaret;
+        if (no_inline_preedit) {
+            flags |= xingyu::ipc::kRespFlagNoInlinePreedit;
+        }
         if (!cn_en_switch.empty()) {
             if (cn_en_switch == "shift") {
                 flags |= xingyu::ipc::kRespFlagShiftSwitch | xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight;
@@ -1300,7 +1340,13 @@ struct AppContext {
                     }
                 }
                 auto fb_cfg = ParseFloatingBarConfig(settings_str);
-                game_whitelist = ParseGameWhitelist(settings_str);
+                auto next_wl = ParseGameWhitelist(settings_str);
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    game_whitelist = std::move(next_wl);
+                    cached_non_inline_pid = 0;
+                    cached_non_inline_result = false;
+                }
                 cached_fullscreen_valid = false;
                 if (float_bar_ready) {
                     // BAR01: Compute active-IME suppression BEFORE ApplyStyle so enabled floating bar never flashes at startup!
@@ -1369,7 +1415,7 @@ struct AppContext {
                     snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     bar = ParseBarStatus(snap_val);
-                    uint32_t flags = ComputeStateFlags(snap_val, shift_sw, cn_en);
+                    uint32_t flags = ComputeStateFlags(snap_val, shift_sw, cn_en, IsPidInNonInlineApps(active_owner_pid));
                     // IPC07: Monotonic revision guard prevents out-of-order overwrites
                     if (rev == 0 || rev >= last_published_rev) {
                         if (rev > 0) {
@@ -1432,17 +1478,150 @@ struct AppContext {
         }
     }
 
+    // Official Microsoft COM de-elevation via desktop explorer's IShellDispatch2::ShellExecute,
+    // with CreateProcessWithTokenW (desktop shell token) and direct ShellExecuteW fallbacks.
+    // Avoids the broken `explorer.exe "<path with spaces>"` CLI quirk on Windows 11!
+    static bool LaunchExecutableDeElevated(const std::wstring& exe_path) {
+        std::wstring work_dir = std::filesystem::path(exe_path).parent_path().wstring();
+        // Method A: Desktop Explorer COM IShellDispatch2::ShellExecute (always launches at Medium-IL)
+        {
+            IShellWindows* psw = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&psw))) && psw) {
+                VARIANT vEmpty{};
+                VariantInit(&vEmpty);
+                VARIANT vLoc{};
+                vLoc.vt = VT_I4;
+                vLoc.lVal = CSIDL_DESKTOP;
+                long lhwnd = 0;
+                IDispatch* pdisp = nullptr;
+                HRESULT hr = psw->FindWindowSW(&vLoc, &vEmpty, SWC_DESKTOP, &lhwnd, SWFO_NEEDDISPATCH, &pdisp);
+                if (SUCCEEDED(hr) && pdisp) {
+                    IServiceProvider* psp = nullptr;
+                    if (SUCCEEDED(pdisp->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
+                        IShellBrowser* psb = nullptr;
+                        if (SUCCEEDED(psp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&psb))) && psb) {
+                            IShellView* psv = nullptr;
+                            if (SUCCEEDED(psb->QueryActiveShellView(&psv)) && psv) {
+                                IDispatch* pdispBg = nullptr;
+                                if (SUCCEEDED(psv->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&pdispBg))) && pdispBg) {
+                                    IShellFolderViewDual* psfv = nullptr;
+                                    if (SUCCEEDED(pdispBg->QueryInterface(IID_PPV_ARGS(&psfv))) && psfv) {
+                                        IDispatch* pdispApp = nullptr;
+                                        if (SUCCEEDED(psfv->get_Application(&pdispApp)) && pdispApp) {
+                                            IShellDispatch2* psd = nullptr;
+                                            if (SUCCEEDED(pdispApp->QueryInterface(IID_PPV_ARGS(&psd))) && psd) {
+                                                BSTR bFile = SysAllocString(exe_path.c_str());
+                                                VARIANT vArgs{}, vDir{}, vVerb{}, vShow{};
+                                                VariantInit(&vArgs);
+                                                vDir.vt = VT_BSTR;
+                                                vDir.bstrVal = SysAllocString(work_dir.c_str());
+                                                vVerb.vt = VT_BSTR;
+                                                vVerb.bstrVal = SysAllocString(L"open");
+                                                vShow.vt = VT_I4;
+                                                vShow.lVal = SW_SHOWNORMAL;
+                                                HRESULT hr_exec = psd->ShellExecute(bFile, vArgs, vDir, vVerb, vShow);
+                                                if (bFile) SysFreeString(bFile);
+                                                VariantClear(&vDir);
+                                                VariantClear(&vVerb);
+                                                psd->Release();
+                                                pdispApp->Release();
+                                                psfv->Release();
+                                                pdispBg->Release();
+                                                psv->Release();
+                                                psb->Release();
+                                                psp->Release();
+                                                pdisp->Release();
+                                                psw->Release();
+                                                if (SUCCEEDED(hr_exec)) return true;
+                                                goto try_token_fallback;
+                                            }
+                                            pdispApp->Release();
+                                        }
+                                        psfv->Release();
+                                    }
+                                    pdispBg->Release();
+                                }
+                                psv->Release();
+                            }
+                            psb->Release();
+                        }
+                        psp->Release();
+                    }
+                    pdisp->Release();
+                }
+                psw->Release();
+            }
+        }
+    try_token_fallback:
+        // Method B: Duplicate desktop shell's Medium-IL token via CreateProcessWithTokenW
+        if (HWND shell_w = GetShellWindow()) {
+            DWORD shell_pid = 0;
+            GetWindowThreadProcessId(shell_w, &shell_pid);
+            if (shell_pid != 0) {
+                if (HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid)) {
+                    HANDLE htok = nullptr;
+                    if (OpenProcessToken(hproc, TOKEN_DUPLICATE, &htok)) {
+                        HANDLE hprim = nullptr;
+                        if (DuplicateTokenEx(
+                                htok,
+                                TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                                nullptr, SecurityImpersonation, TokenPrimary, &hprim)) {
+                            STARTUPINFOW si{ sizeof(si) };
+                            PROCESS_INFORMATION pi{};
+                            std::wstring cmdline = L"\"" + exe_path + L"\"";
+                            BOOL ok = CreateProcessWithTokenW(
+                                hprim, 0, exe_path.c_str(), cmdline.data(),
+                                0, nullptr, work_dir.c_str(), &si, &pi);
+                            if (ok) {
+                                CloseHandle(pi.hThread);
+                                CloseHandle(pi.hProcess);
+                                CloseHandle(hprim);
+                                CloseHandle(htok);
+                                CloseHandle(hproc);
+                                return true;
+                            }
+                            CloseHandle(hprim);
+                        }
+                        CloseHandle(htok);
+                    }
+                    CloseHandle(hproc);
+                }
+            }
+        }
+        // Method C: Direct ShellExecuteW ONLY when token query succeeds AND confirms NOT elevated (R07: fail-closed
+        // so elevated XingYuServer can never spawn xingyu-studio.exe at High IL if COM/token queries fail!).
+        HANDLE cur_tok = nullptr;
+        bool confirmed_not_elevated = false;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &cur_tok)) {
+            TOKEN_ELEVATION elev{};
+            DWORD elen = 0;
+            if (GetTokenInformation(cur_tok, TokenElevation, &elev, sizeof(elev), &elen) &&
+                elev.TokenIsElevated == 0) {
+                confirmed_not_elevated = true;
+            }
+            CloseHandle(cur_tok);
+        }
+        if (!confirmed_not_elevated) {
+            return false;
+        }
+        HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, work_dir.c_str(), SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(res) > 32;
+    }
+
     void OpenStudioSettings() {
         open_settings_pending.store(false);
         // Bring existing Studio window to front instead of spawning duplicates
         if (HWND existing = FindWindowW(nullptr, L"星语输入法 · XingYu Studio")) {
-            ShowWindow(existing, SW_RESTORE);
+            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+            else ShowWindow(existing, SW_SHOW);
+            AllowSetForegroundWindow(ASFW_ANY);
             SetForegroundWindow(existing);
+            BringWindowToTop(existing);
             return;
         }
         // SEC02: Coalesce & rate-limit cold launches so burst clicks/IPC cannot spawn duplicate Studio instances
         ULONGLONG now = GetTickCount64();
-        if (last_studio_launch_tick != 0 && (now - last_studio_launch_tick) < 2500) {
+        if (last_studio_launch_tick != 0 && (now - last_studio_launch_tick) < 1500) {
             return;
         }
         std::wstring studio = ResolveBundledFile(exe_dir, {
@@ -1452,10 +1631,104 @@ struct AppContext {
         });
         if (!studio.empty()) {
             last_studio_launch_tick = now;
-            // Launch via desktop explorer.exe so Studio ALWAYS runs at normal Medium-IL (de-elevated)
-            // even when XingYuServer.exe runs elevated via Task Scheduler!
-            std::wstring quoted = L"\"" + studio + L"\"";
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
+            LaunchExecutableDeElevated(studio);
+        }
+    }
+
+    HWND EnsureTrayMenuOwnerHwnd() {
+        if (tray_menu_hwnd && IsWindow(tray_menu_hwnd)) return tray_menu_hwnd;
+        // F08: Dedicated non-WS_EX_NOACTIVATE hidden tool window so SetForegroundWindow succeeds
+        // and TrackPopupMenuEx always dismisses reliably on outside clicks!
+        tray_menu_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+            -32000, -32000, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        return tray_menu_hwnd;
+    }
+
+    void ShowTrayContextMenuOnUiThread(POINT pt) {
+        tray_menu_pending.store(false);
+        if (in_tray_menu) {
+            EndMenu();
+            return;
+        }
+        HWND h = EnsureTrayMenuOwnerHwnd();
+        if (!h) h = host_hwnd.load(std::memory_order_acquire);
+        if (!h) return;
+        if (pt.x == 0 && pt.y == 0) {
+            GetCursorPos(&pt);
+        }
+        xingyu::ui::FloatingBarStatus bar{};
+        std::wstring mode_badge;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            bar = pending_bar_status;
+            mode_badge = pending_state.mode_badge;
+        }
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING | (!bar.is_ascii ? MF_CHECKED : 0), 101,
+            bar.is_ascii ? L"切换为中文输入 (Shift)" : L"中文输入 (Shift 切英文)");
+        AppendMenuW(menu, MF_STRING | (!bar.is_ascii_punct ? MF_CHECKED : 0), 102, L"中文标点");
+        AppendMenuW(menu, MF_STRING | (bar.is_full_shape ? MF_CHECKED : 0), 103, L"全角字符");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (bar.is_traditional ? MF_CHECKED : 0), 104, L"台湾繁体 (Ctrl+Shift+F)");
+        AppendMenuW(menu, MF_STRING | (bar.is_ja ? MF_CHECKED : 0), 105, L"完整日语 (Ctrl+Shift+J)");
+        AppendMenuW(menu, MF_STRING | (mode_badge == L"名" ? MF_CHECKED : 0), 106, L"人名模式 (Ctrl+Shift+R)");
+        AppendMenuW(menu, MF_STRING | (mode_badge == L"拆" ? MF_CHECKED : 0), 107, L"拆字与五笔画反查 (Shift+U)");
+        AppendMenuW(menu, MF_STRING, 108, L"变音欧洲字母 (Ctrl+Shift+')");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, 100, L"打开星语设置中心 (XingYu Studio)…");
+
+        HWND prev_fg = GetForegroundWindow();
+        in_tray_menu = true;
+        AllowSetForegroundWindow(ASFW_ANY);
+        SetForegroundWindow(h);
+        UINT cmd = TrackPopupMenuEx(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x, pt.y, h, nullptr);
+        PostMessageW(h, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        in_tray_menu = false;
+
+        // X06: Check cancellation BEFORE restoring foreground so clicking another window isn't overridden!
+        if (cmd == 0) return;
+        if (cmd != 100 && prev_fg && IsWindow(prev_fg) && prev_fg != h && prev_fg != host_hwnd.load(std::memory_order_acquire)) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            SetForegroundWindow(prev_fg);
+        }
+        shared_state.BumpUiInteract();
+        if (cmd == 100) {
+            OpenStudioSettings();
+            return;
+        }
+        unsigned int mode_cmd = 0;
+        switch (cmd) {
+        case 101: mode_cmd = 0; break;
+        case 102: mode_cmd = 3; break;
+        case 103: mode_cmd = 5; break;
+        case 104: mode_cmd = 1; break;
+        case 105: mode_cmd = 2; break;
+        case 106: mode_cmd = 6; break;
+        case 107: mode_cmd = 7; break;
+        case 108: mode_cmd = 4; break;
+        default: return;
+        }
+        if (core && ffi.toggle_mode) {
+            {
+                std::lock_guard<std::mutex> tx(tx_mu);
+                if (shutting_down.load(std::memory_order_acquire)) return;
+                if (mode_cmd == 4 || mode_cmd == 6 || mode_cmd == 7) {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    if (active_ui_policy == xingyu::ipc::UiPolicy::Unknown) {
+                        active_ui_policy = xingyu::ipc::UiPolicy::ServerDraw;
+                    }
+                }
+                if (char* js = ffi.toggle_mode(core, mode_cmd)) {
+                    ffi.free_string(js);
+                }
+            }
+            RefreshFromCoreOnUiThread();
         }
     }
 
@@ -1717,6 +1990,16 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->OpenStudioSettings();
         }
         return 0;
+    case WM_XINGYU_SHOW_TRAY_MENU:
+        if (app->tray_menu_pending.exchange(false)) {
+            POINT pt{};
+            {
+                std::lock_guard<std::mutex> lk(app->tray_pt_mu);
+                pt = app->pending_tray_pt;
+            }
+            app->ShowTrayContextMenuOnUiThread(pt);
+        }
+        return 0;
     case WM_DISPLAYCHANGE:
         app->RefreshFloatingBarSuppressionOnUiThread(true);
         return 0;
@@ -1739,6 +2022,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kDisconnectGraceTimerId);
         KillTimer(hwnd, kUiRetryTimerId);
         KillTimer(hwnd, kBarInactiveTimerId);
+        if (app->tray_menu_hwnd) {
+            DestroyWindow(app->tray_menu_hwnd);
+            app->tray_menu_hwnd = nullptr;
+        }
         app->host_hwnd.store(nullptr, std::memory_order_release);
         PostQuitMessage(0);
         return 0;
@@ -1776,6 +2063,19 @@ void OnCoreWake(void* userdata, uint64_t) {
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Sogou/MS-Pinyin grade scheduling: keep IME engine responsive under heavy CPU load
+    // and opt out of Windows 11 EcoQoS background throttling (since IME windows are WS_EX_NOACTIVATE).
+    if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    {
+        PROCESS_POWER_THROTTLING_STATE pts{};
+        pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        pts.StateMask = 0;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    }
 
     // WIN04: Yield immediately (<1ms) if Setup holds .xingyu_install.lock and has not authorized elevated launch,
     // blocking premature respawns from older in-memory TSF DLLs before touching mutex, FFI, Rime, or pipe.
@@ -2070,7 +2370,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en);
+                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                     if (rev >= app.last_published_rev) {
                         if (rev > 0) app.last_published_rev = rev;
                         app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id, app.active_owner_pid);
@@ -2153,7 +2453,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en);
+                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                     if (!commit.empty()) {
                         app.pending_mouse_commits.push_back({
                             app.next_mouse_commit_seq++,
@@ -2382,7 +2682,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (JsonParser(js).Parse(root) && root.IsObject()) {
                 bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
                 std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
-                out.state_flags = AppContext::ComputeStateFlags(root.Get("snapshot"), sw, cn_en);
+                out.state_flags = AppContext::ComputeStateFlags(root.Get("snapshot"), sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                 if (auto* rv = root.Get("revision")) out.state_revision = static_cast<uint32_t>(rv->AsNumber(0));
             }
             app.ffi.free_string(js);
@@ -2404,7 +2704,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         snap.revision = out.state_revision;
         auto bar = AppContext::ParseBarStatus(snap_val);
         out.is_composing = snap.is_composing;
-        out.state_flags = AppContext::ComputeStateFlags(snap_val, shift_sw, cn_en);
+        out.state_flags = AppContext::ComputeStateFlags(snap_val, shift_sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
         if (snap_val && snap_val->IsObject()) {
             if (auto* pv = snap_val->Get("preedit")) out.preedit_utf8 = pv->AsString();
         }
@@ -2446,7 +2746,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (type == xingyu::ipc::MsgType::Ping) {
             // WIN04: Completely lock-free Ping guarantees <1ms installer/health responsiveness even during Rime warmup!
             out.handled = true;
-            out.state_flags |= xingyu::ipc::kRespFlagCapGracefulFlush;
+            out.state_flags |= xingyu::ipc::kRespFlagCapGracefulFlush | xingyu::ipc::kRespFlagCapKeyWithCaret;
             out.state_revision = app.last_published_rev_atomic.load(std::memory_order_acquire);
             return out;
         }
@@ -2515,6 +2815,38 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         std::lock_guard<std::mutex> tx(app.tx_mu);
         if (app.shutting_down.load(std::memory_order_acquire)) {
             out.handled = false;
+            return out;
+        }
+
+        if (type == xingyu::ipc::MsgType::ShowTrayMenu) {
+            bool authorized = is_owner_locked(conn_id, client_pid, hdr) ||
+                (client_pid != 0 && app.active_owner_pid != 0 && client_pid == app.active_owner_pid) ||
+                is_verified_foreground_locked(client_pid, hdr) ||
+                AppContext::IsTrustedWindowsShellHost(client_pid);
+            if (!authorized) {
+                out.handled = false;
+                return out;
+            }
+            POINT pt{ 0, 0 };
+            if (payload.size() == sizeof(xingyu::ipc::PointPayload)) {
+                xingyu::ipc::PointPayload pp{};
+                std::memcpy(&pp, payload.data(), sizeof(pp));
+                pt.x = pp.x;
+                pt.y = pp.y;
+            }
+            {
+                std::lock_guard<std::mutex> lk(app.tray_pt_mu);
+                app.pending_tray_pt = pt;
+            }
+            if (!app.tray_menu_pending.exchange(true)) {
+                HWND h = app.host_hwnd.load(std::memory_order_acquire);
+                if (!h || !PostMessageW(h, WM_XINGYU_SHOW_TRAY_MENU, 0, 0)) {
+                    app.tray_menu_pending.store(false);
+                    out.handled = false;
+                    return out;
+                }
+            }
+            out.handled = true;
             return out;
         }
 
@@ -2901,7 +3233,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return out;
         }
         if ((type == xingyu::ipc::MsgType::KeyDown || type == xingyu::ipc::MsgType::KeyUp) &&
-            payload.size() == sizeof(xingyu::ipc::KeyPayload) && app.core) {
+            (payload.size() == sizeof(xingyu::ipc::KeyPayload) || payload.size() == sizeof(xingyu::ipc::KeyWithCaretPayload)) &&
+            app.core) {
             // W04B / W04C: Replay cached DispatchResult ONLY for the exact active owner (same pid/session/epoch
             // with conn_id >= active_owner_conn_id) or a valid grace reconnect, atomically migrating
             // active_owner_conn_id to the new pipe before returning so old disconnect callbacks cannot arm grace!
@@ -2943,7 +3276,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.last_req_seq = hdr.seq;
 
             xingyu::ipc::KeyPayload kp{};
-            std::memcpy(&kp, payload.data(), sizeof(kp));
+            if (payload.size() == sizeof(xingyu::ipc::KeyWithCaretPayload)) {
+                xingyu::ipc::KeyWithCaretPayload kcp{};
+                std::memcpy(&kcp, payload.data(), sizeof(kcp));
+                kp.keycode = kcp.keycode;
+                kp.mask = kcp.mask;
+                if ((hdr.flags & xingyu::ipc::kReqFlagHasCaretRect) != 0 &&
+                    (kcp.left != 0 || kcp.top != 0 || kcp.right != 0 || kcp.bottom != 0)) {
+                    std::lock_guard<std::mutex> lk(app.state_mu);
+                    app.pending_rect = { kcp.left, kcp.top, kcp.right, kcp.bottom };
+                    app.has_pending_rect = true;
+                }
+            } else {
+                std::memcpy(&kp, payload.data(), sizeof(kp));
+            }
             int sensitive = (hdr.flags & xingyu::ipc::kReqFlagSensitive) ? 1 : 0;
             if (sensitive || (hdr.flags & xingyu::ipc::kReqFlagUnverifiedAiBlocked) != 0) {
                 app.owner_ai_allowed = false;
@@ -3023,6 +3369,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 dll = std::move(rime_dll_utf8),
                 shared = std::move(rime_shared_utf8),
                 user = std::move(rime_user_utf8)]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 if (!app.shutting_down.load(std::memory_order_acquire)) {
                     attach_fn(core_for_rime, dll.c_str(), shared.c_str(), user.c_str());
                 }

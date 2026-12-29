@@ -355,6 +355,7 @@ public struct ResolvedSkinPalette: Equatable {
     public let hiliteText: Color
     public let hiliteLabel: Color
     public let accentColor: Color
+    public let accentOnColor: Color
     public let accentBadgeBg: Color
     public let pillBg: Color
     public let pillBorder: Color
@@ -383,18 +384,33 @@ public struct ResolvedSkinPalette: Equatable {
         self.hiliteBorder = HexColor.swiftUI(skin.hiliteBorder)
         self.hiliteText = HexColor.swiftUI(skin.hiliteText)
         self.hiliteLabel = HexColor.swiftUI(skin.hiliteLabel)
-        self.accentColor = HexColor.swiftUI(skin.accentColor)
+        // R16a: Composite translucent accentColor over actual keyboardShellBg so drawn primary key color
+        // matches the exact opaque RGB used for WCAG contrast calculation!
+        let shellRgb: (Double, Double, Double) = dark ? (0.14, 0.14, 0.15) : (0.82, 0.835, 0.86)
+        let (ar, ag, ab, aa) = HexColor.rgba(from: skin.accentColor)
+        let effAr = aa < 1.0 ? (ar * aa + shellRgb.0 * (1.0 - aa)) : ar
+        let effAg = aa < 1.0 ? (ag * aa + shellRgb.1 * (1.0 - aa)) : ag
+        let effAb = aa < 1.0 ? (ab * aa + shellRgb.2 * (1.0 - aa)) : ab
+        self.accentColor = Color(.sRGB, red: effAr, green: effAg, blue: effAb, opacity: 1.0)
+        let lAccent = HexColor.relativeLuminance(r: effAr, g: effAg, b: effAb)
+        let lDark = HexColor.relativeLuminance(of: "#0F172A")
+        let lLight = HexColor.relativeLuminance(of: "#FFFFFF")
+        let darkContrast = (max(lAccent, lDark) + 0.05) / (min(lAccent, lDark) + 0.05)
+        let lightContrast = (max(lAccent, lLight) + 0.05) / (min(lAccent, lLight) + 0.05)
+        self.accentOnColor = darkContrast >= lightContrast
+            ? Color(.sRGB, red: 0.059, green: 0.090, blue: 0.165, opacity: 1.0)
+            : Color.white
         self.accentBadgeBg = HexColor.swiftUI(skin.accentColor, opacityMultiplier: 0.14)
         self.pillBg = HexColor.swiftUI(skin.pillBg, opacityMultiplier: skin.panelOpacity)
         self.pillBorder = HexColor.swiftUI(skin.pillBorder)
         self.pillHoverBg = HexColor.swiftUI(skin.pillHoverBg)
-        self.keyboardShellBg = dark
-            ? opaqueBg.opacity(0.95)
-            : Color(.sRGB, red: 0.84, green: 0.86, blue: 0.90, opacity: 1.0)
-        self.keyCapNormal = dark ? Color.white.opacity(0.22) : Color.white
+        self.keyboardShellBg = Color(.sRGB, red: shellRgb.0, green: shellRgb.1, blue: shellRgb.2, opacity: 1.0)
+        self.keyCapNormal = dark
+            ? Color(.sRGB, red: 0.36, green: 0.36, blue: 0.38, opacity: 1.0)
+            : Color.white
         self.keyCapSpecial = dark
-            ? Color.white.opacity(0.14)
-            : Color(.sRGB, red: 0.72, green: 0.76, blue: 0.82, opacity: 1.0)
+            ? Color(.sRGB, red: 0.24, green: 0.24, blue: 0.26, opacity: 1.0)
+            : Color(.sRGB, red: 0.675, green: 0.70, blue: 0.745, opacity: 1.0)
     }
 
     public static func == (lhs: ResolvedSkinPalette, rhs: ResolvedSkinPalette) -> Bool {
@@ -479,6 +495,32 @@ public enum HexColor {
     public static func luminance(of hex: String) -> Double {
         let (r, g, b, _) = rgba(from: hex)
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    private static func srgbToLinear(_ c: Double) -> Double {
+        c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    public static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b)
+    }
+
+    public static func relativeLuminance(of hex: String) -> Double {
+        let (r, g, b, _) = rgba(from: hex)
+        return relativeLuminance(r: r, g: g, b: b)
+    }
+
+    public static func contrastRatio(_ hex1: String, _ hex2: String, overBackground bgHex: String? = nil) -> Double {
+        var (r1, g1, b1, a1) = rgba(from: hex1)
+        if let bgHex = bgHex, a1 < 1.0 {
+            let (br, bg, bb, _) = rgba(from: bgHex)
+            r1 = r1 * a1 + br * (1.0 - a1)
+            g1 = g1 * a1 + bg * (1.0 - a1)
+            b1 = b1 * a1 + bb * (1.0 - a1)
+        }
+        let l1 = relativeLuminance(r: r1, g: g1, b: b1)
+        let l2 = relativeLuminance(of: hex2)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
 
     #if canImport(SwiftUI)

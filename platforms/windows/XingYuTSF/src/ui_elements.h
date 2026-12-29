@@ -138,9 +138,17 @@ public:
     ~XingYuLangBarButton();
 
     void SetModeBadge(wchar_t badge_char, const wchar_t* tooltip);
-    void ClearCallbacks() { on_click = nullptr; on_right_click = nullptr; }
+    void SetStateFlags(uint32_t flags) { state_flags_ = flags; }
+    void ClearCallbacks() {
+        on_click = nullptr;
+        on_right_click = nullptr;
+        on_toggle_mode = nullptr;
+        on_open_settings = nullptr;
+    }
     std::function<void()> on_click;
-    std::function<void()> on_right_click;
+    std::function<void(POINT)> on_right_click;
+    std::function<void(uint32_t)> on_toggle_mode;
+    std::function<void()> on_open_settings;
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -155,8 +163,8 @@ public:
 
     // ITfLangBarItemButton
     STDMETHODIMP OnClick(TfLBIClick click, POINT pt, const RECT* prcArea) override;
-    STDMETHODIMP InitMenu(ITfMenu*) override { return E_NOTIMPL; }
-    STDMETHODIMP OnMenuSelect(UINT) override { return E_NOTIMPL; }
+    STDMETHODIMP InitMenu(ITfMenu* pMenu) override;
+    STDMETHODIMP OnMenuSelect(UINT wID) override;
     STDMETHODIMP GetIcon(HICON* phIcon) override;
     STDMETHODIMP GetText(BSTR* pbstrText) override;
 
@@ -170,6 +178,7 @@ private:
     std::atomic<ULONG> ref_count_{ 1 };
     GUID clsid_{};
     wchar_t badge_ = L'中';
+    uint32_t state_flags_ = 0;
     std::wstring tooltip_ = L"星语输入法（中文）";
     ITfLangBarItemSink* sink_ = nullptr;
     DWORD sink_cookie_ = 0;

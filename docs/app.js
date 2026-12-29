@@ -21,26 +21,47 @@ const SKINS = [
 ];
 
 const SCENARIOS = {
-  quanpin: {
-    editor: ['今晚把设计稿发给你，', 'Sending the draft tonight, ', '今夜デザイン案を送ります、'],
-    preedit: "rw'kk",
-    fullpy: "[rang'wo'kan'kan]",
-    badge: '中',
+  trailing: {
+    editor: ['本周四产品评审，', 'Thursday design review, ', '木曜のレビュー、'],
+    inline: 'womkt',
+    preedit: "wo'mk't",
+    fullpy: "[wo'ming't…]",
+    badge: '双',
     cands: [
-      { text: '让我看看', comment: '' },
-      { text: '人物刻画', comment: '' },
-      { text: '人文科学', comment: '' },
-      { text: '热望', comment: '' },
-      { text: '让我', comment: '' },
+      { text: '我明天', comment: '' },
+      { text: '我命题', comment: '' },
+      { text: '我名头', comment: '' },
+      { text: '我名', comment: '' },
+      { text: '我明', comment: '' },
     ],
     hint: [
-      '默认全拼支持超级简拼与末字声母补全（如输入 bir 即可候选「比如」）。',
-      'Default Quanpin supports super-shorthand and trailing initial completion (e.g. bir → 比如).',
-      'デフォルト全拼はスーパー略語と末尾子音補完に対応しています。',
+      'v1.1.7 全新通用尾声母整句引擎：小鹤双拼打 womkt（全拼 jintianws）无需敲完末字韵母即出整句，且字母同步显示于应用框与候选栏。',
+      'v1.1.7 universal trailing-initial Viterbi: Xiaohe womkt or Quanpin jintianws completes full sentences immediately with dual-box inline preedit.',
+      'v1.1.7 汎用末尾子音 Viterbi：語尾の子音だけでも文全体を高精度予測し、アプリ入力欄と候補バーへ同時表示します。',
+    ],
+  },
+  quanpin: {
+    editor: ['今晚把设计稿发给你，', 'Sending the draft tonight, ', '今夜デザイン案を送ります、'],
+    inline: 'jintianws',
+    preedit: 'jin tian w s',
+    fullpy: '[超级简拼 · 尾声母]',
+    badge: '中',
+    cands: [
+      { text: '今天晚上', comment: '' },
+      { text: '今天我是', comment: '' },
+      { text: '今天我说', comment: '' },
+      { text: '今天', comment: '' },
+      { text: '进天', comment: '' },
+    ],
+    hint: [
+      '默认全拼支持超级简拼（jtws / smsh）与多音节尾声母补全（jintianws → 今天晚上、womingtianq → 我明天去）。',
+      'Default Quanpin supports super-shorthand (jtws / smsh) and multi-syllable trailing initial completion (jintianws → 今天晚上).',
+      'デフォルト全拼はスーパー略語（jtws / smsh）と多音節末尾子音補完に対応しています。',
     ],
   },
   shuangpin: {
     editor: ['下周二飞往', 'Flying next Tuesday to ', '来週火曜日に出発：'],
+    inline: 'bwjk',
     preedit: "bw'jk",
     fullpy: "[bei'jing]",
     badge: '双',
@@ -52,13 +73,33 @@ const SCENARIOS = {
       { text: '悲剧', comment: '' },
     ],
     hint: [
-      '小鹤双拼模式下单键 a/e/o 直接出「啊/呃/哦」，[ / ] 以词定字，Shift+大写字母精准形码筛选。',
-      'Xiaohe Shuangpin supports single-key a/e/o vowels, [ / ] partial word commit, and Shift+Letter shape filtering.',
-      '小鶴双拼モードでは単キー a/e/o 直接入力、[ / ] 単字確定、Shift 補助碼フィルタに対応します。',
+      '小鹤双拼等八套方案单键 a/e/o 直接出「啊/呃/哦」，[ / ] 以词定字，严格区分平翘舌（z/c/s vs v/i/u），移动端默认收起双拼展开释放阅读空间。',
+      '8 Shuangpin schemes with single-key a/e/o vowels, [ / ] partial commit, strict flat/retroflex separation, and uncluttered mobile preedit.',
+      '8種の双拼で単キー a/e/o、[ / ] 単字確定、そり舌音の厳密分離に対応。モバイルは展開表示を初期オフでスッキリ表示。',
+    ],
+  },
+  special: {
+    editor: ['联系人与生僻字：', 'Contacts & rare Hanzi: ', '人名と難読漢字：'],
+    inline: 'Umumu',
+    preedit: "Umu'mu",
+    fullpy: '[Shift+U 拆字 / Ctrl+Shift+R 人名]',
+    badge: '拆',
+    cands: [
+      { text: '林', comment: '木·木' },
+      { text: '森', comment: '木·木·木' },
+      { text: '棽', comment: '林·木' },
+      { text: '李伟', comment: '人名模式' },
+      { text: '李薇', comment: '人名模式' },
+    ],
+    hint: [
+      'Ctrl+Shift+R 进入搜狗级中文人名模式（liwei → 李伟/李威/李薇）；Shift+U 按偏旁部首或五笔编码直接反查不认识的生僻字。',
+      'Ctrl+Shift+R enters Chinese Name Mode (liwei → 李伟/李薇); Shift+U looks up unfamiliar characters by radicals or 5-stroke components.',
+      'Ctrl+Shift+R で人名特化モード、Shift+U で読みの分からない漢字を部首・五筆パーツから直接逆引きできます。',
     ],
   },
   ai: {
     editor: ['更新日志：', 'Release note: ', '更新メモ：'],
+    inline: 'wobacomfyuijpjbleantigravity',
     preedit: 'wobacomfyuijpjbleantigravity',
     fullpy: '[UnimeType 3.0 2B]',
     badge: '✨AI',
@@ -68,31 +109,33 @@ const SCENARIOS = {
       { text: '握把', comment: '' },
     ],
     hint: [
-      '接入本地或家庭 NAS 的 UnimeType 3.0 2B 模型，自动识别专有名词大小写与中英盘古空格。',
-      'Optional self-hosted UnimeType 3.0 2B converts long CN/EN/JP sentences with smart casing and spacing.',
-      '自ホストの UnimeType 3.0 2B 連携で日中英混在の長文と大小文字・スペースを自動整形します。',
+      '接入本地或家庭 NAS 的 UnimeType 3.0 2B 模型，自动识别专有名词大小写与中英盘古空格；移动端底行 ⚙ 在组词时动态切换为 ✨AI 一键触发。',
+      'Optional self-hosted UnimeType 3.0 2B converts long CN/EN/JP sentences with smart casing; mobile bottom ⚙ seamlessly morphs into ✨AI while composing.',
+      '自ホストの UnimeType 3.0 2B 連携で日中英長文を自動整形。モバイルでは入力中に底行の ⚙ が ✨AI へ切り替わります。',
     ],
   },
   symbol: {
-    editor: ['新设备参数：', 'Hardware specs: ', '新しい機材：'],
-    preedit: 'macbookpro / aaerfa / sjjnxk',
-    fullpy: '[智能纠错 & 符号]',
+    editor: ['新设备与链接：', 'Hardware & URLs: ', '機材とリンク：'],
+    inline: 'macbookpro',
+    preedit: 'macbookpro / https://... / α',
+    fullpy: '[智能纠错 & 网址零学习]',
     badge: '中',
     cands: [
       { text: 'MacBook Pro', comment: '品牌纠错' },
+      { text: 'https://github.com', comment: '不入词库' },
       { text: 'α', comment: 'aaerfa' },
       { text: '△', comment: 'sjjnxk' },
-      { text: '∑', comment: 'qqhe' },
       { text: '✅', comment: 'dv' },
     ],
     hint: [
-      '内置数学与希腊字母快捷符号、品牌专有名词大小写自动纠错以及邮箱网址补全。',
-      'Built-in math & Greek symbol shortcuts, brand casing auto-correction, and URL/email completion.',
-      '数学・ギリシャ記号ショートカット、ブランド名自動補正、メール/URL 補完を標準搭載。',
+      '内置希腊/数学符号与品牌大小写纠错；输入网址、邮箱或含 ?token= 链接时数字标点不截断且严格禁止写入个人词频。',
+      'Built-in math/Greek symbols and brand auto-casing; URLs and emails commit cleanly without breaking on digits or entering learned history.',
+      '記号・ブランド名自動補正に加え、URL やメールアドレス（トークン含む）は学習辞書へ一切記録されません。',
     ],
   },
   japanese: {
     editor: ['メッセージ：', 'Message: ', 'メッセージ：'],
+    inline: 'hoshinoerika',
     preedit: 'hoshinoerika',
     fullpy: '[ほしのえりか · F6–F10]',
     badge: 'あ',
@@ -162,7 +205,7 @@ const WORKFLOWS = {
     ],
     spec1: ['UnimeType 3.0 2B 仅占约 1.9 GB 内存，响应敏捷', 'UnimeType 3.0 2B runs in ~1.9 GB RAM with fast response', 'UnimeType 3.0 2B は約 1.9GB RAM で軽快動作'],
     spec2: ['密码框自动阻断一切 AI 发送，支持私有 Bearer 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
-    spec3: ['离线内置 Beam-3 Viterbi 整句引擎与二元联想，断网照样精准', 'Built-in offline Beam-3 Viterbi & bigram LM stay accurate offline', 'オフライン時も Beam-3 Viterbi と 2-gram 予測で高精度変換'],
+    spec3: ['离线内置通用尾声母 Viterbi 整句引擎与二元联想，断网照样精准', 'Built-in offline universal trailing-initial Viterbi & bigram LM stay accurate offline', 'オフライン時も汎用末尾子音 Viterbi と 2-gram 予測で高精度変換'],
   },
 };
 
@@ -170,10 +213,11 @@ const LANGS = ['zh', 'en', 'ja'];
 const LANG_LABEL = { zh: '中 / EN / 日', en: 'EN / 日 / 中', ja: '日 / 中 / EN' };
 
 let lang = 'zh';
-let activeScenario = 'quanpin';
+let activeScenario = 'trailing';
+let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.6';
+let hydratedTag = 'v1.1.7';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -326,13 +370,20 @@ function renderSkinGrid() {
 
 function renderPlayground() {
   const idx = langIdx();
-  const sc = SCENARIOS[activeScenario] || SCENARIOS.quanpin;
+  const sc = SCENARIOS[activeScenario] || SCENARIOS.trailing;
   const sk = SKINS.find((x) => x.id === activeSkinId) || SKINS[0];
 
   const editor = $('#mock-editor-text');
   if (editor) editor.textContent = sc.editor[idx];
+  const inlinePre = $('#mock-inline-preedit');
+  if (inlinePre) inlinePre.textContent = sc.inline || '';
 
   const box = $('#ime-preview');
+  const mob = $('#mobile-preview');
+  const isMob = activeDeviceView === 'mobile';
+  if (box) box.hidden = isMob;
+  if (mob) mob.hidden = !isMob;
+
   box.style.background = sk.fill === 'linear' ? `linear-gradient(${sk.angle}deg, ${sk.bg}, ${sk.bg2})` : sk.bg;
   box.style.border = `${sk.bw}px solid ${sk.border}`;
   box.style.borderRadius = `${sk.radius}px`;
@@ -391,6 +442,87 @@ function renderPlayground() {
     list.append(item);
   });
 
+  // Render live 13-skin Android/iOS unified mobile keyboard preview
+  if (mob) {
+    const shellBg = sk.fill === 'linear' ? `linear-gradient(${sk.angle}deg, ${sk.bg2}, ${sk.bg})` : sk.bg2;
+    mob.style.background = shellBg;
+    mob.style.borderColor = sk.border;
+    const mTop = $('#mobile-sim-top');
+    if (mTop) {
+      mTop.style.background = sk.bg;
+      mTop.style.borderBottomColor = sk.divColor;
+    }
+    const mPre = $('#mobile-sim-pre');
+    if (mPre) {
+      mPre.textContent = sc.preedit;
+      mPre.style.color = sk.preedit;
+    }
+    const mCands = $('#mobile-sim-cands');
+    if (mCands) {
+      mCands.replaceChildren();
+      sc.cands.forEach((c, i) => {
+        const chip = document.createElement('span');
+        chip.className = `mobile-sim-cand${i === 0 ? ' is-active' : ''}`;
+        chip.textContent = c.text;
+        if (i === 0) {
+          chip.style.background = sk.hBg;
+          chip.style.color = sk.hText;
+          chip.style.borderColor = sk.hBorder;
+        } else {
+          chip.style.color = sk.text;
+        }
+        mCands.append(chip);
+      });
+    }
+    const mKeys = $('#mobile-sim-keys');
+    if (mKeys) {
+      mKeys.replaceChildren();
+      const rows = [
+        { cls: '', keys: ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'] },
+        { cls: 'r2', keys: ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'] },
+        { cls: '', keys: [{ t: '⇧', sp: true, w: 'w-wide' }, 'z', 'x', 'c', 'v', 'b', 'n', 'm', { t: '⌫', sp: true, w: 'w-wide' }] },
+        {
+          cls: '',
+          keys: [
+            { t: '123', sp: true, w: 'w-wide' },
+            { t: '英', sp: true },
+            { t: '，' },
+            { t: lang === 'en' ? 'space' : '空格', w: 'w-space' },
+            { t: '。' },
+            { t: sc.badge === '拆' ? '⚙' : '✨AI', primary: sc.badge !== '拆', sp: sc.badge === '拆', w: 'w-ai' },
+            { t: lang === 'en' ? 'Done' : '确认', primary: true, w: 'w-ret' },
+          ],
+        },
+      ];
+      const darkIds = new Set(['aurora_mist', 'porcelain_slate_dark', 'obsidian_ink_dark', 'cyber_neon', 'high_contrast']);
+      const isDarkSkin = darkIds.has(sk.id);
+      const capBg = isDarkSkin ? 'rgb(255 255 255 / 0.11)' : '#ffffff';
+      const spBg = isDarkSkin ? 'rgb(255 255 255 / 0.06)' : sk.divColor;
+      const onAccent = sk.id === 'high_contrast' || sk.id === 'cyber_neon' ? '#071225' : '#ffffff';
+      rows.forEach((row) => {
+        const rEl = document.createElement('div');
+        rEl.className = `mobile-sim-row${row.cls ? ` ${row.cls}` : ''}`;
+        row.keys.forEach((k) => {
+          const obj = typeof k === 'string' ? { t: k } : k;
+          const kEl = document.createElement('span');
+          kEl.className = `ms-key${obj.sp ? ' sp' : ''}${obj.w ? ` ${obj.w}` : ''}`;
+          kEl.textContent = obj.t;
+          if (obj.primary) {
+            kEl.style.background = sk.accent;
+            kEl.style.color = onAccent;
+            kEl.style.borderColor = sk.accent;
+          } else {
+            kEl.style.background = obj.sp ? spBg : capBg;
+            kEl.style.color = sk.text;
+            kEl.style.borderColor = sk.border;
+          }
+          rEl.append(kEl);
+        });
+        mKeys.append(rEl);
+      });
+    }
+  }
+
   $('#stage-hint').textContent = sc.hint[idx];
   $('#skin-current-meta').textContent = `${sk.name[idx]} · ${sk.tagline[idx]}`;
   $('#scenario-tabpanel')?.setAttribute('aria-labelledby', `scenario-tab-${activeScenario}`);
@@ -400,6 +532,22 @@ function renderPlayground() {
     tab.setAttribute('aria-selected', String(sel));
     tab.tabIndex = sel ? 0 : -1;
   });
+  document.querySelectorAll('.device-btn').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.view === activeDeviceView));
+  });
+}
+
+function ensureTabVisibleInBar(tab) {
+  const bar = tab?.parentElement;
+  if (!bar) return;
+  const pad = 12;
+  const left = tab.offsetLeft - pad;
+  const right = tab.offsetLeft + tab.offsetWidth + pad;
+  if (left < bar.scrollLeft) {
+    bar.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+  } else if (right > bar.scrollLeft + bar.clientWidth) {
+    bar.scrollTo({ left: right - bar.clientWidth, behavior: 'smooth' });
+  }
 }
 
 function renderWorkflow() {
@@ -456,7 +604,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.6';
+      : 'v1.1.7';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');
@@ -568,11 +716,20 @@ document.querySelectorAll('#site-menu a').forEach((a) => {
 wireTablist('#scenario-tabs [role="tab"]', (tab) => {
   activeScenario = tab.dataset.scenario;
   renderPlayground();
+  ensureTabVisibleInBar(tab);
+});
+
+document.querySelectorAll('.device-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    activeDeviceView = btn.dataset.view || 'desktop';
+    renderPlayground();
+  });
 });
 
 wireTablist('.workflow-tabs [role="tab"]', (tab) => {
   activeFeature = tab.dataset.feature;
   renderWorkflow();
+  ensureTabVisibleInBar(tab);
 });
 
 applyLanguage();

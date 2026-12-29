@@ -387,6 +387,8 @@ void PipeServer::RunLoop() {
 }
 
 void PipeServer::HandleClient(ClientEntry* entry) {
+    // Keep keystroke IPC worker responsive even when games/browsers saturate CPU
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HANDLE pipe = entry->pipe;
     HANDLE io_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<uint8_t> payload;

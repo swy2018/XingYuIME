@@ -66,7 +66,7 @@ public:
         return doc_epoch_ == expected_doc_epoch && comp_gen_ == expected_gen && preedit_seq_ == expected_seq;
     }
     void SetActiveComposition(ITfComposition* comp, ITfContext* ctx);
-    void SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx);
+    void SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx, bool needs_clear = false);
     void ClearPendingEndComposition(ITfComposition* expected);
     bool IsPendingEndComposition(ITfComposition* comp) const {
         return pending_end_comp_ && pending_end_comp_ == comp;
@@ -95,6 +95,7 @@ private:
     struct IpcReply {
         bool ok = false;
         bool write_sent = false;
+        bool used_caret_payload = false;
         bool handled = false;
         bool is_composing = false;
         uint32_t state_flags = 0;
@@ -121,6 +122,16 @@ private:
         Unverified,
     };
 
+    void ClearPendingReplayKeys();
+    bool HasInflightReplay() const {
+        return !pending_replay_keys_.empty() ||
+            (passthrough_injected_vk_ != 0 && GetTickCount64() <= passthrough_injected_until_);
+    }
+    bool ProcessSingleKeyIpc(
+        ITfContext* pic, int32_t kc, int32_t mask, ContextSensitivity sens, bool is_fg,
+        bool* out_handled, bool* out_write_sent = nullptr);
+    void DrainPendingReplayKeys();
+
     ContextSensitivity QueryContextSensitivity(ITfContext* pic);
     void InvalidateSensCache();
     bool IsContextInFocusedDoc(ITfContext* pic) const;
@@ -133,11 +144,13 @@ private:
     void BindLocalContext(ITfContext* pic);
     void SendFocusIn(ITfDocumentMgr* pdim);
     void SendFocusOut();
+    bool QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force_query);
     void SendCaretRect(ITfContext* pic);
     void SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision);
     void SelectCandidateFromHost(UINT index, uint32_t expected_revision);
     void AbortCompositionFromHost();
-    void ToggleModeFromLangBar();
+    void ToggleModeFromLangBar(uint32_t mode_cmd = 0);
+    void ShowTrayMenuFromLangBar(POINT pt);
     void OpenSettingsFromLangBar();
 
     void ArmMouseTapGuard();
@@ -173,6 +186,7 @@ private:
     // W07: Isolate committed-but-unended compositions so HostDraw preedit NEVER overwrites committed text!
     ITfComposition* pending_end_comp_ = nullptr;
     ITfContext* pending_end_ctx_ = nullptr;
+    bool pending_end_needs_clear_ = false;
     bool pending_end_async_inflight_ = false;
     uint64_t pending_end_async_id_ = 0;
     uint32_t pending_end_retries_ = 0;
@@ -192,9 +206,21 @@ private:
         ITfComposition* bound_comp = nullptr;
         ITfContext* bound_comp_ctx = nullptr;
     };
+    struct PendingReplayKey {
+        ITfContext* ctx = nullptr;
+        uint32_t doc_epoch = 0;
+        UINT vk = 0;
+        int32_t kc = 0;
+        int32_t mask = 0;
+        ContextSensitivity sens = ContextSensitivity::Normal;
+        bool is_fg = false;
+        uint8_t retries = 0;
+    };
     std::deque<PendingCommit> pending_commits_;
     std::deque<DeferredPostDrainCommit> deferred_post_drain_commits_;
+    std::deque<PendingReplayKey> pending_replay_keys_;
     bool pumping_commits_ = false;
+    bool replaying_keys_ = false;
     bool commit_async_inflight_ = false;
     ITfContext* commit_async_ctx_ = nullptr;
     uint32_t commit_async_epoch_ = 0;
@@ -238,6 +264,7 @@ private:
     uint32_t last_ui_revision_ = 0;
     ULONGLONG last_launch_tick_ = 0;
     ULONGLONG pipe_backoff_until_ = 0;
+    ULONGLONG last_caret_query_tick_ = 0;
     RECT last_sent_caret_{};
     bool has_sent_caret_ = false;
     bool notify_hwnd_registered_ = false;
@@ -254,7 +281,13 @@ private:
     bool cached_rshift_switch_ = true;
     bool cached_ctrl_switch_ = false;
     bool cached_ai_loading_ = false;
+    bool cached_no_inline_preedit_ = false;
+    bool server_supports_key_with_caret_ = false;
     bool focus_synced_ = false;
+
+    // R05b1: Track self-injected SendInput nav/control VK so ShouldEatKeyDown passes it through cleanly
+    UINT passthrough_injected_vk_ = 0;
+    ULONGLONG passthrough_injected_until_ = 0;
 
     // Independent left/right Shift & Ctrl tap state machines (balanced KeyDown/KeyUp, zero stuck modifiers in games!)
     UINT shift_tap_vk_ = 0;

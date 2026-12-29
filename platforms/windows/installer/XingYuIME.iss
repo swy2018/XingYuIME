@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.6"
+  #define MyAppVersion "1.1.7"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.1.6"
+  #define MyAppNumericVersion "1.1.7"
 #endif
 
 #ifndef StagingDir

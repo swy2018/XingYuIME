@@ -73,6 +73,7 @@ enum class MsgType : uint32_t {
     OpenSettings = 17,       // Opens XingYu Studio settings UI on desktop IL
     FlushUserFreq = 18,      // APP01-B: Synchronously flush unflushed user_freq & bigrams to disk
     GracefulShutdown = 19,   // WIN02-E: Flush user_freq & bigrams synchronously and request clean server exit
+    ShowTrayMenu = 20,       // Right-click menu on Windows taskbar 中/英 LangBar icon (payload: PointPayload)
 };
 
 enum class UiPolicy : uint32_t {
@@ -86,6 +87,7 @@ inline constexpr uint32_t kReqFlagWantSnapshot = 1u << 1;
 inline constexpr uint32_t kReqFlagForegroundThread = 1u << 2;
 inline constexpr uint32_t kReqFlagUnverifiedAiBlocked = 1u << 3;
 inline constexpr uint32_t kReqFlagFgAware = 1u << 4; // Client explicitly probed foreground-thread status (distinguishes non-focused thread from pre-W01 DLLs)
+inline constexpr uint32_t kReqFlagHasCaretRect = 1u << 5; // KeyDown carries piggybacked caret rect (KeyWithCaretPayload) to eliminate extra UpdateCaretRect RTT
 
 inline constexpr uint32_t kRespFlagAsciiMode = 1u << 0;
 inline constexpr uint32_t kRespFlagAiLoading = 1u << 1;
@@ -100,11 +102,29 @@ inline constexpr uint32_t kRespFlagIsOwner = 1u << 9;
 inline constexpr uint32_t kRespFlagCtrlSwitch = 1u << 10;
 inline constexpr uint32_t kRespFlagFullShape = 1u << 11;
 inline constexpr uint32_t kRespFlagCapGracefulFlush = 1u << 12; // WIN02-E: Ping advertises atomic FlushUserFreq+GracefulShutdown support
+inline constexpr uint32_t kRespFlagCapKeyWithCaret = 1u << 13;  // F09: Server accepts 24-byte KeyWithCaretPayload on KeyDown
+inline constexpr uint32_t kRespFlagNoInlinePreedit = 1u << 14;  // WIN01: Focused process is in app_compat.non_inline_apps -> disable host inline composition
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode
     int32_t mask;    // Shift=1<<0, Lock=1<<1, Ctrl=1<<2, Alt=1<<3, Release=1<<30
 };
+
+struct KeyWithCaretPayload {
+    int32_t keycode;
+    int32_t mask;
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+static_assert(sizeof(KeyWithCaretPayload) == 24, "KeyWithCaretPayload ABI must be 24 bytes");
+
+struct PointPayload {
+    int32_t x;
+    int32_t y;
+};
+static_assert(sizeof(PointPayload) == 8, "PointPayload ABI must be 8 bytes");
 
 struct RectPayload {
     int32_t left;

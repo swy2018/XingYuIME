@@ -3,6 +3,22 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Trims whitespace and strips an accidental leading `Bearer ` prefix (case-insensitive)
+/// so pasting `Bearer <token>` into a settings box never sends `Authorization: Bearer Bearer ...`.
+pub fn normalize_api_token(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bearer"))
+        .and_then(|_| s.get(6..))
+    {
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim();
+        }
+    }
+    s
+}
+
 /// AND13: Unified transport policy across all platforms (Windows/macOS/Android/iOS):
 /// - Allows `https://` for any host.
 /// - Allows `http://` without an API token (e.g. local Ollama/llama.cpp without auth).
@@ -23,7 +39,7 @@ pub fn validate_ai_endpoint_transport(endpoint_url: &str, api_token: &str) -> Re
     let host_raw = parsed
         .host_str()
         .ok_or_else(|| "AI 接口地址缺少主机名".to_string())?;
-    if scheme == "http" && !api_token.trim().is_empty() {
+    if scheme == "http" && !normalize_api_token(api_token).is_empty() {
         let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
         let is_local_or_private = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
             match ip {
@@ -169,14 +185,15 @@ impl AiClient {
             return Err(AiError::Cancelled);
         }
 
+        let norm_token = normalize_api_token(api_token);
         let started = Instant::now();
         let mut builder = self
             .http
             .post(&clean_url)
             .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)))
             .json(&req);
-        if !api_token.trim().is_empty() {
-            builder = builder.bearer_auth(api_token.trim());
+        if !norm_token.is_empty() {
+            builder = builder.bearer_auth(norm_token);
         }
 
         let resp = match builder.send().await {
@@ -250,30 +267,86 @@ impl AiClient {
                 };
             }
         };
-        let health_url = if let Some(base) = clean.strip_suffix("/v1/convert") {
-            format!("{base}/health")
-        } else {
-            clean
-        };
+        let norm_token = normalize_api_token(api_token);
+        let (is_convert_endpoint, health_url) = derive_health_check_target(&clean);
         let started = Instant::now();
         let mut req = self.http.get(&health_url).timeout(Duration::from_secs(3));
-        if !api_token.trim().is_empty() {
-            req = req.bearer_auth(api_token.trim());
+        if !norm_token.is_empty() {
+            req = req.bearer_auth(norm_token);
         }
         match req.send().await {
             Ok(resp) => {
-                let ms = started.elapsed().as_millis() as u64;
                 let status_code = resp.status().as_u16();
                 let ok = resp.status().is_success();
                 let body = resp.text().await.unwrap_or_default();
+                if !ok {
+                    return AiHealthReport {
+                        reachable: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: if status_code == 401 || status_code == 403 {
+                            format!("HTTP {status_code} 鉴权失败，请检查 API Token 是否填写正确")
+                        } else {
+                            format!("HTTP {} {}", status_code, body.chars().take(80).collect::<String>())
+                        },
+                    };
+                }
+                // Probe /v1/convert auth when /health succeeded so an unauthenticated /health endpoint
+                // never hides a missing or wrong Bearer token (HTTP 401/403)!
+                if is_convert_endpoint {
+                    let probe_req = AiRequest {
+                        raw_code: "ni".into(),
+                        mode: "mixed".into(),
+                        input_mode: None,
+                        shuangpin_scheme: None,
+                        context: None,
+                        rejected_outputs: Vec::new(),
+                        brand_case_autocorrect: true,
+                    };
+                    let mut auth_req = self
+                        .http
+                        .post(&clean)
+                        .timeout(Duration::from_secs(5))
+                        .json(&probe_req);
+                    if !norm_token.is_empty() {
+                        auth_req = auth_req.bearer_auth(norm_token);
+                    }
+                    match auth_req.send().await {
+                        Ok(auth_resp) => {
+                            let a_code = auth_resp.status().as_u16();
+                            if a_code == 401 || a_code == 403 {
+                                return AiHealthReport {
+                                    reachable: false,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    detail: format!("HTTP {a_code} 鉴权失败：服务在线但 API Token 缺失或不正确"),
+                                };
+                            }
+                            if !auth_resp.status().is_success() {
+                                let abody = auth_resp.text().await.unwrap_or_default();
+                                return AiHealthReport {
+                                    reachable: false,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    detail: format!(
+                                        "HTTP {} (/v1/convert) {}",
+                                        a_code,
+                                        abody.chars().take(80).collect::<String>()
+                                    ),
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            return AiHealthReport {
+                                reachable: false,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                detail: format!("健康检查通过，但 /v1/convert 探测失败: {e}"),
+                            };
+                        }
+                    }
+                }
+                let total_ms = started.elapsed().as_millis() as u64;
                 AiHealthReport {
-                    reachable: ok,
-                    latency_ms: ms,
-                    detail: if ok {
-                        format!("连通正常 ({ms} ms)")
-                    } else {
-                        format!("HTTP {} {}", status_code, body.chars().take(80).collect::<String>())
-                    },
+                    reachable: true,
+                    latency_ms: total_ms,
+                    detail: format!("连通正常 ({total_ms} ms)"),
                 }
             }
             Err(e) => AiHealthReport {
@@ -283,6 +356,32 @@ impl AiClient {
             },
         }
     }
+}
+
+/// R14: Parse endpoint URL properly so query strings/trailing slashes like
+/// `/v1/convert?tenant=test` still map to `/health` while POST auth probing preserves `&clean`.
+fn derive_health_check_target(clean_url: &str) -> (bool, String) {
+    if let Ok(mut parsed) = reqwest::Url::parse(clean_url) {
+        let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+        if let Some(prefix) = trimmed_path.strip_suffix("/v1/convert") {
+            let health_path = if prefix.is_empty() {
+                "/health".to_string()
+            } else {
+                format!("{prefix}/health")
+            };
+            parsed.set_path(&health_path);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return (true, parsed.to_string());
+        }
+        return (false, clean_url.to_string());
+    }
+    let is_convert = clean_url.ends_with("/v1/convert");
+    let health_url = clean_url
+        .strip_suffix("/v1/convert")
+        .map(|base| format!("{base}/health"))
+        .unwrap_or_else(|| clean_url.to_string());
+    (is_convert, health_url)
 }
 
 impl Default for AiClient {
@@ -647,6 +746,32 @@ mod tests {
         assert_eq!(
             polish_ai_output("rustでwindowsアプリを作る", true, false),
             "RustでWindowsアプリを作る"
+        );
+    }
+
+    #[test]
+    fn normalize_api_token_strips_optional_bearer_prefix_utf8_safely() {
+        assert_eq!(normalize_api_token("  xy_secret_123  "), "xy_secret_123");
+        assert_eq!(normalize_api_token("Bearer xy_secret_123"), "xy_secret_123");
+        assert_eq!(normalize_api_token("  bearer\t xy_secret_123 \n"), "xy_secret_123");
+        assert_eq!(normalize_api_token("Bearer"), "Bearer");
+        assert_eq!(normalize_api_token("中文密钥"), "中文密钥");
+        assert_eq!(normalize_api_token("   "), "");
+        assert!(validate_ai_endpoint_transport("http://10.3.22.3:18790/v1/convert", "Bearer xy_secret").is_ok());
+        assert!(validate_ai_endpoint_transport("http://8.8.8.8:18790/v1/convert", "Bearer xy_secret").is_err());
+
+        // R14: Query strings & trailing slashes on /v1/convert still derive /health and keep POST auth probing
+        assert_eq!(
+            derive_health_check_target("http://10.3.22.3:18790/v1/convert?tenant=test"),
+            (true, "http://10.3.22.3:18790/health".to_string())
+        );
+        assert_eq!(
+            derive_health_check_target("https://ai.example.com/proxy/v1/convert/?k=1"),
+            (true, "https://ai.example.com/proxy/health".to_string())
+        );
+        assert_eq!(
+            derive_health_check_target("https://ai.example.com/custom?foo=1"),
+            (false, "https://ai.example.com/custom?foo=1".to_string())
         );
     }
 }

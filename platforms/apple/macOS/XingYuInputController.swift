@@ -594,6 +594,33 @@ final class XingYuInputController: IMKInputController {
         return NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
     }
 
+    private static func inlinePreeditForEditorWithOffset(_ snap: CompositionSnapshot) -> (text: String, strippedPrefixUtf8: Int) {
+        guard snap.isComposing,
+              snap.rawInput != "/ac",
+              !snap.preedit.hasPrefix("变音字母"),
+              !snap.preedit.hasPrefix("〔人名模式〕") else {
+            return ("", 0)
+        }
+        var s = snap.preedit.isEmpty ? snap.rawInput : snap.preedit
+        var strippedUtf8 = 0
+        if s.hasPrefix("〔人名〕 ") {
+            strippedUtf8 = "〔人名〕 ".utf8.count
+            s.removeFirst(5)
+        } else if s.hasPrefix("〔人名〕") {
+            strippedUtf8 = "〔人名〕".utf8.count
+            s.removeFirst(4)
+        }
+        if let range = s.range(of: "  [") {
+            s = String(s[..<range.lowerBound])
+        }
+        if let range = s.range(of: "〔") {
+            s = String(s[..<range.lowerBound])
+        }
+        let leadingTrimmed = s.drop(while: { $0.isWhitespace })
+        strippedUtf8 += s.utf8.count - leadingTrimmed.utf8.count
+        return (String(leadingTrimmed).trimmingCharacters(in: .whitespaces), strippedUtf8)
+    }
+
     private func applyState(_ res: KeyResult, to client: any IMKTextInput) {
         let myGen = activationGen
         if let commit = res.commit, !commit.isEmpty {
@@ -617,18 +644,37 @@ final class XingYuInputController: IMKInputController {
         lastRevision = res.revision
 
         if snap.isComposing {
-            let isPicker = (snap.rawInput == "/ac")
-            let utf16Len = snap.rawInput.utf16.count
-            let relIdx = isPicker ? 0 : Self.utf16Offset(in: snap.rawInput, utf8ByteOffset: snap.cursorPos)
-            if !isPicker {
+            let (inlineText, strippedPrefixUtf8) = Self.inlinePreeditForEditorWithOffset(snap)
+            let utf16Len = inlineText.utf16.count
+            // R21: Both Rime and BuiltinEngine now emit cursorPos in UTF-8 bytes of snap.preedit;
+            // adjust by any stripped leading tag ("〔人名〕 ") and map via utf16Offset so mid-composition
+            // Rime cursor movement stays accurate AND BuiltinEngine caret lands at end of inlineText!
+            let adjCursor = snap.cursorPos - strippedPrefixUtf8
+            let relIdx: Int
+            if inlineText.isEmpty || adjCursor <= 0 {
+                relIdx = 0
+            } else if adjCursor >= inlineText.utf8.count {
+                relIdx = utf16Len
+            } else {
+                relIdx = Self.utf16Offset(in: inlineText, utf8ByteOffset: adjCursor)
+            }
+            if !inlineText.isEmpty {
                 wasComposing = true
                 let marked = NSAttributedString(
-                    string: snap.rawInput,
+                    string: inlineText,
                     attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
                 )
                 client.setMarkedText(
                     marked,
                     selectionRange: NSRange(location: min(relIdx, utf16Len), length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+                guard ownsSharedSession(myGen) else { return }
+            } else if wasComposing {
+                wasComposing = false
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
                     replacementRange: NSRange(location: NSNotFound, length: 0)
                 )
                 guard ownsSharedSession(myGen) else { return }

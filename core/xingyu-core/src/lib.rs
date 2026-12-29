@@ -131,18 +131,45 @@ fn split_graphemes(s: &str) -> Vec<&str> {
     s.graphemes(true).collect()
 }
 
-fn is_active_url_prefix(lower: &str) -> bool {
+pub(crate) fn is_active_url_prefix(lower: &str) -> bool {
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
         || lower.starts_with("file:/")
         || lower.starts_with("mailto:")
         || lower.starts_with("www.")
+        || matches!(
+            lower,
+            "http:" | "http:/" | "https:" | "https:/" | "ftp:" | "ftp:/" | "file:"
+        )
+}
+
+pub(crate) fn is_active_url_or_email(lower: &str) -> bool {
+    is_active_url_prefix(lower) || lower.contains('@')
+}
+
+/// R09a + R09c: True once an active URL, email, or ASCII email-local/identifier (`a_b`, `a+b`, `a.b`, `a-b`)
+/// is being typed in non-Japanese mode so subsequent digits (`tag_123`) & long local-parts aren't hijacked by selection!
+pub(crate) fn is_active_url_email_or_ident(lower: &str, is_ja_mode: bool) -> bool {
+    if is_active_url_or_email(lower) {
+        return true;
+    }
+    if lower.is_empty() {
+        return false;
+    }
+    let has_sep = lower.contains('_')
+        || lower.contains('+')
+        || lower.contains('.')
+        || (!is_ja_mode && lower.contains('-'));
+    has_sep
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
 fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
     let lower = raw.to_ascii_lowercase();
-    let active_url = is_active_url_prefix(&lower);
+    let active_url = is_active_url_or_email(&lower);
     if active_url {
         // Note: Exclude '[' and ']' because wanxiang_pro's lua_processor@*wanxiang.super_processor
         // runs before recognizer and interprets '['/']' as select-first/last-char, destroying the URL!
@@ -173,6 +200,20 @@ fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
     match next_ch {
         ':' => matches!(lower.as_str(), "http" | "https" | "ftp" | "mailto" | "file"),
         '.' => lower.contains('@') || lower.contains('.') || lower == "www",
+        // R09a: Allow email/identifier local-part '_' / '+' and initial '@' (never conflicting with paging hotkeys)
+        '_' | '+' => {
+            !lower.is_empty()
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        }
+        '@' => {
+            !lower.is_empty()
+                && !lower.contains('@')
+                && lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        }
         _ => false,
     }
 }
@@ -1542,7 +1583,7 @@ impl XingYuCore {
     /// Mode commands: 0=CN/EN, 1=Taiwan Traditional, 2=Full Japanese, 3=CN/EN punct,
     /// 4=accent picker, 5=full/half shape, 6=Name Mode (Ctrl+Shift+R), 7=Radical/Stroke Mode (Shift+U), 8=Chaifen hint (Ctrl+C)
     pub fn toggle_mode(&mut self, cmd: u32) {
-        if cmd != 6 && cmd != 7 {
+        if !matches!(cmd, 3 | 5 | 6 | 7 | 8) {
             self.special_mode = special_modes::SpecialOverlayMode::None;
         }
         match cmd {
@@ -1954,6 +1995,7 @@ impl XingYuCore {
         snap.candidate_next_words = rebuilt_next;
         snap.highlighted_index = 0;
         snap.preedit = text.clone();
+        snap.cursor_pos = snap.preedit.len() as i32;
     }
 
     pub fn clear_ai_state(&mut self) {
@@ -2644,27 +2686,36 @@ impl XingYuCore {
                         )
                         && snap.raw_input.rsplit('\'').next().map(|t| t.len() % 2 == 1).unwrap_or(false);
 
+                    let is_active_url = (self.rime.is_some() || self.settings.input.url_email_completion)
+                        && is_active_url_email_or_ident(&before_raw.to_ascii_lowercase(), snap.is_ja_mode);
                     let selected_idx = if effective_keycode == 0x20 {
                         Some(snap.highlighted_index.max(0) as usize)
                     } else if self.settings.hotkeys.second_third_cand_key == "semicolon_quote"
                         && effective_keycode == b';' as i32
                         && !is_sp_semi_slot
+                        && !is_active_url
                         && snap.candidates.len() >= 2
                     {
                         Some(1)
                     } else if self.settings.hotkeys.second_third_cand_key == "semicolon_quote"
                         && effective_keycode == b'\'' as i32
+                        && !is_active_url
                         && snap.candidates.len() >= 3
                     {
                         Some(2)
                     } else if !is_t9_active && (0x21..=0x7E).contains(&effective_keycode) {
                         let ch = (effective_keycode as u8) as char;
-                        let effective_keys = if select_keys.is_empty() {
-                            "123456789"
+                        let is_url_digit = ch.is_ascii_digit() && is_active_url;
+                        if is_url_digit {
+                            None
                         } else {
-                            select_keys.as_str()
-                        };
-                        effective_keys.chars().position(|k| k == ch)
+                            let effective_keys = if select_keys.is_empty() {
+                                "123456789"
+                            } else {
+                                select_keys.as_str()
+                            };
+                            effective_keys.chars().position(|k| k == ch)
+                        }
                     } else {
                         None
                     };

@@ -636,6 +636,12 @@ pub fn is_common_surname_syllable(syl: &str) -> bool {
     name_tables().surnames.contains_key(syl)
 }
 
+pub fn is_compound_surname_pair(s0: &str, s1: &str) -> bool {
+    COMPOUND_SURNAMES
+        .iter()
+        .any(|&(p0, p1, _)| p0 == s0 && p1 == s1)
+}
+
 /// Helper: Merge custom phrase lists deduplicating by `(abbr, text)` while preserving order.
 pub fn merge_custom_phrases(
     existing: &mut Vec<CustomPhraseEntry>,

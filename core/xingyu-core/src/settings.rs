@@ -104,7 +104,8 @@ impl Default for InputSettings {
             partial_commit_brackets: true,
             emoji_enabled: true,
             kaomoji_shortcut_only: true,
-            full_pinyin_preedit: true,
+            // Mobile keyboards have narrow preedit bars, so default expanded full-pinyin bracket OFF on Android/iOS
+            full_pinyin_preedit: !cfg!(any(target_os = "android", target_os = "ios")),
             ascii_punct_default: false,
             learn_freq: true,
             learn_new_word: true,

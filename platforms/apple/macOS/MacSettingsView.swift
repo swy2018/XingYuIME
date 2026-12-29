@@ -703,7 +703,7 @@ struct MacSettingsView: View {
                             let norm = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !norm.isEmpty && norm != lastNormalizedDraftToken {
                                 lastNormalizedDraftToken = norm
-                                draftTokenBoundOrigin = Self.endpointOrigin(draftAiUrl)
+                                draftTokenBoundOrigin = Self.bindableOrigin(draftAiUrl)
                             } else if norm.isEmpty {
                                 lastNormalizedDraftToken = ""
                             }
@@ -935,7 +935,7 @@ struct MacSettingsView: View {
             draftAiToken = tok
             lastNormalizedDraftToken = tok.trimmingCharacters(in: .whitespacesAndNewlines)
             savedAiOrigin = Self.endpointOrigin(url)
-            draftTokenBoundOrigin = savedAiOrigin
+            draftTokenBoundOrigin = Self.bindableOrigin(url)
         }
         if let compat = s["app_compat"] as? [String: Any] {
             perAppStateMemory = (compat["per_app_state_memory"] as? Bool) ?? true
@@ -1229,6 +1229,27 @@ struct MacSettingsView: View {
         return "\(scheme)://\(host):\(port)"
     }
 
+    private static func bindableOrigin(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return ""
+        }
+        let port = comps.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    private static func endpointSchemeHost(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return ""
+        }
+        return "\(scheme)://\(host)"
+    }
+
     private func saveAiDraftWithOriginGuard(
         holdBusyOnSuccess: Bool = false,
         completion: @escaping (Bool, String?) -> Void
@@ -1412,10 +1433,21 @@ struct MacSettingsView: View {
                 let diskTok = (ai["api_token"] as? String) ?? ""
                 let diskOrigin = Self.endpointOrigin(diskUrl)
                 let newOrigin = Self.endpointOrigin(ov.url)
+                let normToken: (String) -> String = { raw in
+                    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t.count > 7, t.lowercased().hasPrefix("bearer ") {
+                        return t.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return t
+                }
+                let normDiskTok = normToken(diskTok)
                 var safeTok = ov.token
-                if !safeTok.isEmpty {
-                    let boundMismatch = ov.boundOrigin != newOrigin
-                    let diskOriginChangedSameTok = !diskTok.isEmpty && safeTok == diskTok && newOrigin != diskOrigin
+                let normSafeTok = normToken(safeTok)
+                if !normSafeTok.isEmpty {
+                    // X01: Strict full-origin (scheme://host:port) binding for non-empty boundOrigin AND
+                    // forbid carrying ANY saved disk token (including sourceless diskOrigin=="") to a different origin!
+                    let boundMismatch = !ov.boundOrigin.isEmpty && ov.boundOrigin != newOrigin
+                    let diskOriginChangedSameTok = !normDiskTok.isEmpty && normSafeTok == normDiskTok && newOrigin != diskOrigin
                     if newOrigin.isEmpty || boundMismatch || diskOriginChangedSameTok {
                         safeTok = ""
                         clearedTok = true
@@ -1423,7 +1455,7 @@ struct MacSettingsView: View {
                 }
                 ai["endpoint_url"] = ov.url
                 ai["api_token"] = safeTok
-                committedOut = (ov.url, safeTok, newOrigin, ov.reqSeq, ov.editGen)
+                committedOut = (ov.url, safeTok, Self.bindableOrigin(ov.url), ov.reqSeq, ov.editGen)
             }
             s["ai"] = ai
 

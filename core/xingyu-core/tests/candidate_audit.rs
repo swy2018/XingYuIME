@@ -1,0 +1,322 @@
+use xingyu_core::XingYuCore;
+
+fn feed_and_get(core: &mut XingYuCore, input: &str) -> (String, Vec<String>) {
+    core.clear_composition_and_history();
+    for ch in input.chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let (_, snap) = core.snapshot_atomic();
+    match snap {
+        Some(s) => (
+            s.preedit,
+            s.candidates.into_iter().map(|c| c.text).collect(),
+        ),
+        None => (String::new(), Vec::new()),
+    }
+}
+
+#[test]
+fn real_world_shuangpin_and_quanpin_candidate_quality() {
+    let dir = std::env::temp_dir().join(format!("xy_cand_quality_{}", uuid::Uuid::new_v4()));
+    let mut core = XingYuCore::open(&dir).unwrap();
+    core.settings.input.page_size = 9;
+    core.settings.input.input_mode = "shuangpin".into();
+    core.settings.input.shuangpin_scheme = "xiaohe".into();
+    core.settings.input.last_initial_enabled = true;
+    core.settings.input.full_pinyin_preedit = false;
+    core.apply_runtime_options(Some(false));
+
+    let sp_checks: &[(&str, &str)] = &[
+        ("womkt", "我明天"),
+        ("womktm", "我明天"),
+        ("womktmq", "我明天去"),
+        ("jbtmw", "今天我"),
+        ("jbtmwju", "今天晚上"),
+        ("woxlq", "我想去"),
+        ("nihcm", "你好吗"),
+        ("wobuu", "我不是"),
+        ("wobuv", "我不知"),
+        ("xpxpn", "谢谢你"),
+        ("ufmeu", "什么是"),
+        ("ufmeuih", "什么时候"),
+        ("womfq", "我们去"),
+        ("womfyiqiq", "我们一起去"),
+        ("wozdj", "我在家"),
+        ("woyij", "我已经"),
+        ("vsgor", "中国人"),
+        ("kdyrr", "开源人"),
+        ("grjmc", "关键词"),
+        ("ybw", "因为"),
+        ("ulp", "双拼"),
+        ("qkk", "情况"),
+        ("woq", "我去"),
+        ("wov", "我这"),
+        ("wou", "我是"),
+        ("woi", "我吃"),
+        ("wom", "我们"),
+        ("wox", "我想"),
+        ("jbt", "今天"),
+        ("mkt", "明天"),
+        ("zot", "昨天"),
+        ("daj", "大家"),
+        ("womkxz", "我明"),
+        ("github", "GitHub"),
+        ("vscode", "VS Code"),
+        ("qwerty", "qwerty"),
+    ];
+
+    println!("=== BUILTIN ENGINE: XIAOHE SHUANGPIN ===");
+    for &(inp, expect) in sp_checks {
+        let (pre, cands) = feed_and_get(&mut core, inp);
+        let top: Vec<&str> = cands.iter().take(7).map(|s| s.as_str()).collect();
+        println!("{inp:<12} ({expect:<10}) | pre={pre:<18} | {:?}", top);
+        assert!(
+            !cands.is_empty(),
+            "Xiaohe '{inp}' produced empty candidate box!"
+        );
+        assert!(
+            cands.iter().take(6).any(|c| c == expect),
+            "Xiaohe '{inp}' expected '{expect}' in top-6, got {:?}",
+            top
+        );
+    }
+    // Check prefix retention on `womkt` (like iOS native: 我明天 + 我明/我名 + 我) & `womktmq` (我明天去 + 我明天)
+    let (_, womkt_cands) = feed_and_get(&mut core, "womkt");
+    assert_eq!(womkt_cands[0], "我明天");
+    assert!(womkt_cands.iter().any(|c| c == "我明" || c == "我名"));
+    assert!(womkt_cands.iter().any(|c| c == "我"));
+    let (_, womktmq_cands) = feed_and_get(&mut core, "womktmq");
+    assert_eq!(womktmq_cands[0], "我明天去");
+    assert!(womktmq_cands.iter().any(|c| c == "我明天"));
+    // Zero emoji Frankenstein sentences (`👋吗`, `🇨🇳人`, `→我是`)
+    let (_, nihcm_cands) = feed_and_get(&mut core, "nihcm");
+    assert!(!nihcm_cands.iter().any(|c| c.contains("👋吗")), "emoji glued: {nihcm_cands:?}");
+    let (_, vsgor_cands) = feed_and_get(&mut core, "vsgor");
+    assert!(!vsgor_cands.iter().any(|c| c.contains("🇨🇳人")), "flag glued: {vsgor_cands:?}");
+    // Strict Shuangpin z/c/s vs zh/ch/sh separation (positive CJK 2-char + negative assertions for wos/woz/woc & single keys!)
+    let (_, wos_cands) = feed_and_get(&mut core, "wos");
+    assert!(!wos_cands.iter().any(|c| c == "我是"), "Shuangpin 'wos' leaked '我是': {wos_cands:?}");
+    assert!(
+        wos_cands.iter().any(|c| c.starts_with('我') && c.chars().count() == 2 && c.chars().all(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))),
+        "Shuangpin 'wos' must produce real 2-char s-initial CJK completion: {wos_cands:?}"
+    );
+    let (_, woz_cands) = feed_and_get(&mut core, "woz");
+    assert!(!woz_cands.iter().any(|c| c == "我这" || c == "我知"), "Shuangpin 'woz' leaked zh-: {woz_cands:?}");
+    assert!(
+        woz_cands.iter().any(|c| matches!(c.as_str(), "我在" | "我自" | "我做" | "我总" | "我最" | "我再")),
+        "Shuangpin 'woz' must produce real flat-tongue 2-char completion: {woz_cands:?}"
+    );
+    let (_, woc_cands) = feed_and_get(&mut core, "woc");
+    assert!(!woc_cands.iter().any(|c| c == "我吃" || c == "我出"), "Shuangpin 'woc' leaked ch-: {woc_cands:?}");
+    assert!(
+        woc_cands.iter().any(|c| c.starts_with('我') && c.chars().count() == 2 && c.chars().all(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))),
+        "Shuangpin 'woc' must produce real flat-tongue 2-char CJK completion: {woc_cands:?}"
+    );
+
+    // R22 + R24: Single-key Shuangpin z/c/s strictly returns real flat-tongue CJK chars while v/i/u returns zh/ch/sh
+    let (_, sp_s) = feed_and_get(&mut core, "s");
+    assert!(sp_s.iter().any(|c| c == "四" || c == "所"), "Shuangpin 's' missing flat-tongue CJK: {sp_s:?}");
+    assert!(!sp_s.iter().any(|c| c == "是" || c == "上" || c == "说"), "Shuangpin 's' leaked sh-: {sp_s:?}");
+    let (_, sp_z) = feed_and_get(&mut core, "z");
+    assert!(sp_z.iter().any(|c| c == "在" || c == "自"), "Shuangpin 'z' missing flat-tongue CJK: {sp_z:?}");
+    assert!(!sp_z.iter().any(|c| c == "中" || c == "这" || c == "之"), "Shuangpin 'z' leaked zh-: {sp_z:?}");
+    let (_, sp_c) = feed_and_get(&mut core, "c");
+    assert!(sp_c.iter().any(|c| c == "从" || c == "次"), "Shuangpin 'c' missing flat-tongue CJK: {sp_c:?}");
+    assert!(!sp_c.iter().any(|c| c == "出" || c == "成" || c == "长"), "Shuangpin 'c' leaked ch-: {sp_c:?}");
+    let (_, sp_u) = feed_and_get(&mut core, "u");
+    assert!(sp_u.iter().any(|c| c == "是"), "Shuangpin 'u' (sh) should include '是': {sp_u:?}");
+    let (_, sp_v) = feed_and_get(&mut core, "v");
+    assert!(sp_v.iter().any(|c| c == "这"), "Shuangpin 'v' (zh) should include '这': {sp_v:?}");
+    let (_, sp_i) = feed_and_get(&mut core, "i");
+    assert!(sp_i.iter().any(|c| c == "出"), "Shuangpin 'i' (ch) should include '出': {sp_i:?}");
+
+    // R08 + R09 + R09a + R09c: URL, email (incl. _, +, and >64-byte RFC 5321 emails!)
+    let long_email = "very.long_user+tag_1234567890_abcdefghijklmnopqrstuvwxyz@sub.example.com";
+    for addr in [
+        "http://1",
+        "www.baidu.com",
+        "abc@example.com",
+        "user@163.com",
+        "a_b@example.com",
+        "a+b@example.com",
+        long_email,
+    ] {
+        // Note: '.' before '@' requires page_comma_period=false; verify both default ('_', '+') and non-paging ('.', '-')!
+        if addr == long_email {
+            core.settings.hotkeys.page_comma_period = false;
+        }
+        let (addr_pre, addr_cands) = feed_and_get(&mut core, addr);
+        assert_eq!(addr_pre, addr, "{addr} preedit corrupted: {addr_pre}");
+        assert_eq!(addr_cands, vec![addr.to_string()], "{addr} candidates: {addr_cands:?}");
+        let (_, addr_commit) = core.process_key_mapped(0x20, 0);
+        assert_eq!(addr_commit.as_deref(), Some(addr));
+        assert!(
+            !core.snapshot_atomic().1.map(|s| s.is_composing).unwrap_or(false),
+            "{addr} left residual composition after Space commit"
+        );
+    }
+    // Also verify a.b@example.com and a-b@example.com cleanly when ./- paging hotkeys are off
+    core.settings.hotkeys.page_comma_period = false;
+    core.settings.hotkeys.page_minus_equal = false;
+    for addr in ["a.b@example.com", "a-b@example.com"] {
+        let (addr_pre, addr_cands) = feed_and_get(&mut core, addr);
+        assert_eq!(addr_pre, addr, "{addr} preedit corrupted: {addr_pre}");
+        assert_eq!(addr_cands, vec![addr.to_string()], "{addr} candidates: {addr_cands:?}");
+        let (_, addr_commit) = core.process_key_mapped(0x20, 0);
+        assert_eq!(addr_commit.as_deref(), Some(addr));
+    }
+    core.settings.hotkeys.page_comma_period = true;
+    core.settings.hotkeys.page_minus_equal = true;
+
+    // RAW01 + RAW01-T: Continuous typing (WITHOUT clear_composition_and_history!) + positive control:
+    // 1. Positive control proves bigram learning actually works (`wo ` -> `nihc ` -> `wo ` surfaces "你好")
+    // 2. Negative privacy check proves URL with secrets (`https://a.cn/?token=abc123`) is NEVER learned!
+    let type_commit = |c: &mut XingYuCore, code: &str| -> Option<String> {
+        for ch in code.chars() {
+            let _ = c.process_key_mapped(ch as i32, 0);
+        }
+        c.process_key_mapped(0x20, 0).1
+    };
+    core.clear_composition_and_history();
+    assert_eq!(type_commit(&mut core, "wo").as_deref(), Some("我"));
+    assert_eq!(type_commit(&mut core, "nihc").as_deref(), Some("你好"));
+    assert_eq!(type_commit(&mut core, "wo").as_deref(), Some("我"));
+    let pos_preds = core
+        .snapshot_atomic()
+        .1
+        .map(|s| s.next_word_predictions)
+        .unwrap_or_default();
+    assert!(
+        pos_preds.iter().any(|p| p == "你好"),
+        "RAW01-T positive control failed (bigram learning not triggered): {pos_preds:?}"
+    );
+
+    assert_eq!(
+        type_commit(&mut core, "https://a.cn/?token=abc123").as_deref(),
+        Some("https://a.cn/?token=abc123")
+    );
+    assert_eq!(type_commit(&mut core, "wo").as_deref(), Some("我"));
+    let preds_after_url = core
+        .snapshot_atomic()
+        .1
+        .map(|s| s.next_word_predictions)
+        .unwrap_or_default();
+    assert!(
+        !preds_after_url
+            .iter()
+            .any(|p| p.contains("token=abc123") || p.contains("https://")),
+        "RAW01 leaked URL/token into next_word_predictions: {preds_after_url:?}"
+    );
+
+    // R23: >24-syllable greedy fallback trailing-initial completion (both single-char & multi-syllable tail!)
+    let long_sp = format!("{}q", "ni".repeat(24));
+    let (_, long_cands) = feed_and_get(&mut core, &long_sp);
+    assert!(
+        long_cands.first().map(|s| s.ends_with('去') && s.chars().count() == 25).unwrap_or(false),
+        "25-syllable trailing initial failed: {:?}",
+        long_cands.iter().take(3).collect::<Vec<_>>()
+    );
+    let long_multi = format!("{}jbt", "ni".repeat(23));
+    let (_, long_multi_cands) = feed_and_get(&mut core, &long_multi);
+    assert!(
+        long_multi_cands.first().map(|s| s.ends_with("今天") && s.chars().count() == 25).unwrap_or(false),
+        "25-syllable multi-syl trailing initial (ni*23+jbt) failed: {:?}",
+        long_multi_cands.iter().take(3).collect::<Vec<_>>()
+    );
+
+    // R21: Japanese F9 fullwidth override must sync cursor_pos to UTF-8 byte length of updated preedit
+    let _ = core.toggle_mode(2); // enter Japanese mode
+    let _ = feed_and_get(&mut core, "ga");
+    let _ = core.process_key_mapped(0xFFC6, 0); // F9 -> fullwidth Latin `ｇａ` (6 UTF-8 bytes)
+    let (_, ja_snap) = core.snapshot_atomic();
+    let ja_snap = ja_snap.expect("expected active Japanese composition after F9");
+    assert_eq!(ja_snap.preedit, "ｇａ");
+    assert_eq!(ja_snap.cursor_pos as usize, ja_snap.preedit.len());
+    core.clear_composition_and_history();
+    let _ = core.toggle_mode(2); // exit Japanese mode
+
+    // Quanpin checks
+    core.settings.input.input_mode = "quanpin".into();
+    core.settings.input.super_jianpin = true;
+    core.apply_runtime_options(Some(false));
+
+    let qp_checks: &[(&str, &str)] = &[
+        ("womingt", "我明天"),
+        ("womingtianq", "我明天去"),
+        ("jintianw", "今天我"),
+        ("jintianws", "今天晚上"),
+        ("nihaom", "你好吗"),
+        ("woxiangq", "我想去"),
+        ("wobush", "我不是"),
+        ("shenmesh", "什么是"),
+        ("zhongguor", "中国人"),
+        ("wozaij", "我在家"),
+        ("woyij", "我已经"),
+        ("wm", "我们"),
+        ("zgr", "中国人"),
+        ("jtws", "今天晚上"),
+        ("smsh", "什么时候"),
+        ("bhys", "不好意思"),
+        ("zhegeu", "这个"),
+        ("qwerty", "qwerty"),
+    ];
+
+    println!("\n=== BUILTIN ENGINE: QUANPIN ===");
+    for &(inp, expect) in qp_checks {
+        let (pre, cands) = feed_and_get(&mut core, inp);
+        let top: Vec<&str> = cands.iter().take(7).map(|s| s.as_str()).collect();
+        println!("{inp:<12} ({expect:<10}) | pre={pre:<18} | {:?}", top);
+        assert!(
+            !cands.is_empty(),
+            "Quanpin '{inp}' produced empty candidate box!"
+        );
+        assert!(
+            cands.iter().take(7).any(|c| c == expect),
+            "Quanpin '{inp}' expected '{expect}' in top-7, got {:?}",
+            top
+        );
+    }
+    let (_, jtws_cands) = feed_and_get(&mut core, "jtws");
+    assert!(
+        jtws_cands.iter().take(3).any(|c| c == "今天晚上"),
+        "jtws should rank 今天晚上 in top-3: {jtws_cands:?}"
+    );
+    let (_, smsh_cands) = feed_and_get(&mut core, "smsh");
+    assert_eq!(smsh_cands[0], "什么时候", "smsh should rank 什么时候 #1: {smsh_cands:?}");
+
+    // Toggle punct (3) and full/half shape (5) during Name Mode (6) & Radical Mode (7)
+    // must preserve the active special overlay session and typed input!
+    core.clear_composition_and_history();
+    core.toggle_mode(6);
+    for ch in "li".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let before_nm = core.snapshot().expect("snapshot in Name Mode");
+    assert_eq!(before_nm.mode_badge, "名");
+    assert_eq!(before_nm.raw_input, "li");
+    let before_punct = before_nm.is_ascii_punct;
+    let before_full = before_nm.is_full_shape;
+    core.toggle_mode(3);
+    core.toggle_mode(5);
+    let after_nm = core.snapshot().expect("snapshot after toggle 3/5 in Name Mode");
+    assert_eq!(after_nm.mode_badge, "名", "toggle_mode(3/5) must preserve Name Mode");
+    assert_eq!(after_nm.raw_input, "li", "toggle_mode(3/5) must preserve Name Mode input");
+    assert_ne!(after_nm.is_ascii_punct, before_punct);
+    assert_ne!(after_nm.is_full_shape, before_full);
+    core.toggle_mode(3);
+    core.toggle_mode(5);
+    core.toggle_mode(6);
+
+    core.toggle_mode(7);
+    for ch in "mu".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    core.toggle_mode(3);
+    core.toggle_mode(5);
+    let after_rad = core.snapshot().expect("snapshot after toggle 3/5 in Radical Mode");
+    assert_eq!(after_rad.mode_badge, "拆", "toggle_mode(3/5) must preserve Radical Mode");
+    assert_eq!(after_rad.raw_input, "Umu", "toggle_mode(3/5) must preserve Radical Mode input");
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -24,7 +24,7 @@
           <img src="assets/xingyu-icon.png" width="34" height="34" alt="">
         </picture>
         <span class="brand-name" data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力">星语输入法</span>
-        <span class="brand-ver" id="header-version" aria-label="Version 1.1.6">v1.1.6</span>
+        <span class="brand-ver" id="header-version" aria-label="Version 1.1.7">v1.1.7</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -85,12 +85,12 @@
         <figure class="showcase-frame hero-showcase">
           <div class="showcase-chrome" aria-hidden="true">
             <span class="chrome-dots"><i></i><i></i><i></i></span>
-            <span class="chrome-title" data-zh="星语设置中心 · 外观与候选窗实时预览" data-en="XingYu Studio — Appearance &amp; Live Candidate Bar" data-ja="XingYu Studio — 外観と候補ウィンドウ">星语设置中心 · 外观与候选窗实时预览</span>
+            <span class="chrome-title" data-zh="星语输入法 v1.1.7 · 桌面双输入框同步、macOS 原生「星」图标与五端统一手感" data-en="XingYu IME v1.1.7 — Dual-Box Preedit, Native macOS Menu Icon &amp; Unified Mobile Keyboard" data-ja="星語入力 v1.1.7 — 同時プレエディット・macOS 純正アイコン・5端末統一設計">星语输入法 v1.1.7 · 桌面双输入框同步、macOS 原生「星」图标与五端统一手感</span>
           </div>
-          <a href="assets/studio-appearance.webp" target="_blank" rel="noopener">
+          <a href="assets/hero-showcase-v117.webp" target="_blank" rel="noopener">
             <picture>
-              <source type="image/webp" srcset="assets/studio-appearance-800w.webp 800w, assets/studio-appearance.webp 1440w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1080px">
-              <img src="assets/studio-appearance.webp" width="1440" height="920" fetchpriority="high" decoding="async" alt="星语输入法设置中心实机界面与候选窗实时预览" data-alt-zh="星语输入法设置中心实机界面与候选窗实时预览" data-alt-en="XingYu Studio interface paired with the live candidate bar" data-alt-ja="XingYu Studio の設定画面と候補ウィンドウ">
+              <source type="image/webp" srcset="assets/hero-showcase-v117-800w.webp 800w, assets/hero-showcase-v117.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
+              <img src="assets/hero-showcase-v117.webp" width="1600" height="920" fetchpriority="high" decoding="async" alt="星语输入法 v1.1.7 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 统一移动键盘" data-alt-zh="星语输入法 v1.1.7 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 统一移动键盘" data-alt-en="XingYu IME v1.1.7 cross-platform showcase featuring Windows/macOS dual-box preedit candidate bar and unified Android/iOS keyboard" data-alt-ja="星語入力 v1.1.7 クロスプラットフォーム全体プレビュー">
             </picture>
           </a>
         </figure>
@@ -106,11 +106,11 @@
           </div>
           <div>
             <dt data-zh="默认隐私" data-en="Privacy" data-ja="プライバシー">默认隐私</dt>
-            <dd data-zh="零遥测 · 词库本地隔离" data-en="Zero Telemetry · Isolated Dicts" data-ja="テレメトリ皆無・辞書分離">零遥测 · 词库本地隔离</dd>
+            <dd data-zh="零遥测 · 密码与网址绝不学习" data-en="Zero Telemetry · URL/Password Safe" data-ja="テレメトリ皆無・パスワード/URL隔離">零遥测 · 密码与网址绝不学习</dd>
           </div>
           <div>
             <dt data-zh="在线维护" data-en="Updates" data-ja="アップデート">在线维护</dt>
-            <dd id="hero-release-line" data-zh="v1.1.6 · 校验自更新 / App Store" data-en="v1.1.6 · Verified Auto-Update" data-ja="v1.1.6 · 検証済アップデート">v1.1.6 · 校验自更新 / App Store</dd>
+            <dd id="hero-release-line" data-zh="v1.1.7 · 校验自更新 / App Store" data-en="v1.1.7 · Verified Auto-Update" data-ja="v1.1.7 · 検証済アップデート">v1.1.7 · 校验自更新 / App Store</dd>
           </div>
         </dl>
       </div>
@@ -124,29 +124,45 @@
       </div>
 
       <div class="playground-shell">
-        <div class="scenario-bar" role="tablist" aria-label="输入场景预览" id="scenario-tabs">
-          <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼简拼" data-en="Quanpin" data-ja="全拼略語">全拼简拼</button>
-          <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="双拼与以词定字" data-en="Shuangpin" data-ja="双拼・単字確定">双拼与以词定字</button>
-          <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="中英日 AI 混输" data-en="AI Mixed Input" data-ja="AI 混在変換">中英日 AI 混输</button>
-          <button type="button" role="tab" id="scenario-tab-symbol" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="symbol" data-zh="符号与品牌纠错" data-en="Symbols &amp; Brands" data-ja="記号・ブランド">符号与品牌纠错</button>
-          <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语与正体" data-en="Japanese &amp; Trad" data-ja="日本語・繁体">日语与正体</button>
+        <div class="scenario-head">
+          <div class="scenario-bar" role="tablist" aria-label="输入场景预览" id="scenario-tabs">
+            <button type="button" role="tab" id="scenario-tab-trailing" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="trailing" data-zh="双拼尾声母" data-en="Trailing Initial" data-ja="末尾子音変換">双拼尾声母</button>
+            <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="quanpin" data-zh="全拼简拼" data-en="Quanpin" data-ja="全拼略語">全拼简拼</button>
+            <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="双拼与以词定字" data-en="Shuangpin" data-ja="双拼・単字確定">双拼与以词定字</button>
+            <button type="button" role="tab" id="scenario-tab-special" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="special" data-zh="人名与 U 拆字" data-en="Names &amp; Radical" data-ja="人名・部首検索">人名与 U 拆字</button>
+            <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="中英日 AI 混输" data-en="AI Mixed Input" data-ja="AI 混在変換">中英日 AI 混输</button>
+            <button type="button" role="tab" id="scenario-tab-symbol" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="symbol" data-zh="符号与品牌纠错" data-en="Symbols &amp; Brands" data-ja="記号・ブランド">符号与品牌纠错</button>
+            <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语与正体" data-en="Japanese &amp; Trad" data-ja="日本語・繁体">日语与正体</button>
+          </div>
+          <div class="device-switch" role="group" aria-label="预览终端形态">
+            <button type="button" class="device-btn" id="view-desktop" aria-pressed="true" data-view="desktop" data-zh="桌面候选窗" data-en="Desktop Bar" data-ja="デスクトップ">桌面候选窗</button>
+            <button type="button" class="device-btn" id="view-mobile" aria-pressed="false" data-view="mobile" data-zh="移动键盘" data-en="Mobile Keyboard" data-ja="モバイル">移动键盘</button>
+          </div>
         </div>
 
-        <div class="stage-canvas" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-quanpin">
+        <div class="stage-canvas" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-trailing">
           <div class="mock-editor" aria-hidden="true">
-            <span class="mock-editor-text" id="mock-editor-text">今晚把设计稿发给你，</span><span class="mock-caret"></span>
+            <span class="mock-editor-text" id="mock-editor-text">本周四产品评审，</span><span class="mock-inline-preedit" id="mock-inline-preedit">womkt</span><span class="mock-caret"></span>
           </div>
 
           <div class="ime-window" id="ime-preview" aria-live="polite">
             <div class="ime-top">
               <div class="ime-preedit-wrap">
-                <span class="ime-preedit" id="ime-preedit">rw'kk</span>
-                <span class="ime-fullpy" id="ime-fullpy">[rang'wo'kan'kan]</span>
+                <span class="ime-preedit" id="ime-preedit">wo'mk't</span>
+                <span class="ime-fullpy" id="ime-fullpy">[wo'ming't…]</span>
               </div>
-              <span class="ime-mode-pill" id="ime-mode-badge">中</span>
+              <span class="ime-mode-pill" id="ime-mode-badge">双</span>
             </div>
             <div class="ime-divider" id="ime-divider"></div>
             <div class="ime-cands" id="ime-cands"></div>
+          </div>
+
+          <div class="mobile-sim" id="mobile-preview" hidden aria-live="polite">
+            <div class="mobile-sim-top" id="mobile-sim-top">
+              <div class="mobile-sim-pre" id="mobile-sim-pre">wo'mk't</div>
+              <div class="mobile-sim-cands" id="mobile-sim-cands"></div>
+            </div>
+            <div class="mobile-sim-keys" id="mobile-sim-keys" aria-hidden="true"></div>
           </div>
 
           <p class="stage-hint" id="stage-hint"></p>
@@ -169,16 +185,29 @@
         <p data-zh="不需要背诵冷僻规则，也不用在多种输入法之间反复切换。星语把日常中文、技术英文与地道日语收纳在同一套自然直觉里。" data-en="No arcane configs and no juggling separate keyboards. Daily Chinese, technical English, and full Japanese live in one cohesive flow." data-ja="難解な設定も入力メソッドの頻繁な切替も不要。中国語・技術英語・日本語を一つの自然な操作感へ統合しました。">不需要背诵冷僻规则，也不用在多种输入法之间反复切换。星语把日常中文、技术英文与地道日语收纳在同一套自然直觉里。</p>
       </div>
 
+      <figure class="showcase-frame feature-gallery-frame">
+        <div class="showcase-chrome" aria-hidden="true">
+          <span class="chrome-dots"><i></i><i></i><i></i></span>
+          <span class="chrome-title" data-zh="移动端统一交互 · 人名与 U 拆字 · 高负载零丢键与跨端迁移" data-en="Unified Mobile UX · Name &amp; Radical Modes · Zero-Drop Reliability &amp; Portability" data-ja="モバイル統一設計 · 人名＆部首検索 · 高負荷ゼロ欠落＆データ移行">移动端统一交互 · 人名与 U 拆字 · 高负载零丢键与跨端迁移</span>
+        </div>
+        <a href="assets/showcase-features-v117.webp" target="_blank" rel="noopener">
+          <picture>
+            <source type="image/webp" srcset="assets/showcase-features-v117-800w.webp 800w, assets/showcase-features-v117.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
+            <img src="assets/showcase-features-v117.webp" width="1600" height="580" loading="lazy" decoding="async" alt="星语输入法 v1.1.7 三大进阶体验：移动端快捷菜单、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-zh="星语输入法 v1.1.7 三大进阶体验：移动端快捷菜单、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-en="XingYu IME v1.1.7 highlights: unified mobile quick menu, Name &amp; Shift+U radical modes, zero-drop performance and portable JSON backup" data-alt-ja="星語入力 v1.1.7 の主要強化点：モバイル統一UI・人名/部首モード・高負荷保護と移行">
+          </picture>
+        </a>
+      </figure>
+
       <div class="bento-grid">
         <article class="bento-card bento-wide">
           <div class="bento-body">
-            <h3 data-zh="全拼开箱即用，8 套双拼细节拉满" data-en="Quanpin out of the box, 8 Shuangpin schemes refined" data-ja="全拼はそのまま快適、8種の双拼も細部まで洗練">全拼开箱即用，8 套双拼细节拉满</h3>
-            <p data-zh="默认全拼支持超级简拼与模糊音；切换小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套双拼方案后，在不占用对应声母键的方案（如小鹤、自然码、微软等）中单键 a / e / o 可直接打出「啊 / 呃 / 哦」，同时支持 [ / ] 以词定字、末字声母补全与 Shift+大写字母精准形码筛选。" data-en="Quanpin works immediately with super-shorthand and 11 fuzzy pairs. Switch across 8 Shuangpin schemes (Xiaohe, Ziranma, Microsoft, ABC, Ziguang, Jiajia, GuoBiao, etc.) with single-key a/e/o vowels wherever those keys are not consonant initials, plus bracket partial commit and explicit Shift+Letter auxiliary filtering." data-ja="全拼はスーパー略語とあいまい音に即対応。小鶴・自然碼・MS など8種の双拼では子音に割り当てられていない単キー a/e/o で「啊/呃/哦」を直接入力でき、[ / ] 単字確定や Shift 補助碼も完備。">默认全拼支持超级简拼与模糊音；切换小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套双拼方案后，在不占用对应声母键的方案（如小鹤、自然码、微软等）中单键 a / e / o 可直接打出「啊 / 呃 / 哦」，同时支持 [ / ] 以词定字、末字声母补全与 Shift+大写字母精准形码筛选。</p>
+            <h3 data-zh="通用尾声母整句引擎，8 套双拼手感拉满" data-en="Universal trailing-initial Viterbi &amp; 8 refined Shuangpin schemes" data-ja="汎用末尾子音 Viterbi と 8 種の双拼を極める">通用尾声母整句引擎，8 套双拼手感拉满</h3>
+            <p data-zh="全新通用尾声母 Viterbi 整句算法让全拼与小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八大双拼在任意词组末尾只打声母也能即时联想整句（如小鹤 womkt → 我明天、全拼 jintianws → 今天晚上）；同步保留双拼单键 a/e/o 直出、[ / ] 以词定字、平翘舌严格区分与双输入框实时预编辑。" data-en="Our universal trailing-initial Viterbi decoder ranks full sentences even when the final character is only an initial (Xiaohe womkt → 我明天, Quanpin jintianws → 今天晚上), paired with 8 Shuangpin schemes, single-key a/e/o vowels, [ / ] partial commit, and cross-platform dual-box inline preedit." data-ja="汎用末尾子音 Viterbi デコーダにより全拼・8種双拼いずれでも語尾子音から文全体を即座に候補提示（womkt → 我明天、jintianws → 今天晚上）。単キー a/e/o や [ / ] 単字確定、同時プレエディットも完備。">全新通用尾声母 Viterbi 整句算法让全拼与小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八大双拼在任意词组末尾只打声母也能即时联想整句（如小鹤 womkt → 我明天、全拼 jintianws → 今天晚上）；同步保留双拼单键 a/e/o 直出、[ / ] 以词定字、平翘舌严格区分与双输入框实时预编辑。</p>
           </div>
           <div class="keycap-examples" aria-hidden="true">
-            <div class="ex-row"><kbd>a</kbd><span class="ex-arrow">→</span><strong>啊</strong><span class="ex-note" data-zh="双拼单键直出" data-en="Single-key vowel" data-ja="単キー母音">双拼单键直出</span></div>
-            <div class="ex-row"><kbd>bw'jk</kbd><kbd>[</kbd><span class="ex-arrow">→</span><strong>北</strong><span class="ex-note" data-zh="以词定字" data-en="Partial commit" data-ja="語中単字">以词定字</span></div>
-            <div class="ex-row"><kbd>bir</kbd><span class="ex-arrow">→</span><strong>比如</strong><span class="ex-note" data-zh="末字声母" data-en="Last initial" data-ja="末尾子音">末字声母</span></div>
+            <div class="ex-row"><kbd>wo'mk't</kbd><span class="ex-arrow">→</span><strong>我明天</strong><span class="ex-note" data-zh="通用尾声母整句" data-en="Trailing initial" data-ja="末尾子音変換">通用尾声母整句</span></div>
+            <div class="ex-row"><kbd>Ctrl+Shift+R</kbd><span class="ex-arrow">→</span><strong>李伟 · 李薇</strong><span class="ex-note" data-zh="人名专精模式" data-en="Name mode" data-ja="人名モード">人名专精模式</span></div>
+            <div class="ex-row"><kbd>Shift+U</kbd><kbd>mu'mu</kbd><span class="ex-arrow">→</span><strong>林</strong><span class="ex-note" data-zh="拆字/五笔反查" data-en="Radical lookup" data-ja="部首逆引き">拆字/五笔反查</span></div>
           </div>
         </article>
 
@@ -193,18 +222,19 @@
         </article>
 
         <article class="bento-card">
-          <h3 data-zh="全屏游戏与终端零打扰" data-en="Zero interference in games &amp; terminals" data-ja="ゲームとターミナルで干渉ゼロ">全屏游戏与终端零打扰</h3>
-          <p data-zh="全屏或无边框游戏自动隐藏悬浮栏并启用非内嵌候选模式，既不遮挡视野，也不会吞键、闪框或丢失文字；命令行与开发终端默认切换英文状态，切回聊天软件自动记忆中文。" data-en="Fullscreen and borderless games automatically hide the floating bar and switch to non-inline composition to prevent flicker or swallowed keys. Terminals default to English automatically." data-ja="全画面ゲームではフローティングバーを自動非表示にし、非インライン描画で点滅やキー落ちを防止。ターミナルでは自動的に英語入力へ切り替わります。">全屏或无边框游戏自动隐藏悬浮栏并启用非内嵌候选模式，既不遮挡视野，也不会吞键、闪框或丢失文字；命令行与开发终端默认切换英文状态，切回聊天软件自动记忆中文。</p>
+          <h3 data-zh="Windows 高负载零丢键 &amp; 游戏零打扰" data-en="High-load zero-key-drop &amp; zero game interference" data-ja="高負荷ゼロ欠落 &amp; ゲーム完全互換">Windows 高负载零丢键 &amp; 游戏零打扰</h3>
+          <p data-zh="Windows 服务启用高优先级调度、Win11 EcoQoS 豁免与单程 1-RTT 管道合包，电脑卡顿时依旧跟手不漏键；右键任务栏「中」即开完整菜单；全屏与无边框游戏自动隐藏悬浮栏并强制走非内嵌通道。" data-en="Windows elevates the IME pipe service with Win11 EcoQoS opt-out, 1-RTT caret IPC, and ordered key replay so heavy CPU load never drops keystrokes. Right-click the taskbar icon for quick settings; fullscreen games stay flicker-free." data-ja="Windows では高優先度＋EcoQoS除外＋1-RTT通信により高負荷時もキー落ちを防止。タスクバー右クリックメニューや全画面ゲーム時の非インライン描画にも対応。">Windows 服务启用高优先级调度、Win11 EcoQoS 豁免与单程 1-RTT 管道合包，电脑卡顿时依旧跟手不漏键；右键任务栏「中」即开完整菜单；全屏与无边框游戏自动隐藏悬浮栏并强制走非内嵌通道。</p>
           <div class="inline-chips" aria-hidden="true">
-            <span>LoL · CS2 · FF14 · WoW</span>
-            <span>Windows Terminal</span>
+            <span>高负载零丢键</span>
+            <span>任务栏「中」右键菜单</span>
+            <span>LoL · FF14 · 终端</span>
           </div>
         </article>
 
         <article class="bento-card bento-wide">
           <div class="bento-body">
-            <h3 data-zh="私有 AI 整句混输，离在线无缝衔接" data-en="Private AI mixed-language sentences, offline-first" data-ja="プライベート AI 長文混在変換、オフライン優先">私有 AI 整句混输，离在线无缝衔接</h3>
-            <p data-zh="支持接入运行在本机或家庭 NAS 的自托管推理网关（须兼容星语 POST /v1/convert 协议，如封装 UnimeType 3.0 2B 模型，约 1.9 GB 内存占用），一键解码含专有名词、技术术语与中英日混排的长句，自动规范大小写与盘古空格。默认关闭，未启用或断网时毫秒回退本地引擎，绝不卡顿。" data-en="Optionally connect a self-hosted inference gateway speaking XingYu's POST /v1/convert protocol (e.g. wrapping UnimeType 3.0 2B, ~1.9 GB RAM) to convert long mixed CN/EN/JP sentences with accurate casing and spacing. Off by default; falls back instantaneously to the local offline engine whenever disabled or offline." data-ja="星語独自の POST /v1/convert 変換プロトコル互換のセルフホスト推論ゲートウェイ（UnimeType 3.0 2B 等、約 1.9GB RAM）に任意で接続可能。初期状態はオフで、未設定時やオフライン時は遅延なくローカルエンジンで動作します。">支持接入运行在本机或家庭 NAS 的自托管推理网关（须兼容星语 POST /v1/convert 协议，如封装 UnimeType 3.0 2B 模型，约 1.9 GB 内存占用），一键解码含专有名词、技术术语与中英日混排的长句，自动规范大小写与盘古空格。默认关闭，未启用或断网时毫秒回退本地引擎，绝不卡顿。</p>
+            <h3 data-zh="私有 AI 整句混输，跨端词库一键迁移" data-en="Private AI mixed sentences &amp; portable JSON backup" data-ja="プライベート AI 混在変換 &amp; クロス端末移行">私有 AI 整句混输，跨端词库一键迁移</h3>
+            <p data-zh="支持接入运行在本机或家庭 NAS 的自托管推理网关（兼容星语 POST /v1/convert 协议，如 UnimeType 3.0 2B），一键解码中英日混排长句并规范盘古空格。默认关闭，离线零卡顿；同时提供全平台通用 JSON 个人词库/设置备份导出与导入（自动剥离 AI 密钥），换机无缝衔接。" data-en="Optionally connect a self-hosted local/NAS POST /v1/convert gateway (e.g. UnimeType 3.0 2B) for long mixed CN/EN/JP sentences with instant offline fallback. Export and import your personal frequencies, pins, phrases, and settings via portable JSON across Windows, macOS, Android, and iOS (AI secrets automatically stripped)." data-ja="自ホストの POST /v1/convert 推論ゲートウェイ（UnimeType 3.0 2B 等）へ任意接続可能。さらに全プラットフォーム共通の JSON 形式で個人辞書・固定語・設定をワンクリック移行できます（AI キーは自動除外）。">支持接入运行在本机或家庭 NAS 的自托管推理网关（兼容星语 POST /v1/convert 协议，如 UnimeType 3.0 2B），一键解码中英日混排长句并规范盘古空格。默认关闭，离线零卡顿；同时提供全平台通用 JSON 个人词库/设置备份导出与导入（自动剥离 AI 密钥），换机无缝衔接。</p>
           </div>
           <div class="ai-example-card" aria-hidden="true">
             <div class="ai-in">wobacomfyuijpjbleantigravity</div>
@@ -429,8 +459,8 @@
           </article>
 
           <article class="privacy-col">
-            <h3 data-zh="密码框默认硬件直通" data-en="Strict Password Bypass" data-ja="パスワード欄の完全バイパス">密码框默认硬件直通</h3>
-            <p data-zh="全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用。按需 AI 混输默认关闭，仅在您手动配置本地/局域网或自定义兼容接口并触发后运行；AI 密钥仅存于本机且不参与同步，仅发往您手动指定的接口地址用于鉴权。" data-en="Password and secure inputs automatically bypass composition, frequency learning, and AI across every OS. Opt-in AI stays off by default and runs only on explicit trigger against your configured endpoint; API tokens are stored locally only (never synced) and sent strictly to the endpoint you configure." data-ja="全 OS のパスワード入力欄では変換・学習・AI 送信を自動停止。AI 混在変換は初期状態でオフ、手動設定と明示トリガー時のみ動作し、API トークンは端末内のみに保存（同期対象外）され、指定エンドポイントへの認証のみに使用されます。">全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用。按需 AI 混输默认关闭，仅在您手动配置本地/局域网或自定义兼容接口并触发后运行；AI 密钥仅存于本机且不参与同步，仅发往您手动指定的接口地址用于鉴权。</p>
+            <h3 data-zh="密码框与网址令牌严格隔离" data-en="Strict Password &amp; URL Privacy" data-ja="パスワード・URL の厳格隔離">密码框与网址令牌严格隔离</h3>
+            <p data-zh="全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用；输入含敏感查询参数的网址（如 ?token=）或邮箱地址时直通上屏且绝不写入词频与二元联想。按需 AI 混输默认关闭，密钥仅存于本机且永不参与同步或备份导出。" data-en="Password and secure inputs automatically bypass composition, learning, and AI across every OS. Typed URLs (including query tokens like ?token=) and email addresses commit cleanly without ever being recorded into local frequency or bigram predictions. Opt-in AI stays off by default, and API tokens stay strictly local." data-ja="全 OS のパスワード欄では変換・学習・AI 送信を自動停止。トークン付き URL やメールアドレスも学習辞書・次語予測へ一切記録されません。AI 混在変換は初期オフ、API トークンは端末内のみに保持されます。">全平台在密码栏、隐私输入框及安全控件中自动暂停组词、停止词频学习并阻断一切 AI 调用；输入含敏感查询参数的网址（如 ?token=）或邮箱地址时直通上屏且绝不写入词频与二元联想。按需 AI 混输默认关闭，密钥仅存于本机且永不参与同步或备份导出。</p>
           </article>
 
           <article class="privacy-col">
@@ -457,8 +487,8 @@
             </div>
             <span class="pill-primary" data-zh="推荐安装包" data-en="Recommended" data-ja="推奨">推荐安装包</span>
           </div>
-          <p class="download-meta" id="win-version">v1.1.6 · 64 位与 32 位完整支持 · 内置校验自更新</p>
-          <p class="download-desc" data-zh="单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、XingYu Studio 设置中心与管理员/全屏游戏兼容，升级与卸载自动保留个人词库。" data-en="Single-file wizard with 64-bit &amp; 32-bit registration, hardware Direct2D candidate bar, XingYu Studio, fullscreen game compatibility, and built-in SHA-256 self-updater." data-ja="単一インストーラーで64bit/32bit自動登録、Direct2D候補窓、XingYu Studio、ゲーム互換、SHA-256検証付き自動更新をすべて備えます。">单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、XingYu Studio 设置中心与管理员/全屏游戏兼容，升级与卸载自动保留个人词库。</p>
+          <p class="download-meta" id="win-version">v1.1.7 · 64 位与 32 位完整支持 · 内置校验自更新</p>
+          <p class="download-desc" data-zh="单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、高负载零丢键管道调度、右键任务栏「中」完整设置菜单、XingYu Studio 与全屏游戏兼容，升级与卸载自动保留个人词库。" data-en="Single-file wizard with 64-bit &amp; 32-bit registration, hardware Direct2D candidate bar, zero-key-drop high-load scheduling, taskbar right-click settings menu, XingYu Studio, fullscreen game compatibility, and SHA-256 self-updater." data-ja="単一インストーラーで64bit/32bit自動登録、Direct2D候補窓、高負荷キー落ち防止、タスクバー右クリックメニュー、XingYu Studio、SHA-256検証付き自動更新を完備。">单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、高负载零丢键管道调度、右键任务栏「中」完整设置菜单、XingYu Studio 与全屏游戏兼容，升级与卸载自动保留个人词库。</p>
           <div class="download-actions">
             <a class="button button-primary" id="dl-win-setup" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
               <span data-zh="下载安装程序 (.exe)" data-en="Download Setup (.exe)" data-ja="インストーラー (.exe)">下载安装程序 (.exe)</span>
@@ -476,8 +506,8 @@
             </div>
             <span class="pill-subtle" id="android-badge">GitHub Releases</span>
           </div>
-          <p class="download-meta" id="android-version">v1.1.6 · arm64-v8a · 内置校验自更新</p>
-          <p class="download-desc" id="android-desc" data-zh="原生 Kotlin 输入法，配备中文九宫格（T9）与 26 键秒切、下一个词联想预测、空格键滑动移动光标、英文自动大写/双击句号、单手模式与三档高度调节，全面适配 Android 15/16 新内存页规范并支持应用内 SHA-256 校验覆盖升级。" data-en="Native Kotlin IME with Chinese 9-key T9 &amp; 26-key switching, next-word predictions, Spacebar cursor trackpad, English auto-cap/double-space period, one-handed mode, height scaling, Android 15/16 16KB compliance, and SHA-256 verified upgrades." data-ja="中国語9キー(T9)/26キー切替・次語予測・スペースバーカーソル移動・自動大文字・片手モード・高さ調整を備えた Android 15/16 完全対応ネイティブ IME。SHA-256 検証付き自動更新内蔵。">原生 Kotlin 输入法，配备中文九宫格（T9）与 26 键秒切、下一个词联想预测、空格键滑动移动光标、英文自动大写/双击句号、单手模式与三档高度调节，全面适配 Android 15/16 新内存页规范并支持应用内 SHA-256 校验覆盖升级。</p>
+          <p class="download-meta" id="android-version">v1.1.7 · arm64-v8a · 内置校验自更新</p>
+          <p class="download-desc" id="android-desc" data-zh="原生 Kotlin 输入法，配备默认顶栏联想预测、⚙ 二级快捷菜单与底行 ⚙/✨AI 键、双输入框同步预编辑、中文九宫格（T9）/ 26 键秒切、人名与 U 拆字自动切 26 键、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。" data-en="Native Kotlin IME with default top prediction bar, ⚙ quick menu &amp; bottom ⚙/✨AI key, dual-box inline preedit, 9-key T9 &amp; 26-key switching, Spacebar cursor trackpad, one-handed mode, Android 15/16 16KB compliance, and SHA-256 verified upgrades." data-ja="常駐予測バー・⚙クイックメニュー・底行⚙/✨AIキー・同時プレエディット・9キー(T9)/26キー切替・スペースカーソル・片手モードを備えた Android 15/16 (16KB) 完全対応ネイティブ IME。">原生 Kotlin 输入法，配备默认顶栏联想预测、⚙ 二级快捷菜单与底行 ⚙/✨AI 键、双输入框同步预编辑、中文九宫格（T9）/ 26 键秒切、人名与 U 拆字自动切 26 键、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-android" href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener">
               <span data-zh="前往 Releases 获取 APK" data-en="Get APK on Releases" data-ja="Releases で APK を確認">前往 Releases 获取 APK</span>
@@ -495,7 +525,7 @@
             <span class="pill-subtle" data-zh="App Store · $0.99 买断" data-en="App Store · $0.99" data-ja="App Store · $0.99 買い切り">App Store · $0.99 买断</span>
           </div>
           <p class="download-meta" data-zh="iOS / iPadOS 16+ · 一次性买断 · 随 App Store 自动更新" data-en="iOS / iPadOS 16+ · One-Time Purchase · App Store Auto-Updates" data-ja="iOS / iPadOS 16+ · 買い切り · App Store 自動更新">iOS / iPadOS 16+ · 一次性买断 · 随 App Store 自动更新</p>
-          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，配备中文九宫格（T9）/ 26 键切换、离线联想预测、空格滑光标、英文自动大写/双击句号、单手模式，以及原生 Apple iCloud 键值同步（需登录系统 Apple 账户、无需星语账号，可在宿主 App 或系统设置中随时关闭）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断，无广告无订阅。" data-en="Universal iPhone &amp; iPad keyboard with Chinese 9-key T9 / 26-key, offline next-word predictions, Spacebar cursor trackpad, auto-cap/double-space period, one-handed mode, and native Apple iCloud KVS sync (requires your system Apple Account / iCloud; no XingYu account needed, toggleable anytime). Works 100% offline without Allow Full Access; $0.99 one-time on App Store." data-ja="中国語9キー(T9)/26キー・オフライン次語予測・スペースカーソル・片手モード・iPad ワイド配列・Apple 純正 iCloud KVS 同期（Apple アカウントへのサインイン必要・星語アカウント不要、いつでもオフ可能）を備えた汎用ネイティブキーボード。フルアクセス不要でオフライン動作、App Store $0.99 買い切り。">原生通用键盘与 iPad 宽屏布局，配备中文九宫格（T9）/ 26 键切换、离线联想预测、空格滑光标、英文自动大写/双击句号、单手模式，以及原生 Apple iCloud 键值同步（需登录系统 Apple 账户、无需星语账号，可在宿主 App 或系统设置中随时关闭）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断，无广告无订阅。</p>
+          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一预测顶栏、⚙ 二级快捷菜单、底行 ⚙/✨AI 键、双输入框同步预编辑、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。" data-en="Universal iPhone &amp; iPad keyboard with 1:1 Android parity — default prediction bar, ⚙ quick menu, bottom ⚙/✨AI key, dual-box inline preedit, zero-jump constant header, T9/26-key, and native Apple iCloud KVS sync (no XingYu account needed, toggleable anytime). 100% offline without Allow Full Access; $0.99 one-time on App Store." data-ja="Android と 1:1 統一された予測バー・⚙クイックメニュー・底行⚙/✨AI・同時プレエディット・段差ゼロの定高ヘッダー・9キー/26キー・純正 iCloud KVS 同期を備えた汎用キーボード。フルアクセス不要でオフライン動作、App Store $0.99 買い切り。">原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一预测顶栏、⚙ 二级快捷菜单、底行 ⚙/✨AI 键、双输入框同步预编辑、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。</p>
           <div class="download-actions">
             <a class="button button-primary" href="https://apps.apple.com/app/id6853008420" target="_blank" rel="noopener">
               <span data-zh="前往 App Store 下载" data-en="Download on App Store" data-ja="App Store で入手">前往 App Store 下载</span>
@@ -511,7 +541,7 @@
             </div>
             <span class="pill-subtle">Universal2</span>
           </div>
-          <p class="download-meta" id="mac-version">v1.1.6 · Apple Silicon &amp; Intel · Apple 公证 DMG</p>
+          <p class="download-meta" id="mac-version">v1.1.7 · Apple Silicon &amp; Intel · Apple 公证 DMG</p>
           <p class="download-desc" data-zh="原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备「星」字原生模板菜单栏图标、无焦点抢占悬浮候选窗、SwiftUI 设置中心与内置 SHA-256 + Apple 公证校验自更新，打开 DMG 一键安装即可启用。" data-en="Native InputMethodKit app for both Apple Silicon and Intel Macs, featuring a native template menu bar icon, non-activating candidate bar, SwiftUI Preferences, one-click notarized DMG installer, and verified self-updater." data-ja="Apple Silicon と Intel Mac 両対応の純正 InputMethodKit 入力メソッド。純正テンプレートアイコン、非アクティブ候補窓、SwiftUI 設定、公証済み DMG インストーラーと検証付き自動更新を備えます。">原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备「星」字原生模板菜单栏图标、无焦点抢占悬浮候选窗、SwiftUI 设置中心与内置 SHA-256 + Apple 公证校验自更新，打开 DMG 一键安装即可启用。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-mac" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
@@ -551,7 +581,7 @@
 
         <details class="faq-item">
           <summary data-zh="有哪些值得记住的高效快捷键？" data-en="What power shortcuts are built in?" data-ja="覚えておくと便利なショートカットは？">有哪些值得记住的高效快捷键？</summary>
-          <p data-zh="Shift 切换中英文 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换专业日语输入（支持 hoshinoerika → 星野絵里香、lla 打 ぁ/ァ，以及 F6–F10 平假/片假/半角片假/全半角英数转换）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。" data-en="Shift toggles CN/EN · [ / ] partial word commit · Ctrl+Shift+F Taiwan Traditional · Ctrl+Shift+J pro Japanese mode (compound Romaji + F6–F10 Hiragana/Katakana/Half-width/Full-width/ASCII) · Ctrl+Shift+' accented Latin picker · Shift+Letter Xiaohe shape filter · Tab triggers AI mixed conversion · Hover any candidate to pin or hide." data-ja="Shift で中英切替 · [ / ] で語中単字確定 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 日本語モード（F6〜F10 文字種変換対応）· Ctrl+Shift+' アクセント記号 · Tab で AI 変換 · 候補ホバーで固定・非表示。">Shift 切换中英文 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换专业日语输入（支持 hoshinoerika → 星野絵里香、lla 打 ぁ/ァ，以及 F6–F10 平假/片假/半角片假/全半角英数转换）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。</p>
+          <p data-zh="Shift 切换中英文 · Ctrl+Shift+R 开启中文人名模式 · Shift+U 开启偏旁拆字/五笔反查 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换专业日语输入（支持 hoshinoerika → 星野絵里香、lla 打 ぁ/ァ，以及 F6–F10 平假/片假/半角片假/全半角英数转换）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。" data-en="Shift toggles CN/EN · Ctrl+Shift+R Name Mode · Shift+U Radical &amp; 5-Stroke lookup · [ / ] partial word commit · Ctrl+Shift+F Taiwan Traditional · Ctrl+Shift+J pro Japanese mode (compound Romaji + F6–F10 Hiragana/Katakana/Half-width/Full-width/ASCII) · Ctrl+Shift+' accented Latin picker · Shift+Letter Xiaohe shape filter · Tab triggers AI mixed conversion · Hover any candidate to pin or hide." data-ja="Shift で中英切替 · Ctrl+Shift+R 人名モード · Shift+U 部首/五筆逆引き · [ / ] 語中単字確定 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 日本語モード（F6〜F10 変換対応）· Ctrl+Shift+' アクセント記号 · Tab で AI 変換 · 候補ホバーで固定・非表示。">Shift 切换中英文 · Ctrl+Shift+R 开启中文人名模式 · Shift+U 开启偏旁拆字/五笔反查 · [ / ] 以词定字（如输入 bwjk 后按 [ 出「北」、按 ] 出「京」）· Ctrl+Shift+F 切换台湾正体 · Ctrl+Shift+J 切换专业日语输入（支持 hoshinoerika → 星野絵里香、lla 打 ぁ/ァ，以及 F6–F10 平假/片假/半角片假/全半角英数转换）· Ctrl+Shift+' 呼出戴帽变音符号 · Shift+大写字母触发小鹤形码筛选 · Tab 主动呼出 AI 整句混输 · 鼠标悬停候选词一键置顶或删词。</p>
         </details>
       </div>
     </section>

@@ -646,14 +646,71 @@ STDMETHODIMP XingYuLangBarButton::GetTooltipString(BSTR* pbstrToolTip) {
     return *pbstrToolTip ? S_OK : E_OUTOFMEMORY;
 }
 
-STDMETHODIMP XingYuLangBarButton::OnClick(TfLBIClick click, POINT, const RECT*) {
+STDMETHODIMP XingYuLangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT* prcArea) {
     if (click == TF_LBI_CLK_LEFT) {
         auto cb = on_click;
         if (cb) { AddRef(); cb(); Release(); }
     } else if (click == TF_LBI_CLK_RIGHT) {
+        POINT anchor = pt;
+        if (anchor.x == 0 && anchor.y == 0) {
+            if (prcArea && (prcArea->left != 0 || prcArea->top != 0)) {
+                anchor.x = prcArea->left;
+                anchor.y = prcArea->top;
+            } else {
+                GetCursorPos(&anchor);
+            }
+        }
         auto cb = on_right_click;
-        if (cb) { AddRef(); cb(); Release(); }
+        if (cb) { AddRef(); cb(anchor); Release(); }
     }
+    return S_OK;
+}
+
+STDMETHODIMP XingYuLangBarButton::InitMenu(ITfMenu* pMenu) {
+    if (!pMenu) return E_INVALIDARG;
+    auto add = [&](UINT id, DWORD flags, const wchar_t* text) {
+        pMenu->AddMenuItem(id, flags, nullptr, nullptr, text, text ? static_cast<ULONG>(wcslen(text)) : 0, nullptr);
+    };
+    bool is_ascii = (state_flags_ & xingyu::ipc::kRespFlagAsciiMode) != 0;
+    bool is_ascii_punct = (state_flags_ & xingyu::ipc::kRespFlagAsciiPunct) != 0;
+    bool is_full_shape = (state_flags_ & xingyu::ipc::kRespFlagFullShape) != 0;
+    bool is_tw = (state_flags_ & xingyu::ipc::kRespFlagModeTw) != 0;
+    bool is_ja = (state_flags_ & xingyu::ipc::kRespFlagModeJa) != 0;
+
+    add(101, !is_ascii ? TF_LBMENUF_CHECKED : 0, is_ascii ? L"切换为中文输入 (Shift)" : L"中文输入 (Shift 切英文)");
+    add(102, !is_ascii_punct ? TF_LBMENUF_CHECKED : 0, L"中文标点");
+    add(103, is_full_shape ? TF_LBMENUF_CHECKED : 0, L"全角字符");
+    add(0, TF_LBMENUF_SEPARATOR, nullptr);
+    add(104, is_tw ? TF_LBMENUF_CHECKED : 0, L"台湾繁体 (Ctrl+Shift+F)");
+    add(105, is_ja ? TF_LBMENUF_CHECKED : 0, L"完整日语 (Ctrl+Shift+J)");
+    add(106, 0, L"人名模式 (Ctrl+Shift+R)");
+    add(107, 0, L"拆字与五笔画反查 (Shift+U)");
+    add(108, 0, L"变音欧洲字母 (Ctrl+Shift+')");
+    add(0, TF_LBMENUF_SEPARATOR, nullptr);
+    add(100, 0, L"打开星语设置中心 (XingYu Studio)…");
+    return S_OK;
+}
+
+STDMETHODIMP XingYuLangBarButton::OnMenuSelect(UINT wID) {
+    if (wID == 100) {
+        auto cb = on_open_settings;
+        if (cb) { AddRef(); cb(); Release(); }
+        return S_OK;
+    }
+    uint32_t mode_cmd = 0;
+    switch (wID) {
+    case 101: mode_cmd = 0; break;
+    case 102: mode_cmd = 3; break;
+    case 103: mode_cmd = 5; break;
+    case 104: mode_cmd = 1; break;
+    case 105: mode_cmd = 2; break;
+    case 106: mode_cmd = 6; break;
+    case 107: mode_cmd = 7; break;
+    case 108: mode_cmd = 4; break;
+    default: return S_OK;
+    }
+    auto cb = on_toggle_mode;
+    if (cb) { AddRef(); cb(mode_cmd); Release(); }
     return S_OK;
 }
 

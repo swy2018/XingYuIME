@@ -103,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.6"
+    private var cachedAppVersion: String = "1.1.7"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -664,6 +664,30 @@ class MainActivity : AppCompatActivity() {
         }.getOrElse { trimmed.lowercase() }
     }
 
+    private fun extractBindableOrigin(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val u = java.net.URI(trimmed)
+            val scheme = (u.scheme ?: "").lowercase()
+            val host = (u.host ?: "").lowercase()
+            if ((scheme != "http" && scheme != "https") || host.isEmpty()) return@runCatching ""
+            val port = if (u.port != -1) u.port else if (scheme == "https") 443 else 80
+            "$scheme://$host:$port"
+        }.getOrDefault("")
+    }
+
+    private fun extractEndpointSchemeHost(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val u = java.net.URI(trimmed)
+            val scheme = (u.scheme ?: "").lowercase()
+            val host = (u.host ?: "").lowercase()
+            if ((scheme != "http" && scheme != "https") || host.isEmpty()) "" else "$scheme://$host"
+        }.getOrDefault("")
+    }
+
     private fun renderTabs() {
         tabRow.removeAllViews()
         val titles = listOf("输入方案", "13套皮肤", "AI 混输", "更新关于")
@@ -1210,7 +1234,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 modeCard.addView(row)
             }
-            modeCard.addView(makeSwitchRow("双拼展开全拼提示 [wo'shi]", inputObj.optBoolean("full_pinyin_preedit", true)) { v ->
+            modeCard.addView(makeSwitchRow("双拼展开全拼提示 [wo'shi]", inputObj.optBoolean("full_pinyin_preedit", false)) { v ->
                 saveSettingsPatch { root ->
                     (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                         .put("full_pinyin_preedit", v)
@@ -2043,8 +2067,8 @@ class MainActivity : AppCompatActivity() {
 
         var savedOrigin = extractEndpointOrigin(aiObj.optString("endpoint_url"))
         var savedToken = aiObj.optString("api_token")
-        // AND13C + AND13C-1: Bind unsaved draft token strictly when NORMALIZED token value changes!
-        var draftTokenBoundOrigin = savedOrigin
+        // AND13C + AND13C-1: Bind unsaved draft token strictly to a valid http(s) origin when normalized token changes!
+        var draftTokenBoundOrigin = extractBindableOrigin(aiObj.optString("endpoint_url"))
         var lastNormalizedDraftToken = savedToken.trim()
         val urlInput = makeFieldInput("AI 推理接口地址（如 http://192.168.1.10:18790/v1/convert）", aiObj.optString("endpoint_url"))
         val tokenInput = makeFieldInput("API Token（可选，仅本地保存绝不同步）", savedToken, password = true)
@@ -2058,7 +2082,7 @@ class MainActivity : AppCompatActivity() {
                 val norm = s?.toString()?.trim().orEmpty()
                 if (norm.isNotEmpty() && norm != lastNormalizedDraftToken) {
                     lastNormalizedDraftToken = norm
-                    draftTokenBoundOrigin = extractEndpointOrigin(urlInput.text.toString().trim())
+                    draftTokenBoundOrigin = extractBindableOrigin(urlInput.text.toString().trim())
                 } else if (norm.isEmpty()) {
                     lastNormalizedDraftToken = ""
                 }
@@ -2104,11 +2128,20 @@ class MainActivity : AppCompatActivity() {
             val rawToken = tokenInput.text.toString().trim()
             val parsedTimeoutMs = (timeoutInput.text.toString().trim().toIntOrNull() ?: 2500).coerceIn(500, 15000)
 
-            // AND13b + AND13C: Enforce draft-token origin binding (so an unsaved token typed for Origin A
-            // can NEVER be sent to Origin B!) AND treat empty-to-non-empty origin as mismatch!
+            val normalizeTok: (String) -> String = { raw ->
+                val t = raw.trim()
+                if (t.length > 7 && t.startsWith("bearer ", ignoreCase = true)) t.substring(7).trim() else t
+            }
+            val normRawToken = normalizeTok(rawToken)
+            val normSavedToken = normalizeTok(savedToken)
+            // AND13b + AND13C + X01: Enforce strict full-origin (scheme://host:port) binding whenever
+            // draftTokenBoundOrigin is non-empty, AND never reuse ANY saved token (even sourceless savedOrigin=="")
+            // onto a different origin (comparing normalized tokens so "Bearer " prefix cannot bypass!).
             val localOriginChanged = newOrigin != savedOrigin
-            val draftBoundMismatch = rawToken.isNotEmpty() && (newOrigin != draftTokenBoundOrigin)
-            val localMustClear = draftBoundMismatch || (localOriginChanged && savedToken.isNotEmpty() && rawToken == savedToken)
+            val draftBoundMismatch = normRawToken.isNotEmpty() &&
+                draftTokenBoundOrigin.isNotEmpty() &&
+                newOrigin != draftTokenBoundOrigin
+            val localMustClear = draftBoundMismatch || (localOriginChanged && normSavedToken.isNotEmpty() && normRawToken == normSavedToken)
             val candidateToken = if (localMustClear) "" else rawToken
             validateAiEndpointTransport(newUrl, candidateToken)?.let { err ->
                 statusTv.text = err
@@ -2158,9 +2191,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 val liveAi = liveSettings.optJSONObject("ai") ?: JSONObject().also { liveSettings.put("ai", it) }
                 val diskOrigin = extractEndpointOrigin(liveAi.optString("endpoint_url", ""))
-                val diskToken = liveAi.optString("api_token", "").trim()
+                val normDiskToken = normalizeTok(liveAi.optString("api_token", ""))
                 val liveOriginChanged = newOrigin != diskOrigin
-                val mustClearOldToken = localMustClear || (liveOriginChanged && diskToken.isNotEmpty() && rawToken == diskToken)
+                val mustClearOldToken = localMustClear || (liveOriginChanged && normDiskToken.isNotEmpty() && normRawToken == normDiskToken)
                 val effectiveToken = if (mustClearOldToken) "" else rawToken
 
                 validateAiEndpointTransport(newUrl, effectiveToken)?.let { err ->
@@ -2242,7 +2275,8 @@ class MainActivity : AppCompatActivity() {
                     settingsJson = liveSettings
                     savedOrigin = newOrigin
                     savedToken = effectiveToken
-                    draftTokenBoundOrigin = newOrigin
+                    draftTokenBoundOrigin = extractBindableOrigin(newUrl)
+                    lastNormalizedDraftToken = effectiveToken
                     setAiButtonsEnabled(true)
                     val ok = res?.optBoolean("reachable", false) == true
                     val ms = res?.optLong("latency_ms", 0) ?: 0
@@ -2273,7 +2307,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.6"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.7"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -2714,7 +2748,7 @@ class MainActivity : AppCompatActivity() {
                         inp.put("input_mode", "quanpin")
                         inp.put("shuangpin_scheme", "xiaohe")
                         inp.put("page_size", 9)
-                        inp.put("full_pinyin_preedit", true)
+                        inp.put("full_pinyin_preedit", false)
                         inp.put("xiaohe_aux_enabled", true)
                         inp.put("chaifen_default_on", false)
                         inp.put("super_jianpin", true)

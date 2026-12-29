@@ -141,6 +141,8 @@ struct CompactLexicon {
     by_full_py: HashMap<&'static str, Vec<(&'static str, u32)>>,
     /// Lexicographically sorted (full_py, syllable_count, top_text, top_weight) for O(log N + K) prefix lookup
     by_full_py_top: Vec<(&'static str, u16, &'static str, u32)>,
+    /// Top single CJK chars per strict initial (`"zh"|"ch"|"sh"` separated from `"z"|"c"|"s"`) for O(1) trailing-initial DP
+    top_chars_by_strict_initial: HashMap<&'static str, Vec<(&'static str, u32)>>,
     by_joined: HashMap<String, Vec<(&'static str, u32)>>,
     by_initials: HashMap<String, Vec<(&'static str, u32)>>,
     valid_syllables: HashSet<&'static str>,
@@ -651,14 +653,48 @@ fn lexicon() -> &'static CompactLexicon {
         }
         let mut by_full_py_top: Vec<(&'static str, u16, &'static str, u32)> =
             Vec::with_capacity(by_full_py.len());
+        let mut top_chars_by_strict_initial: HashMap<&'static str, Vec<(&'static str, u32)>> =
+            HashMap::with_capacity(32);
         for (&k, list) in &by_full_py {
             if let Some(&(t, wt)) = list.first() {
                 let syl_cnt = (k.as_bytes().iter().filter(|&&b| b == b' ').count() + 1)
                     .min(u16::MAX as usize) as u16;
                 by_full_py_top.push((k, syl_cnt, t, wt));
+                if syl_cnt == 1 && !k.is_empty() && k.as_bytes()[0].is_ascii_lowercase() {
+                    let init_key: &'static str = if k.starts_with("zh") {
+                        "zh"
+                    } else if k.starts_with("ch") {
+                        "ch"
+                    } else if k.starts_with("sh") {
+                        "sh"
+                    } else {
+                        &k[..1]
+                    };
+                    let bucket = top_chars_by_strict_initial.entry(init_key).or_default();
+                    for &(ch_text, ch_wt) in list.iter().take(4) {
+                        if ch_text.chars().count() == 1
+                            && ch_text.chars().next().is_some_and(is_cjk_unified_ideograph)
+                        {
+                            bucket.push((ch_text, ch_wt));
+                        }
+                    }
+                }
             }
         }
         by_full_py_top.sort_unstable_by_key(|e| e.0);
+        for bucket in top_chars_by_strict_initial.values_mut() {
+            bucket.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let mut dedup: Vec<(&'static str, u32)> = Vec::with_capacity(10);
+            for (txt, wt) in bucket.drain(..) {
+                if !dedup.iter().any(|(et, _)| *et == txt) {
+                    dedup.push((txt, wt));
+                    if dedup.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+            *bucket = dedup;
+        }
 
         for list in by_joined.values_mut() {
             list.sort_by(|a, b| b.1.cmp(&a.1));
@@ -736,6 +772,7 @@ fn lexicon() -> &'static CompactLexicon {
         CompactLexicon {
             by_full_py,
             by_full_py_top,
+            top_chars_by_strict_initial,
             by_joined,
             by_initials,
             valid_syllables,
@@ -2760,6 +2797,7 @@ impl BuiltinEngine {
         if self.ephemeral_no_learn
             || word.is_empty()
             || word.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+            || crate::is_active_url_email_or_ident(&word.to_ascii_lowercase(), self.is_ja_mode)
         {
             self.last_committed_word.clear();
             self.last_committed_learnable = false;
@@ -3219,9 +3257,27 @@ impl BuiltinEngine {
         syllables: &[String],
         lex: &CompactLexicon,
     ) -> Vec<String> {
+        self.decode_viterbi_sentences_ex(syllables, lex, false, false, false, Some(2))
+            .0
+    }
+
+    /// Enhanced commercial-grade Viterbi DP decoder supporting:
+    /// - Trailing-initial multi-word & single-char completion (`womkt` -> `我明天`, `womktmq` -> `我明天去`,
+    ///   `woxlq` -> `我想去/我想起`, `womfyiqiq` -> `我们一起去`) while strictly honoring Shuangpin `z/c/s` vs `zh/ch/sh`
+    /// - Quanpin multi-initial super-jianpin spans (`jintianws` / `jtws` -> `今天晚上`), never enabled in Shuangpin
+    /// - Free longest-valid-prefix DP sentences (`dp[k]` for `k < n`) so partial words like `我明`/`我明天` never vanish
+    fn decode_viterbi_sentences_ex(
+        &self,
+        syllables: &[String],
+        lex: &CompactLexicon,
+        allow_last_initial: bool,
+        allow_multi_initial: bool,
+        is_shuangpin: bool,
+        max_full_override: Option<usize>,
+    ) -> (Vec<String>, Vec<(usize, Vec<String>)>) {
         let n = syllables.len();
         if n < 2 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let convert_word = |w: &str| -> String {
             if self.is_traditional {
@@ -3230,22 +3286,31 @@ impl BuiltinEngine {
                 w.to_string()
             }
         };
-        // LM02 + TW05: Greedy longest-match fallback for ultra-long (>24 syllable) sentences;
-        // accumulate full Simplified sentence FIRST and run ONE boundary-aware convert_s2tw pass so
-        // cross-segment orthography phrases (`牛肉` + `面` -> `牛肉麵`) convert accurately!
+        let last_syl = syllables[n - 1].as_str();
+        let last_is_initial = allow_last_initial
+            && ((last_syl.len() == 1 && last_syl.as_bytes()[0].is_ascii_lowercase())
+                || matches!(last_syl, "zh" | "ch" | "sh"));
+
+        // LM02 + TW05 + R23: Greedy longest-match fallback for ultra-long (>24 syllable) sentences;
+        // checks multi-syllable trailing-initial completion at each span BEFORE falling back to a shorter
+        // 1-syllable exact match (so `ni*23 + jint` yields `...今天` instead of `...进他`)!
         if n > 24 {
             let mut out = String::new();
             let mut pos = 0usize;
+            let strict_zcs = is_shuangpin && matches!(last_syl, "z" | "c" | "s");
             while pos < n {
-                let mut matched = None;
+                let mut matched: Option<(usize, &str)> = None;
                 let max_span = (n - pos).min(4);
                 for span in (1..=max_span).rev() {
                     let key = syllables[pos..pos + span].join(" ");
-                    let core_best = lex.by_full_py.get(key.as_str()).and_then(|l| l.first().copied());
-                    let extra_best = self
-                        .extra_by_full_py
-                        .get(key.as_str())
-                        .and_then(|l| l.first().map(|(t, wt)| (t.as_str(), *wt)));
+                    let core_best = lex.by_full_py.get(key.as_str()).and_then(|l| {
+                        l.iter().copied().find(|(t, _)| t.chars().all(is_cjk_unified_ideograph))
+                    });
+                    let extra_best = self.extra_by_full_py.get(key.as_str()).and_then(|l| {
+                        l.iter()
+                            .find(|(t, _)| t.chars().all(is_cjk_unified_ideograph))
+                            .map(|(t, wt)| (t.as_str(), *wt))
+                    });
                     match (core_best, extra_best) {
                         (Some((ct, cw)), Some((et, ew))) => {
                             matched = Some((span, if ew > cw { et } else { ct }));
@@ -3261,18 +3326,86 @@ impl BuiltinEngine {
                         }
                         (None, None) => {}
                     }
+                    // R23: If this span reaches the trailing initial (`pos + span == n`), try multi-syllable
+                    // trailing-initial completion BEFORE dropping down to a shorter exact single syllable!
+                    if last_is_initial && span >= 2 && pos + span == n {
+                        let prefix_str = syllables[pos..n - 1].join(" ");
+                        let want_prefix = format!("{prefix_str} {last_syl}");
+                        let want_syls = span as u16;
+                        let start = lex
+                            .by_full_py_top
+                            .partition_point(|e| e.0 < want_prefix.as_str());
+                        let mut best: Option<(&'static str, u32)> = None;
+                        for &(k, syl_cnt, t, wt) in &lex.by_full_py_top[start..] {
+                            if !k.starts_with(want_prefix.as_str()) {
+                                break;
+                            }
+                            if syl_cnt != want_syls || !t.chars().all(is_cjk_unified_ideograph) {
+                                continue;
+                            }
+                            if strict_zcs && k.as_bytes().get(want_prefix.len()) == Some(&b'h') {
+                                continue;
+                            }
+                            if best.map(|(_, bw)| wt > bw).unwrap_or(true) {
+                                best = Some((t, wt));
+                            }
+                        }
+                        if let Some((t, _)) = best {
+                            matched = Some((span, t));
+                            break;
+                        }
+                    }
+                }
+                if matched.is_none() && last_is_initial && pos == n - 1 {
+                    let mut best: Option<(&'static str, u32)> = None;
+                    if let Some(list) = lex.top_chars_by_strict_initial.get(last_syl) {
+                        for &(t, wt) in list {
+                            if t.chars().all(is_cjk_unified_ideograph)
+                                && best.map(|(_, bw)| wt > bw).unwrap_or(true)
+                            {
+                                best = Some((t, wt));
+                            }
+                        }
+                    }
+                    if !is_shuangpin {
+                        let h_pair = match last_syl {
+                            "z" => Some("zh"),
+                            "c" => Some("ch"),
+                            "s" => Some("sh"),
+                            _ => None,
+                        };
+                        if let Some(hk) = h_pair {
+                            if let Some(list) = lex.top_chars_by_strict_initial.get(hk) {
+                                for &(t, wt) in list {
+                                    if t.chars().all(is_cjk_unified_ideograph)
+                                        && best.map(|(_, bw)| wt > bw).unwrap_or(true)
+                                    {
+                                        best = Some((t, wt));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((t, _)) = best {
+                        matched = Some((1, t));
+                    }
                 }
                 if let Some((span, w)) = matched {
                     out.push_str(w);
                     pos += span;
                 } else {
-                    return Vec::new();
+                    break;
                 }
             }
             if out.is_empty() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
-            return vec![if self.is_traditional { convert_s2tw(&out) } else { out }];
+            let txt = if self.is_traditional { convert_s2tw(&out) } else { out };
+            if pos == n {
+                return (vec![txt], Vec::new());
+            } else {
+                return (Vec::new(), vec![(pos, vec![txt])]);
+            }
         }
 
         let seed_last = if self.is_traditional && !self.last_committed_word.is_empty() {
@@ -3280,7 +3413,8 @@ impl BuiltinEngine {
         } else {
             self.last_committed_word.clone()
         };
-        // dp[i] = top-4 paths (score_centinats, output_text, last_word_simplified)
+
+        // dp[i] = top-6 paths (score_centinats, output_text, last_word_simplified)
         let mut dp: Vec<Vec<(i64, String, String)>> = vec![Vec::new(); n + 1];
         dp[0].push((0, String::new(), seed_last));
 
@@ -3291,30 +3425,143 @@ impl BuiltinEngine {
             let prev_states = dp[i].clone();
             let max_span = (n - i).min(4);
             for span in 1..=max_span {
-                let key = syllables[i..i + span].join(" ");
-                let mut span_words: Vec<(&str, u32)> = Vec::with_capacity(5);
-                if let Some(list) = lex.by_full_py.get(key.as_str()) {
-                    for &(t, wt) in list.iter().take(3) {
-                        span_words.push((t, wt));
+                let next_i = i + span;
+                let key = syllables[i..next_i].join(" ");
+                // (word, weight, extra_penalty_centinats)
+                let mut span_words: Vec<(&str, u32, i64)> = Vec::with_capacity(8);
+                let push_span = |list: &mut Vec<(&'static str, u32, i64)>, w: &'static str, wt: u32, pen: i64| {
+                    // Never glue emoji/arrows/symbols (e.g. 👋/🇨🇳/→/❌) into composed Chinese sentences!
+                    if !w.chars().all(is_cjk_unified_ideograph) {
+                        return;
                     }
+                    if let Some(ex) = list.iter_mut().find(|(ew, _, _)| *ew == w) {
+                        if wt > ex.1 || pen > ex.2 {
+                            ex.1 = ex.1.max(wt);
+                            ex.2 = ex.2.max(pen);
+                        }
+                    } else {
+                        list.push((w, wt, pen));
+                    }
+                };
+                let mut static_words: Vec<(&'static str, u32, i64)> = Vec::with_capacity(8);
+                let per_span_take = if span == 1 && n <= 3 { 4 } else { 3 };
+                if let Some(list) = lex.by_full_py.get(key.as_str()) {
+                    let mut taken = 0usize;
+                    for &(t, wt) in list {
+                        if !t.chars().all(is_cjk_unified_ideograph) {
+                            continue;
+                        }
+                        push_span(&mut static_words, t, wt, 0);
+                        taken += 1;
+                        if taken >= per_span_take {
+                            break;
+                        }
+                    }
+                }
+                // Trailing-initial completion ONLY on the final syllable (`next_i == n`)!
+                if next_i == n && last_is_initial {
+                    if span >= 2 {
+                        let prefix_str = syllables[i..n - 1].join(" ");
+                        let want_prefix = format!("{prefix_str} {last_syl}");
+                        let want_syls = span as u16;
+                        let start = lex
+                            .by_full_py_top
+                            .partition_point(|e| e.0 < want_prefix.as_str());
+                        let mut p_hits: Vec<(&'static str, u32)> = Vec::new();
+                        let strict_zcs = is_shuangpin && matches!(last_syl, "z" | "c" | "s");
+                        for &(k, syl_cnt, t, wt) in &lex.by_full_py_top[start..] {
+                            if !k.starts_with(want_prefix.as_str()) {
+                                break;
+                            }
+                            if syl_cnt != want_syls {
+                                continue;
+                            }
+                            if strict_zcs && k.as_bytes().get(want_prefix.len()) == Some(&b'h') {
+                                continue;
+                            }
+                            p_hits.push((t, wt));
+                        }
+                        p_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        let pen = if lex.valid_syllables.contains(last_syl) { -40 } else { 0 };
+                        for (t, wt) in p_hits.into_iter().take(5) {
+                            push_span(&mut static_words, t, wt, pen);
+                        }
+                    } else {
+                        // span == 1 at i == n - 1: complete single trailing initial (e.g. `womktmq` -> `我明天去`, `woi` -> `我吃/我出`)
+                        let mut c_hits: Vec<(&'static str, u32)> = Vec::new();
+                        if let Some(list) = lex.top_chars_by_strict_initial.get(last_syl) {
+                            c_hits.extend_from_slice(list);
+                        }
+                        if !is_shuangpin {
+                            let h_pair = match last_syl {
+                                "z" => Some("zh"),
+                                "c" => Some("ch"),
+                                "s" => Some("sh"),
+                                _ => None,
+                            };
+                            if let Some(hk) = h_pair {
+                                if let Some(list) = lex.top_chars_by_strict_initial.get(hk) {
+                                    c_hits.extend_from_slice(list);
+                                }
+                            }
+                        }
+                        c_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        // -260 penalty so 2-char trailing-initial dictionary phrases (`在家`/`不知`/`想去`/`明天`)
+                        // beat gluing a 1-letter particle (`就`/`将`) while keeping `我们去`/`我明天去`/`今天我` #1!
+                        for (t, wt) in c_hits.into_iter().take(7) {
+                            push_span(&mut static_words, t, wt, -260);
+                        }
+                    }
+                }
+                // Quanpin multi-initial super-jianpin spans (e.g. `jintianws` -> `今天`+`晚上`, `jtws` -> `今天`+`晚上`)
+                if allow_multi_initial
+                    && span >= 2
+                    && syllables[i..next_i]
+                        .iter()
+                        .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase())
+                {
+                    let mut init_key = String::with_capacity(span);
+                    for s in &syllables[i..next_i] {
+                        init_key.push_str(s);
+                    }
+                    if let Some(list) = lex.by_initials.get(&init_key) {
+                        let mut taken = 0usize;
+                        for &(t, wt) in list {
+                            if !t.chars().all(is_cjk_unified_ideograph) {
+                                continue;
+                            }
+                            push_span(&mut static_words, t, wt, -320);
+                            taken += 1;
+                            if taken >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                for (t, wt, pen) in static_words {
+                    span_words.push((t, wt, pen));
                 }
                 if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
                     for (t, wt) in list.iter().take(2) {
+                        if !t.chars().all(is_cjk_unified_ideograph) {
+                            continue;
+                        }
                         // D14: Preserve max weight when custom/extra dict upgrades an existing core word!
-                        if let Some((_, existing_wt)) =
-                            span_words.iter_mut().find(|(ew, _)| *ew == t.as_str())
+                        if let Some((_, existing_wt, existing_pen)) =
+                            span_words.iter_mut().find(|(ew, _, _)| *ew == t.as_str())
                         {
                             *existing_wt = (*existing_wt).max(*wt);
+                            *existing_pen = (*existing_pen).max(0);
                         } else {
-                            span_words.push((t.as_str(), *wt));
+                            span_words.push((t.as_str(), *wt, 0));
                         }
                     }
                 }
                 if span_words.is_empty() {
                     continue;
                 }
-                let next_i = i + span;
-                for (w, wt) in span_words {
+                for (w, wt, pen) in span_words {
                     let uf = self.user_freq.get(w).copied().unwrap_or(0);
                     let uf_bonus = if uf > 0 {
                         (((uf as f64 + 1.0).ln() * 120.0) as i64).min(420)
@@ -3324,7 +3571,7 @@ impl BuiltinEngine {
                     // TW04: Keep Viterbi DP path in Simplified so cross-segment disambiguation phrases
                     // (e.g. `牛肉` + `面` -> `牛肉面` -> `牛肉麵`) run ONE boundary-aware convert_s2tw pass at the end!
                     // Log-probability in centi-nats relative to N = 10^8 (ln N ≈ 18.50)
-                    let unigram = (((wt.max(1) as f64).ln() * 100.0) as i64) - 1850 + uf_bonus;
+                    let unigram = (((wt.max(1) as f64).ln() * 100.0) as i64) - 1850 + uf_bonus + pen;
                     for (prev_score, prev_text, prev_last) in &prev_states {
                         let bg = self.bigram_bonus(prev_last.as_str(), w);
                         let score = prev_score + unigram + bg;
@@ -3346,16 +3593,21 @@ impl BuiltinEngine {
                     }
                 }
                 let bucket = &mut dp[next_i];
-                if bucket.len() > 4 {
+                if bucket.len() > 6 {
                     bucket.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                    bucket.truncate(4);
+                    bucket.truncate(6);
                 }
             }
         }
 
         let mut finals = dp[n].clone();
         finals.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let mut out = Vec::with_capacity(2);
+        let max_full = max_full_override.unwrap_or(match n {
+            2 => 4,
+            3 | 4 => 3,
+            _ => 2,
+        });
+        let mut out = Vec::with_capacity(max_full);
         for (_, simp_text, _) in finals {
             if simp_text.is_empty() {
                 continue;
@@ -3363,12 +3615,42 @@ impl BuiltinEngine {
             let text = convert_word(&simp_text);
             if !text.is_empty() && !out.contains(&text) {
                 out.push(text);
-                if out.len() >= 2 {
+                if out.len() >= max_full {
                     break;
                 }
             }
         }
-        out
+
+        // Collect up to 2 longest non-empty prefix DP levels (k < n, k >= 2) so partial words
+        // like `我明`/`我名`/`我命` on `womkt` or `我明天` on `womktmq` always stay selectable!
+        let mut prefixes: Vec<(usize, Vec<String>)> = Vec::new();
+        for k in (2..n).rev() {
+            if dp[k].is_empty() {
+                continue;
+            }
+            let mut p_states = dp[k].clone();
+            p_states.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut p_out = Vec::with_capacity(3);
+            for (_, simp_text, _) in p_states {
+                if simp_text.is_empty() {
+                    continue;
+                }
+                let text = convert_word(&simp_text);
+                if !text.is_empty() && !p_out.contains(&text) {
+                    p_out.push(text);
+                    if p_out.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if !p_out.is_empty() {
+                prefixes.push((k, p_out));
+                if prefixes.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        (out, prefixes)
     }
 
     /// Split T9 raw_buffer into `(locked_lowercase_syllables, unlocked_tail, tail_byte_offset)`.
@@ -3757,6 +4039,25 @@ impl BuiltinEngine {
             return self.build_t9_candidates(settings);
         }
 
+        // R09 + R09a: Active URL/email or local-part identifier (`a_b`, `a+b`, `a.b`, `a-b` before `@`)
+        // bypasses Chinese pinyin decoding and Xiaohe '/' aux splitting so typing `http://1`, `www.baidu.com`,
+        // `abc@example.com`, or `a_b@example.com` NEVER produces corrupted Chinese phrases!
+        let raw_lower = self.raw_buffer.to_ascii_lowercase();
+        if inp.url_email_completion && crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode) {
+            let item = CandidateItem {
+                text: self.raw_buffer.clone(),
+                comment: String::new(),
+                kind: "raw_url".into(),
+                is_pinned: false,
+            };
+            return (
+                self.raw_buffer.clone(),
+                vec![(item, full_len)],
+                Vec::new(),
+                None,
+            );
+        }
+
         let lex = lexicon();
         let is_shuangpin = inp.input_mode == "shuangpin";
         // AUX01 / AUX01B: In Xiaohe Shuangpin, support BOTH Shift-uppercase (`uiH`/`uiOR`)
@@ -3832,12 +4133,12 @@ impl BuiltinEngine {
             let mut consumed = 0usize;
             let bytes = self.raw_buffer.as_bytes();
             for tok in raw_tokens.iter().take(span) {
-                while consumed < bytes.len() && bytes[consumed] == b'\'' {
+                while consumed < bytes.len() && !bytes[consumed].is_ascii_alphabetic() {
                     consumed += 1;
                 }
                 consumed = (consumed + tok.len()).min(bytes.len());
             }
-            while consumed < bytes.len() && bytes[consumed] == b'\'' {
+            while consumed < bytes.len() && !bytes[consumed].is_ascii_alphabetic() {
                 consumed += 1;
             }
             consumed
@@ -3944,14 +4245,16 @@ impl BuiltinEngine {
             }
 
             // 3. Last-syllable initial match (tier 4; SP07: supports 1-char initials AND 2-char zh/ch/sh!)
+            let allow_last_init = inp.last_initial_enabled || (!is_shuangpin && inp.super_jianpin);
             if syllables.len() >= 2 {
                 let last = syllables.last().unwrap();
                 let is_valid_initial = (last.len() == 1 && last.chars().all(|c| c.is_ascii_alphabetic()))
                     || matches!(last.as_str(), "zh" | "ch" | "sh");
-                if is_valid_initial && (inp.last_initial_enabled || (!is_shuangpin && inp.super_jianpin)) {
+                if is_valid_initial && allow_last_init {
                     let prefix_str = syllables[..syllables.len() - 1].join(" ");
                     let want_prefix = format!("{prefix_str} {last}");
                     let want_syls = syllables.len() as u16;
+                    let strict_zcs = is_shuangpin && matches!(last.as_str(), "z" | "c" | "s");
                     let start = lex
                         .by_full_py_top
                         .partition_point(|e| e.0 < want_prefix.as_str());
@@ -3960,41 +4263,81 @@ impl BuiltinEngine {
                         if !k.starts_with(want_prefix.as_str()) {
                             break;
                         }
-                        if syl_cnt == want_syls {
-                            matches.push((t, wt));
+                        if syl_cnt != want_syls {
+                            continue;
                         }
+                        if strict_zcs && k.as_bytes().get(want_prefix.len()) == Some(&b'h') {
+                            continue;
+                        }
+                        matches.push((t, wt));
                     }
                     matches.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    // Tier 5 so exact full-phrase trailing-initial words (e.g. `今天`/`明天`/`因为`/`双拼`/`中国人`)
+                    // stay above composed single-char Viterbi phrases!
                     for (t, wt) in matches.into_iter().take(12) {
-                        push_cand(t, 4, wt as u64, match_consume, false);
+                        push_cand(t, 5, (wt as u64).saturating_add(2_000_000), match_consume, false);
                     }
                 }
             }
 
             // 4. Offline Viterbi DP multi-word sentence decoder with unigram log-prob + bigram LM (tier 5)
-            // TW01: decode_viterbi_sentences already applies per-word S2TW; pass preconverted=true so
+            // + trailing-initial completion (`womkt` -> `我明天`, `womktmq` -> `我明天去`) + prefix DP sentences!
+            // TW01: decode_viterbi_sentences_ex already applies per-word S2TW; pass preconverted=true so
             // cross-word pairs (e.g. 選手|表現) are NEVER double-converted into 選手錶現!
-            let viterbi_sents = if syllables.len() >= 2 {
-                self.decode_viterbi_sentences(&syllables, lex)
+            let (viterbi_sents, viterbi_prefixes) = if syllables.len() >= 2 {
+                self.decode_viterbi_sentences_ex(
+                    &syllables,
+                    lex,
+                    allow_last_init,
+                    !is_shuangpin && inp.super_jianpin,
+                    is_shuangpin,
+                    None,
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            let had_full_viterbi = !viterbi_sents.is_empty();
             for (vi, sent) in viterbi_sents.into_iter().enumerate() {
                 push_cand(
                     &sent,
                     5,
-                    1_500_000u64.saturating_sub(vi as u64 * 250_000),
+                    1_500_000u64.saturating_sub(vi as u64 * 200_000),
                     match_consume,
                     self.is_traditional,
                 );
             }
+            // Emit longest valid prefix DP sentences (e.g. `我名`/`我明`/`我命` on `womkt`, `我明天` on `womktmq`,
+            // or valid prefix when tail is a typo!)
+            for (p_rank, (span, sents)) in viterbi_prefixes.into_iter().enumerate() {
+                let consumed = prefix_raw_bytes(span);
+                let p_tier = if !had_full_viterbi && p_rank == 0 {
+                    4
+                } else if p_rank == 0 {
+                    3
+                } else {
+                    2
+                };
+                for (si, sent) in sents.into_iter().enumerate() {
+                    push_cand(
+                        &sent,
+                        p_tier,
+                        900_000u64.saturating_sub(si as u64 * 120_000),
+                        consumed,
+                        self.is_traditional,
+                    );
+                }
+            }
         }
 
-        // 5. Quanpin Super-Jianpin (tier 3)
+        // 5. Quanpin Super-Jianpin (exact full-input initial phrase like `smsh -> 什么时候`, `bhys -> 不好意思`, `zgr -> 中国人`)
+        // Ranks above composed multi-initial Viterbi (tier 5 + 1.6M when not a single complete syllable) while staying below exact full-syllable words (tier 6)!
         if !is_shuangpin && inp.super_jianpin && lower.len() >= 2 && lower.chars().all(|c| c.is_ascii_alphabetic()) {
             if let Some(list) = lex.by_initials.get(&lower) {
+                let is_pure_abbrev = !lex.valid_syllables.contains(lower.as_str())
+                    && !syllables.iter().all(|s| lex.valid_syllables.contains(s.as_str()));
+                let (init_tier, init_base) = if is_pure_abbrev { (5u8, 1_600_000u64) } else { (3u8, 0u64) };
                 for (t, wt) in list.iter().take(12) {
-                    push_cand(t, 3, *wt as u64, full_len, false);
+                    push_cand(t, init_tier, (*wt as u64).saturating_add(init_base), full_len, false);
                 }
             }
         }
@@ -4013,35 +4356,52 @@ impl BuiltinEngine {
         } else if syllables.len() == 1 {
             let s0 = &syllables[0];
             if s0.len() == 1 || (is_shuangpin && matches!(s0.as_str(), "zh" | "ch" | "sh")) {
-                let common_initial: &[(&str, &[&str])] = &[
-                    ("d", &["的", "到", "对", "大", "都", "但"]),
-                    ("w", &["我", "为", "无", "网", "问", "外"]),
-                    ("b", &["不", "把", "被", "本", "比", "并"]),
-                    ("n", &["你", "能", "那", "年", "内", "南"]),
-                    ("t", &["他", "她", "它", "天", "同", "太"]),
-                    ("z", &["在", "中", "这", "自", "之", "做"]),
-                    ("y", &["一", "有", "也", "要", "以", "用"]),
-                    ("s", &["是", "上", "说", "时", "生", "事"]),
-                    ("g", &["个", "国", "过", "高", "给", "更"]),
-                    ("h", &["和", "好", "会", "很", "后", "还"]),
-                    ("j", &["就", "家", "经", "进", "将", "见"]),
-                    ("l", &["了", "来", "里", "老", "力", "两"]),
-                    ("m", &["们", "没", "美", "明", "面", "每"]),
-                    ("q", &["去", "起", "前", "全", "请", "情"]),
-                    ("r", &["人", "日", "如", "然", "让", "认"]),
-                    ("x", &["小", "想", "下", "新", "学", "星"]),
-                    ("c", &["从", "出", "成", "长", "次", "此"]),
-                    ("k", &["可", "看", "开", "空", "快", "口"]),
-                    ("f", &["发", "分", "方", "法", "风", "放"]),
-                    ("p", &["平", "品", "片", "排", "朋", "旁"]),
-                    ("zh", &["这", "中", "只", "主", "知", "正"]),
-                    ("ch", &["出", "成", "吃", "车", "长", "常"]),
-                    ("sh", &["是", "上", "说", "时", "生", "事"]),
-                ];
-                for (k, chars) in common_initial {
-                    if *k == s0.as_str() {
-                        for (idx, c) in chars.iter().enumerate() {
-                            push_cand(c, 4, 1_000_000 - (idx as u64 * 1000), match_consume, false);
+                // R22: In Shuangpin mode, flat-tongue z/c/s are strictly distinct from retroflex zh/ch/sh (v/i/u)!
+                let strict_sp_chars: Option<&[&str]> = if is_shuangpin {
+                    match s0.as_str() {
+                        "z" => Some(&["在", "自", "做", "总", "最", "再"]),
+                        "c" => Some(&["从", "次", "此", "才", "错", "菜"]),
+                        "s" => Some(&["四", "所", "三", "算", "送", "岁"]),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(chars) = strict_sp_chars {
+                    for (idx, c) in chars.iter().enumerate() {
+                        push_cand(c, 4, 1_000_000 - (idx as u64 * 1000), match_consume, false);
+                    }
+                } else {
+                    let common_initial: &[(&str, &[&str])] = &[
+                        ("d", &["的", "到", "对", "大", "都", "但"]),
+                        ("w", &["我", "为", "无", "网", "问", "外"]),
+                        ("b", &["不", "把", "被", "本", "比", "并"]),
+                        ("n", &["你", "能", "那", "年", "内", "南"]),
+                        ("t", &["他", "她", "它", "天", "同", "太"]),
+                        ("z", &["在", "中", "这", "自", "之", "做"]),
+                        ("y", &["一", "有", "也", "要", "以", "用"]),
+                        ("s", &["是", "上", "说", "时", "生", "事"]),
+                        ("g", &["个", "国", "过", "高", "给", "更"]),
+                        ("h", &["和", "好", "会", "很", "后", "还"]),
+                        ("j", &["就", "家", "经", "进", "将", "见"]),
+                        ("l", &["了", "来", "里", "老", "力", "两"]),
+                        ("m", &["们", "没", "美", "明", "面", "每"]),
+                        ("q", &["去", "起", "前", "全", "请", "情"]),
+                        ("r", &["人", "日", "如", "然", "让", "认"]),
+                        ("x", &["小", "想", "下", "新", "学", "星"]),
+                        ("c", &["从", "出", "成", "长", "次", "此"]),
+                        ("k", &["可", "看", "开", "空", "快", "口"]),
+                        ("f", &["发", "分", "方", "法", "风", "放"]),
+                        ("p", &["平", "品", "片", "排", "朋", "旁"]),
+                        ("zh", &["这", "中", "只", "主", "知", "正"]),
+                        ("ch", &["出", "成", "吃", "车", "长", "常"]),
+                        ("sh", &["是", "上", "说", "时", "生", "事"]),
+                    ];
+                    for (k, chars) in common_initial {
+                        if *k == s0.as_str() {
+                            for (idx, c) in chars.iter().enumerate() {
+                                push_cand(c, 4, 1_000_000 - (idx as u64 * 1000), match_consume, false);
+                            }
                         }
                     }
                 }
@@ -4049,10 +4409,25 @@ impl BuiltinEngine {
         }
 
         drop(push_cand);
-        // 6b. Passive Sogou-style Chinese Name assist (tier 2) when 2-3 syllables start with a surname
-        // and no exact full dictionary phrase matched (never displaces real dictionary words!).
+        // 6b. Passive Sogou-style Chinese Name assist (tier 2) ONLY when ALL 2-3 syllables are complete
+        // valid syllables (never on trailing initials like `jbtmw` / `ufmeu`!), no exact full dictionary
+        // phrase matched, and the leading 2 syllables aren't an everyday non-name phrase (like 今天/什么/你好/中国).
+        let all_complete_syls = syllables
+            .iter()
+            .all(|s| lex.valid_syllables.contains(s.as_str()));
+        let lead2_is_common_phrase = syllables.len() == 3 && {
+            let lead2 = format!("{} {}", syllables[0], syllables[1]);
+            lex.by_full_py
+                .get(lead2.as_str())
+                .and_then(|l| l.first())
+                .map(|&(_, wt)| wt >= 15_000)
+                .unwrap_or(false)
+                && !crate::special_modes::is_compound_surname_pair(&syllables[0], &syllables[1])
+        };
         if !self.is_ja_mode
             && (syllables.len() == 2 || syllables.len() == 3)
+            && all_complete_syls
+            && !lead2_is_common_phrase
             && crate::special_modes::is_common_surname_syllable(&syllables[0])
             && !scored.iter().any(|(_, tier, _, _)| *tier >= 6)
         {
@@ -4069,7 +4444,7 @@ impl BuiltinEngine {
                     scored.push((
                         name,
                         2,
-                        400_000u64.saturating_sub(ni as u64 * 10_000).saturating_add(boost),
+                        80_000u64.saturating_sub(ni as u64 * 10_000).saturating_add(boost),
                         match_consume,
                     ));
                 }
@@ -4112,6 +4487,7 @@ impl BuiltinEngine {
                 .collect();
             scored = filtered;
         }
+        let has_exact_match = scored.iter().any(|(_, tier, _, _)| *tier >= 6);
         let show_chaifen = self.chaifen_on;
         let mut items: Vec<(CandidateItem, usize)> = scored
             .into_iter()
@@ -4137,11 +4513,57 @@ impl BuiltinEngine {
                 )
             })
             .collect();
-        // RAW01: Only keep raw ASCII tail option when real candidates already exist,
-        // and track its exact index so build_merged_candidates can strip it if prefs delete all real words.
+        // RAW01 + Never-Empty UX:
+        // - When Xiaohe aux filtering is active (e.g. `woZZ`) and yields 0 matches, keep empty (RAW01/PUNC01).
+        // - When normal typing yields real Chinese candidates, append `raw_buffer` at tail with `raw_fallback_idx`
+        //   so prefs deleting all real words still strips the orphan tail (RAW01).
+        // - When normal typing yields 0 Chinese matches (e.g. `qwerty`, `github`, `vscode`), offer `raw_buffer`
+        //   directly (matching Sogou/iOS/Gboard/librime) so the candidate bar never goes awkwardly blank!
         let mut raw_fallback_idx = None;
         if !items.is_empty() && !items.iter().any(|(c, _)| c.text == self.raw_buffer) {
-            raw_fallback_idx = Some(items.len());
+            let incomplete_non_tail = syllables
+                .iter()
+                .take(syllables.len().saturating_sub(1))
+                .any(|s| !lex.valid_syllables.contains(s.as_str()));
+            let only_multi_init_or_prefix = lower.len() >= 4
+                && lower.bytes().all(|b| b.is_ascii_lowercase())
+                && incomplete_non_tail
+                && !lex.by_joined.contains_key(&lower)
+                && !lex.by_initials.contains_key(&lower)
+                && !has_exact_match;
+            if only_multi_init_or_prefix {
+                let pos = items.len().min(3);
+                raw_fallback_idx = Some(pos);
+                items.insert(
+                    pos,
+                    (
+                        CandidateItem {
+                            text: self.raw_buffer.clone(),
+                            comment: String::new(),
+                            kind: "native".into(),
+                            is_pinned: false,
+                        },
+                        full_len,
+                    ),
+                );
+            } else {
+                raw_fallback_idx = Some(items.len());
+                items.push((
+                    CandidateItem {
+                        text: self.raw_buffer.clone(),
+                        comment: String::new(),
+                        kind: "native".into(),
+                        is_pinned: false,
+                    },
+                    full_len,
+                ));
+            }
+        } else if items.is_empty()
+            && xiaohe_aux_suffix.is_none()
+            && !self.raw_buffer.is_empty()
+            && !crate::is_active_url_prefix(&lower)
+            && !(is_shuangpin && !inp.last_initial_enabled && self.raw_buffer.len() == 1)
+        {
             items.push((
                 CandidateItem {
                     text: self.raw_buffer.clone(),
@@ -4439,10 +4861,23 @@ impl BuiltinEngine {
 
         if (0x21..=0x7E).contains(&keycode) {
             let ch = (keycode as u8) as char;
+            let raw_lower = self.raw_buffer.to_ascii_lowercase();
+            let valid_email_local_prefix = !raw_lower.is_empty()
+                && !raw_lower.contains('@')
+                && raw_lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+            // R09a: When '.' / '-' paging hotkeys are disabled, allow them in email local-part too!
+            let is_nonpaging_email_sep = settings.input.url_email_completion
+                && valid_email_local_prefix
+                && ((ch == '.' && !settings.hotkeys.page_comma_period)
+                    || (ch == '-' && !settings.hotkeys.page_minus_equal));
             let is_url_cont = settings.input.url_email_completion
                 && !self.raw_buffer.is_empty()
                 && (crate::looks_like_url_or_email(&self.raw_buffer, ch)
-                    || (ch.is_ascii_digit() && crate::is_active_url_prefix(&self.raw_buffer)));
+                    || is_nonpaging_email_sep
+                    || (ch.is_ascii_digit()
+                        && crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode)));
             if ch.is_ascii_alphabetic()
                 || is_sp_semi
                 || is_xiaohe_slash_aux
@@ -4451,8 +4886,15 @@ impl BuiltinEngine {
                 || (self.is_ja_mode && ch == '-' && !self.raw_buffer.is_empty())
             {
                 if !self.raw_buffer.is_empty() || ch.is_ascii_lowercase() {
-                    // RAW02: Consume extra letters at 64-byte buffer cap so TSF never leaks raw Latin behind open bar
-                    if self.raw_buffer.len() >= 64 {
+                    // RAW02 + R09c: Use 256-byte cap for active URLs/emails/idents (RFC 5321 max 254B) and 64-byte cap for pinyin!
+                    let max_buf_len = if settings.input.url_email_completion
+                        && (crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode) || is_url_cont)
+                    {
+                        256
+                    } else {
+                        64
+                    };
+                    if self.raw_buffer.len() >= max_buf_len {
                         return (true, None);
                     }
                     self.raw_buffer.push(ch);
@@ -4538,7 +4980,14 @@ impl BuiltinEngine {
         if let Some((chosen, consumed)) = all.get(index) {
             let out = chosen.text.clone();
             let consumed = (*consumed).min(self.raw_buffer.len());
-            self.record_external_commit(&out, settings.input.learn_freq, settings.input.learn_new_word);
+            // RAW01: Never learn raw URL/email/identifier strings (which may carry auth tokens!)
+            // into user_freq, user_bigrams, or next-word predictions; reset prediction chain!
+            if chosen.kind == "raw_url" {
+                self.last_committed_word.clear();
+                self.last_committed_learnable = false;
+            } else {
+                self.record_external_commit(&out, settings.input.learn_freq, settings.input.learn_new_word);
+            }
             if consumed == 0 || consumed >= self.raw_buffer.len() {
                 self.clear();
             } else {
@@ -4795,6 +5244,13 @@ impl BuiltinEngine {
             .highlighted_index
             .min(candidates.len().saturating_sub(1));
 
+        let final_preedit = if preedit.is_empty() {
+            self.raw_buffer.clone()
+        } else {
+            preedit
+        };
+        let cursor_pos = final_preedit.len() as i32;
+
         (
             CompositionSnapshot {
                 schema_id,
@@ -4806,13 +5262,9 @@ impl BuiltinEngine {
                 is_traditional: self.is_traditional,
                 is_ja_mode: self.is_ja_mode,
                 chaifen_active: self.chaifen_on,
-                preedit: if preedit.is_empty() {
-                    self.raw_buffer.clone()
-                } else {
-                    preedit
-                },
+                preedit: final_preedit,
                 raw_input: self.raw_buffer.clone(),
-                cursor_pos: self.raw_buffer.len() as i32,
+                cursor_pos,
                 page_size: page_size as i32,
                 page_no: eff_page_no as i32,
                 is_last_page,

@@ -10,18 +10,47 @@ namespace xingyu::tsf {
 
 namespace {
 
-constexpr DWORD kPipeTimeoutMs = 250;
-constexpr DWORD kPipePollTimeoutMs = 100;
-constexpr DWORD kPipeQuickTimeoutMs = 100;
-constexpr ULONGLONG kPipeBackoffMs = 1500;
+constexpr DWORD kPipeTimeoutMs = 1200;
+constexpr DWORD kPipePollTimeoutMs = 400;
+constexpr ULONGLONG kPipeBackoffMs = 50;
 constexpr ULONGLONG kPipeLaunchBackoffMs = 350;
 constexpr uint32_t kMaxIpcStringBytes = xingyu::ipc::kMaxIpcPayloadBytes;
 constexpr UINT_PTR kAiPollTimerId = 301;
 constexpr UINT_PTR kOpenSettingsRetryTimerId = 302;
 constexpr UINT_PTR kCommitRetryTimerId = 303;
 constexpr ULONGLONG kMaxShiftTapMs = 300;
-constexpr int64_t kSensHandoffWindowUs = 15000; // 15ms QPC window immune to 15.6ms GetTickCount64 tick boundaries
+constexpr int64_t kSensHandoffWindowUs = 250000; // 250ms intra-keystroke QPC window prevents double TF_ES_SYNC under frame lag
 constexpr const wchar_t* kPollWndClass = L"XingYuTsfAiPollV2";
+
+// Clean inline preedit for the host App input box (keeps Candidate Window showing full preedit):
+// - Skips virtual /ac accent picker & empty Name Mode prompts
+// - Strips leading Name Mode tag ("〔人名〕 ") while keeping typed letters
+// - Strips expanded full-pinyin brackets ("  [...]" / "   [...]") & trailing prompts ("〔...〕")
+std::wstring ExtractInlinePreeditForEditor(const std::wstring& preedit) {
+    if (preedit.empty() || preedit == L"/ac") return {};
+    if (preedit.rfind(L"变音字母", 0) == 0 || preedit.rfind(L"〔人名模式〕", 0) == 0) return {};
+    std::wstring s = preedit;
+    if (s.rfind(L"〔人名〕 ", 0) == 0) {
+        s.erase(0, 5);
+    } else if (s.rfind(L"〔人名〕", 0) == 0) {
+        s.erase(0, 4);
+    }
+    auto bpos = s.find(L"  [");
+    if (bpos != std::wstring::npos) {
+        s.resize(bpos);
+    }
+    auto ppos = s.find(L'〔');
+    if (ppos != std::wstring::npos) {
+        s.resize(ppos);
+    }
+    while (!s.empty() && s.back() == L' ') {
+        s.pop_back();
+    }
+    while (!s.empty() && s.front() == L' ') {
+        s.erase(s.begin());
+    }
+    return s;
+}
 
 int64_t NowMicros() {
     static const LARGE_INTEGER freq = []() {
@@ -602,30 +631,37 @@ public:
             }
         }
         HRESULT hr_end = E_FAIL;
-        bool can_end_comp = stale_async ? stale_cleared : (SUCCEEDED(hr_text) || failed_raw_cleared || text_.empty());
+        // X05: On cancel (`text_.empty()`), only end composition when `SetText(L"")` actually succeeded
+        // so failed clearing never cements raw pinyin into the host document!
+        bool can_end_comp = stale_async ? stale_cleared : (SUCCEEDED(hr_text) || failed_raw_cleared);
         if (can_end_comp) {
             hr_end = target_comp_->EndComposition(ec);
         }
         bool ok = !stale_async && SUCCEEDED(hr_text);
         ITfComposition* retry_comp = nullptr;
         ITfContext* retry_comp_ctx = nullptr;
+        bool was_tracked_pending = svc_->IsPendingEndComposition(target_comp_);
         if (SUCCEEDED(hr_end)) {
             if (out_comp_ended_) *out_comp_ended_ = true;
             svc_->ClearCompositionRef(target_comp_);
             svc_->ClearPendingEndComposition(target_comp_);
         } else {
             svc_->ClearCompositionRef(target_comp_);
-            // WIN02: Only mark pure-end cleanup when SetText actually wrote the text (or on stale/empty cleanup);
-            // if SetText failed, keep target_comp_ bound to the retried commit instead of ending it separately!
+            // WIN02 + X05: Distinguish pure-end cleanup (SetText already succeeded) from needs-clear cleanup
+            // (SetText(L"") failed on cancel -> retry MUST clear raw text before calling EndComposition!).
             if (ok || stale_async || text_.empty()) {
-                svc_->SetPendingEndComposition(target_comp_, ctx_);
+                bool needs_clear = (stale_async && !stale_cleared) || (text_.empty() && FAILED(hr_text));
+                svc_->SetPendingEndComposition(target_comp_, ctx_, needs_clear);
             } else {
                 retry_comp = target_comp_;
                 retry_comp_ctx = ctx_;
             }
         }
         if (out_executed_) *out_executed_ = ok;
-        if (is_async_ && !text_.empty()) {
+        if (resume_pump_on_end_) {
+            completed_ = true;
+            svc_->OnAsyncPendingEndCompleted(target_comp_, async_id_, SUCCEEDED(hr_end) || !was_tracked_pending);
+        } else if (is_async_ && !text_.empty()) {
             completed_ = true;
             svc_->OnAsyncCommitCompleted(ctx_, expected_epoch_, async_id_, ok, text_, retry_comp, retry_comp_ctx);
         }
@@ -871,11 +907,13 @@ private:
 
 class CaretRectEditSession final : public ITfEditSession {
 public:
-    explicit CaretRectEditSession(ITfContext* ctx) : ctx_(ctx) {
+    explicit CaretRectEditSession(ITfContext* ctx, ITfComposition* comp = nullptr) : ctx_(ctx), comp_(comp) {
         ++g_dll_ref_count;
         if (ctx_) ctx_->AddRef();
+        if (comp_) comp_->AddRef();
     }
     ~CaretRectEditSession() {
+        if (comp_) comp_->Release();
         if (ctx_) ctx_->Release();
         --g_dll_ref_count;
     }
@@ -898,16 +936,36 @@ public:
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
         if (!ctx_) return S_OK;
-        TF_SELECTION sel{};
-        ULONG fetched = 0;
-        if (SUCCEEDED(ctx_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1 && sel.range) {
-            ITfContextView* view = nullptr;
-            if (SUCCEEDED(ctx_->GetActiveView(&view)) && view) {
-                BOOL clipped = FALSE;
-                view->GetTextExt(ec, sel.range, &rc_, &clipped);
-                view->Release();
+        ITfContextView* view = nullptr;
+        if (SUCCEEDED(ctx_->GetActiveView(&view)) && view) {
+            bool got = false;
+            // Anchor candidate window stably at the START of active composition (like Sogou/MS-Pinyin)
+            if (comp_) {
+                ITfRange* comp_range = nullptr;
+                if (SUCCEEDED(comp_->GetRange(&comp_range)) && comp_range) {
+                    ITfRange* start_clone = nullptr;
+                    if (SUCCEEDED(comp_range->Clone(&start_clone)) && start_clone) {
+                        start_clone->Collapse(ec, TF_ANCHOR_START);
+                        BOOL clipped = FALSE;
+                        if (SUCCEEDED(view->GetTextExt(ec, start_clone, &rc_, &clipped)) &&
+                            (rc_.left != 0 || rc_.top != 0 || rc_.right != 0 || rc_.bottom != 0)) {
+                            got = true;
+                        }
+                        start_clone->Release();
+                    }
+                    comp_range->Release();
+                }
             }
-            sel.range->Release();
+            if (!got) {
+                TF_SELECTION sel{};
+                ULONG fetched = 0;
+                if (SUCCEEDED(ctx_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1 && sel.range) {
+                    BOOL clipped = FALSE;
+                    view->GetTextExt(ec, sel.range, &rc_, &clipped);
+                    sel.range->Release();
+                }
+            }
+            view->Release();
         }
         return S_OK;
     }
@@ -915,6 +973,7 @@ public:
 private:
     std::atomic<ULONG> ref_{ 1 };
     ITfContext* ctx_ = nullptr;
+    ITfComposition* comp_ = nullptr;
     RECT rc_{};
 };
 
@@ -956,6 +1015,7 @@ XingYuTextService::~XingYuTextService() {
         if (dc.ctx) dc.ctx->Release();
     }
     deferred_post_drain_commits_.clear();
+    ClearPendingReplayKeys();
     if (active_ctx_) { active_ctx_->Release(); active_ctx_ = nullptr; }
     if (active_doc_mgr_) { active_doc_mgr_->Release(); active_doc_mgr_ = nullptr; }
     if (cand_elem_) { cand_elem_->Release(); cand_elem_ = nullptr; }
@@ -974,17 +1034,25 @@ void XingYuTextService::SetActiveComposition(ITfComposition* comp, ITfContext* c
     if (composition_ctx_) composition_ctx_->AddRef();
 }
 
-void XingYuTextService::SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx) {
-    if (pending_end_comp_ == comp && pending_end_ctx_ == ctx) return;
+void XingYuTextService::SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx, bool needs_clear) {
+    if (pending_end_comp_ == comp && pending_end_ctx_ == ctx) {
+        pending_end_needs_clear_ = pending_end_needs_clear_ || needs_clear;
+        if (pending_end_needs_clear_) ScheduleCommitRetry();
+        return;
+    }
     if (pending_end_comp_) pending_end_comp_->Release();
     if (pending_end_ctx_) pending_end_ctx_->Release();
     pending_end_comp_ = comp;
     pending_end_ctx_ = ctx;
+    pending_end_needs_clear_ = needs_clear;
     pending_end_async_inflight_ = false;
     pending_end_async_id_ = 0;
     pending_end_retries_ = 0;
     if (pending_end_comp_) pending_end_comp_->AddRef();
     if (pending_end_ctx_) pending_end_ctx_->AddRef();
+    if (pending_end_needs_clear_) {
+        ScheduleCommitRetry();
+    }
 }
 
 void XingYuTextService::ClearPendingEndComposition(ITfComposition* expected) {
@@ -995,6 +1063,7 @@ void XingYuTextService::ClearPendingEndComposition(ITfComposition* expected) {
             pending_end_ctx_->Release();
             pending_end_ctx_ = nullptr;
         }
+        pending_end_needs_clear_ = false;
         pending_end_async_inflight_ = false;
         pending_end_async_id_ = 0;
         pending_end_retries_ = 0;
@@ -1015,6 +1084,10 @@ void XingYuTextService::OnAsyncPendingEndCompleted(
         }
     }
     PumpPendingCommits();
+    // X03: Re-arm timer whenever deferred commits or queued replay keys still need draining!
+    if (!deferred_post_drain_commits_.empty() || !pending_replay_keys_.empty()) {
+        ScheduleCommitRetry();
+    }
 }
 
 void XingYuTextService::OnAsyncPendingEndAbandoned(ITfComposition* target_comp, uint64_t async_id) {
@@ -1025,6 +1098,9 @@ void XingYuTextService::OnAsyncPendingEndAbandoned(ITfComposition* target_comp, 
             ClearPendingEndComposition(target_comp);
         }
         PumpPendingCommits();
+        if (!deferred_post_drain_commits_.empty() || !pending_replay_keys_.empty()) {
+            ScheduleCommitRetry();
+        }
     }
 }
 
@@ -1041,9 +1117,11 @@ bool XingYuTextService::TryClearPendingEndComposition() {
     }
     ITfComposition* pe = pending_end_comp_;
     ITfContext* pec = pending_end_ctx_;
+    bool skip_clear = !pending_end_needs_clear_;
     pe->AddRef();
     pec->AddRef();
-    auto* end_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, pec, pe, doc_epoch_, L"", true);
+    // X05: When pending_end_needs_clear_ is true, retry clearing raw pinyin via SetText(L"") before EndComposition!
+    auto* end_ses = new (std::nothrow) EndSpecificCompositionEditSession(this, pec, pe, doc_epoch_, L"", skip_clear);
     if (end_ses) {
         HRESULT hr_ses = S_OK;
         pec->RequestEditSession(client_id_, end_ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
@@ -1062,8 +1140,9 @@ bool XingYuTextService::TryClearPendingEndComposition() {
         return true;
     }
     uint64_t pid = ++next_commit_async_id_;
+    skip_clear = !pending_end_needs_clear_;
     auto* async_end = new (std::nothrow) EndSpecificCompositionEditSession(
-        this, pec, pe, doc_epoch_, L"", true, nullptr, false, pid, true);
+        this, pec, pe, doc_epoch_, L"", skip_clear, nullptr, false, pid, true);
     HRESULT hr_a = E_OUTOFMEMORY;
     HRESULT hr_ses = S_OK;
     if (async_end) {
@@ -1161,6 +1240,23 @@ void XingYuTextService::DropPendingCommitsForOtherContext() {
             break;
         }
     }
+    while (!pending_replay_keys_.empty()) {
+        auto& rk = pending_replay_keys_.front();
+        if (rk.ctx != active_ctx_ || rk.doc_epoch != doc_epoch_) {
+            ITfContext* rctx = rk.ctx;
+            pending_replay_keys_.pop_front();
+            if (rctx) rctx->Release();
+        } else {
+            break;
+        }
+    }
+}
+
+void XingYuTextService::ClearPendingReplayKeys() {
+    for (auto& rk : pending_replay_keys_) {
+        if (rk.ctx) rk.ctx->Release();
+    }
+    pending_replay_keys_.clear();
 }
 
 void XingYuTextService::OnAsyncCommitAbandoned(
@@ -1205,18 +1301,32 @@ void XingYuTextService::OnAsyncCommitCompleted(
         ClearCommitRetry();
     }
     PumpPendingCommits();
-    if (!deferred_post_drain_commits_.empty()) {
+    if (!deferred_post_drain_commits_.empty() || !pending_replay_keys_.empty()) {
         ScheduleCommitRetry();
     }
 }
 
 void XingYuTextService::ScheduleCommitRetry() {
-    if (commit_retry_armed_ || commit_retry_count_ >= 3 ||
-        (pending_commits_.empty() && deferred_post_drain_commits_.empty() && !pending_mouse_drain_)) return;
+    bool has_work = !pending_commits_.empty() ||
+        !deferred_post_drain_commits_.empty() ||
+        HasInflightReplay() ||
+        pending_mouse_drain_ ||
+        pending_end_comp_ != nullptr;
+    if (commit_retry_armed_ || !has_work) return;
+    // R05b2: If waiting for pipe_backoff_until_ to expire before replaying keys, schedule right after
+    // backoff expires WITHOUT burning commit_retry_count_ during the backoff wait!
+    ULONGLONG now = GetTickCount64();
+    bool waiting_backoff = !pending_replay_keys_.empty() && pipe_backoff_until_ > now;
+    if (!waiting_backoff && commit_retry_count_ >= 3) return;
+    UINT delay_ms = waiting_backoff
+        ? static_cast<UINT>(std::min<ULONGLONG>(std::max<ULONGLONG>(30, (pipe_backoff_until_ - now) + 20), 1000))
+        : 30;
     EnsurePollWindow();
-    if (poll_hwnd_ && SetTimer(poll_hwnd_, kCommitRetryTimerId, 30, nullptr) != 0) {
+    if (poll_hwnd_ && SetTimer(poll_hwnd_, kCommitRetryTimerId, delay_ms, nullptr) != 0) {
         commit_retry_armed_ = true;
-        ++commit_retry_count_;
+        if (!waiting_backoff) {
+            ++commit_retry_count_;
+        }
     }
 }
 
@@ -1226,6 +1336,10 @@ void XingYuTextService::ClearCommitRetry() {
     }
     commit_retry_armed_ = false;
     commit_retry_count_ = 0;
+    // X05: Preserve pending_end_comp_ clear+end retry schedule across commit-queue/focus resets!
+    if (pending_end_comp_ != nullptr && pending_end_needs_clear_) {
+        ScheduleCommitRetry();
+    }
 }
 
 void XingYuTextService::PumpPendingCommits() {
@@ -1524,7 +1638,12 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
                             }
                         }
                         if (doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx) {
-                            UpdateCompositionText(orig_ctx, pre);
+                            std::wstring inline_pre = ExtractInlinePreeditForEditor(pre);
+                            if (!inline_pre.empty()) {
+                                UpdateCompositionText(orig_ctx, inline_pre);
+                            } else {
+                                EndActiveComposition();
+                            }
                             if (rev > 0) last_ui_revision_ = rev;
                         }
                     }
@@ -1540,8 +1659,10 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
     if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&langbar_mgr_))) && langbar_mgr_) {
         langbar_btn_ = new (std::nothrow) XingYuLangBarButton(CLSID_XingYuTextService);
         if (langbar_btn_) {
-            langbar_btn_->on_click = [this]() { ToggleModeFromLangBar(); };
-            langbar_btn_->on_right_click = [this]() { OpenSettingsFromLangBar(); };
+            langbar_btn_->on_click = [this]() { ToggleModeFromLangBar(0); };
+            langbar_btn_->on_right_click = [this](POINT pt) { ShowTrayMenuFromLangBar(pt); };
+            langbar_btn_->on_toggle_mode = [this](uint32_t cmd) { ToggleModeFromLangBar(cmd); };
+            langbar_btn_->on_open_settings = [this]() { OpenSettingsFromLangBar(); };
             langbar_mgr_->AddItem(langbar_btn_);
         }
     }
@@ -1587,6 +1708,7 @@ STDMETHODIMP XingYuTextService::Deactivate() {
         if (dc.ctx) dc.ctx->Release();
     }
     deferred_post_drain_commits_.clear();
+    ClearPendingReplayKeys();
     commit_async_inflight_ = false;
     commit_async_ctx_ = nullptr;
     commit_async_epoch_ = 0;
@@ -1716,6 +1838,23 @@ void XingYuTextService::SyncSharedState() {
             // FG02: Require focus_synced_ so stale-epoch SHM never resurrects cached_composing_ after IPC recovery!
             bool comp = raw_comp && is_owner && focus_synced_;
             ApplyStateFlags(flags, comp, rev);
+            // F05 + R12: If server/SHM cleared composition externally or ownership moved away while this TIP
+            // still holds an active inline composition, end UI elements first and verify document/composition
+            // identity did not change re-entrantly before ending the active composition!
+            if (!comp && (composition_ != nullptr ||
+                          cand_elem_id_ != TF_INVALID_UIELEMENTID ||
+                          reading_elem_id_ != TF_INVALID_UIELEMENTID)) {
+                uint32_t orig_doc_epoch = doc_epoch_;
+                ITfComposition* orig_comp = composition_;
+                ITfContext* orig_comp_ctx = composition_ctx_;
+                EndUiElements();
+                if (doc_epoch_ == orig_doc_epoch &&
+                    composition_ == orig_comp &&
+                    composition_ctx_ == orig_comp_ctx) {
+                    EndActiveComposition();
+                }
+                UpdateAiPollTimer();
+            }
             return;
         }
     }
@@ -1797,6 +1936,7 @@ bool XingYuTextService::EnsurePipe() {
     if (GetNamedPipeServerProcessId(pipe_, &srv_pid) && srv_pid != 0) {
         if (last_pipe_server_pid_ != 0 && last_pipe_server_pid_ != srv_pid) {
             last_acked_commit_seq_ = 0;
+            server_supports_key_with_caret_ = false;
         }
         last_pipe_server_pid_ = srv_pid;
     }
@@ -1812,8 +1952,9 @@ void XingYuTextService::ClosePipe() {
         pipe_ = INVALID_HANDLE_VALUE;
     }
     has_sent_caret_ = false;
-    // W12: Always re-register notification HWND on every new pipe connection!
+    // W12 + R06: Always re-register notification HWND & re-verify KeyWithCaret capability on every new pipe connection!
     notify_hwnd_registered_ = false;
+    server_supports_key_with_caret_ = false;
 }
 
 bool XingYuTextService::PipeWriteExact(const void* buf, size_t len, ULONGLONG deadline_tick) {
@@ -1888,13 +2029,32 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
     hdr.seq = ++seq_;
     hdr.ui_policy = static_cast<uint32_t>(ui_policy_);
     hdr.flags = extra_flags;
-    hdr.payload_bytes = payload_len;
-
-    std::vector<uint8_t> out(sizeof(hdr) + payload_len);
-    std::memcpy(out.data(), &hdr, sizeof(hdr));
-    if (payload && payload_len > 0) {
-        std::memcpy(out.data() + sizeof(hdr), payload, payload_len);
-    }
+    static_assert(offsetof(xingyu::ipc::KeyWithCaretPayload, keycode) == offsetof(xingyu::ipc::KeyPayload, keycode) &&
+                  offsetof(xingyu::ipc::KeyWithCaretPayload, mask) == offsetof(xingyu::ipc::KeyPayload, mask),
+                  "KeyWithCaretPayload prefix must match KeyPayload ABI");
+    auto build_wire_buf = [&](bool downgrade_caret_payload) -> std::vector<uint8_t> {
+        xingyu::ipc::RequestHeader req_hdr = hdr;
+        uint32_t req_len = payload_len;
+        if (downgrade_caret_payload &&
+            type == xingyu::ipc::MsgType::KeyDown &&
+            (req_hdr.flags & xingyu::ipc::kReqFlagHasCaretRect) != 0 &&
+            req_len == sizeof(xingyu::ipc::KeyWithCaretPayload)) {
+            req_hdr.flags &= ~xingyu::ipc::kReqFlagHasCaretRect;
+            req_len = sizeof(xingyu::ipc::KeyPayload);
+        }
+        req_hdr.payload_bytes = req_len;
+        std::vector<uint8_t> buf(sizeof(req_hdr) + req_len);
+        std::memcpy(buf.data(), &req_hdr, sizeof(req_hdr));
+        if (payload && req_len > 0) {
+            std::memcpy(buf.data() + sizeof(req_hdr), payload, req_len);
+        }
+        return buf;
+    };
+    bool sent_caret_payload =
+        (type == xingyu::ipc::MsgType::KeyDown &&
+         (hdr.flags & xingyu::ipc::kReqFlagHasCaretRect) != 0 &&
+         payload_len == sizeof(xingyu::ipc::KeyWithCaretPayload));
+    std::vector<uint8_t> out = build_wire_buf(false);
     DWORD total_timeout_ms = (type == xingyu::ipc::MsgType::OpenSettings ||
                               type == xingyu::ipc::MsgType::FocusIn ||
                               type == xingyu::ipc::MsgType::FocusOut ||
@@ -1925,12 +2085,25 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
         type == xingyu::ipc::MsgType::CancelComposition ||
         type == xingyu::ipc::MsgType::FocusOut;
 
+    bool is_non_critical_query = (type == xingyu::ipc::MsgType::UpdateCaretRect ||
+                                  type == xingyu::ipc::MsgType::GetSnapshot);
+    auto set_transient_backoff = [&]() {
+        if (!is_non_critical_query) {
+            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+        }
+    };
+
     for (int attempt = 0; attempt < 2; ++attempt) {
         reply = {};
         if (!EnsurePipe()) return make_failed();
+        // R06 + R06a: After reconnect, rebuild payload without 24-byte KeyWithCaretPayload unless server re-confirmed capability!
+        if (attempt > 0 && !server_supports_key_with_caret_) {
+            out = build_wire_buf(true);
+            sent_caret_payload = false;
+        }
         if (!has_time_left()) {
             ClosePipe();
-            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            set_transient_backoff();
             return make_failed();
         }
         if (!PipeWriteExact(out.data(), out.size(), deadline)) {
@@ -1939,7 +2112,7 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
                 had_existing_pipe = false;
                 continue;
             }
-            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            set_transient_backoff();
             return make_failed();
         }
         any_write_sent = true;
@@ -1952,7 +2125,7 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
                 had_existing_pipe = false;
                 continue;
             }
-            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            set_transient_backoff();
             return make_failed();
         }
         if (rh.version != xingyu::ipc::kProtocolVersion ||
@@ -1960,10 +2133,11 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
             rh.preedit_bytes > kMaxIpcStringBytes ||
             rh.snapshot_bytes > kMaxIpcStringBytes) {
             ClosePipe();
-            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            set_transient_backoff();
             return make_failed();
         }
 
+        reply.used_caret_payload = sent_caret_payload;
         reply.handled = (rh.handled != 0);
         reply.is_composing = (rh.is_composing != 0);
         reply.state_flags = rh.state_flags;
@@ -1989,7 +2163,7 @@ XingYuTextService::IpcReply XingYuTextService::RoundTrip(
                 had_existing_pipe = false;
                 continue;
             }
-            pipe_backoff_until_ = GetTickCount64() + kPipeBackoffMs;
+            set_transient_backoff();
             return make_failed();
         }
         pipe_backoff_until_ = 0;
@@ -2089,6 +2263,20 @@ bool XingYuTextService::ShouldEatKeyDown(
     if (out_sens) *out_sens = sens;
     if (sens == ContextSensitivity::PasswordOrDisabled) return false;
     UINT vk = static_cast<UINT>(wParam);
+    // R05b1: Let our own SendInput-replayed idle control/navigation key pass straight through to the host!
+    if (passthrough_injected_vk_ != 0) {
+        ULONGLONG now = GetTickCount64();
+        if (now > passthrough_injected_until_) {
+            passthrough_injected_vk_ = 0;
+            passthrough_injected_until_ = 0;
+        } else if (vk == passthrough_injected_vk_) {
+            if (is_test_phase) {
+                passthrough_injected_vk_ = 0;
+                passthrough_injected_until_ = 0;
+            }
+            return false;
+        }
+    }
     if ((ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80) || vk == VK_LWIN || vk == VK_RWIN) return false;
     if ((ks[VK_MENU] & 0x80) || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) return false;
 
@@ -2118,7 +2306,9 @@ bool XingYuTextService::ShouldEatKeyDown(
         return false;
     }
 
-    if (cached_composing_) {
+    // R05b + R05b1-B: While queued replay keys or an in-flight self-injected nav/control key are active,
+    // treat composition as potentially active so incoming keys stay ordered behind the replay queue!
+    if (cached_composing_ || HasInflightReplay()) {
         if (ctrl) return finish(vk == 'C' && !cached_ja_mode_);
         if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return finish(true);
         switch (vk) {
@@ -2181,17 +2371,20 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
         : cached_shift_switch_;
     cached_ctrl_switch_ = (flags & xingyu::ipc::kRespFlagCtrlSwitch) != 0;
     cached_ai_loading_ = (flags & xingyu::ipc::kRespFlagAiLoading) != 0;
+    cached_no_inline_preedit_ = (flags & xingyu::ipc::kRespFlagNoInlinePreedit) != 0;
+    server_supports_key_with_caret_ = (flags & xingyu::ipc::kRespFlagCapKeyWithCaret) != 0;
     if (revision > 0) last_revision_ = revision;
 
     if (langbar_btn_) {
+        langbar_btn_->SetStateFlags(flags);
         if (cached_ascii_mode_) {
-            langbar_btn_->SetModeBadge(L'英', L"星语输入法（英文 · 左键切换 / 右键设置）");
+            langbar_btn_->SetModeBadge(L'英', L"星语输入法（英文 · 左键切换 / 右键菜单）");
         } else if (flags & xingyu::ipc::kRespFlagModeJa) {
-            langbar_btn_->SetModeBadge(L'あ', L"星语输入法（日语 · 左键切换 / 右键设置）");
+            langbar_btn_->SetModeBadge(L'あ', L"星语输入法（日语 · 左键切换 / 右键菜单）");
         } else if (flags & xingyu::ipc::kRespFlagModeTw) {
-            langbar_btn_->SetModeBadge(L'繁', L"星语输入法（台湾正体 · 左键切换 / 右键设置）");
+            langbar_btn_->SetModeBadge(L'繁', L"星语输入法（台湾正体 · 左键切换 / 右键菜单）");
         } else {
-            langbar_btn_->SetModeBadge(L'中', L"星语输入法（中文 · 左键切换 / 右键设置）");
+            langbar_btn_->SetModeBadge(L'中', L"星语输入法（中文 · 左键切换 / 右键菜单）");
         }
     }
 }
@@ -2343,11 +2536,18 @@ void XingYuTextService::SendFocusOut() {
     ClosePipe();
 }
 
-void XingYuTextService::SendCaretRect(ITfContext* pic) {
-    if (!pic || ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) return;
+bool XingYuTextService::QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force_query) {
+    out_rc = {};
+    if (!pic || ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) return false;
+    ULONGLONG now = GetTickCount64();
+    if (!force_query && cached_composing_ && has_sent_caret_ &&
+        last_caret_query_tick_ != 0 && (now - last_caret_query_tick_) < 120) {
+        return false;
+    }
+    last_caret_query_tick_ = now;
     RECT rc{};
-    auto* ses = new (std::nothrow) CaretRectEditSession(pic);
-    if (!ses) return;
+    auto* ses = new (std::nothrow) CaretRectEditSession(pic, GetCompositionForContext(pic));
+    if (!ses) return false;
     HRESULT hr_ses = S_OK;
     pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr_ses);
     rc = ses->Rect();
@@ -2363,7 +2563,14 @@ void XingYuTextService::SendCaretRect(ITfContext* pic) {
             rc = { tl.x, tl.y, br.x, br.y };
         }
     }
-    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) return;
+    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) return false;
+    out_rc = rc;
+    return true;
+}
+
+void XingYuTextService::SendCaretRect(ITfContext* pic) {
+    RECT rc{};
+    if (!QueryCaretRect(pic, rc, true)) return;
     if (cached_composing_ && has_sent_caret_ &&
         rc.left == last_sent_caret_.left && rc.top == last_sent_caret_.top &&
         rc.right == last_sent_caret_.right && rc.bottom == last_sent_caret_.bottom) {
@@ -2409,6 +2616,11 @@ bool XingYuTextService::CommitText(ITfContext* pic, const std::string& utf8, boo
 
 void XingYuTextService::UpdateCompositionText(ITfContext* pic, const std::wstring& text) {
     if (!pic) return;
+    // WIN01: Strictly honor app_compat.non_inline_apps across ALL inline preedit entry points!
+    if (cached_no_inline_preedit_) {
+        EndActiveComposition();
+        return;
+    }
     // W18: Bump monotonic preedit_seq_ so an earlier queued async session can NEVER overwrite a newer sync preedit!
     uint64_t seq = ++preedit_seq_;
     auto* ses = new (std::nothrow) UpdateCompositionEditSession(this, pic, doc_epoch_, comp_gen_, seq, text);
@@ -2440,6 +2652,9 @@ void XingYuTextService::EndActiveComposition() {
     }
     owned_comp->Release();
     owned_ctx->Release();
+    if (pending_end_comp_ != nullptr) {
+        ScheduleCommitRetry();
+    }
 }
 
 void XingYuTextService::SyncUiElements(
@@ -2554,8 +2769,17 @@ void XingYuTextService::SyncUiElements(
                 ui_elem_mgr_->UpdateUIElement(reading_elem_id_);
             }
         }
-        if (doc_epoch_ == ui_ep_before && active_ctx_ == pic) {
-            UpdateCompositionText(pic, has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
+    }
+    // Cross-platform parity: show inline composing letters simultaneously in the host App input box
+    // AND in the IME candidate box (both ServerDraw and HostDraw), while honoring non_inline_apps (WIN01) & skipping /ac!
+    if (doc_epoch_ == ui_ep_before && active_ctx_ == pic) {
+        std::wstring inline_pre = cached_no_inline_preedit_
+            ? std::wstring{}
+            : ExtractInlinePreeditForEditor(has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
+        if (!inline_pre.empty()) {
+            UpdateCompositionText(pic, inline_pre);
+        } else {
+            EndActiveComposition();
         }
     }
     // IPC06: Advance last_ui_revision_ ONLY after UI elements actually consumed this snapshot!
@@ -2675,12 +2899,22 @@ void XingYuTextService::AbortCompositionFromHost() {
     HandleServerReply(active_ctx_, reply);
 }
 
-void XingYuTextService::ToggleModeFromLangBar() {
-    uint32_t mode_cmd = 0;
+void XingYuTextService::ToggleModeFromLangBar(uint32_t mode_cmd) {
     uint32_t fl = xingyu::ipc::kReqFlagFgAware |
         (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
     auto reply = RoundTrip(xingyu::ipc::MsgType::ToggleMode, &mode_cmd, sizeof(mode_cmd), fl);
     HandleServerReply(active_ctx_, reply);
+}
+
+void XingYuTextService::ShowTrayMenuFromLangBar(POINT pt) {
+    xingyu::ipc::PointPayload pp{ pt.x, pt.y };
+    uint32_t fl = xingyu::ipc::kReqFlagFgAware |
+        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+    auto reply = RoundTrip(xingyu::ipc::MsgType::ShowTrayMenu, &pp, sizeof(pp), fl);
+    if (!reply.ok || !reply.handled) {
+        // Fallback if server is older or rejected ShowTrayMenu
+        OpenSettingsFromLangBar();
+    }
 }
 
 bool XingYuTextService::TrySendOpenSettings() {
@@ -2934,9 +3168,26 @@ LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, 
         KillTimer(hwnd, kCommitRetryTimerId);
         self->commit_retry_armed_ = false;
         self->AddRef();
+        bool had_pending_end = (self->pending_end_comp_ != nullptr);
+        size_t before_total = self->TotalPendingCommitCount() + self->pending_replay_keys_.size();
+        // X05: Independently retry pending_end_comp_ clear+end even when pending_commits_ is empty!
+        if (had_pending_end) {
+            self->TryClearPendingEndComposition();
+        }
         self->PumpPendingCommits();
         if ((self->pending_mouse_drain_ || !self->deferred_post_drain_commits_.empty()) && self->TotalPendingCommitCount() < 16) {
             self->DrainServerMouseCommit();
+        }
+        if (!self->pending_replay_keys_.empty() && self->TotalPendingCommitCount() < 16) {
+            self->DrainPendingReplayKeys();
+        }
+        size_t after_total = self->TotalPendingCommitCount() + self->pending_replay_keys_.size();
+        bool cleared_pending_end = had_pending_end && (self->pending_end_comp_ == nullptr);
+        if (after_total < before_total || cleared_pending_end) {
+            self->commit_retry_count_ = 0;
+        }
+        if (after_total > 0 || self->pending_mouse_drain_ || self->HasInflightReplay() || self->pending_end_comp_ != nullptr) {
+            self->ScheduleCommitRetry();
         }
         self->Release();
         return 0;
@@ -3227,6 +3478,199 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
     return S_OK;
 }
 
+bool XingYuTextService::ProcessSingleKeyIpc(
+    ITfContext* pic, int32_t kc, int32_t mask, ContextSensitivity sens, bool is_fg,
+    bool* out_handled, bool* out_write_sent) {
+    // R06 + F09: EnsurePipe() BEFORE deciding piggyback so reconnects to a different/older server PID
+    // never construct a 24-byte KeyWithCaretPayload until the server advertises kRespFlagCapKeyWithCaret!
+    bool pipe_ready = EnsurePipe();
+    RECT caret_rc{};
+    bool queried_caret = QueryCaretRect(pic, caret_rc, !cached_composing_ || !has_sent_caret_);
+    bool attach_caret = queried_caret && (!cached_composing_ || !has_sent_caret_ ||
+        caret_rc.left != last_sent_caret_.left || caret_rc.top != last_sent_caret_.top ||
+        caret_rc.right != last_sent_caret_.right || caret_rc.bottom != last_sent_caret_.bottom);
+    bool use_piggyback = pipe_ready && attach_caret && server_supports_key_with_caret_;
+    if (attach_caret && !use_piggyback) {
+        SendCaretRect(pic);
+    }
+    // W06: Do NOT early-return for Unverified Tab; forward kReqFlagUnverifiedAiBlocked to server so
+    // server latches owner_ai_allowed=false (blocking FloatingBar AI too) and returns handled=false for Tab!
+    uint32_t flags = xingyu::ipc::kReqFlagFgAware |
+        (is_fg ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+    if (use_piggyback) {
+        flags |= xingyu::ipc::kReqFlagHasCaretRect;
+    }
+    if (sens == ContextSensitivity::PasswordOrDisabled) {
+        flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+    } else if (sens == ContextSensitivity::Unverified) {
+        flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
+    }
+    IpcReply reply{};
+    if (use_piggyback) {
+        xingyu::ipc::KeyWithCaretPayload kcp{ kc, mask, caret_rc.left, caret_rc.top, caret_rc.right, caret_rc.bottom };
+        reply = RoundTrip(xingyu::ipc::MsgType::KeyDown, &kcp, sizeof(kcp), flags);
+    } else {
+        xingyu::ipc::KeyPayload kp{ kc, mask };
+        reply = RoundTrip(xingyu::ipc::MsgType::KeyDown, &kp, sizeof(kp), flags);
+    }
+    if (out_write_sent) *out_write_sent = reply.write_sent;
+    if (!reply.ok) {
+        // W04 + WIN01: Distinguish unsent key (pipe connect/backoff failed -> pass key through to host app!)
+        // from sent-but-unknown reply (read timed out -> eat if composing & reset epoch to avoid duplicate char).
+        bool was_composing = cached_composing_;
+        if (was_composing) {
+            EndUiElements();
+            EndActiveComposition();
+            cached_composing_ = false;
+            cached_ai_loading_ = false;
+            UpdateAiPollTimer();
+        }
+        ++context_epoch_;
+        focus_synced_ = false;
+        if (out_handled) *out_handled = (was_composing && reply.write_sent);
+        return false;
+    }
+
+    if (out_handled) *out_handled = reply.handled;
+    // FG02 + R06a: Confirm focus_synced_ strictly from server ownership bit (or handled=true), and ONLY
+    // cache last_sent_caret_ when the server actually received the 24-byte KeyWithCaretPayload (not downgraded)!
+    if ((reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0 || reply.handled) {
+        focus_synced_ = true;
+        if (reply.used_caret_payload) {
+            last_sent_caret_ = caret_rc;
+            has_sent_caret_ = true;
+        }
+    }
+    HandleServerReply(pic, reply);
+    // FG02: If no caret rect was available before KeyDown (or payload downgraded on reconnect), send it once after composition starts.
+    if (!has_sent_caret_ && reply.ok && reply.handled && reply.is_composing) {
+        SendCaretRect(pic);
+    }
+    SyncSharedState();
+    return true;
+}
+
+void XingYuTextService::DrainPendingReplayKeys() {
+    if (replaying_keys_) return;
+    replaying_keys_ = true;
+    auto is_nav_or_ctrl_vk = [](UINT vk) -> bool {
+        switch (vk) {
+        case VK_BACK: case VK_RETURN: case VK_TAB: case VK_ESCAPE:
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+        case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END: case VK_DELETE:
+            return true;
+        default:
+            return false;
+        }
+    };
+    while (!pending_replay_keys_.empty() && TotalPendingCommitCount() < 16) {
+        // R05b1: Wait for any self-injected SendInput control/nav key to be delivered to host before replaying next key!
+        if (passthrough_injected_vk_ != 0) {
+            if (GetTickCount64() <= passthrough_injected_until_) {
+                ScheduleCommitRetry();
+                break;
+            }
+            passthrough_injected_vk_ = 0;
+            passthrough_injected_until_ = 0;
+        }
+        auto item = pending_replay_keys_.front();
+        if (!item.ctx || item.ctx != active_ctx_ || item.doc_epoch != doc_epoch_) {
+            pending_replay_keys_.pop_front();
+            if (item.ctx) item.ctx->Release();
+            continue;
+        }
+        // R05b1: For idle control/navigation keys, wait for all pending async commits to drain first
+        // so SendInput never races ahead of uncommitted Chinese text!
+        bool is_ctrl_nav = is_nav_or_ctrl_vk(item.vk);
+        if (is_ctrl_nav && !cached_composing_ && TotalPendingCommitCount() > 0) {
+            ScheduleCommitRetry();
+            break;
+        }
+        // R05b2: Short-circuit BEFORE popping or calling ProcessSingleKeyIpc while pipe_backoff_until_ is active
+        // (avoids useless QueryCaretRect during backoff and ensures every attempted failure counts toward item.retries!).
+        if (pipe_backoff_until_ > GetTickCount64()) {
+            ScheduleCommitRetry();
+            break;
+        }
+        pending_replay_keys_.pop_front();
+        bool handled = false;
+        bool write_sent = false;
+        bool ok = ProcessSingleKeyIpc(item.ctx, item.kc, item.mask, item.sens, item.is_fg, &handled, &write_sent);
+        if (!ok) {
+            if (!write_sent && item.retries < 3 &&
+                item.ctx == active_ctx_ && item.doc_epoch == doc_epoch_) {
+                ++item.retries;
+                pending_replay_keys_.push_front(item);
+                ScheduleCommitRetry();
+            } else {
+                item.ctx->Release();
+                if (!pending_replay_keys_.empty()) {
+                    commit_retry_count_ = 0;
+                    ScheduleCommitRetry();
+                }
+            }
+            break;
+        }
+        if (!handled) {
+            // R05b1-A: Never degrade Ctrl/Alt shortcuts into literal text; handle plain ASCII via CommitText and
+            // ALL idle eaten navigation/control keys via marked self-injected SendInput preserving Shift semantics!
+            constexpr int32_t kCtrlAltMask = (1 << 2) | (1 << 3);
+            if ((item.mask & kCtrlAltMask) == 0 && item.kc >= 0x20 && item.kc <= 0x7E) {
+                std::string ch(1, static_cast<char>(item.kc));
+                CommitText(item.ctx, ch, true);
+            } else if ((item.mask & kCtrlAltMask) == 0 && !cached_composing_ && is_ctrl_nav &&
+                       IsCurrentThreadForeground(true)) {
+                if (TotalPendingCommitCount() > 0) {
+                    if (item.retries < 3) {
+                        ++item.retries;
+                        pending_replay_keys_.push_front(item);
+                        ScheduleCommitRetry();
+                        break;
+                    }
+                } else {
+                    bool want_shift = (item.mask & (1 << 0)) != 0;
+                    bool shift_already_down = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                    bool synth_shift = want_shift && !shift_already_down;
+                    INPUT inputs[4]{};
+                    UINT cnt = 0;
+                    if (synth_shift) {
+                        inputs[cnt].type = INPUT_KEYBOARD;
+                        inputs[cnt].ki.wVk = VK_SHIFT;
+                        ++cnt;
+                    }
+                    inputs[cnt].type = INPUT_KEYBOARD;
+                    inputs[cnt].ki.wVk = static_cast<WORD>(item.vk);
+                    ++cnt;
+                    inputs[cnt].type = INPUT_KEYBOARD;
+                    inputs[cnt].ki.wVk = static_cast<WORD>(item.vk);
+                    inputs[cnt].ki.dwFlags = KEYEVENTF_KEYUP;
+                    ++cnt;
+                    if (synth_shift) {
+                        inputs[cnt].type = INPUT_KEYBOARD;
+                        inputs[cnt].ki.wVk = VK_SHIFT;
+                        inputs[cnt].ki.dwFlags = KEYEVENTF_KEYUP;
+                        ++cnt;
+                    }
+                    passthrough_injected_vk_ = item.vk;
+                    passthrough_injected_until_ = GetTickCount64() + 250;
+                    UINT sent = SendInput(cnt, inputs, sizeof(INPUT));
+                    if (sent != cnt) {
+                        passthrough_injected_vk_ = 0;
+                        passthrough_injected_until_ = 0;
+                    }
+                    item.ctx->Release();
+                    if (HasInflightReplay()) {
+                        ScheduleCommitRetry();
+                    }
+                    break;
+                }
+            }
+        }
+        item.ctx->Release();
+    }
+    replaying_keys_ = false;
+}
+
 STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     UINT vk = static_cast<UINT>(wParam);
@@ -3263,62 +3707,35 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         BindLocalContext(pic);
     }
 
-    // R2-05: Backpressure keyboard IPC when local TSF commit queue is saturated so swallowed keys never drop commits!
-    if (TotalPendingCommitCount() >= 16) {
+    // R2-05 + R05 + R05b1-B: Under heavy commit backpressure (>=16) OR any queued/in-flight replay key,
+    // drain pending commits & earlier replayed keys first, and buffer overflow keystrokes in FIFO order!
+    if (TotalPendingCommitCount() >= 16 || HasInflightReplay()) {
         PumpPendingCommits();
         if (!deferred_post_drain_commits_.empty() && TotalPendingCommitCount() < 16) {
             DrainServerMouseCommit();
         }
-        if (TotalPendingCommitCount() >= 16) {
+        if (!pending_replay_keys_.empty() && TotalPendingCommitCount() < 16) {
+            DrainPendingReplayKeys();
+        }
+        if (TotalPendingCommitCount() >= 16 || HasInflightReplay()) {
+            if (pic && pending_replay_keys_.size() < 32) {
+                pic->AddRef();
+                pending_replay_keys_.push_back({
+                    pic, doc_epoch_, vk, kc, mask, sens, IsCurrentThreadForeground(true)
+                });
+                ScheduleCommitRetry();
+                *pfEaten = TRUE;
+                return S_OK;
+            }
             ScheduleCommitRetry();
-            *pfEaten = TRUE;
+            *pfEaten = cached_composing_ ? TRUE : FALSE;
             return S_OK;
         }
     }
 
-    // WIN09: Always query caret rect on KeyDown (SendCaretRect already skips pipe IPC when rc == last_sent_caret_)
-    // so scrolling or moving the host window mid-word immediately repositions the candidate window!
-    SendCaretRect(pic);
-    // W06: Do NOT early-return for Unverified Tab; forward kReqFlagUnverifiedAiBlocked to server so
-    // server latches owner_ai_allowed=false (blocking FloatingBar AI too) and returns handled=false for Tab!
-    xingyu::ipc::KeyPayload kp{ kc, mask };
-    uint32_t flags = xingyu::ipc::kReqFlagFgAware |
-        (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
-    if (sens == ContextSensitivity::PasswordOrDisabled) {
-        flags |= xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked;
-    } else if (sens == ContextSensitivity::Unverified) {
-        flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
-    }
-    auto reply = RoundTrip(xingyu::ipc::MsgType::KeyDown, &kp, sizeof(kp), flags);
-    if (!reply.ok) {
-        // W04 + WIN01: Distinguish unsent key (pipe connect/backoff failed -> pass key through to host app!)
-        // from sent-but-unknown reply (read timed out -> eat if composing & reset epoch to avoid duplicate char).
-        bool was_composing = cached_composing_;
-        if (was_composing) {
-            EndUiElements();
-            EndActiveComposition();
-            cached_composing_ = false;
-            cached_ai_loading_ = false;
-            UpdateAiPollTimer();
-        }
-        ++context_epoch_;
-        focus_synced_ = false;
-        *pfEaten = (was_composing && reply.write_sent) ? TRUE : FALSE;
-        return S_OK;
-    }
-
-    *pfEaten = reply.handled ? TRUE : FALSE;
-    // FG02: Confirm focus_synced_ strictly from server ownership bit (or handled=true), never SHM alone!
-    if ((reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0 || reply.handled) {
-        focus_synced_ = true;
-    }
-    HandleServerReply(pic, reply);
-    // FG02: If the pre-KeyDown SendCaretRect ran before server auto-takeover granted ownership,
-    // send caret coordinates immediately now that ownership is active so keystroke #1 positions cleanly.
-    if (!has_sent_caret_ && reply.ok && reply.handled && reply.is_composing) {
-        SendCaretRect(pic);
-    }
-    SyncSharedState();
+    bool handled = false;
+    ProcessSingleKeyIpc(pic, kc, mask, sens, IsCurrentThreadForeground(true), &handled);
+    *pfEaten = handled ? TRUE : FALSE;
     return S_OK;
 }
 
