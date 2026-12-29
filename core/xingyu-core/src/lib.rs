@@ -733,6 +733,10 @@ impl XingYuCore {
             r.set_option("emoji", emoji);
             r.set_option("ascii_punct", ascii_punct);
             r.set_option("full_shape", full_shape);
+            r.set_option(
+                "abbrev",
+                self.settings.input.input_mode != "shuangpin" && self.settings.input.super_jianpin,
+            );
             let effective_ascii = if let Some(ascii) = preserved_ascii {
                 r.set_option("ascii_mode", ascii);
                 ascii
@@ -778,6 +782,16 @@ impl XingYuCore {
             }
             r.set_option("chaifen_switch", self.settings.input.chaifen_default_on);
             r.set_option("emoji", self.settings.input.emoji_enabled);
+            if prev.input.schema_id != self.settings.input.schema_id
+                || prev.input.input_mode != self.settings.input.input_mode
+                || prev.input.super_jianpin != self.settings.input.super_jianpin
+            {
+                r.set_option(
+                    "abbrev",
+                    self.settings.input.input_mode != "shuangpin"
+                        && self.settings.input.super_jianpin,
+                );
+            }
             if prev.input.ascii_punct_default != self.settings.input.ascii_punct_default {
                 r.set_option("ascii_punct", self.settings.input.ascii_punct_default);
             }
@@ -865,6 +879,11 @@ impl XingYuCore {
                 } else {
                     r.select_schema("wanxiang_pro");
                     r.set_option("s2tw", target_tw);
+                    r.set_option(
+                        "abbrev",
+                        self.settings.input.input_mode != "shuangpin"
+                            && self.settings.input.super_jianpin,
+                    );
                 }
                 r.set_option("chaifen_switch", chaifen);
                 r.set_option("emoji", emoji);
@@ -1530,6 +1549,11 @@ impl XingYuCore {
                     r.clear();
                     if r.current_schema_id() == "jaroomaji" {
                         r.select_schema("wanxiang_pro");
+                        r.set_option(
+                            "abbrev",
+                            self.settings.input.input_mode != "shuangpin"
+                                && self.settings.input.super_jianpin,
+                        );
                     }
                     r.set_option("ascii_mode", false);
                     let next = !r.get_option("s2tw");
@@ -1556,6 +1580,13 @@ impl XingYuCore {
                         };
                         r.select_schema(back);
                         r.set_option("s2tw", self.last_cn_schema == "wanxiang_pro_tw");
+                        if back == "wanxiang_pro" {
+                            r.set_option(
+                                "abbrev",
+                                self.settings.input.input_mode != "shuangpin"
+                                    && self.settings.input.super_jianpin,
+                            );
+                        }
                     } else {
                         self.last_cn_schema = if r.get_option("s2tw") {
                             "wanxiang_pro_tw".into()
@@ -4321,6 +4352,188 @@ mod grapheme_tests {
         assert!(h_d1 && c_d1.is_none(), "RAW04 digit leaked deleted candidate: {c_d1:?}");
 
         eprintln!("[librime] verified wanxiang_pro CAPS01/ACC01/SHIFT_SPACE/ZERO_CAND/RAW03/RAW04/URL01 regressions");
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires local librime runtime (run explicitly with --ignored)"]
+    fn librime_shuangpin_extra_dicts_all_26_letters_and_no_truncation() {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .expect("LOCALAPPDATA env var is required for librime integration test");
+        let rt_root = std::path::PathBuf::from(&local_app_data)
+            .join("XingYuIME")
+            .join("runtime");
+        let rime_dll = rt_root.join("rime.dll");
+        let rime_shared = rt_root.join("data");
+        assert!(rime_dll.is_file(), "missing librime runtime DLL");
+
+        let dir = std::env::temp_dir().join(format!("xy_librime_sp_v114_{}", uuid::Uuid::new_v4()));
+        let user_dir = dir.join("rime_user");
+        std::fs::create_dir_all(dir.join("extra_dicts")).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        // Populate extra_dicts with BOTH polluting Latin single-letter entries AND real Chinese phrases
+        std::fs::write(
+            dir.join("extra_dicts").join("web_slang.dict.yaml"),
+            concat!(
+                "---\nname: web_slang\nversion: \"1.0\"\nsort: by_weight\n...\n",
+                "B站\tb zhan\t350\n",
+                "C毛\tc mao\t350\n",
+                "G点\tg dian\t350\n",
+                "N站\tn zhan\t350\n",
+                "小P孩\txiao p hai\t350\n",
+                "芭比Q了\tba bi q le\t350\n",
+                "很s\then s\t350\n",
+                "X丝\tx si\t350\n",
+                "city不city\tc i t y bu c i t y\t350\n",
+                "显眼包测试词\txiǎn yǎn bāo cè shì cí\t8000\n",
+                "绿茶策略\tlü chá cè lüè\t8000\n",
+            ),
+        )
+        .unwrap();
+
+        let mut core = XingYuCore::open(&dir).unwrap();
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.settings.input.xiaohe_aux_enabled = true;
+        core.settings.input.last_initial_enabled = true;
+        core.settings.input.super_jianpin = true;
+        core.settings.input.full_pinyin_preedit = true;
+        core.settings.dict.use_extended_dicts = true;
+        core.settings.dict.enabled_extra_dicts = vec!["web_slang".into()];
+        core.attach_rime(&rime_dll, &rime_shared, &user_dir)
+            .expect("attach_rime with sanitized extra_dicts should succeed");
+        assert!(core.rime.is_some());
+
+        let query = |core: &mut XingYuCore, seq: &str| -> (String, Vec<String>) {
+            core.clear_composition_and_history();
+            for ch in seq.chars() {
+                assert!(core.process_key_mapped(ch as i32, 0).0, "key {ch} rejected in {seq}");
+            }
+            let snap = core.snapshot_atomic().1.expect("expected snapshot");
+            let cands = snap.candidates.into_iter().map(|c| c.text).collect();
+            (snap.preedit, cands)
+        };
+
+        // 1. ALL 26 single letters `a..z` MUST return a Chinese candidate at #1 (never English-first or empty!)
+        for ch in 'a'..='z' {
+            let s = ch.to_string();
+            let (pre, cands) = query(&mut core, &s);
+            let first = cands.first().map(String::as_str).unwrap_or("");
+            assert!(
+                first.chars().next().is_some_and(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "single letter '{ch}' must prioritize Chinese candidate, got pre={pre:?} cands={cands:?}"
+            );
+        }
+
+        // 2. Shuangpin MUST NOT trigger Quanpin super-jianpin (`ybw` -> 因为, NEVER 用不完/也不晚)
+        let (pre_ybw, cands_ybw) = query(&mut core, "ybw");
+        assert_eq!(cands_ybw.first().map(String::as_str), Some("因为"), "ybw pre={pre_ybw:?} cands={cands_ybw:?}");
+        assert!(!cands_ybw.iter().any(|c| c == "用不完" || c == "也不晚"), "ybw leaked super-jianpin: {cands_ybw:?}");
+
+        // 3. No mid-word truncation & last-initial completion works cleanly
+        let (pre_ulp, cands_ulp) = query(&mut core, "ulp");
+        assert!(!pre_ulp.contains("]p"), "ulp truncated tail after ]: {pre_ulp:?}");
+        assert!(cands_ulp.iter().any(|c| c == "双拼"), "ulp missing 双拼: {cands_ulp:?}");
+        assert!(!cands_ulp.iter().any(|c| c == "耍赖皮"), "ulp leaked super-jianpin: {cands_ulp:?}");
+
+        let (pre_doanley, cands_doanley) = query(&mut core, "doanley");
+        assert!(!pre_doanley.contains("]ley"), "doanley truncated tail after ]: {pre_doanley:?}");
+        assert_eq!(cands_doanley.first().map(String::as_str), Some("多按了一"), "doanley cands={cands_doanley:?}");
+
+        let (pre_qkk, cands_qkk) = query(&mut core, "qkk");
+        assert_eq!(cands_qkk.first().map(String::as_str), Some("情况"), "qkk pre={pre_qkk:?} cands={cands_qkk:?}");
+
+        let (pre_kdyrr, cands_kdyrr) = query(&mut core, "kdyrr");
+        assert!(!pre_kdyrr.contains("]yrr"), "kdyrr collapsed back to 开: {pre_kdyrr:?}");
+        assert!(cands_kdyrr.iter().any(|c| c.starts_with("开源")), "kdyrr lost 开源: {cands_kdyrr:?}");
+
+        let (_, cands_kdyrrrj) = query(&mut core, "kdyrrrj");
+        assert_eq!(cands_kdyrrrj.first().map(String::as_str), Some("开源软件"), "kdyrrrj cands={cands_kdyrrrj:?}");
+
+        let (_, cands_grj) = query(&mut core, "grj");
+        assert_eq!(cands_grj.first().map(String::as_str), Some("关键"), "grj cands={cands_grj:?}");
+
+        let (pre_grjmc, cands_grjmc) = query(&mut core, "grjmc");
+        assert!(!pre_grjmc.contains("]c"), "grjmc swallowed c after ]: {pre_grjmc:?}");
+        assert_eq!(cands_grjmc.first().map(String::as_str), Some("关键词"), "grjmc cands={cands_grjmc:?}");
+
+        // 4. Sanitized extra dict entries ACTUALLY convert into Xiaohe Shuangpin (`显眼包测试词` = xmyjbccuui -> xmyjbcceui ci)
+        // Xiaohe: 显=xm, 眼=yj, 包=bc, 测=ce, 试=ui, 词=ci; 绿=lv, 茶=ia, 策=ce, 略=lt
+        let (_, cands_extra1) = query(&mut core, "xmyjbcceuici");
+        assert!(cands_extra1.iter().any(|c| c == "显眼包测试词"), "extra dict Xiaohe entry missing: {cands_extra1:?}");
+        let (_, cands_extra2) = query(&mut core, "lviacelt");
+        assert!(cands_extra2.iter().any(|c| c == "绿茶策略"), "extra dict ü/üè Xiaohe entry missing: {cands_extra2:?}");
+
+        // 5. Even on a deliberate invalid 2nd syllable typo (`kdzq`), preedit MUST NEVER strand raw tail after `]`
+        let (pre_typo, _) = query(&mut core, "kdzq");
+        if let Some(close_idx) = pre_typo.find(']') {
+            assert!(
+                pre_typo[close_idx + 1..].is_empty(),
+                "SP_PRE01 violated on typo kdzq: tail after ] in {pre_typo:?}"
+            );
+        }
+
+        // 6. F4 + R3: Switching away to Japanese (`toggle_mode(2)`) and back (`toggle_mode(2)` or `toggle_mode(1)`)
+        // MUST re-sync `schema_id` and `abbrev = false` in Shuangpin mode so `ybw` never leaks super-jianpin.
+        core.toggle_mode(2);
+        assert_eq!(core.rime.as_ref().unwrap().current_schema_id(), "jaroomaji");
+        core.toggle_mode(2);
+        assert_eq!(core.rime.as_ref().unwrap().current_schema_id(), "wanxiang_pro");
+        assert!(!core.rime.as_ref().unwrap().get_option("abbrev"));
+        let (_, cands_after_ja_back) = query(&mut core, "ybw");
+        assert_eq!(
+            cands_after_ja_back.first().map(String::as_str),
+            Some("因为"),
+            "F4 toggle_mode(2) round-trip leaked abbrev: {cands_after_ja_back:?}"
+        );
+        assert!(
+            !cands_after_ja_back.iter().any(|c| c == "用不完" || c == "也不晚"),
+            "F4 toggle_mode(2) leaked super-jianpin: {cands_after_ja_back:?}"
+        );
+        core.toggle_mode(2);
+        assert_eq!(core.rime.as_ref().unwrap().current_schema_id(), "jaroomaji");
+        core.toggle_mode(1);
+        assert_eq!(core.rime.as_ref().unwrap().current_schema_id(), "wanxiang_pro");
+        assert!(core.rime.as_ref().unwrap().get_option("s2tw"));
+        assert!(!core.rime.as_ref().unwrap().get_option("abbrev"));
+        let (_, cands_after_tw_back) = query(&mut core, "ybw");
+        assert_eq!(
+            cands_after_tw_back.first().map(String::as_str),
+            Some("因為"),
+            "F4 toggle_mode(1) from jaroomaji wrong candidate: {cands_after_tw_back:?}"
+        );
+        assert!(
+            !cands_after_tw_back.iter().any(|c| c == "用不完" || c == "也不晚"),
+            "F4 toggle_mode(1) from jaroomaji leaked abbrev: {cands_after_tw_back:?}"
+        );
+
+        // 7. R3: apply_settings_delta gates `abbrev` strictly on relevant input setting changes
+        let prev = core.settings.clone();
+        core.settings.appearance.theme = "midnight".into();
+        core.apply_settings_delta(&prev);
+        assert!(!core.rime.as_ref().unwrap().get_option("abbrev"));
+        let prev2 = core.settings.clone();
+        core.settings.input.input_mode = "quanpin".into();
+        core.apply_settings_delta(&prev2);
+        assert!(core.rime.as_ref().unwrap().get_option("abbrev"));
+        core.rime.as_mut().unwrap().set_option("abbrev", false);
+        let prev3 = core.settings.clone();
+        core.settings.appearance.theme = "paper".into();
+        core.apply_settings_delta(&prev3);
+        assert!(
+            !core.rime.as_ref().unwrap().get_option("abbrev"),
+            "unrelated skin change must not overwrite runtime abbrev toggle in quanpin"
+        );
+        core.rime.as_mut().unwrap().set_option("abbrev", true);
+        assert!(core.rime.as_ref().unwrap().get_option("abbrev"));
+        let prev4 = core.settings.clone();
+        core.settings.input.input_mode = "shuangpin".into();
+        core.apply_settings_delta(&prev4);
+        assert!(!core.rime.as_ref().unwrap().get_option("abbrev"));
+
+        eprintln!("[librime] verified v1.1.4 SP_EXTRA01/SP_ABBREV01/SP_PRE01 + all 26 single letters Chinese-first!");
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
     }

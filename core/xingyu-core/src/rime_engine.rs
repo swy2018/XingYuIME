@@ -215,6 +215,67 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     }
 }
 
+/// SP_PRE01: When `super_comment_preedit.lua` expands a partial Shuangpin candidate as
+/// `"<sp>   [<py>]"` and librime appends an unconsumed raw tail `<tail>` directly after `]`
+/// (e.g. `"kd   [kai]zq"`), relocate `<tail>` onto the left side before `[<py>]`
+/// (`"kd'zq   [kai]"`) so raw typed letters never appear stranded after the expanded pinyin bracket.
+/// Preserves any trailing `librime` `segment.prompt` (`〔...〕`, including preceding spaces).
+fn reformat_trailing_preedit_after_bracket(preedit: &str, cursor_pos: i32) -> (String, i32) {
+    let Some(open_idx) = preedit.rfind("   [") else {
+        return (preedit.to_string(), cursor_pos);
+    };
+    let after_open = &preedit[open_idx + 4..];
+    let Some(close_rel) = after_open.find(']') else {
+        return (preedit.to_string(), cursor_pos);
+    };
+    let py_inner = &after_open[..close_rel];
+    let tail_start = open_idx + 4 + close_rel + 1;
+    let after_close = &preedit[tail_start..];
+    let (raw_tail, suffix) = match after_close.find('〔') {
+        Some(prompt_idx) => {
+            let cut = after_close[..prompt_idx].trim_end_matches(' ').len();
+            (&after_close[..cut], &after_close[cut..])
+        }
+        None => {
+            let trimmed = after_close.trim_end_matches(' ');
+            (trimmed, &after_close[trimmed.len()..])
+        }
+    };
+    if raw_tail.is_empty()
+        || raw_tail.starts_with(' ')
+        || !raw_tail.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'\'' | b' ' | b'\\' | b'/' | b'`' | b';')
+        })
+    {
+        return (preedit.to_string(), cursor_pos);
+    }
+    let left = &preedit[..open_idx];
+    let sep = if left.is_empty()
+        || left.ends_with('\'')
+        || raw_tail
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'\'' | b'\\' | b'/' | b'`' | b';'))
+    {
+        ""
+    } else {
+        "'"
+    };
+    let tail_end = tail_start + raw_tail.len();
+    let cur = cursor_pos.clamp(0, preedit.len() as i32) as usize;
+    let new_cursor = if cur <= open_idx {
+        cur
+    } else if cur <= tail_start {
+        cur + sep.len() + raw_tail.len()
+    } else if cur <= tail_end {
+        open_idx + sep.len() + (cur - tail_start)
+    } else {
+        cur + sep.len()
+    } as i32;
+    (format!("{left}{sep}{raw_tail}   [{py_inner}]{suffix}"), new_cursor)
+}
+
 impl RimeEngine {
     pub fn initialize(
         dll_path: &Path,
@@ -1270,8 +1331,11 @@ impl RimeEngine {
         let mut select_keys = String::new();
 
         if has_ctx {
-            preedit = unsafe { cstr_to_string(ctx.composition.preedit) };
-            cursor_pos = ctx.composition.cursor_pos;
+            let raw_preedit = unsafe { cstr_to_string(ctx.composition.preedit) };
+            let (mapped_preedit, mapped_cursor) =
+                reformat_trailing_preedit_after_bracket(&raw_preedit, ctx.composition.cursor_pos);
+            preedit = mapped_preedit;
+            cursor_pos = mapped_cursor;
             page_size = ctx.menu.page_size.max(1);
             page_no = ctx.menu.page_no;
             is_last_page = ctx.menu.is_last_page != 0;
@@ -1620,4 +1684,38 @@ pub fn accent_candidates(filter: Option<char>) -> Vec<CandidateItem> {
             is_pinned: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reformat_trailing_preedit_after_bracket;
+
+    #[test]
+    fn reformat_trailing_preedit_relocates_unconsumed_tail_before_bracket() {
+        let map = |s: &str| reformat_trailing_preedit_after_bracket(s, s.len() as i32).0;
+        assert_eq!(map("kd   [kai]yrr"), "kd'yrr   [kai]");
+        assert_eq!(map("ul   [shuang]p"), "ul'p   [shuang]");
+        assert_eq!(map("do'an   [duo'an]ley"), "do'an'ley   [duo'an]");
+        assert_eq!(map("gr'jm'c   [guan'jian'c]"), "gr'jm'c   [guan'jian'c]");
+        assert_eq!(map("变音字母 [a]  (输字母筛选)"), "变音字母 [a]  (输字母筛选)");
+        // F3: Preserve librime/super_tips prompts (`〔...〕`), handle multi-bracket, skip `'` before separators
+        assert_eq!(map("``kd   [kai]〔开始造词〕"), "``kd   [kai]〔开始造词〕");
+        assert_eq!(map("kd   [kai] 〔已超最大输入长度〕"), "kd   [kai] 〔已超最大输入长度〕");
+        assert_eq!(map("kd   [kai]zq 〔提示〕"), "kd'zq   [kai] 〔提示〕");
+        assert_eq!(map("kd   [kai]zq〔提示〕"), "kd'zq   [kai]〔提示〕");
+        assert_eq!(map("ni   [ni] kd   [kai]zq"), "ni   [ni] kd'zq   [kai]");
+        assert_eq!(map("kd   [kai]\\ab"), "kd\\ab   [kai]");
+        assert_eq!(map("kd   [kai]/r"), "kd/r   [kai]");
+        assert_eq!(map("kd   [kai]`x"), "kd`x   [kai]");
+        assert_eq!(map("kd   [kai];a"), "kd;a   [kai]");
+        assert_eq!(map("kd   [kai]   "), "kd   [kai]   ");
+        assert_eq!(map("kd   [kai] 你好"), "kd   [kai] 你好");
+        assert_eq!(map("kd   [kai]zq "), "kd'zq   [kai] ");
+        assert_eq!(map("ni   [ni] zq"), "ni   [ni] zq");
+        // R2: cursor_pos stays aligned across left, tail, end-of-tail, and suffix regions
+        assert_eq!(reformat_trailing_preedit_after_bracket("kd   [kai]zq", 12), ("kd'zq   [kai]".into(), 5));
+        assert_eq!(reformat_trailing_preedit_after_bracket("kd   [kai]zq", 11), ("kd'zq   [kai]".into(), 4));
+        assert_eq!(reformat_trailing_preedit_after_bracket("kd   [kai]zq", 1), ("kd'zq   [kai]".into(), 1));
+        assert_eq!(reformat_trailing_preedit_after_bracket("kd   [kai]zq ", 13), ("kd'zq   [kai] ".into(), 14));
+    }
 }

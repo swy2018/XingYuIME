@@ -3735,7 +3735,7 @@ impl BuiltinEngine {
             }
         } else if syllables.len() == 1 {
             let s0 = &syllables[0];
-            if s0.len() == 1 {
+            if s0.len() == 1 || (is_shuangpin && matches!(s0.as_str(), "zh" | "ch" | "sh")) {
                 let common_initial: &[(&str, &[&str])] = &[
                     ("d", &["的", "到", "对", "大", "都", "但"]),
                     ("w", &["我", "为", "无", "网", "问", "外"]),
@@ -3757,6 +3757,9 @@ impl BuiltinEngine {
                     ("k", &["可", "看", "开", "空", "快", "口"]),
                     ("f", &["发", "分", "方", "法", "风", "放"]),
                     ("p", &["平", "品", "片", "排", "朋", "旁"]),
+                    ("zh", &["这", "中", "只", "主", "知", "正"]),
+                    ("ch", &["出", "成", "吃", "车", "长", "常"]),
+                    ("sh", &["是", "上", "说", "时", "生", "事"]),
                 ];
                 for (k, chars) in common_initial {
                     if *k == s0.as_str() {
@@ -4842,6 +4845,49 @@ mod tests {
             assert!(
                 snap.candidates.iter().any(|c| c.text == expected),
                 "xiaohe `{code}` missing `{expected}`: {:?}",
+                snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // All 26 single letters `a..z` in Xiaohe Shuangpin with last_initial_enabled=true MUST show Chinese first!
+        s.input.last_initial_enabled = true;
+        for ch in 'a'..='z' {
+            eng.clear();
+            eng.process_key(ch as i32, 0, &s);
+            let (snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+            let first = snap.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+            assert!(
+                first.chars().next().is_some_and(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "xiaohe single-letter `{ch}` must produce Chinese candidate first, got {:?}",
+                snap.candidates.iter().take(4).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // F2: Xiaohe `v` (zh) / `i` (ch) single-key lists must not contain wrong-initial chars (`在`/`从`)
+        for (ch, bad) in [('v', "在"), ('i', "从")] {
+            eng.clear();
+            eng.process_key(ch as i32, 0, &s);
+            let (snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+            assert!(
+                !snap.candidates.iter().take(6).any(|c| c.text == bad),
+                "xiaohe `{ch}` common_initial must not contain `{bad}`: {:?}",
+                snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // F1: Quanpin `zh`/`ch`/`sh` must let super_jianpin 2-char words (tier 3) beat single-char fallback
+        s.input.input_mode = "quanpin".into();
+        s.input.super_jianpin = true;
+        for code in ["zh", "ch", "sh"] {
+            eng.clear();
+            for ch in code.chars() {
+                eng.process_key(ch as i32, 0, &s);
+            }
+            let (snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+            let first = snap.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+            assert!(
+                first.chars().count() >= 2,
+                "quanpin `{code}` super_jianpin word must not be shadowed by common_initial, got {:?}",
                 snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
             );
         }
