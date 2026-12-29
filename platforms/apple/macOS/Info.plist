@@ -34,6 +34,11 @@
     <true/>
     <key>TISIconIsTemplate</key>
     <true/>
+    <key>TISIconLabels</key>
+    <dict>
+        <key>Primary</key>
+        <string>星</string>
+    </dict>
     <key>tsInputMethodIconFileKey</key>
     <string>XingYuIcon.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>

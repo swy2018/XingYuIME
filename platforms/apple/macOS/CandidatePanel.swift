@@ -222,8 +222,8 @@ final class CandidatePanelController {
         }
         let maxW = max(260, visible.width - 16)
         let size = NSSize(
-            width: min(maxW, max(200, ceil(rawSize.width) + 2)),
-            height: max(64, ceil(rawSize.height) + 2)
+            width: min(maxW, max(240, ceil(rawSize.width) + 2)),
+            height: max(78, ceil(rawSize.height) + 2)
         )
 
         var originX = caretRect.minX
@@ -482,57 +482,60 @@ struct CandidatePanelView: View {
     var body: some View {
         let pal = state.palette
         let skin = pal.skin
-        let baseFontSize = CGFloat(min(max(skin.fontSize, 11.0), 22.0))
-        let labelFontSize = skin.labelSameSize ? baseFontSize : max(11.0, baseFontSize - 1.5)
-        let padX = CGFloat(min(max(skin.paddingX, 6.0), 24.0))
-        let padY = CGFloat(min(max(skin.paddingY, 5.0), 20.0))
-        let candGap = CGFloat(min(max(skin.candidateSpacing * 0.65, 3.0), 18.0))
-        let labelGap = CGFloat(min(max(skin.labelSpacing, 1.0), 10.0))
+        // Match Windows DirectWrite visual sizing (pt * 96 / 72 = 1.333x) so macOS candidate bar & preedit
+        // render at the exact same comfortable readable scale as Windows (e.g. 13.5pt -> 18pt, 14.5pt -> 19.3pt).
+        let baseFontSize = CGFloat(min(max(skin.fontSize * (96.0 / 72.0), 16.0), 32.0))
+        let preeditFontSize = max(15.5, baseFontSize - 1.5)
+        let labelFontSize = skin.labelSameSize ? baseFontSize : max(14.0, baseFontSize - 2.0)
+        let padX = CGFloat(min(max(skin.paddingX + 4.0, 14.0), 28.0))
+        let padY = CGFloat(min(max(skin.paddingY + 3.0, 10.0), 24.0))
+        let candGap = CGFloat(min(max(skin.candidateSpacing * 0.85, 8.0), 22.0))
+        let labelGap = CGFloat(min(max(skin.labelSpacing + 1.0, 2.5), 10.0))
         let isVertical = skin.orientation == "vertical"
 
         if let pres = state.presentation, pres.snapshot.isComposing {
             let snap = pres.snapshot
             let renderedRev = pres.revision
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 // Preedit + Mode Badge + quick Settings gear
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Text(snap.preedit)
-                        .font(swiftFont(size: max(12.0, baseFontSize - 1.0), weight: .medium, family: skin.fontFamily))
+                        .font(swiftFont(size: preeditFontSize, weight: .medium, family: skin.fontFamily))
                         .foregroundColor(pal.preeditText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: true)
 
                     if snap.aiLoading {
                         Text(snap.aiStatus.isEmpty ? "✨ AI 思考中..." : snap.aiStatus)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 13.0, weight: .medium))
                             .foregroundColor(pal.accentColor)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: true)
                     } else if !snap.aiStatus.isEmpty {
                         Text(snap.aiStatus)
-                            .font(.system(size: 11))
+                            .font(.system(size: 12.5))
                             .foregroundColor(pal.commentColor)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: true)
                     }
 
-                    Spacer(minLength: 10)
+                    Spacer(minLength: 14)
 
                     Text(snap.modeBadge)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(pal.accentColor)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: true)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
                         .background(pal.accentBadgeBg)
-                        .cornerRadius(5)
+                        .cornerRadius(6)
 
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 14.0, weight: .medium))
                             .foregroundColor(pal.labelColor)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -548,13 +551,13 @@ struct CandidatePanelView: View {
                 // Candidates container (horizontal OR vertical, honoring all ResolvedSkin fields)
                 if snap.candidates.isEmpty {
                     Text("按 Enter 上屏原文 · Tab 触发 AI")
-                        .font(.system(size: 12))
+                        .font(.system(size: 13.5))
                         .foregroundColor(pal.commentColor)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: true)
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 4)
                 } else if isVertical {
-                    VStack(alignment: .leading, spacing: max(3, candGap * 0.45)) {
+                    VStack(alignment: .leading, spacing: max(4, candGap * 0.45)) {
                         ForEach(Array(snap.candidates.enumerated()), id: \.offset) { idx, cand in
                             candidateRowItem(
                                 idx: idx, cand: cand, snap: snap, renderedRev: renderedRev,
@@ -658,18 +661,18 @@ struct CandidatePanelView: View {
                 .fixedSize(horizontal: true, vertical: true)
             if showComment {
                 Text(cand.comment)
-                    .font(.system(size: max(10.5, baseFontSize - 3.5)))
+                    .font(.system(size: max(12.5, baseFontSize - 4.0)))
                     .foregroundColor(pal.commentColor)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: true)
             }
             if fullWidth {
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
             }
         }
         .fixedSize(horizontal: !fullWidth, vertical: true)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
         .background(bgColor)
         .overlay(
             RoundedRectangle(cornerRadius: radius)
@@ -745,14 +748,14 @@ private struct HoverActionPillView: View {
                 }
             }
             .fixedSize(horizontal: true, vertical: true)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .background(pal.pillBg)
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 8)
                     .stroke(pal.pillBorder, lineWidth: 1)
             )
-            .cornerRadius(7)
+            .cornerRadius(8)
             .padding(2)
             .fixedSize(horizontal: true, vertical: true)
             .onHover { inside in
@@ -764,7 +767,7 @@ private struct HoverActionPillView: View {
     private func microBtn(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(color)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: true)

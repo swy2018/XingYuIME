@@ -396,7 +396,7 @@ struct MacSettingsView: View {
                         HStack(spacing: 16) {
                             HStack {
                                 Text("字号 \(String(format: "%.1f", fontSize))pt").frame(width: 82, alignment: .leading)
-                                Slider(value: $fontSize, in: 11...20, step: 0.5)
+                                Slider(value: $fontSize, in: 11...24, step: 0.5)
                                     .onChange(of: fontSize) { _ in persistSettings() }
                             }
                             HStack {
