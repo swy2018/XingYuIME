@@ -75,8 +75,8 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.0-Setup-x64.exe + .sha256)
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.0
+# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.1-Setup-x64.exe + .sha256)
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.1
 ```
 
 ---

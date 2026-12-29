@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.1.0"
+  #define MyAppNumericVersion "1.1.1"
 #endif
 
 #ifndef StagingDir
@@ -236,6 +236,7 @@ var
   OldDll32Verified: Boolean;
   InstallCommitted: Boolean;
   InstallFailureCode: Integer;
+  RollbackCleanResult: Boolean;
   InstallLockPath: String;
   TrackedAppDir: String;
   TrackedHelperTmp: String;
@@ -375,7 +376,8 @@ begin
   end;
 
   try
-    WaitRc := WaitForSingleObject(PI.hProcess, 25000);
+    // WIN03-J: 45s outer ceiling accommodates 20s cold-start pipe readiness + PowerShell/task overhead without premature kill.
+    WaitRc := WaitForSingleObject(PI.hProcess, 45000);
     if WaitRc = WAIT_OBJECT_0 then
     begin
       ExitCode := 1;
@@ -386,7 +388,7 @@ begin
     end
     else if WaitRc = WAIT_TIMEOUT then
     begin
-      Log('ERROR: Helper action timed out after 25s: ' + ActionName);
+      Log('ERROR: Helper action timed out after 45s: ' + ActionName);
       TerminateProcess(PI.hProcess, 124);
       WaitForSingleObject(PI.hProcess, 2000);
       Result := 124;
@@ -705,6 +707,8 @@ var
 begin
   Result := '';
   InstallCommitted := False;
+  InstallFailureCode := 0;
+  RollbackCleanResult := False;
   AttemptedRegX64 := False;
   AttemptedRegX86 := False;
   RegisteredNewX64 := False;
@@ -891,6 +895,10 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    // WIN03-J3: Pre-arm non-zero failure code immediately upon entering ssPostInstall and clear to 0 ONLY
+    // at final commit so any uncaught Pascal exception caught by Inno Setup STILL exits non-zero!
+    InstallFailureCode := 7;
+    RollbackCleanResult := False;
     AppDir := ExpandConstant('{app}');
     TrackedAppDir := AppDir;
     HelperPath := TrackedHelperTmp;
@@ -903,6 +911,7 @@ begin
     if not AcquireOrRenewInstallLock(AppDir) then
     begin
       RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      RollbackCleanResult := RecoveryClean;
       InstallFailureCode := 5;
       MsgBox('无法写入升级锁文件（.xingyu_install.lock），已中止后续提交（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请以管理员权限重试。', mbCriticalError, MB_OK);
       Exit;
@@ -923,6 +932,7 @@ begin
     if (Rc64 <> 0) or (Rc32 <> 0) then
     begin
       RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      RollbackCleanResult := RecoveryClean;
       if RecoveryClean then
         ReleaseInstallLock();
       if RecoveryClean then
@@ -943,6 +953,7 @@ begin
     if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
     begin
       RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      RollbackCleanResult := RecoveryClean;
       if RecoveryClean then ReleaseInstallLock();
       MsgBox(
         '启动新版候选服务前未能停止残留旧服务进程（错误码 ' + IntToStr(RcStop) +
@@ -957,6 +968,7 @@ begin
     if (not TaskBackedUp) or (TaskBackupFile = '') or (not FileExists(TaskBackupFile)) then
     begin
       RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      RollbackCleanResult := RecoveryClean;
       if RecoveryClean then ReleaseInstallLock();
       MsgBox(
         '安装前采集的计划任务与运行状态原始快照已丢失，为防止破坏可逆性已中止提交并执行回滚（完整回滚=' +
@@ -978,6 +990,7 @@ begin
         if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
         begin
           RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+          RollbackCleanResult := RecoveryClean;
           if RecoveryClean then ReleaseInstallLock();
           MsgBox(
             '计划任务启动验证失败（' + IntToStr(RcTask) + '），且清理残留服务失败（' + IntToStr(RcStop) +
@@ -990,6 +1003,7 @@ begin
         if RcDirect <> 0 then
         begin
           RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+          RollbackCleanResult := RecoveryClean;
           if RecoveryClean then ReleaseInstallLock();
           MsgBox(
             '高权限候选服务启动及直接拉起验证均未通过（计划任务=' + IntToStr(RcTask) +
@@ -999,10 +1013,20 @@ begin
           InstallFailureCode := 4;
           Exit;
         end;
-        MsgBox(
-          '输入法组件已注册并成功启动高权限候选服务，但注册开机计划任务失败（错误码 ' + IntToStr(RcTask) +
-          '），下次开机可能需手动启动或重新运行安装程序。',
-          mbInformation, MB_OK);
+        if (RcTask = 21) or (RcTask = 22) then
+          MsgBox(
+            '输入法组件与开机计划任务 XingYuIME_Server 已注册，且已通过直接启动成功运行高权限候选服务（计划任务首次拉起校验未即时就绪，错误码 ' + IntToStr(RcTask) +
+            '）。',
+            mbInformation, MB_OK)
+        else if RcTask = 20 then
+          MsgBox(
+            '输入法组件已注册并成功启动高权限候选服务，但注册开机计划任务失败（错误码 20），下次开机可能需手动启动或重新运行安装程序。',
+            mbInformation, MB_OK)
+        else
+          MsgBox(
+            '输入法组件已注册并成功直接启动高权限候选服务，但开机计划任务状态未确认（错误码 ' + IntToStr(RcTask) +
+            '），建议检查任务计划程序或稍后重新运行安装程序。',
+            mbInformation, MB_OK);
       end;
     end
     else
@@ -1012,6 +1036,7 @@ begin
       if RcRm <> 0 then
       begin
         RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        RollbackCleanResult := RecoveryClean;
         if RecoveryClean then ReleaseInstallLock();
         if RecoveryClean then
           MsgBox(
@@ -1030,6 +1055,7 @@ begin
       if not EnsureProcessesStopped(HelperPath, AppDir, RcStop) then
       begin
         RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        RollbackCleanResult := RecoveryClean;
         if RecoveryClean then ReleaseInstallLock();
         MsgBox(
           '直接启动候选服务前未能确保旧进程退出（错误码 ' + IntToStr(RcStop) +
@@ -1043,6 +1069,7 @@ begin
       if RcDirect <> 0 then
       begin
         RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+        RollbackCleanResult := RecoveryClean;
         if RecoveryClean then ReleaseInstallLock();
         MsgBox(
           '启动星语候选服务或会话管道就绪验证失败（错误码 ' + IntToStr(RcDirect) +
@@ -1057,6 +1084,36 @@ begin
     InstallFailureCode := 0;
     InstallCommitted := True;
     CleanupTrackedBackups();
+  end;
+end;
+
+// WIN03-J1/J2/J3: Never show Inno Setup's misleading default "Completed" text when ssPostInstall rolled back;
+// dynamically re-adjust label heights/positions so longer messages are never clipped, and report exact rollback scope!
+procedure CurPageChanged(CurPageID: Integer);
+var
+  DeltaY: Integer;
+begin
+  if (CurPageID = wpFinished) and ((InstallFailureCode <> 0) or (not InstallCommitted)) then
+  begin
+    if RollbackCleanResult then
+    begin
+      WizardForm.FinishedHeadingLabel.Caption := '星语输入法安装未完成（核心组件已回滚）';
+      WizardForm.FinishedLabel.Caption :=
+        '安装提交阶段发生错误（错误码 ' + IntToStr(InstallFailureCode) + '），安装程序已自动回滚核心程序文件、TSF 注册与计划任务，您的个人词库与设置未受影响。' + #13#10 + #13#10 +
+        '注意：若安装阶段已更新卸载记录或快捷方式，重新成功运行安装程序后将自动覆盖修复。点击“完成”退出向导。';
+    end
+    else
+    begin
+      WizardForm.FinishedHeadingLabel.Caption := '星语输入法安装未完成（回滚未完全成功）';
+      WizardForm.FinishedLabel.Caption :=
+        '安装提交阶段发生错误（错误码 ' + IntToStr(InstallFailureCode) + '），且自动回滚未能完全恢复所有组件。' + #13#10 + #13#10 +
+        '请重启电脑后重新运行安装程序进行修复，点击“完成”退出向导。';
+    end;
+    DeltaY := WizardForm.AdjustLabelHeight(WizardForm.FinishedHeadingLabel);
+    WizardForm.FinishedLabel.Top := WizardForm.FinishedLabel.Top + DeltaY;
+    DeltaY := WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    if WizardForm.RunList.Visible then
+      WizardForm.RunList.Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12);
   end;
 end;
 

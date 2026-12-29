@@ -61,31 +61,38 @@ public static class XingYuSetupNative {
 
     const uint RESP_FLAG_CAP_GRACEFUL_FLUSH = (1u << 12);
 
+    // WIN03-J4: Single monotonic Stopwatch budget shared across Connect + WriteAsync + ReadAsync (never 3x timeoutMs!)
     // Returns: 1 = v2 Handled, 0 = v2 Rejected/Failed (rHandled == 0), -1 = Unreachable / PID mismatch / non-v2
     static int SendPipeMsgToPid(uint targetPid, uint msgType, int timeoutMs, out uint respFlags) {
         respFlags = 0;
+        if (timeoutMs <= 0) return -1;
         uint targetSid = 0;
         if (!ProcessIdToSessionId(targetPid, out targetSid)) {
             return -1;
         }
         string pipeName = "XingYuIME_v1_S" + targetSid.ToString();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         try {
             using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {
-                client.Connect(timeoutMs);
+                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) return -1;
+                client.Connect(rem);
                 uint serverPid = 0;
                 if (!GetNamedPipeServerProcessId(client.SafePipeHandle.DangerousGetHandle(), out serverPid) || serverPid != targetPid) {
                     return -1;
                 }
+                rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) return -1;
                 byte[] req = new byte[32];
                 BitConverter.GetBytes((uint)2).CopyTo(req, 0);
                 BitConverter.GetBytes(msgType).CopyTo(req, 4);
                 var wTask = client.WriteAsync(req, 0, 32);
-                if (!wTask.Wait(timeoutMs)) return -1;
+                if (!wTask.Wait(rem)) return -1;
                 byte[] resp = new byte[32];
                 int got = 0;
-                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
                 while (got < 32) {
-                    int rem = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                    rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (rem <= 0) return -1;
                     var rTask = client.ReadAsync(resp, got, 32 - got);
                     if (!rTask.Wait(rem)) return -1;
                     int n = rTask.Result;
@@ -115,44 +122,88 @@ public static class XingYuSetupNative {
         }
     }
 
-    // WIN02-E: Negotiate capability via Ping(8) so ONLY confirmed legacy v1.0.x servers (lacking CapGracefulFlush)
-    // may fall back without atomic GracefulShutdown(19) ack; ANY v1.1+ server or unverifiable Ping failure/timeout
-    // MUST either confirm GracefulShutdown(19) handled==1 OR confirm WAIT_OBJECT_0 exit, else ABORT forced kill!
-    static bool TryGracefulFlushAndExitServer(uint targetPid, IntPtr procHandle, string exePath, out string fatalErr) {
+    static int RemainingBudgetMs(System.Diagnostics.Stopwatch sw, int totalBudgetMs) {
+        long rem = (long)totalBudgetMs - sw.ElapsedMilliseconds;
+        return rem > 0 ? (int)Math.Min(rem, int.MaxValue) : 0;
+    }
+
+    // WIN02-E + WIN03-J4/J5: Single monotonic Stopwatch governs ALL waits (Ping + GracefulShutdown + exit wait)
+    // across every session so StopProcesses ALWAYS finishes cleanly inside the outer 45s helper timeout!
+    static bool TryGracefulFlushAndExitServer(
+        uint targetPid,
+        IntPtr procHandle,
+        string exePath,
+        long creationFileTimeUtc,
+        System.Diagnostics.Stopwatch globalSw,
+        int globalBudgetMs,
+        out string fatalErr
+    ) {
         fatalErr = null;
+        bool isLegacy = IsLegacyPre11Binary(exePath);
+        double ageSec = (DateTime.UtcNow.ToFileTimeUtc() - creationFileTimeUtc) / 10000000.0;
+        int desiredBudgetMs = (!isLegacy && ageSec >= -5.0 && ageSec < 35.0) ? 15000 : 2000;
+        // Reserve 3500ms of global budget for GracefulShutdown(19) + post-shutdown exit wait when possible.
+        int globalAvailForPing = Math.Max(0, RemainingBudgetMs(globalSw, globalBudgetMs) - 3500);
+        int pingBudgetMs = Math.Max(0, Math.Min(desiredBudgetMs, globalAvailForPing));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         uint pingFlags = 0;
-        int pingRc = SendPipeMsgToPid(targetPid, 8, 800, out pingFlags);
-        if (pingRc != 1) {
-            if (IsHandleSignaledExited(procHandle, 200)) {
+        int pingRc = -1;
+        while (pingBudgetMs > 0) {
+            int remLocal = pingBudgetMs - (int)sw.ElapsedMilliseconds;
+            int remGlobal = Math.Max(0, RemainingBudgetMs(globalSw, globalBudgetMs) - 3500);
+            int remMs = Math.Min(remLocal, remGlobal);
+            if (remMs <= 0) break;
+            int perTryMs = Math.Min(800, remMs);
+            pingRc = SendPipeMsgToPid(targetPid, 8, perTryMs, out pingFlags);
+            if (pingRc == 1) {
+                break;
+            }
+            int waitExitMs = Math.Min(150, Math.Min(Math.Max(0, pingBudgetMs - (int)sw.ElapsedMilliseconds), RemainingBudgetMs(globalSw, globalBudgetMs)));
+            if (IsHandleSignaledExited(procHandle, (uint)waitExitMs)) {
                 return true;
             }
-            pingRc = SendPipeMsgToPid(targetPid, 8, 800, out pingFlags);
+            if ((int)sw.ElapsedMilliseconds >= pingBudgetMs) {
+                break;
+            }
         }
         if (pingRc != 1) {
-            if (IsHandleSignaledExited(procHandle, 200)) {
+            int finalCheckMs = Math.Min(200, RemainingBudgetMs(globalSw, globalBudgetMs));
+            if (IsHandleSignaledExited(procHandle, (uint)finalCheckMs)) {
                 return true;
             }
             // Only allow legacy fallback when Ping failed on a confirmed pre-1.1 binary;
             // never bypass flush confirmation for v1.1+ servers on pipe timeout / disconnect / PID mismatch!
-            if (IsLegacyPre11Binary(exePath)) {
+            if (isLegacy) {
                 return false;
             }
-            fatalErr = "XingYuServer PID=" + targetPid + " failed IPC v2 Ping handshake (rc=" + pingRc + "); aborting forced termination to avoid losing unflushed word frequencies";
+            fatalErr = "XingYuServer PID=" + targetPid + " failed IPC v2 Ping handshake (rc=" + pingRc + ", budgetMs=" + pingBudgetMs + "); aborting forced termination to avoid losing unflushed word frequencies";
             return false;
         }
         bool supportsGracefulFlush = (pingFlags & RESP_FLAG_CAP_GRACEFUL_FLUSH) != 0;
         if (!supportsGracefulFlush) {
             // Confirmed valid IPC v2 Ping without CapGracefulFlush -> legacy v1.0.x server.
-            uint dummyFlags = 0;
-            SendPipeMsgToPid(targetPid, 18, 800, out dummyFlags);
+            int legacyFlushMs = Math.Min(800, RemainingBudgetMs(globalSw, globalBudgetMs));
+            if (legacyFlushMs > 0) {
+                uint dummyFlags = 0;
+                SendPipeMsgToPid(targetPid, 18, legacyFlushMs, out dummyFlags);
+            }
+            return false;
+        }
+        int shutTimeoutMs = Math.Min(3000, RemainingBudgetMs(globalSw, globalBudgetMs));
+        if (shutTimeoutMs <= 0) {
+            if (IsHandleSignaledExited(procHandle, 0)) {
+                return true;
+            }
+            fatalErr = "Global stop budget exhausted before GracefulShutdown(19) for XingYuServer PID=" + targetPid;
             return false;
         }
         uint shutFlags = 0;
-        int shutRc = SendPipeMsgToPid(targetPid, 19, 3000, out shutFlags);
+        int shutRc = SendPipeMsgToPid(targetPid, 19, shutTimeoutMs, out shutFlags);
         if (shutRc == 1) {
             return true; // Atomic shutdown freeze + disk flush + WM_CLOSE confirmed!
         }
-        if (IsHandleSignaledExited(procHandle, 300)) {
+        int postShutWaitMs = Math.Min(300, RemainingBudgetMs(globalSw, globalBudgetMs));
+        if (IsHandleSignaledExited(procHandle, (uint)postShutWaitMs)) {
             return true;
         }
         fatalErr = "XingYuServer PID=" + targetPid + " advertised CapGracefulFlush but GracefulShutdown(19) failed/timed out (rc=" + shutRc + "); aborting stop to preserve learned word frequencies";
@@ -221,6 +272,10 @@ public static class XingYuSetupNative {
 
         var tracked = new System.Collections.Generic.Dictionary<string, IntPtr>();
         var gracefulTried = new System.Collections.Generic.HashSet<string>();
+        // WIN03-J5: Single 32s monotonic total budget governing ALL waits (Ping + GracefulShutdown + exit waits)
+        // across every session/process so StopProcesses ALWAYS finishes cleanly inside the outer 45s helper timeout!
+        var globalStopSw = System.Diagnostics.Stopwatch.StartNew();
+        const int globalStopBudgetMs = 32000;
         try {
             for (int round = 0; round < 3; round++) {
                 var all = System.Diagnostics.Process.GetProcesses();
@@ -280,14 +335,15 @@ public static class XingYuSetupNative {
                         }
                         string key = pid.ToString() + ":" + ct.ToString();
                         if (round < 2) {
-                            // WIN02-E: Track first graceful flush/exit attempt per (PID, creationTime) across ALL rounds!
+                            // WIN02-E + WIN03-J5: Track first graceful flush/exit attempt per (PID, creationTime) with shared global budget!
                             if (isServer && gracefulTried.Add(key)) {
                                 string fatalFlushErr;
-                                TryGracefulFlushAndExitServer(pid, h, exePath, out fatalFlushErr);
+                                TryGracefulFlushAndExitServer(pid, h, exePath, ct, globalStopSw, globalStopBudgetMs, out fatalFlushErr);
                                 if (!string.IsNullOrEmpty(fatalFlushErr)) {
                                     return fatalFlushErr;
                                 }
-                                if (IsHandleSignaledExited(h, 2000)) {
+                                int graceExitWaitMs = Math.Min(2000, RemainingBudgetMs(globalStopSw, globalStopBudgetMs));
+                                if (IsHandleSignaledExited(h, (uint)graceExitWaitMs)) {
                                     if (!tracked.ContainsKey(key)) {
                                         tracked[key] = h;
                                         keepHandle = true;
@@ -295,8 +351,12 @@ public static class XingYuSetupNative {
                                     continue;
                                 }
                             }
+                            if (RemainingBudgetMs(globalStopSw, globalStopBudgetMs) <= 0) {
+                                return "Global stop budget (32s) exhausted before confirming termination of PID=" + pid;
+                            }
                             TerminateProcess(h, 1);
-                            WaitForSingleObject(h, 2500);
+                            int termWaitMs = Math.Min(2500, RemainingBudgetMs(globalStopSw, globalStopBudgetMs));
+                            WaitForSingleObject(h, (uint)termWaitMs);
                         }
                         if (!tracked.ContainsKey(key)) {
                             tracked[key] = h;
@@ -307,14 +367,15 @@ public static class XingYuSetupNative {
                     }
                 }
 
-                // WIN02-D: Require WaitForSingleObject(handle, ...) == WAIT_OBJECT_0 on the exact same handle
-                // (never interpret GetExitCodeProcess failure as exited!).
+                // WIN02-D + WIN03-J5: Require WaitForSingleObject(handle, ...) == WAIT_OBJECT_0 on the exact same handle,
+                // bounded by globalStopBudgetMs so multi-process stops never overrun the outer 45s helper ceiling!
                 bool anyAlive = false;
                 foreach (var kv in tracked) {
                     if (!IsHandleSignaledExited(kv.Value, 0)) {
-                        if (round < 2) {
+                        if (round < 2 && RemainingBudgetMs(globalStopSw, globalStopBudgetMs) > 0) {
                             TerminateProcess(kv.Value, 1);
-                            if (!IsHandleSignaledExited(kv.Value, 1500)) {
+                            int survWaitMs = Math.Min(1500, RemainingBudgetMs(globalStopSw, globalStopBudgetMs));
+                            if (!IsHandleSignaledExited(kv.Value, (uint)survWaitMs)) {
                                 anyAlive = true;
                             }
                         } else {
@@ -364,14 +425,18 @@ public static class XingYuSetupNative {
         }
     }
 
-    // WIN03-A/B: Connect strictly to current session's pipe, verify server PID + exact executable path +
-    // optional elevated token, and execute a real timed IPC v2 Ping (MsgType=8)!
+    // WIN03-A/B + WIN03-J4: Connect strictly to current session's pipe, verify server PID + exact executable path +
+    // optional elevated token, and execute a real timed IPC v2 Ping (MsgType=8) sharing ONE monotonic timeoutMs budget!
     public static bool VerifySessionPipeAndPing(string expectedExeLower, bool requireElevated, int timeoutMs) {
+        if (timeoutMs <= 0) return false;
         uint sid = GetCurrentSessionId();
         string pipeName = "XingYuIME_v1_S" + sid.ToString();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         try {
             using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {
-                client.Connect(timeoutMs);
+                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) return false;
+                client.Connect(rem);
                 uint serverPid = 0;
                 if (!GetNamedPipeServerProcessId(client.SafePipeHandle.DangerousGetHandle(), out serverPid) || serverPid == 0) {
                     return false;
@@ -382,17 +447,19 @@ public static class XingYuSetupNative {
                 if (normSrv != expectedExeLower) return false;
                 if (requireElevated && !IsElevated(serverPid)) return false;
 
+                rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) return false;
                 byte[] req = new byte[32];
                 // version = 2, type = 8 (Ping)
                 BitConverter.GetBytes((uint)2).CopyTo(req, 0);
                 BitConverter.GetBytes((uint)8).CopyTo(req, 4);
                 var wTask = client.WriteAsync(req, 0, 32);
-                if (!wTask.Wait(timeoutMs)) return false;
+                if (!wTask.Wait(rem)) return false;
                 byte[] resp = new byte[32];
                 int got = 0;
-                var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
                 while (got < 32) {
-                    int rem = (int)Math.Max(1, (deadline - DateTime.UtcNow).TotalMilliseconds);
+                    rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (rem <= 0) return false;
                     var rTask = client.ReadAsync(resp, got, 32 - got);
                     if (!rTask.Wait(rem)) return false;
                     int n = rTask.Result;
@@ -418,13 +485,20 @@ function Get-NormalizedDir([string]$Dir) {
 
 function Wait-ServerPipeReady([string]$ServerExe, [bool]$RequireElevated) {
     $normExe = ([System.IO.Path]::GetFullPath($ServerExe)).ToLowerInvariant()
-    $deadline = [DateTime]::UtcNow.AddMilliseconds(5000)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        $remMs = [int][Math]::Min(800, [Math]::Max(150, ($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+    # WIN03-J4: Monotonic 20s Stopwatch budget accommodates cold startup with large extra dicts + Rime models.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $budgetMs = 20000
+    while ($sw.ElapsedMilliseconds -lt $budgetMs) {
+        $remTotal = $budgetMs - [int]$sw.ElapsedMilliseconds
+        if ($remTotal -le 0) { break }
+        $remMs = [int][Math]::Min(800, $remTotal)
         if ([XingYuSetupNative]::VerifySessionPipeAndPing($normExe, $RequireElevated, $remMs)) {
             return $true
         }
-        Start-Sleep -Milliseconds 120
+        $sleepMs = [int][Math]::Min(120, [Math]::Max(0, $budgetMs - [int]$sw.ElapsedMilliseconds))
+        if ($sleepMs -gt 0) {
+            Start-Sleep -Milliseconds $sleepMs
+        }
     }
     return $false
 }
@@ -448,27 +522,39 @@ switch ($Action) {
         if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) {
             throw "XingYuServer.exe not found at $serverExe"
         }
-        $act = New-ScheduledTaskAction -Execute $serverExe -WorkingDirectory $AppDir
-        $trg = New-ScheduledTaskTrigger -AtLogOn
-        $pri = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Highest
-        $set = New-ScheduledTaskSettingsSet `
-            -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries `
-            -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -MultipleInstances IgnoreNew
-        Register-ScheduledTask `
-            -TaskName 'XingYuIME_Server' `
-            -Action $act `
-            -Trigger $trg `
-            -Principal $pri `
-            -Settings $set `
-            -Force `
-            -ErrorAction Stop | Out-Null
+        # WIN03-J6: Distinguish task registration failure (20), task start failure (21), and pipe ping timeout (22)!
+        try {
+            $act = New-ScheduledTaskAction -Execute $serverExe -WorkingDirectory $AppDir
+            $trg = New-ScheduledTaskTrigger -AtLogOn
+            $pri = New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users' -RunLevel Highest
+            $set = New-ScheduledTaskSettingsSet `
+                -AllowStartIfOnBatteries `
+                -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) `
+                -MultipleInstances IgnoreNew
+            Register-ScheduledTask `
+                -TaskName 'XingYuIME_Server' `
+                -Action $act `
+                -Trigger $trg `
+                -Principal $pri `
+                -Settings $set `
+                -Force `
+                -ErrorAction Stop | Out-Null
+        } catch {
+            [Console]::Error.WriteLine("SetupTask register failed: $($_.Exception.Message)")
+            exit 20
+        }
         Stop-ScheduledTask -TaskName 'XingYuIME_Server' -ErrorAction SilentlyContinue
-        Start-ScheduledTask -TaskName 'XingYuIME_Server' -ErrorAction Stop
+        try {
+            Start-ScheduledTask -TaskName 'XingYuIME_Server' -ErrorAction Stop
+        } catch {
+            [Console]::Error.WriteLine("SetupTask start failed: $($_.Exception.Message)")
+            exit 21
+        }
         # WIN03-A/B: Verify exact current-session pipe server PID, path, elevated token, and live IPC v2 Ping!
         if (-not (Wait-ServerPipeReady $serverExe $true)) {
-            throw 'XingYuServer failed elevated session-pipe Ping verification after SetupTask'
+            [Console]::Error.WriteLine('XingYuServer failed elevated session-pipe Ping verification after SetupTask')
+            exit 22
         }
         exit 0
     }
