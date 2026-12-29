@@ -506,6 +506,68 @@ const BUILTIN_BIGRAMS_JA: &[(&str, &[&str])] = &[
     ("星野", &["絵里香", "えりか", "さん"]),
 ];
 
+/// Curated high-frequency single-character Chinese continuations matching native iOS/mobile UX
+/// (strictly single characters `字`, never multi-character phrases `词`).
+const BUILTIN_NEXT_CHARS_CN: &[(&str, &[&str])] = &[
+    ("我", &["的", "也", "在", "是", "们", "不", "想", "就", "要", "现", "会", "去", "很", "都", "没", "有"]),
+    ("你", &["的", "们", "好", "在", "是", "也", "不", "说", "看", "要", "想", "去", "先", "能", "有", "现"]),
+    ("他", &["们", "的", "说", "在", "是", "也", "会", "不", "就", "要", "都", "去", "有", "还"]),
+    ("她", &["们", "的", "说", "在", "是", "也", "会", "不", "就", "要", "都", "去", "有", "还"]),
+    ("它", &["们", "的", "是", "在", "会", "不", "就", "可", "能", "也", "有", "很"]),
+    ("这", &["个", "样", "里", "些", "次", "种", "是", "边", "么", "儿", "就", "真"]),
+    ("那", &["个", "样", "里", "些", "边", "么", "就", "我", "你", "是", "好", "太"]),
+    ("的", &["话", "人", "事", "时", "候", "方", "地", "东", "感", "意", "问", "情"]),
+    ("不", &["是", "会", "要", "能", "错", "知", "行", "用", "过", "想", "在", "太"]),
+    ("是", &["的", "不", "啊", "吗", "吧", "因", "这", "真", "我", "你", "就", "个"]),
+    ("在", &["哪", "吗", "家", "这", "路", "忙", "看", "线", "做", "一", "想", "说"]),
+    ("有", &["点", "没", "人", "时", "问", "空", "个", "些", "一", "好", "多", "吗"]),
+    ("好", &["的", "吗", "啊", "吧", "了", "像", "吃", "看", "用", "多", "久", "玩"]),
+    ("想", &["去", "要", "吃", "看", "问", "起", "法", "说", "知", "不", "一", "着"]),
+    ("要", &["不", "去", "是", "吗", "紧", "求", "看", "说", "做", "用", "发", "买"]),
+    ("去", &["哪", "看", "吃", "年", "掉", "做", "吧", "了", "玩", "买", "找", "问"]),
+    ("来", &["了", "不", "看", "自", "一", "吧", "得", "到", "说", "做", "过", "源"]),
+    ("看", &["一", "起", "看", "到", "见", "法", "不", "了", "着", "完", "过", "来"]),
+    ("说", &["得", "的", "了", "一", "明", "话", "吧", "完", "起", "过", "来", "实"]),
+    ("做", &["完", "好", "法", "事", "什", "了", "到", "一", "得", "出", "过", "成"]),
+    ("写", &["完", "好", "了", "一", "代", "文", "得", "出", "在", "着", "过", "法"]),
+    ("发", &["给", "现", "布", "了", "消", "一", "送", "出", "过", "展", "生", "去"]),
+    ("用", &["起", "户", "了", "于", "的", "吗", "一", "过", "到", "来", "法", "着"]),
+    ("今", &["天", "年", "晚", "后", "日", "早", "晨", "冬", "夏", "春", "秋"]),
+    ("明", &["天", "年", "白", "确", "显", "日", "早", "晚", "亮", "星", "细"]),
+    ("昨", &["天", "晚", "夜", "日", "儿"]),
+    ("现", &["在", "实", "场", "象", "金", "代", "有", "成", "已"]),
+    ("小", &["时", "心", "朋", "孩", "明", "白", "米", "组", "说", "姐", "哥", "点"]),
+    ("但", &["是", "我", "现", "这", "还", "没", "也", "不", "可", "总", "如", "凡"]),
+    ("你好", &["吗", "呀", "啊", "请", "我", "这", "你", "哈", "在", "现", "今", "最"]),
+    ("谢谢", &["你", "大", "了", "老", "哈", "帮", "支", "呀", "啊", "您", "啦"]),
+    ("请问", &["一", "这", "怎", "现", "可", "还", "你", "有", "什", "哪", "能"]),
+    ("了解", &["一", "了", "情", "清", "到", "吗", "过", "下", "的", "很"]),
+    ("可以", &["的", "吗", "先", "帮", "直", "用", "看", "啊", "吧", "了", "不"]),
+    ("没有", &["问", "关", "办", "时", "人", "收", "必", "了", "啊", "吗", "的"]),
+    ("我们", &["一", "现", "可", "先", "去", "的", "这", "再", "都", "也", "要", "就"]),
+    ("你们", &["好", "现", "那", "可", "先", "一", "的", "都", "也", "在", "有"]),
+    ("今天", &["天", "晚", "下", "上", "怎", "有", "去", "要", "的", "也", "很", "是"]),
+    ("明天", &["见", "早", "下", "晚", "有", "去", "天", "再", "的", "也", "要", "是"]),
+    ("现在", &["可", "就", "已", "在", "还", "有", "方", "怎", "我", "你", "不", "是"]),
+];
+
+const GENERAL_NEXT_CHARS_CN: &[&str] = &[
+    "的", "了", "是", "在", "不", "也", "就", "都", "有", "和", "要", "会", "我", "你", "这", "那",
+];
+
+static BUILTIN_NEXT_CHARS_CN_MAP: OnceLock<HashMap<&'static str, &'static [&'static str]>> =
+    OnceLock::new();
+
+fn builtin_next_chars_cn() -> &'static HashMap<&'static str, &'static [&'static str]> {
+    BUILTIN_NEXT_CHARS_CN_MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(BUILTIN_NEXT_CHARS_CN.len() + 8);
+        for &(k, vals) in BUILTIN_NEXT_CHARS_CN {
+            m.insert(k, vals);
+        }
+        m
+    })
+}
+
 fn builtin_bigrams_cn() -> &'static HashMap<&'static str, &'static [&'static str]> {
     BUILTIN_BIGRAMS_CN_MAP.get_or_init(|| {
         let mut m = HashMap::with_capacity(BUILTIN_BIGRAMS_CN.len() + 16);
@@ -2828,6 +2890,49 @@ impl BuiltinEngine {
         trimmed.to_string()
     }
 
+    #[inline]
+    fn is_cjk_ideograph(c: char) -> bool {
+        matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+    }
+
+    #[inline]
+    fn extract_trad_continuation_char(
+        prev_t: &str,
+        prev_t_len: usize,
+        combined_t: &str,
+        fallback_single: &str,
+    ) -> String {
+        combined_t
+            .strip_prefix(prev_t)
+            .and_then(|rest| rest.chars().next())
+            .or_else(|| combined_t.chars().nth(prev_t_len))
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| fallback_single.to_string())
+    }
+
+    pub fn is_valid_starter_prediction(&self, settings: &XingYuSettings, word: &str) -> bool {
+        if !settings.input.next_word_prediction
+            || self.is_ascii_mode
+            || self.accent_mode
+            || !self.raw_buffer.is_empty()
+        {
+            return false;
+        }
+        if self.is_ja_mode {
+            matches!(word, "私" | "今" | "は" | "い" | "あ" | "お" | "の" | "で")
+        } else if self.is_traditional {
+            matches!(
+                word,
+                "我" | "你" | "那" | "這" | "小" | "不" | "是" | "好" | "但" | "現" | "在" | "有" | "一" | "個" | "他" | "她"
+            )
+        } else {
+            matches!(
+                word,
+                "我" | "你" | "那" | "这" | "小" | "不" | "是" | "好" | "但" | "现" | "在" | "有" | "一" | "个" | "他" | "她"
+            )
+        }
+    }
+
     pub fn next_word_predictions(&self, settings: &XingYuSettings) -> Vec<String> {
         if !settings.input.next_word_prediction
             || self.is_ascii_mode
@@ -2845,35 +2950,65 @@ impl BuiltinEngine {
             None
         };
         let lookup_prev = prev_simp_owned.as_deref().unwrap_or(prev);
+        let prev_t = if is_trad {
+            convert_s2tw(lookup_prev)
+        } else {
+            String::new()
+        };
+        let prev_t_len = prev_t.chars().count();
         let lang = if self.is_ja_mode { "ja" } else { "cn" };
-        let mut out: Vec<String> = Vec::with_capacity(8);
-        let mut seen: HashSet<String> = HashSet::with_capacity(12);
-        let push_pred = |out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str| {
-            if raw.is_empty() || out.len() >= 8 {
-                return;
+        let max_preds: usize = if self.is_ja_mode { 8 } else { 12 };
+        let mut out: Vec<String> = Vec::with_capacity(max_preds);
+        let mut seen: HashSet<String> = HashSet::with_capacity(max_preds + 4);
+        let is_ja = self.is_ja_mode;
+        let push_pred = |out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str| -> bool {
+            if raw.is_empty() || out.len() >= max_preds {
+                return false;
             }
-            let text = if is_trad {
-                // PR02: Convert compound `lookup_prev + raw` as a whole word so 頭→髮, 皇→后, 這→裡
-                // strictly obey whole-word Traditional orthography instead of isolated character conversion!
-                let combined_s = format!("{lookup_prev}{raw}");
-                let combined_t = convert_s2tw(&combined_s);
-                let prev_chars = lookup_prev.chars().count();
-                let cand_chars = raw.chars().count();
-                let t_chars: Vec<char> = combined_t.chars().collect();
-                if t_chars.len() == prev_chars + cand_chars {
-                    t_chars[prev_chars..].iter().collect()
-                } else {
-                    convert_s2tw(raw)
+            if !is_ja {
+                // Chinese mobile predictions strictly emit single CJK characters (`字`, never multi-char phrases `词`).
+                let Some(first_ch) = raw.chars().next() else {
+                    return false;
+                };
+                if !Self::is_cjk_ideograph(first_ch) {
+                    return false;
                 }
-            } else {
-                raw.to_string()
-            };
+                let mut ch_buf = [0u8; 4];
+                let ch_s = first_ch.encode_utf8(&mut ch_buf);
+                let text = if is_trad {
+                    // PR02 + L01: Convert the FULL `lookup_prev + raw` phrase BEFORE extracting the first
+                    // continuation character so multi-char context conversions (e.g. 所以+干脆 -> 所以乾脆 -> 乾,
+                    // 内存+大 -> 記憶體大 -> 大, 头+发 -> 頭髮 -> 髮, 皇+后 -> 皇后 -> 后) stay accurate!
+                    let combined_s = format!("{lookup_prev}{raw}");
+                    let combined_t = convert_s2tw(&combined_s);
+                    let fallback = convert_s2tw(ch_s);
+                    Self::extract_trad_continuation_char(
+                        prev_t.as_str(),
+                        prev_t_len,
+                        combined_t.as_str(),
+                        fallback.as_str(),
+                    )
+                } else {
+                    ch_s.to_string()
+                };
+                if seen.insert(text.clone()) {
+                    out.push(text);
+                    return true;
+                }
+                return false;
+            }
+            let text = raw.to_string();
             if seen.insert(text.clone()) {
                 out.push(text);
+                return true;
             }
+            false
         };
 
-        // 1. Personal learned bigrams strictly isolated by language (PR01/PR02)
+        // 1. Personal learned bigrams strictly isolated by language (PR01/PR02).
+        // For Chinese, prioritize genuine single-character learned continuations so committing a
+        // multi-char word like `我` -> `明天` never pollutes single-char prediction order!
+        let mut learned_multi_fallback: Vec<&str> = Vec::new();
         if !self.user_bigrams.is_empty() {
             let prefix_exact = format!("{lang}\t{prev}\t");
             let prefix_simp = if lookup_prev != prev {
@@ -2895,25 +3030,56 @@ impl BuiltinEngine {
                 })
                 .collect();
             learned.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            for (w, _) in learned.into_iter().take(4) {
-                push_pred(&mut out, &mut seen, w);
+            if self.is_ja_mode {
+                for (w, _) in learned.into_iter().take(4) {
+                    let _ = push_pred(&mut out, &mut seen, w);
+                }
+            } else {
+                let mut single_taken = 0usize;
+                for (w, _) in learned {
+                    if w.chars().count() == 1 {
+                        if single_taken < 4 && push_pred(&mut out, &mut seen, w) {
+                            single_taken += 1;
+                        }
+                    } else if learned_multi_fallback.len() < 4 {
+                        learned_multi_fallback.push(w);
+                    }
+                }
             }
         }
 
-        // 2. Language-isolated curated built-in natural bigrams (PR01/PR02)
-        let builtin_map = if self.is_ja_mode {
-            builtin_bigrams_ja()
-        } else {
-            builtin_bigrams_cn()
-        };
-        if let Some(list) = builtin_map.get(lookup_prev) {
-            for &w in *list {
-                push_pred(&mut out, &mut seen, w);
+        // 2. Language-isolated curated built-in continuations (PR01/PR02)
+        if self.is_ja_mode {
+            if let Some(list) = builtin_bigrams_ja().get(lookup_prev) {
+                for &w in *list {
+                    push_pred(&mut out, &mut seen, w);
+                }
+            }
+            return out;
+        }
+
+        if let Some(list) = builtin_next_chars_cn().get(lookup_prev) {
+            for &ch in *list {
+                push_pred(&mut out, &mut seen, ch);
+            }
+        }
+        if out.len() < max_preds {
+            if let Some(list) = builtin_bigrams_cn().get(lookup_prev) {
+                for &w in *list {
+                    if w.chars().count() == 1 {
+                        push_pred(&mut out, &mut seen, w);
+                    }
+                }
+                for &w in *list {
+                    if w.chars().count() > 1 {
+                        push_pred(&mut out, &mut seen, w);
+                    }
+                }
             }
         }
 
         // 3. Fast O(1) 2-char CJK completion index for single-character commits
-        if !self.is_ja_mode && out.len() < 8 {
+        if out.len() < max_preds {
             let mut chars = lookup_prev.chars();
             if let (Some(c0), None) = (chars.next(), chars.next()) {
                 if let Some(suffixes) = lexicon().next_by_first_char.get(&c0) {
@@ -2921,16 +3087,41 @@ impl BuiltinEngine {
                         push_pred(&mut out, &mut seen, suf);
                     }
                 }
-            } else if out.len() < 3 {
-                // Soft contextual fallback on trailing char for multi-char words when few direct bigrams exist
+            } else if out.len() < 6 {
+                // Soft contextual fallback on trailing char for multi-char words
                 if let Some(last_ch) = lookup_prev.chars().last() {
                     let mut buf = [0u8; 4];
                     let last_s = last_ch.encode_utf8(&mut buf);
-                    if let Some(list) = builtin_bigrams_cn().get(last_s as &str) {
-                        for &w in list.iter().take(4) {
-                            push_pred(&mut out, &mut seen, w);
+                    if let Some(list) = builtin_next_chars_cn().get(last_s as &str) {
+                        for &ch in list.iter().take(6) {
+                            push_pred(&mut out, &mut seen, ch);
                         }
                     }
+                    if out.len() < max_preds {
+                        if let Some(suffixes) = lexicon().next_by_first_char.get(&last_ch) {
+                            for &(suf, _) in suffixes.iter().take(6) {
+                                push_pred(&mut out, &mut seen, suf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for w in learned_multi_fallback {
+            if out.len() >= max_preds {
+                break;
+            }
+            push_pred(&mut out, &mut seen, w);
+        }
+
+        if out.len() < 8 {
+            for &ch in GENERAL_NEXT_CHARS_CN {
+                if out.len() >= max_preds {
+                    break;
+                }
+                if ch != lookup_prev {
+                    push_pred(&mut out, &mut seen, ch);
                 }
             }
         }
@@ -5697,5 +5888,40 @@ mod tests {
                 snap.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
             );
         }
+
+        // L01 / T01: Variable-length prefix expansion & mutation fixtures (every fallback differs from
+        // the expected output so removing strip_prefix or nth(prev_t_len) strictly fails the test!)
+        let prev_orig = "内存";
+        let prev_expanded = "記憶體";
+        assert_ne!(prev_orig.chars().count(), prev_expanded.chars().count());
+        assert_eq!(
+            BuiltinEngine::extract_trad_continuation_char(
+                prev_expanded,
+                prev_expanded.chars().count(),
+                "記憶體大",
+                "错",
+            ),
+            "大"
+        );
+        // Compound-mutated prefix (`面` -> `麵` in `麵條`, strip_prefix misses) MUST use nth(prev_t_len), not fallback
+        assert_eq!(
+            BuiltinEngine::extract_trad_continuation_char("面", 1, "麵條", "错"),
+            "條"
+        );
+        // Expanded AND mutated prefix (`記憶體` -> `記憶体` in `記憶体乾脆`) MUST index at prev_t_len=3 -> `乾`
+        assert_eq!(
+            BuiltinEngine::extract_trad_continuation_char(
+                prev_expanded,
+                prev_expanded.chars().count(),
+                "記憶体乾脆",
+                "干",
+            ),
+            "乾"
+        );
+        // Compound context (`所以` + `干脆` -> `所以乾脆`) extracts `乾` rather than fallback `干`
+        assert_eq!(
+            BuiltinEngine::extract_trad_continuation_char("所以", 2, "所以乾脆", "干"),
+            "乾"
+        );
     }
 }

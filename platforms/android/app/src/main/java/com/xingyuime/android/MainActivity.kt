@@ -103,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.7"
+    private var cachedAppVersion: String = "1.1.8"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -1156,7 +1156,7 @@ class MainActivity : AppCompatActivity() {
         }
         layoutCard.addView(handRow)
 
-        layoutCard.addView(makeSwitchRow("联想词预测（上屏后自动预测下一个字/词）", inputObj.optBoolean("next_word_prediction", true)) { v ->
+        layoutCard.addView(makeSwitchRow("输入预测（空闲顶栏单字联想）", inputObj.optBoolean("next_word_prediction", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("next_word_prediction", v)
@@ -2307,7 +2307,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.7"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.8"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned

@@ -45,7 +45,7 @@ final class MacUpdater: ObservableObject {
     }
 
     var currentVersion: String {
-        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.7"
+        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.8"
         return MacUpdateWorker.stripLeadingV(raw)
     }
 

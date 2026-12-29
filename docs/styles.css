@@ -565,35 +565,42 @@ img { display: block; max-inline-size: 100%; block-size: auto; }
   transition: background 180ms var(--ease-out), border-color 180ms var(--ease-out);
 }
 .mobile-sim-top {
-  padding: 7px 10px 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  border-bottom: 1px solid transparent;
-}
-.mobile-sim-pre {
-  font-size: 11.5px;
-  font-weight: 600;
-  opacity: 0.78;
-  line-height: 1.2;
-}
-.mobile-sim-cands {
+  block-size: 44px;
+  padding: 0 6px 0 8px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  border-bottom: 1px solid transparent;
+}
+.mobile-sim-cands {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
-  font-size: 15px;
+  font-size: 16.5px;
 }
 .mobile-sim-cands::-webkit-scrollbar { display: none; }
 .mobile-sim-cand {
   flex: none;
-  padding: 2px 8px;
-  border-radius: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
   border: 1px solid transparent;
-  font-weight: 500;
+  font-weight: 400;
 }
-.mobile-sim-cand.is-active { font-weight: 700; }
+.mobile-sim-cand.is-active { font-weight: 600; }
+.mobile-sim-chevron {
+  flex: none;
+  inline-size: 32px;
+  block-size: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  opacity: 0.72;
+}
 .mobile-sim-keys {
   padding: 7px 6px 9px;
   display: flex;

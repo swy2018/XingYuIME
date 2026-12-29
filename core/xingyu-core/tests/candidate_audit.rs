@@ -179,7 +179,7 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
     };
     core.clear_composition_and_history();
     assert_eq!(type_commit(&mut core, "wo").as_deref(), Some("我"));
-    assert_eq!(type_commit(&mut core, "nihc").as_deref(), Some("你好"));
+    assert_eq!(type_commit(&mut core, "mc").as_deref(), Some("毛"));
     assert_eq!(type_commit(&mut core, "wo").as_deref(), Some("我"));
     let pos_preds = core
         .snapshot_atomic()
@@ -187,8 +187,8 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         .map(|s| s.next_word_predictions)
         .unwrap_or_default();
     assert!(
-        pos_preds.iter().any(|p| p == "你好"),
-        "RAW01-T positive control failed (bigram learning not triggered): {pos_preds:?}"
+        pos_preds.iter().any(|p| p == "毛"),
+        "RAW01-T positive control failed (single-char bigram learning not triggered): {pos_preds:?}"
     );
 
     assert_eq!(
@@ -206,6 +206,25 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
             .iter()
             .any(|p| p.contains("token=abc123") || p.contains("https://")),
         "RAW01 leaked URL/token into next_word_predictions: {preds_after_url:?}"
+    );
+    // T01: Non-vacuous persistence check — verify flushed user freq & bigrams recorded positive control `我 -> 毛`
+    // and recorded ZERO URL/token entries even underneath single-char prediction filtering!
+    core.builtin.flush_user_freq().expect("flush_user_freq must succeed");
+    let freq_disk = std::fs::read_to_string(dir.join("builtin_user_freq.json"))
+        .expect("builtin_user_freq.json must exist after positive commits");
+    let bigram_disk = std::fs::read_to_string(dir.join("builtin_user_bigrams.json"))
+        .expect("builtin_user_bigrams.json must exist after positive commits");
+    assert!(
+        bigram_disk.contains("cn\\t我\\t毛"),
+        "RAW01-T positive control missing from builtin_user_bigrams.json: {bigram_disk}"
+    );
+    assert!(
+        !freq_disk.contains("https://") && !freq_disk.contains("token=abc123"),
+        "RAW01 leaked URL/token into builtin_user_freq.json: {freq_disk}"
+    );
+    assert!(
+        !bigram_disk.contains("https://") && !bigram_disk.contains("token=abc123"),
+        "RAW01 leaked URL/token into builtin_user_bigrams.json: {bigram_disk}"
     );
 
     // R23: >24-syllable greedy fallback trailing-initial completion (both single-char & multi-syllable tail!)
@@ -316,6 +335,55 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
     let after_rad = core.snapshot().expect("snapshot after toggle 3/5 in Radical Mode");
     assert_eq!(after_rad.mode_badge, "拆", "toggle_mode(3/5) must preserve Radical Mode");
     assert_eq!(after_rad.raw_input, "Umu", "toggle_mode(3/5) must preserve Radical Mode input");
+
+    // Mobile Chinese predictions must strictly be single characters (字, never multi-char phrases 词),
+    // even after committing a multi-char bigram like `我` -> `明天`!
+    let fresh_dir = std::env::temp_dir().join(format!("xy_pred_char_{}", uuid::Uuid::new_v4()));
+    let mut fresh_core = XingYuCore::open(&fresh_dir).unwrap();
+    fresh_core.builtin.record_external_commit("我", true, true);
+    fresh_core.builtin.record_external_commit("明天", true, true);
+    fresh_core.builtin.record_external_commit("我", true, true);
+    let wo_preds = fresh_core
+        .snapshot()
+        .expect("idle snapshot after 我")
+        .next_word_predictions;
+    assert!(wo_preds.len() >= 10, "expected >=10 single-char predictions after 我, got {wo_preds:?}");
+    assert!(
+        wo_preds.iter().all(|p| p.chars().count() == 1),
+        "Chinese predictions must contain ONLY single chars (no multi-char words like 明天): {wo_preds:?}"
+    );
+    assert_eq!(
+        &wo_preds[..6],
+        &["的", "也", "在", "是", "们", "不"],
+        "unexpected natural single-char predictions after 我: {wo_preds:?}"
+    );
+    // L02: CJK Extension A (`㐀`, U+3400) single-char learned bigram must be accepted
+    fresh_core.builtin.record_external_commit("我", true, true);
+    fresh_core.builtin.record_external_commit("㐀", true, true);
+    fresh_core.builtin.record_external_commit("我", true, true);
+    let ext_a_preds = fresh_core
+        .snapshot()
+        .expect("idle snapshot after Ext-A bigram")
+        .next_word_predictions;
+    assert!(
+        ext_a_preds.iter().any(|p| p == "㐀"),
+        "L02 dropped CJK Extension A single-char prediction '㐀': {ext_a_preds:?}"
+    );
+    // L01: Traditional Chinese compound-context conversion before single-char truncation (`所以`+`干脆` -> `乾`)
+    fresh_core.toggle_mode(1); // enable TW Traditional
+    fresh_core.builtin.record_external_commit("所以", true, true);
+    fresh_core.builtin.record_external_commit("干脆", true, true);
+    fresh_core.builtin.record_external_commit("所以", true, true);
+    let tw_gan_preds = fresh_core
+        .snapshot()
+        .expect("TW idle snapshot after 所以")
+        .next_word_predictions;
+    assert!(
+        tw_gan_preds.iter().any(|p| p == "乾") && !tw_gan_preds.iter().any(|p| p == "干"),
+        "L01 failed compound-context TW conversion (所以+干脆 -> 乾): {tw_gan_preds:?}"
+    );
+    drop(fresh_core);
+    let _ = std::fs::remove_dir_all(&fresh_dir);
 
     drop(core);
     let _ = std::fs::remove_dir_all(&dir);

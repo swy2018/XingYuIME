@@ -12,7 +12,7 @@
 > **分发说明**：Windows / macOS / Android 客户端及 Rust 核心引擎永久**免费开源（Apache-2.0）**；**iPhone / iPad 版请直接前往 [Apple App Store](https://apps.apple.com/app/id6853008420) 下载**（$0.99 一次性买断，无广告、无订阅、无遥测；iOS 客户端源码不随本公开仓库托管）。
 
 <p align="center">
-  <img src="docs/assets/hero-showcase-v117.webp" alt="星语输入法 v1.1.7 五端全景预览：桌面双输入框同步、macOS 原生星字图标与 Android/iOS 统一移动键盘" width="100%">
+  <img src="docs/assets/hero-showcase-v118.webp" alt="星语输入法 v1.1.8 五端全景预览：桌面双输入框同步、macOS 原生星字图标与 Android/iOS 原生单行移动键盘" width="100%">
 </p>
 
 ---
@@ -22,7 +22,7 @@
 市面上商业输入法广告与遥测泛滥，而传统开源输入法门槛高、多端体验割裂。**星语输入法**对标主流商业输入法的完整功能与打字手感，砍掉一切广告、弹窗与数据上报，并针对 **中文（简/台繁）+ 英文 + 日语** 高频切换的科研、开发与职场专业人士深度打磨——**装完即用，五端体验一致**。
 
 <p align="center">
-  <img src="docs/assets/showcase-features-v117.webp" alt="星语输入法 v1.1.7 核心进阶能力：移动端统一快捷菜单、搜狗级人名与 Shift+U 拆字、高负载零丢键与跨端词库迁移" width="100%">
+  <img src="docs/assets/showcase-features-v118.webp" alt="星语输入法 v1.1.8 核心进阶能力：移动端单字无框预测与原生单行顶栏、搜狗级人名与 Shift+U 拆字、高负载零丢键与跨端词库迁移" width="100%">
 </p>
 
 ### 核心特性一览
@@ -31,8 +31,8 @@
 |---|---|
 | **通用尾声母整句引擎 & 全拼 / 8 套双拼** | 内置全新**通用尾声母 Viterbi 整句引擎 + 二元语言模型**与**下一个词上下文联想预测**，全拼与小鹤/自然码/微软/智能 ABC/紫光/拼音加加/国标等 8 套双拼在任意词组末尾只打声母也能精准整句出词（如小鹤 `womkt → 我明天`、全拼 `jintianws → 今天晚上`、`jtws → 今天晚上`），支持平翘舌严格区分与 Windows Prism **<100ms 方案秒切**。 |
 | **人名模式 (`Ctrl+Shift+R`) & `Shift+U` 拆字反查** | 对标搜狗的**中文人名模式**（`Ctrl+Shift+R`，百家姓 + 常用名 Viterbi 专精解码，如 `liwei → 李伟 / 李威 / 李薇`）与 **`Shift+U` 偏旁拆字 / 五笔反查**（`Umumu → 林 [木·木]`），生僻字按部件直打，且模式内切换标点与全半角不中断输入。 |
-| **五端同步双输入框预编辑** | Windows、macOS、Android、iPhone 与 iPad 统一支持**应用输入框 + 输入法候选栏同步实时显示当前输入字母**（Windows 严格遵循游戏与终端 `non_inline_apps` 非内嵌保护名单，绝不闪框或吞键）。 |
-| **移动端旗舰手感（Android / iOS / iPadOS 1:1 统一）** | 默认空闲顶栏展示**上下文联想预测**，状态与切换收纳至 **`⚙` 二级快捷菜单**（中英/方案/繁/あ/中标/半角/人名/U拆/九宫格/单手/符号/表情/切输入法/完整设置）；底行配备动态 **`⚙ / ✨AI`** 键；移除移动端冗余按钮并默认关闭双拼展开以释放候选阅读宽度；支持**九宫格（T9）/ 26 键秒切**（进入人名/拆字自动切 26 键）、**空格滑光标**、**恒定顶栏零跳动**与窄屏空格 `≥ 64pt` 保护。 |
+| **桌面双输入框同步 & 移动端原生单行顶栏** | **Windows 与 macOS 桌面端**保留应用输入框 + 悬浮候选栏同步双框显示（无多余空闲预测栏，且严格遵循游戏与终端 `non_inline_apps` 非内嵌保护）；**Android / iOS / iPadOS 移动端**全面对齐原生 iOS 手感——待上屏字母仅显示在应用输入框内，输入法顶栏保持恒定单行 `44dp/44pt` 无双框清爽布局。 |
+| **移动端旗舰手感（Android / iOS / iPadOS 1:1 统一）** | 默认空闲顶栏展示**无框单字联想预测**（如「我」→ `的 也 在 是 们 不 想 就 要 现`，点击首字自动连续联想，彻底去除蓝灰底块与重复图标），右侧仅留极简 `⌄` 收起/展开按钮；全部状态切换收纳至底行 **`⚙` 二级快捷菜单**，组词时动态切换为 **`✨AI`**；支持**九宫格（T9）/ 26 键秒切**（进入人名/拆字自动切 26 键）、**空格滑光标**与窄屏候选/空格防挤压保护。 |
 | **中·英·日三语无缝切换 & 专业日语** | `Shift` 轻触秒切中/英、`Caps Lock` 直输英文、`Ctrl+Shift+F` 切换**台湾繁体 (`繁`)**、`Ctrl+Shift+J` 切换**专业日语输入法 (`あ`)**（支持长复合罗马音 `hoshinoerika → 星野絵里香`、`lla`/`xtsu` 小假名与 **`F6–F10` 平假/片假/半角片假/全半角英数一键转换**）；`Ctrl+Shift+'` 或移动端长按元音快速输入欧洲变音字母 (`é à ü ñ ç ß`)。 |
 | **Windows 高负载零丢键 & macOS 原生体验** | Windows 启用 `HIGH_PRIORITY_CLASS`、Win11 EcoQoS 豁免、**单程 1-RTT 光标合包**与顺序重放队列，高负载卡顿时不漏键；**右键任务栏「中」一键呼出完整设置菜单**；macOS 配备原生 **`22×16`「星」字模板菜单栏图标**、DirectWrite 同级候选缩放与 **Apple 公证一键安装 DMG**。 |
 | **按需私有 AI 混输 & 跨端个人词库迁移** | 平时打字 100% 离线零干扰；遇到长句中英日混输，按 `Tab` 或点 `✨AI` 即可调用自托管 `POST /v1/convert` 本机/NAS 网关（如 UnimeType 3.0 2B）。全平台内置标准 **JSON 个人词库/置顶/短语/设置一键导出与导入**（自动剥离本机 AI 密钥）。 |
@@ -90,8 +90,8 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.7-Setup-x64.exe + .sha256)
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.7
+# 打包单文件商业级 Inno Setup 安装程序 (XingYuIME-1.1.8-Setup-x64.exe + .sha256)
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.1.8
 ```
 
 ---

@@ -24,7 +24,7 @@
           <img src="assets/xingyu-icon.png" width="34" height="34" alt="">
         </picture>
         <span class="brand-name" data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力">星语输入法</span>
-        <span class="brand-ver" id="header-version" aria-label="Version 1.1.7">v1.1.7</span>
+        <span class="brand-ver" id="header-version" aria-label="Version 1.1.8">v1.1.8</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary">
@@ -85,12 +85,12 @@
         <figure class="showcase-frame hero-showcase">
           <div class="showcase-chrome" aria-hidden="true">
             <span class="chrome-dots"><i></i><i></i><i></i></span>
-            <span class="chrome-title" data-zh="星语输入法 v1.1.7 · 桌面双输入框同步、macOS 原生「星」图标与五端统一手感" data-en="XingYu IME v1.1.7 — Dual-Box Preedit, Native macOS Menu Icon &amp; Unified Mobile Keyboard" data-ja="星語入力 v1.1.7 — 同時プレエディット・macOS 純正アイコン・5端末統一設計">星语输入法 v1.1.7 · 桌面双输入框同步、macOS 原生「星」图标与五端统一手感</span>
+            <span class="chrome-title" data-zh="星语输入法 v1.1.8 · 桌面双输入框同步、macOS 原生「星」图标与移动端单行清爽顶栏" data-en="XingYu IME v1.1.8 — Desktop Dual-Box Preedit, Native macOS Icon &amp; Single-Row Mobile Bar" data-ja="星語入力 v1.1.8 — 同時プレエディット・macOS 純正アイコン・モバイル単行バー">星语输入法 v1.1.8 · 桌面双输入框同步、macOS 原生「星」图标与移动端单行清爽顶栏</span>
           </div>
-          <a href="assets/hero-showcase-v117.webp" target="_blank" rel="noopener">
+          <a href="assets/hero-showcase-v118.webp" target="_blank" rel="noopener">
             <picture>
-              <source type="image/webp" srcset="assets/hero-showcase-v117-800w.webp 800w, assets/hero-showcase-v117.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
-              <img src="assets/hero-showcase-v117.webp" width="1600" height="920" fetchpriority="high" decoding="async" alt="星语输入法 v1.1.7 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 统一移动键盘" data-alt-zh="星语输入法 v1.1.7 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 统一移动键盘" data-alt-en="XingYu IME v1.1.7 cross-platform showcase featuring Windows/macOS dual-box preedit candidate bar and unified Android/iOS keyboard" data-alt-ja="星語入力 v1.1.7 クロスプラットフォーム全体プレビュー">
+              <source type="image/webp" srcset="assets/hero-showcase-v118-800w.webp 800w, assets/hero-showcase-v118.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
+              <img src="assets/hero-showcase-v118.webp" width="1600" height="920" fetchpriority="high" decoding="async" alt="星语输入法 v1.1.8 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 原生单行移动键盘" data-alt-zh="星语输入法 v1.1.8 五端全景预览：Windows 与 macOS 双输入框同步候选栏及 Android / iOS 原生单行移动键盘" data-alt-en="XingYu IME v1.1.8 cross-platform showcase featuring Windows/macOS dual-box preedit candidate bar and single-row native Android/iOS keyboard" data-alt-ja="星語入力 v1.1.8 クロスプラットフォーム全体プレビュー">
             </picture>
           </a>
         </figure>
@@ -110,7 +110,7 @@
           </div>
           <div>
             <dt data-zh="在线维护" data-en="Updates" data-ja="アップデート">在线维护</dt>
-            <dd id="hero-release-line" data-zh="v1.1.7 · 校验自更新 / App Store" data-en="v1.1.7 · Verified Auto-Update" data-ja="v1.1.7 · 検証済アップデート">v1.1.7 · 校验自更新 / App Store</dd>
+            <dd id="hero-release-line" data-zh="v1.1.8 · 校验自更新 / App Store" data-en="v1.1.8 · Verified Auto-Update" data-ja="v1.1.8 · 検証済アップデート">v1.1.8 · 校验自更新 / App Store</dd>
           </div>
         </dl>
       </div>
@@ -159,8 +159,8 @@
 
           <div class="mobile-sim" id="mobile-preview" hidden aria-live="polite">
             <div class="mobile-sim-top" id="mobile-sim-top">
-              <div class="mobile-sim-pre" id="mobile-sim-pre">wo'mk't</div>
               <div class="mobile-sim-cands" id="mobile-sim-cands"></div>
+              <span class="mobile-sim-chevron" id="mobile-sim-chevron" aria-hidden="true">⌄</span>
             </div>
             <div class="mobile-sim-keys" id="mobile-sim-keys" aria-hidden="true"></div>
           </div>
@@ -188,12 +188,12 @@
       <figure class="showcase-frame feature-gallery-frame">
         <div class="showcase-chrome" aria-hidden="true">
           <span class="chrome-dots"><i></i><i></i><i></i></span>
-          <span class="chrome-title" data-zh="移动端统一交互 · 人名与 U 拆字 · 高负载零丢键与跨端迁移" data-en="Unified Mobile UX · Name &amp; Radical Modes · Zero-Drop Reliability &amp; Portability" data-ja="モバイル統一設計 · 人名＆部首検索 · 高負荷ゼロ欠落＆データ移行">移动端统一交互 · 人名与 U 拆字 · 高负载零丢键与跨端迁移</span>
+          <span class="chrome-title" data-zh="移动端单字无框预测与单行顶栏 · 人名与 U 拆字 · 高负载零丢键与跨端迁移" data-en="Single-Char Borderless Mobile UX · Name &amp; Radical Modes · Zero-Drop Reliability &amp; Portability" data-ja="モバイル単字予測＆単行バー · 人名＆部首検索 · 高負荷ゼロ欠落＆データ移行">移动端单字无框预测与单行顶栏 · 人名与 U 拆字 · 高负载零丢键与跨端迁移</span>
         </div>
-        <a href="assets/showcase-features-v117.webp" target="_blank" rel="noopener">
+        <a href="assets/showcase-features-v118.webp" target="_blank" rel="noopener">
           <picture>
-            <source type="image/webp" srcset="assets/showcase-features-v117-800w.webp 800w, assets/showcase-features-v117.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
-            <img src="assets/showcase-features-v117.webp" width="1600" height="580" loading="lazy" decoding="async" alt="星语输入法 v1.1.7 三大进阶体验：移动端快捷菜单、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-zh="星语输入法 v1.1.7 三大进阶体验：移动端快捷菜单、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-en="XingYu IME v1.1.7 highlights: unified mobile quick menu, Name &amp; Shift+U radical modes, zero-drop performance and portable JSON backup" data-alt-ja="星語入力 v1.1.7 の主要強化点：モバイル統一UI・人名/部首モード・高負荷保護と移行">
+            <source type="image/webp" srcset="assets/showcase-features-v118-800w.webp 800w, assets/showcase-features-v118.webp 1600w" sizes="(max-width: 720px) calc(100vw - 32px), (max-width: 1120px) calc(100vw - 48px), 1172px">
+            <img src="assets/showcase-features-v118.webp" width="1600" height="580" loading="lazy" decoding="async" alt="星语输入法 v1.1.8 三大进阶体验：移动端单字无框预测与原生单行顶栏、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-zh="星语输入法 v1.1.8 三大进阶体验：移动端单字无框预测与原生单行顶栏、人名模式与 Shift+U 拆字、高负载零丢键与跨端备份" data-alt-en="XingYu IME v1.1.8 highlights: borderless single-char mobile predictions &amp; single-row bar, Name &amp; Shift+U radical modes, zero-drop performance and portable JSON backup" data-alt-ja="星語入力 v1.1.8 の主要強化点：モバイル単字予測＆単行バー・人名/部首モード・高負荷保護と移行">
           </picture>
         </a>
       </figure>
@@ -487,7 +487,7 @@
             </div>
             <span class="pill-primary" data-zh="推荐安装包" data-en="Recommended" data-ja="推奨">推荐安装包</span>
           </div>
-          <p class="download-meta" id="win-version">v1.1.7 · 64 位与 32 位完整支持 · 内置校验自更新</p>
+          <p class="download-meta" id="win-version">v1.1.8 · 64 位与 32 位完整支持 · 内置校验自更新</p>
           <p class="download-desc" data-zh="单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、高负载零丢键管道调度、右键任务栏「中」完整设置菜单、XingYu Studio 与全屏游戏兼容，升级与卸载自动保留个人词库。" data-en="Single-file wizard with 64-bit &amp; 32-bit registration, hardware Direct2D candidate bar, zero-key-drop high-load scheduling, taskbar right-click settings menu, XingYu Studio, fullscreen game compatibility, and SHA-256 self-updater." data-ja="単一インストーラーで64bit/32bit自動登録、Direct2D候補窓、高負荷キー落ち防止、タスクバー右クリックメニュー、XingYu Studio、SHA-256検証付き自動更新を完備。">单文件向导一键完成安装与双架构输入法注册，涵盖 Direct2D 硬件候选窗、高负载零丢键管道调度、右键任务栏「中」完整设置菜单、XingYu Studio 与全屏游戏兼容，升级与卸载自动保留个人词库。</p>
           <div class="download-actions">
             <a class="button button-primary" id="dl-win-setup" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
@@ -506,8 +506,8 @@
             </div>
             <span class="pill-subtle" id="android-badge">GitHub Releases</span>
           </div>
-          <p class="download-meta" id="android-version">v1.1.7 · arm64-v8a · 内置校验自更新</p>
-          <p class="download-desc" id="android-desc" data-zh="原生 Kotlin 输入法，配备默认顶栏联想预测、⚙ 二级快捷菜单与底行 ⚙/✨AI 键、双输入框同步预编辑、中文九宫格（T9）/ 26 键秒切、人名与 U 拆字自动切 26 键、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。" data-en="Native Kotlin IME with default top prediction bar, ⚙ quick menu &amp; bottom ⚙/✨AI key, dual-box inline preedit, 9-key T9 &amp; 26-key switching, Spacebar cursor trackpad, one-handed mode, Android 15/16 16KB compliance, and SHA-256 verified upgrades." data-ja="常駐予測バー・⚙クイックメニュー・底行⚙/✨AIキー・同時プレエディット・9キー(T9)/26キー切替・スペースカーソル・片手モードを備えた Android 15/16 (16KB) 完全対応ネイティブ IME。">原生 Kotlin 输入法，配备默认顶栏联想预测、⚙ 二级快捷菜单与底行 ⚙/✨AI 键、双输入框同步预编辑、中文九宫格（T9）/ 26 键秒切、人名与 U 拆字自动切 26 键、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。</p>
+          <p class="download-meta" id="android-version">v1.1.8 · arm64-v8a · 内置校验自更新</p>
+          <p class="download-desc" id="android-desc" data-zh="原生 Kotlin 输入法，配备原生单行顶栏（取消移动端双输入框，待上屏字母只在应用输入框显示）、无框单字连续联想预测、底行 ⚙ 二级快捷菜单与 ✨AI 键、中文九宫格（T9）/ 26 键秒切、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。" data-en="Native Kotlin IME with single-row native bar (no duplicate mobile preedit box), borderless single-char chained predictions, bottom ⚙ quick menu &amp; ✨AI key, 9-key T9 &amp; 26-key switching, Spacebar cursor trackpad, one-handed mode, Android 15/16 16KB compliance, and SHA-256 verified upgrades." data-ja="ネイティブ単行バー（重複プレエディット排除）・枠なし単字連続予測・底行⚙クイックメニュー＆✨AI・9キー(T9)/26キー切替・スペースカーソル・片手モードを備えた Android 15/16 (16KB) 完全対応 IME。">原生 Kotlin 输入法，配备原生单行顶栏（取消移动端双输入框，待上屏字母只在应用输入框显示）、无框单字连续联想预测、底行 ⚙ 二级快捷菜单与 ✨AI 键、中文九宫格（T9）/ 26 键秒切、空格滑光标与单手模式，全面适配 Android 15/16 16KB 内存页规范。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-android" href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener">
               <span data-zh="前往 Releases 获取 APK" data-en="Get APK on Releases" data-ja="Releases で APK を確認">前往 Releases 获取 APK</span>
@@ -525,7 +525,7 @@
             <span class="pill-subtle" data-zh="App Store · $0.99 买断" data-en="App Store · $0.99" data-ja="App Store · $0.99 買い切り">App Store · $0.99 买断</span>
           </div>
           <p class="download-meta" data-zh="iOS / iPadOS 16+ · 一次性买断 · 随 App Store 自动更新" data-en="iOS / iPadOS 16+ · One-Time Purchase · App Store Auto-Updates" data-ja="iOS / iPadOS 16+ · 買い切り · App Store 自動更新">iOS / iPadOS 16+ · 一次性买断 · 随 App Store 自动更新</p>
-          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一预测顶栏、⚙ 二级快捷菜单、底行 ⚙/✨AI 键、双输入框同步预编辑、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。" data-en="Universal iPhone &amp; iPad keyboard with 1:1 Android parity — default prediction bar, ⚙ quick menu, bottom ⚙/✨AI key, dual-box inline preedit, zero-jump constant header, T9/26-key, and native Apple iCloud KVS sync (no XingYu account needed, toggleable anytime). 100% offline without Allow Full Access; $0.99 one-time on App Store." data-ja="Android と 1:1 統一された予測バー・⚙クイックメニュー・底行⚙/✨AI・同時プレエディット・段差ゼロの定高ヘッダー・9キー/26キー・純正 iCloud KVS 同期を備えた汎用キーボード。フルアクセス不要でオフライン動作、App Store $0.99 買い切り。">原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一预测顶栏、⚙ 二级快捷菜单、底行 ⚙/✨AI 键、双输入框同步预编辑、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。</p>
+          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一单行无双框顶栏、无框单字连续联想预测、底行 ⚙ 二级快捷菜单与 ✨AI 键、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。" data-en="Universal iPhone &amp; iPad keyboard with 1:1 Android parity — single-row native bar with zero duplicate preedit, borderless single-char chained predictions, bottom ⚙ quick menu &amp; ✨AI key, zero-jump constant header, T9/26-key, and native Apple iCloud KVS sync (no XingYu account needed, toggleable anytime). 100% offline without Allow Full Access; $0.99 one-time on App Store." data-ja="Android と 1:1 統一された単行ネイティブバー・枠なし単字連続予測・底行⚙クイックメニュー＆✨AI・段差ゼロ定高ヘッダー・9キー/26キー・純正 iCloud KVS 同期を備えた汎用キーボード。フルアクセス不要でオフライン動作、App Store $0.99 買い切り。">原生通用键盘与 iPad 宽屏布局，与 Android 1:1 统一单行无双框顶栏、无框单字连续联想预测、底行 ⚙ 二级快捷菜单与 ✨AI 键、九宫格/26 键切换与恒定顶栏零跳动设计，内置原生 Apple iCloud 键值同步（无需星语账号，随时可关）。不开启「允许完全访问」即可 100% 离线打字；App Store $0.99 一次性买断。</p>
           <div class="download-actions">
             <a class="button button-primary" href="https://apps.apple.com/app/id6853008420" target="_blank" rel="noopener">
               <span data-zh="前往 App Store 下载" data-en="Download on App Store" data-ja="App Store で入手">前往 App Store 下载</span>
@@ -541,7 +541,7 @@
             </div>
             <span class="pill-subtle">Universal2</span>
           </div>
-          <p class="download-meta" id="mac-version">v1.1.7 · Apple Silicon &amp; Intel · Apple 公证 DMG</p>
+          <p class="download-meta" id="mac-version">v1.1.8 · Apple Silicon &amp; Intel · Apple 公证 DMG</p>
           <p class="download-desc" data-zh="原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备「星」字原生模板菜单栏图标、无焦点抢占悬浮候选窗、SwiftUI 设置中心与内置 SHA-256 + Apple 公证校验自更新，打开 DMG 一键安装即可启用。" data-en="Native InputMethodKit app for both Apple Silicon and Intel Macs, featuring a native template menu bar icon, non-activating candidate bar, SwiftUI Preferences, one-click notarized DMG installer, and verified self-updater." data-ja="Apple Silicon と Intel Mac 両対応の純正 InputMethodKit 入力メソッド。純正テンプレートアイコン、非アクティブ候補窓、SwiftUI 設定、公証済み DMG インストーラーと検証付き自動更新を備えます。">原生 InputMethodKit 输入法，单包同时支持 M 系列与 Intel Mac。配备「星」字原生模板菜单栏图标、无焦点抢占悬浮候选窗、SwiftUI 设置中心与内置 SHA-256 + Apple 公证校验自更新，打开 DMG 一键安装即可启用。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-mac" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">

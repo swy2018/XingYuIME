@@ -35,9 +35,9 @@ const SCENARIOS = {
       { text: '我明', comment: '' },
     ],
     hint: [
-      'v1.1.7 全新通用尾声母整句引擎：小鹤双拼打 womkt（全拼 jintianws）无需敲完末字韵母即出整句，且字母同步显示于应用框与候选栏。',
-      'v1.1.7 universal trailing-initial Viterbi: Xiaohe womkt or Quanpin jintianws completes full sentences immediately with dual-box inline preedit.',
-      'v1.1.7 汎用末尾子音 Viterbi：語尾の子音だけでも文全体を高精度予測し、アプリ入力欄と候補バーへ同時表示します。',
+      'v1.1.8 通用尾声母整句引擎：小鹤双拼打 womkt（全拼 jintianws）无需敲完末字韵母即出整句；桌面端保留双输入框同步，移动端切换原生单行清爽候选栏。',
+      'v1.1.8 universal trailing-initial Viterbi: Xiaohe womkt or Quanpin jintianws completes full sentences immediately — dual-box preedit on desktop, clean single-row native bar on mobile.',
+      'v1.1.8 汎用末尾子音 Viterbi：語尾子音から文全体を高精度予測。デスクトップは同時プレエディット、モバイルは単行ネイティブ候補バーで快適に。',
     ],
   },
   quanpin: {
@@ -217,7 +217,7 @@ let activeScenario = 'trailing';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.7';
+let hydratedTag = 'v1.1.8';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -442,37 +442,44 @@ function renderPlayground() {
     list.append(item);
   });
 
-  // Render live 13-skin Android/iOS unified mobile keyboard preview
+  // Render live 13-skin Android/iOS native single-row mobile keyboard preview (zero dual preedit box!)
   if (mob) {
     const shellBg = sk.fill === 'linear' ? `linear-gradient(${sk.angle}deg, ${sk.bg2}, ${sk.bg})` : sk.bg2;
     mob.style.background = shellBg;
     mob.style.borderColor = sk.border;
+    const darkIds = new Set(['aurora_mist', 'porcelain_slate_dark', 'obsidian_ink_dark', 'cyber_neon', 'high_contrast']);
+    const isDarkSkin = darkIds.has(sk.id);
     const mTop = $('#mobile-sim-top');
     if (mTop) {
-      mTop.style.background = sk.bg;
-      mTop.style.borderBottomColor = sk.divColor;
-    }
-    const mPre = $('#mobile-sim-pre');
-    if (mPre) {
-      mPre.textContent = sc.preedit;
-      mPre.style.color = sk.preedit;
+      mTop.style.background = 'transparent';
+      mTop.style.borderBottomColor = 'transparent';
     }
     const mCands = $('#mobile-sim-cands');
     if (mCands) {
       mCands.replaceChildren();
+      const hiBg = sk.id === 'high_contrast'
+        ? sk.hBg
+        : isDarkSkin
+          ? 'rgb(255 255 255 / 0.16)'
+          : '#ffffff';
+      const hiText = sk.id === 'high_contrast' ? sk.hText : sk.text;
       sc.cands.forEach((c, i) => {
         const chip = document.createElement('span');
         chip.className = `mobile-sim-cand${i === 0 ? ' is-active' : ''}`;
         chip.textContent = c.text;
         if (i === 0) {
-          chip.style.background = sk.hBg;
-          chip.style.color = sk.hText;
-          chip.style.borderColor = sk.hBorder;
+          chip.style.background = hiBg;
+          chip.style.color = hiText;
+          chip.style.borderColor = 'transparent';
         } else {
           chip.style.color = sk.text;
         }
         mCands.append(chip);
       });
+    }
+    const mChevron = $('#mobile-sim-chevron');
+    if (mChevron) {
+      mChevron.style.color = sk.text;
     }
     const mKeys = $('#mobile-sim-keys');
     if (mKeys) {
@@ -604,7 +611,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.7';
+      : 'v1.1.8';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

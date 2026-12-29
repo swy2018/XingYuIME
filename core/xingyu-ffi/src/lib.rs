@@ -789,16 +789,19 @@ pub extern "C" fn xingyu_candidate_action(
                     true
                 };
                 let schema_ok = sc.is_empty() || sc == core.builtin.current_schema_id();
+                let active_preds = core.builtin.next_word_predictions(&core.settings);
+                let pred_allowed = active_preds.iter().any(|p| p == trimmed)
+                    || (active_preds.is_empty()
+                        && core
+                            .builtin
+                            .is_valid_starter_prediction(&core.settings, trimmed));
                 let valid = rev_ok
                     && core.rime.is_none()
+                    && !core.is_special_mode_active()
                     && !core.builtin.is_composing()
                     && schema_ok
                     && !trimmed.is_empty()
-                    && core
-                        .builtin
-                        .next_word_predictions(&core.settings)
-                        .iter()
-                        .any(|p| p == trimmed);
+                    && pred_allowed;
                 let ok = if valid {
                     let learn = core.settings.input.learn_freq;
                     let learn_nw = core.settings.input.learn_new_word;
@@ -3296,11 +3299,76 @@ mod ffi_round1_tests {
         let sc_cn = CString::new("wanxiang_pro").unwrap();
         let sc_ja = CString::new("jaroomaji").unwrap();
 
+        // F02: Idle empty state accepts allowlisted starter ("我") -> chains single-char predictions,
+        // while still rejecting arbitrary non-starter words!
+        let w_arbitrary = CString::new("随机非法词").unwrap();
+        let bad_idle = take_json(xingyu_candidate_action(
+            h,
+            act_pc.as_ptr(),
+            sc_cn.as_ptr(),
+            empty.as_ptr(),
+            w_arbitrary.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
+        assert_eq!(bad_idle["ok"], false, "F02 must reject non-starter word in idle state");
+        let w_starter = CString::new("我").unwrap();
+        let starter_ok = take_json(xingyu_candidate_action(
+            h,
+            act_pc.as_ptr(),
+            sc_cn.as_ptr(),
+            empty.as_ptr(),
+            w_starter.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
+        assert_eq!(starter_ok["ok"], true, "F02 must accept allowlisted starter '我': {starter_ok}");
+        let starter_preds: Vec<String> = starter_ok["snapshot"]["next_word_predictions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(
+            starter_preds.len() >= 6 && &starter_preds[..6] == ["的", "也", "在", "是", "们", "不"],
+            "F02 starter commit '我' must immediately chain single-char predictions: {starter_preds:?}"
+        );
+        // Clear predictions before proceeding to special-mode & composition tests
+        let _ = take_json(xingyu_candidate_action(
+            h,
+            act_cp.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
+            0,
+            empty.as_ptr(),
+        ));
+
+        // F02: Name Mode (6) & Radical Mode (7) use special_mode even when builtin.is_composing() is false;
+        // predict_commit MUST reject starter commits in both special modes!
+        for mode_cmd in [6, 7] {
+            let _ = take_json(xingyu_toggle_mode(h, mode_cmd));
+            let bad_special = take_json(xingyu_candidate_action(
+                h,
+                act_pc.as_ptr(),
+                sc_cn.as_ptr(),
+                empty.as_ptr(),
+                w_starter.as_ptr(),
+                1,
+                empty.as_ptr(),
+            ));
+            assert_eq!(
+                bad_special["ok"], false,
+                "F02 must reject predict_commit while special_mode {mode_cmd} is active"
+            );
+            let _ = take_json(xingyu_toggle_mode(h, mode_cmd));
+        }
+
         // Compose "nihao" and verify FF02 rejects predict_commit while composing!
         for b in b"nihao" {
             let _ = take_json(xingyu_process_key(h, *b as c_int, 0));
         }
-        let w_fake = CString::new("请问").unwrap();
+        let w_fake = CString::new("吗").unwrap();
         let bad_while_comp = take_json(xingyu_candidate_action(
             h,
             act_pc.as_ptr(),

@@ -2047,6 +2047,10 @@ impl XingYuCore {
         }
     }
 
+    pub fn is_special_mode_active(&self) -> bool {
+        !matches!(self.special_mode, special_modes::SpecialOverlayMode::None)
+    }
+
     fn active_raw_input(&self) -> String {
         self.rime
             .as_ref()
@@ -5372,17 +5376,25 @@ mod grapheme_tests {
         let (_, idle_snap) = core.snapshot_atomic();
         let preds = idle_snap.unwrap().next_word_predictions;
         assert!(
-            preds.iter().any(|p| p == "请问" || p == "吗" || p == "呀"),
-            "expected next-word predictions after '你好', got {preds:?}"
+            preds.iter().all(|p| p.chars().count() == 1),
+            "Chinese predictions must be single characters only, got {preds:?}"
         );
-        // Commit a predicted word ("请问") and verify chained predictions update!
-        let next_w = core.builtin.commit_predicted_word("请问", true, true);
-        assert_eq!(next_w, "请问");
+        assert!(
+            preds.iter().any(|p| p == "吗" || p == "呀" || p == "请"),
+            "expected single-char next predictions after '你好', got {preds:?}"
+        );
+        // Commit a predicted character ("我") and verify chained single-char predictions update!
+        let next_w = core.builtin.commit_predicted_word("我", true, true);
+        assert_eq!(next_w, "我");
         let (_, chain_snap) = core.snapshot_atomic();
         let chain_preds = chain_snap.unwrap().next_word_predictions;
         assert!(
-            chain_preds.iter().any(|p| p == "一下" || p == "这个"),
-            "expected chained predictions after '请问', got {chain_preds:?}"
+            chain_preds.iter().all(|p| p.chars().count() == 1),
+            "chained Chinese predictions must be single characters only, got {chain_preds:?}"
+        );
+        assert!(
+            chain_preds.iter().any(|p| p == "的" || p == "们" || p == "在"),
+            "expected chained single-char predictions after '我', got {chain_preds:?}"
         );
         // Idle Backspace clears prediction context cleanly
         let _ = core.process_key_mapped(0xFF08, 0);
@@ -5551,15 +5563,23 @@ mod grapheme_tests {
             !cn_preds.iter().any(|p| p.contains("しました")),
             "PR01 leaked Japanese prediction in CN mode: {cn_preds:?}"
         );
-        assert!(cn_preds.iter().any(|p| p == "一下" || p == "了"), "CN 了解 preds: {cn_preds:?}");
+        assert!(
+            cn_preds.iter().all(|p| p.chars().count() == 1),
+            "CN predictions must be single chars: {cn_preds:?}"
+        );
+        assert!(cn_preds.iter().any(|p| p == "一" || p == "了"), "CN 了解 preds: {cn_preds:?}");
 
-        // PR02: Traditional Chinese commits ('請問', '我們', '天氣') retain predictions in Traditional
+        // PR02: Traditional Chinese commits ('請問', '我們', '天氣') retain single-char predictions in Traditional
         core.toggle_mode(1); // enter Taiwan Traditional
         core.builtin.record_external_commit("請問", true, true);
         let tw_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
         assert!(
-            tw_preds.iter().any(|p| p == "這個" || p == "一下"),
-            "PR02 missing Traditional predictions for 請問: {tw_preds:?}"
+            tw_preds.iter().all(|p| p.chars().count() == 1),
+            "TW predictions must be single chars: {tw_preds:?}"
+        );
+        assert!(
+            tw_preds.iter().any(|p| p == "這" || p == "一" || p == "現"),
+            "PR02 missing Traditional single-char predictions for 請問: {tw_preds:?}"
         );
         core.toggle_mode(1); // back to Simplified
 
@@ -5696,10 +5716,19 @@ mod grapheme_tests {
         );
         core.clear_composition_and_history();
         core.toggle_mode(1); // back to CN
-        // PR03: CN 星野 predictions must NOT contain Japanese kana/kanji
+        // PR03: CN 星野 predictions must NOT contain Japanese kana or kanji from JA bigrams (`絵里香` / `えりか`)
         core.builtin.record_external_commit("星野", true, true);
         let cn_xy = core.snapshot_atomic().1.unwrap().next_word_predictions;
-        assert!(!cn_xy.iter().any(|w| w == "絵里香" || w == "えりか"), "PR03 leaked JA into CN preds: {cn_xy:?}");
+        assert!(
+            !cn_xy.iter().any(|w| {
+                w == "絵"
+                    || w == "え"
+                    || w == "絵里香"
+                    || w == "えりか"
+                    || w.chars().any(|c| (0x3040..=0x30FF).contains(&(c as u32)))
+            }),
+            "PR03 leaked JA into CN preds: {cn_xy:?}"
+        );
         // PR04: Idle half-width ASCII '.' in ascii_punct mode must clear predictions and bump revision
         core.toggle_mode(3); // ascii_punct ON first
         core.builtin.record_external_commit("你好", true, true);
@@ -5718,7 +5747,15 @@ mod grapheme_tests {
         let (_, br_c) = core.process_key_mapped(b'[' as i32, 0);
         assert_eq!(br_c.as_deref(), Some("我"));
         let after_br_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
-        assert!(!after_br_preds.iter().any(|p| p == "请问"), "PR05 kept stale pre-bracket predictions: {after_br_preds:?}");
+        assert_eq!(
+            after_br_preds.first().map(|s| s.as_str()),
+            Some("的"),
+            "PR05 did not switch predictions to '我' context: {after_br_preds:?}"
+        );
+        assert!(
+            !after_br_preds.iter().any(|p| p == "吗" || p == "请问"),
+            "PR05 kept stale pre-bracket '你好' predictions: {after_br_preds:?}"
+        );
 
         // AND13: AI transport policy rejects public plain HTTP with Bearer token, allows LAN/loopback & HTTPS
         assert!(crate::ai_client::validate_ai_endpoint_transport("http://api.example.com/v1/convert", "sk-secret").is_err());
