@@ -33,6 +33,17 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         ("jbtmw", "今天我"),
         ("jbtmwju", "今天晚上"),
         ("woxlq", "我想去"),
+        ("sjbderui", "三百二十"),
+        ("sjbderuiwu", "三百二十五"),
+        ("sjbdqiuiwu", "三百七十五"),
+        ("sjbdjquiba", "三百九十八"),
+        ("yiqmlkbaui", "一千零八十"),
+        ("llwjwuqmsjbd", "两万五千三百"),
+        ("womdlesjbderuige", "我买了三百二十个"),
+        ("erui", "而是"),
+        ("qiui", "其实"),
+        ("jqui", "就是"),
+        ("yiqm", "以前"),
         ("nihcm", "你好吗"),
         ("wobuu", "我不是"),
         ("wobuv", "我不知"),
@@ -59,7 +70,7 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         ("mkt", "明天"),
         ("zot", "昨天"),
         ("daj", "大家"),
-        ("womkxz", "我明"),
+        ("womkxz", "我名"),
         ("github", "GitHub"),
         ("vscode", "VS Code"),
         ("qwerty", "qwerty"),
@@ -336,10 +347,11 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
     assert_eq!(after_rad.mode_badge, "拆", "toggle_mode(3/5) must preserve Radical Mode");
     assert_eq!(after_rad.raw_input, "Umu", "toggle_mode(3/5) must preserve Radical Mode input");
 
-    // Mobile Chinese predictions must strictly be single characters (字, never multi-char phrases 词),
-    // even after committing a multi-char bigram like `我` -> `明天`!
-    let fresh_dir = std::env::temp_dir().join(format!("xy_pred_char_{}", uuid::Uuid::new_v4()));
+    // Contextual post-input predictions allow BOTH natural phrases/words AND single chars using FULL preceding context
+    // (while zero-input empty editor stays empty so mobile clients display strictly single-char starters!)
+    let fresh_dir = std::env::temp_dir().join(format!("xy_pred_ctx_{}", uuid::Uuid::new_v4()));
     let mut fresh_core = XingYuCore::open(&fresh_dir).unwrap();
+    // 1. Learned phrase bigram (`我` -> `明天`) survives naturally in post-input predictions
     fresh_core.builtin.record_external_commit("我", true, true);
     fresh_core.builtin.record_external_commit("明天", true, true);
     fresh_core.builtin.record_external_commit("我", true, true);
@@ -347,15 +359,44 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         .snapshot()
         .expect("idle snapshot after 我")
         .next_word_predictions;
-    assert!(wo_preds.len() >= 10, "expected >=10 single-char predictions after 我, got {wo_preds:?}");
+    assert!(wo_preds.len() >= 8, "expected >=8 contextual predictions after 我, got {wo_preds:?}");
     assert!(
-        wo_preds.iter().all(|p| p.chars().count() == 1),
-        "Chinese predictions must contain ONLY single chars (no multi-char words like 明天): {wo_preds:?}"
+        wo_preds.iter().any(|p| p == "明天") && wo_preds.iter().any(|p| p == "的") && wo_preds.iter().any(|p| p == "们"),
+        "post-input predictions after 我 should allow both learned/curated words & single chars: {wo_preds:?}"
     );
-    assert_eq!(
-        &wo_preds[..6],
-        &["的", "也", "在", "是", "们", "不"],
-        "unexpected natural single-char predictions after 我: {wo_preds:?}"
+    // 2. Full-clause address context (`三区11号楼二` -> `楼`, `单元`, `号`, `层`, `会议室`, NOT just bare `二`)
+    assert!(fresh_core.builtin.set_editor_context("三区11号楼二"));
+    let addr_preds = fresh_core
+        .snapshot()
+        .expect("snapshot after 三区11号楼二")
+        .next_word_predictions;
+    assert!(
+        addr_preds.iter().any(|p| p == "楼")
+            && addr_preds.iter().any(|p| p == "单元")
+            && addr_preds.iter().any(|p| p == "号")
+            && addr_preds.iter().any(|p| p == "层")
+            && addr_preds.iter().any(|p| p == "会议室"),
+        "contextual predictions for `三区11号楼二` missed building words: {addr_preds:?}"
+    );
+    // 3. Lexicon 2-char phrase prefix completion (`人工` -> `智能`)
+    assert!(fresh_core.builtin.set_editor_context("人工智能的发展，人工"));
+    let ai_ctx_preds = fresh_core
+        .snapshot()
+        .expect("snapshot after 人工")
+        .next_word_predictions;
+    assert!(
+        ai_ctx_preds.iter().any(|p| p == "智能"),
+        "2-char lexicon prefix completion `人工` missed `智能`: {ai_ctx_preds:?}"
+    );
+    // 4. Sentence-ending punctuation clears context -> empty (so mobile shows zero-input single-char starters!)
+    assert!(fresh_core.builtin.set_editor_context("好的。"));
+    assert!(
+        fresh_core
+            .snapshot()
+            .expect("snapshot after sentence end")
+            .next_word_predictions
+            .is_empty(),
+        "sentence-ending punctuation must reset to zero-input state"
     );
     // L02: CJK Extension A (`㐀`, U+3400) single-char learned bigram must be accepted
     fresh_core.builtin.record_external_commit("我", true, true);
@@ -369,7 +410,7 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         ext_a_preds.iter().any(|p| p == "㐀"),
         "L02 dropped CJK Extension A single-char prediction '㐀': {ext_a_preds:?}"
     );
-    // L01: Traditional Chinese compound-context conversion before single-char truncation (`所以`+`干脆` -> `乾`)
+    // L01: Traditional Chinese compound-context conversion (`所以`+`干脆` -> `乾脆`, `三區11號樓二` -> `單元`/`會議室`)
     fresh_core.toggle_mode(1); // enable TW Traditional
     fresh_core.builtin.record_external_commit("所以", true, true);
     fresh_core.builtin.record_external_commit("干脆", true, true);
@@ -379,11 +420,167 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
         .expect("TW idle snapshot after 所以")
         .next_word_predictions;
     assert!(
-        tw_gan_preds.iter().any(|p| p == "乾") && !tw_gan_preds.iter().any(|p| p == "干"),
-        "L01 failed compound-context TW conversion (所以+干脆 -> 乾): {tw_gan_preds:?}"
+        tw_gan_preds.iter().any(|p| p == "乾脆") && !tw_gan_preds.iter().any(|p| p.contains('干')),
+        "L01 failed compound-context TW phrase conversion (所以+干脆 -> 乾脆): {tw_gan_preds:?}"
+    );
+    assert!(fresh_core.builtin.set_editor_context("三區11號樓二"));
+    let tw_addr_preds = fresh_core
+        .snapshot()
+        .expect("TW snapshot after 三區11號樓二")
+        .next_word_predictions;
+    assert!(
+        tw_addr_preds.iter().any(|p| p == "單元") && tw_addr_preds.iter().any(|p| p == "會議室"),
+        "TW contextual predictions for `三區11號樓二` missed `單元`/`會議室`: {tw_addr_preds:?}"
     );
     drop(fresh_core);
     let _ = std::fs::remove_dir_all(&fresh_dir);
+
+    // Track A & C regression tests: mixed CN+EN, tech literals, V-Magic, Kaomoji, PUNC02 auto-commit, PII scrubber
+    core.settings.input.input_mode = "shuangpin".into();
+    core.settings.input.shuangpin_scheme = "xiaohe".into();
+    core.settings.hotkeys.page_comma_period = false;
+    core.apply_runtime_options(Some(false));
+
+    for (inp, expect) in [
+        ("Docker", "Docker"),
+        ("RTX5080", "RTX5080"),
+        ("zdDockerliujirivi", "在Docker里"),
+        ("tnuiMacBookbcco", "调试MacBook报错"),
+        ("mdletdMacheiPad", "买了台Mac和iPad"),
+    ] {
+        let (_, cands) = feed_and_get(&mut core, inp);
+        assert!(
+            cands.first().map(|s| s.contains(expect)).unwrap_or(false),
+            "mixed/tech '{inp}' expected '{expect}', got {:?}",
+            cands.iter().take(4).collect::<Vec<_>>()
+        );
+    }
+
+    // PUNC02 smart punctuation auto-commit while composing
+    core.clear_composition_and_history();
+    for ch in "nihc".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let (handled_comma, commit_comma) = core.process_key_mapped(b',' as i32, 0);
+    assert!(handled_comma);
+    assert_eq!(commit_comma.as_deref(), Some("你好，"));
+
+    // F03: Common Chinese pinyin words (`you`, `name`, `mama`) must NOT be hijacked into URL passthrough on `.` or `-`
+    core.settings.input.input_mode = "quanpin".into();
+    core.apply_runtime_options(Some(false));
+    core.clear_composition_and_history();
+    for ch in "you".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let (h_dot, c_dot) = core.process_key_mapped(b'.' as i32, 0);
+    assert!(h_dot);
+    assert_eq!(c_dot.as_deref(), Some("有。"), "F03: you. must auto-commit Chinese, not raw URL");
+
+    core.clear_composition_and_history();
+    for ch in "name".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let (h_ndot, c_ndot) = core.process_key_mapped(b'.' as i32, 0);
+    assert!(h_ndot);
+    assert_eq!(c_ndot.as_deref(), Some("那么。"), "F03: name. must auto-commit Chinese, not raw URL");
+
+    // F04: Mid-sentence lower-camel brands in Quanpin (`mailetaiMacheiPad`, `gengxiniPadbanben`)
+    let (_, qp_mac) = feed_and_get(&mut core, "mailetaiMacheiPad");
+    assert_eq!(
+        qp_mac.first().map(|s| s.as_str()),
+        Some("买了台Mac和iPad"),
+        "F04 Quanpin lower-camel brand failed: {qp_mac:?}"
+    );
+    let (_, qp_ipad) = feed_and_get(&mut core, "gengxiniPadbanben");
+    assert_eq!(
+        qp_ipad.first().map(|s| s.as_str()),
+        Some("更新iPad版本"),
+        "F04 Quanpin gengxiniPadbanben failed: {qp_ipad:?}"
+    );
+
+    // F05 + R02: Mixed CN+EN containing tech tokens (`woysC++xpddma`, `uiyskkjpjmControl+c`) must NOT
+    // trigger `is_raw_passthrough` or swallow `.` / `1`!
+    core.settings.input.input_mode = "shuangpin".into();
+    core.settings.input.shuangpin_scheme = "xiaohe".into();
+    core.apply_runtime_options(Some(false));
+    let (_, cpp_mix) = feed_and_get(&mut core, "woysC++xpddma");
+    assert_eq!(
+        cpp_mix.first().map(|s| s.as_str()),
+        Some("我用C++写代码"),
+        "F05 mixed C++ short-circuited to raw_url: {cpp_mix:?}"
+    );
+    assert!(
+        !core.snapshot().unwrap().is_raw_passthrough,
+        "R02: woysC++xpddma must NOT set is_raw_passthrough=true"
+    );
+    let (h_cpp_dot, c_cpp_dot) = core.process_key_mapped(b'.' as i32, 0);
+    assert!(h_cpp_dot);
+    assert_eq!(c_cpp_dot.as_deref(), Some("我用C++写代码。"), "R02: . after mixed C++ must auto-commit Chinese+。");
+
+    let (_, ctrl_mix) = feed_and_get(&mut core, "uiyskkjpjmControl+c");
+    assert_eq!(
+        ctrl_mix.first().map(|s| s.as_str()),
+        Some("使用快捷键Control+c"),
+        "F05 mixed Control+c failed: {ctrl_mix:?}"
+    );
+    assert!(
+        !core.snapshot().unwrap().is_raw_passthrough,
+        "R02: uiyskkjpjmControl+c must NOT set is_raw_passthrough=true"
+    );
+    let (h_ctrl_1, c_ctrl_1) = core.process_key_mapped(b'1' as i32, 0);
+    assert!(h_ctrl_1);
+    assert_eq!(c_ctrl_1.as_deref(), Some("使用快捷键Control+c"), "R02: digit 1 must select candidate #1");
+
+    // R01: Mobile editor_context must clear immediately in ephemeral/password fields
+    core.clear_composition_and_history();
+    let _ = core.builtin.set_editor_context("三区11号楼二");
+    assert!(!core.snapshot().unwrap().next_word_predictions.is_empty());
+    core.set_ephemeral_no_learn(true);
+    assert!(
+        core.snapshot().unwrap().next_word_predictions.is_empty(),
+        "R01: ephemeral/password field must NEVER leak editor_context predictions"
+    );
+    core.set_ephemeral_no_learn(false);
+
+    // R05: Kaomoji ASCII pinyin/keyword filtering works (`kaixin`, `shrug`)
+    core.clear_composition_and_history();
+    core.toggle_mode(9);
+    for ch in "kaixin".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let kao_kx = core.snapshot().unwrap();
+    assert!(!kao_kx.candidates.is_empty(), "R05: Kaomoji ASCII filter 'kaixin' returned empty");
+    core.toggle_mode(9);
+
+    // V-Magic mode (Quanpin idle `v` -> RMB / math / date)
+    core.settings.input.input_mode = "quanpin".into();
+    core.apply_runtime_options(Some(false));
+    core.clear_composition_and_history();
+    let (_, vcands) = feed_and_get(&mut core, "v123");
+    assert!(
+        vcands.iter().any(|c| c.contains("壹佰贰拾叁")),
+        "V-Magic v123 missing RMB uppercase: {vcands:?}"
+    );
+    let (_, vmath) = feed_and_get(&mut core, "v2+3*4");
+    assert!(
+        vmath.iter().any(|c| c == "14"),
+        "V-Magic v2+3*4 missing 14: {vmath:?}"
+    );
+    // Kaomoji mode via toggle_mode(9)
+    core.clear_composition_and_history();
+    core.toggle_mode(9);
+    let kao_snap = core.snapshot().expect("snapshot in Kaomoji mode");
+    assert_eq!(kao_snap.mode_badge, "颜");
+    assert!(!kao_snap.candidates.is_empty());
+    core.toggle_mode(9);
+
+    // PII / secret scrubber before AI upload (F09: keys + 11-digit mobile + email)
+    assert!(xingyu_core::ai_client::contains_sensitive_secret("sk-1234567890abcdef12345678"));
+    assert!(xingyu_core::ai_client::contains_sensitive_secret("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(xingyu_core::ai_client::contains_sensitive_secret("联系我 13812345678"));
+    assert!(xingyu_core::ai_client::contains_sensitive_secret("mail user@example.com"));
+    assert!(!xingyu_core::ai_client::contains_sensitive_secret("womingtianqubeijing"));
+    assert!(!xingyu_core::ai_client::contains_sensitive_secret("RTX5080和2026年"));
 
     drop(core);
     let _ = std::fs::remove_dir_all(&dir);

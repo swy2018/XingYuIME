@@ -103,7 +103,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.8"
+    private var cachedAppVersion: String = "1.1.9"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -1093,13 +1093,13 @@ class MainActivity : AppCompatActivity() {
         setupCard.addView(tryEdit)
         contentContainer.addView(setupCard)
 
-        // 1.5 Mobile Layout & Touch Feel Card (iOS / Gboard flagship essentials)
+        // 1.5 Mobile Layout & Touch Feel Card (system-grade mobile keyboard essentials)
         val inputObj = settingsJson.optJSONObject("input") ?: JSONObject().also { settingsJson.put("input", it) }
         val mobileLayout = inputObj.optString("mobile_layout", "qwerty")
         val kbHeight = inputObj.optString("keyboard_height", "normal")
         val oneHanded = inputObj.optString("one_handed_mode", "off")
 
-        val layoutCard = makeCard("键盘布局与触控手感（对标系统原生键盘）")
+        val layoutCard = makeCard("键盘布局与系统级触控手感")
         layoutCard.addView(makeSubtitle("中文输入布局（英语、日语与密码框自动保持 26 键，键盘工具栏亦可一键切换）："))
         val layoutRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1156,7 +1156,7 @@ class MainActivity : AppCompatActivity() {
         }
         layoutCard.addView(handRow)
 
-        layoutCard.addView(makeSwitchRow("输入预测（空闲顶栏单字联想）", inputObj.optBoolean("next_word_prediction", true)) { v ->
+        layoutCard.addView(makeSwitchRow("智能联想预测（按前文预测下一字/词）", inputObj.optBoolean("next_word_prediction", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("next_word_prediction", v)
@@ -1186,7 +1186,7 @@ class MainActivity : AppCompatActivity() {
                     .put("key_popup_preview", v)
             }
         })
-        layoutCard.addView(makeSubtitle("提示：空闲时左右滑动空格键可精细移动光标；长按顶行字母 Q–P 可直接输入数字 1–0。"))
+        layoutCard.addView(makeSubtitle("提示：候选栏右端「⌄」可展开无限滚动候选页；空闲时左右滑动空格键可精细移动光标；长按顶行字母 Q–P 可直接输入数字 1–0。"))
         contentContainer.addView(layoutCard)
 
         // 2. Quanpin vs Shuangpin Card
@@ -2031,7 +2031,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderAiTab() {
         val aiObj = settingsJson.optJSONObject("ai") ?: JSONObject().also { settingsJson.put("ai", it) }
         val card = makeCard("中·英·日 AI 混输（按需显式触发）")
-        card.addView(makeSubtitle("平时打字绝不自动联网；仅在主动点击候选栏「✨AI」时，才将当前拼音串发送到您配置的兼容星语转换协议（POST /v1/convert）的本机或私有 NAS 推理网关。"))
+        card.addView(makeSubtitle("平时打字绝不自动联网；仅在主动点击底行「AI」功能键时，才将当前拼音串发送到您配置的星语网关（/v1/convert）、OpenAI 兼容接口（/v1/chat/completions）或 Ollama 本地接口（自动过滤密钥与敏感信息）。"))
 
         // AND13b-1: Gate BOTH the ai.enabled consent toggle AND the endpoint/token form behind a valid
         // non-null settingsAccountKey AND idle migration state so toggling during migration or unknown state
@@ -2070,7 +2070,8 @@ class MainActivity : AppCompatActivity() {
         // AND13C + AND13C-1: Bind unsaved draft token strictly to a valid http(s) origin when normalized token changes!
         var draftTokenBoundOrigin = extractBindableOrigin(aiObj.optString("endpoint_url"))
         var lastNormalizedDraftToken = savedToken.trim()
-        val urlInput = makeFieldInput("AI 推理接口地址（如 http://192.168.1.10:18790/v1/convert）", aiObj.optString("endpoint_url"))
+        val urlInput = makeFieldInput("AI 推理接口地址（星语 /v1/convert · OpenAI · Ollama）", aiObj.optString("endpoint_url"))
+        val modelInput = makeFieldInput("模型名称（OpenAI / Ollama 必填，星语网关可留空）", aiObj.optString("model_name"))
         val tokenInput = makeFieldInput("API Token（可选，仅本地保存绝不同步）", savedToken, password = true)
         val timeoutInput = makeFieldInput("请求超时上限（毫秒，默认 2500，范围 500–15000）", aiObj.optInt("timeout_ms", 2500).toString()).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
@@ -2090,7 +2091,13 @@ class MainActivity : AppCompatActivity() {
         })
         val statusTv = makeSubtitle("")
 
+        card.addView(makeSwitchRow("触发 AI 时附带本机最近 32 字前文（默认关，本地脱敏）", aiObj.optBoolean("send_context", false)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }).put("send_context", v)
+            }
+        })
         card.addView(urlInput)
+        card.addView(modelInput)
         card.addView(tokenInput)
         card.addView(timeoutInput)
 
@@ -2101,6 +2108,7 @@ class MainActivity : AppCompatActivity() {
         fun setAiButtonsEnabled(enabled: Boolean) {
             aiOpInFlight = !enabled
             urlInput.isEnabled = enabled
+            modelInput.isEnabled = enabled
             tokenInput.isEnabled = enabled
             timeoutInput.isEnabled = enabled
             saveBtnRef?.isEnabled = enabled
@@ -2124,6 +2132,7 @@ class MainActivity : AppCompatActivity() {
             val expectedAcct: String = formAccountKey
             val startRevokeGen = XingYuCoreHolder.currentAiRevokeGen()
             val newUrl = urlInput.text.toString().trim()
+            val newModelName = modelInput.text.toString().trim()
             val newOrigin = extractEndpointOrigin(newUrl)
             val rawToken = tokenInput.text.toString().trim()
             val parsedTimeoutMs = (timeoutInput.text.toString().trim().toIntOrNull() ?: 2500).coerceIn(500, 15000)
@@ -2206,6 +2215,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 liveAi.put("endpoint_url", newUrl)
+                liveAi.put("model_name", newModelName)
                 liveAi.put("api_token", effectiveToken)
                 liveAi.put("timeout_ms", parsedTimeoutMs)
                 val savedOk = runCatching { XingYuNative.updateSettingsJson(h, liveSettings.toString()) == 1 }.getOrDefault(false)
@@ -2307,7 +2317,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.8"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.9"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -2787,7 +2797,8 @@ class MainActivity : AppCompatActivity() {
         // 3. Privacy & Open-Source Statement Card
         val card = makeCard("隐私保护与开源声明")
         card.addView(makeSubtitle(
-            "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、联想词预测、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
+            "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、智能上下文联想、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
+                "• 本地上下文预测边界：仅在普通文本输入框且您开启「智能联想预测」时，键盘会在本机内存中临时读取光标前最多 32 个字符用于生成下一字/词预测，绝不落盘、绝不上传；密码、邮箱、网址与数字输入框自动屏蔽。\n\n" +
                 "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输，且自动切回 26 键安全直输。\n\n" +
                 "• 按需联网：仅当您主动配置并开启「AI 混输」（含手动点击「检测连通性」）、下载专业扩展词库或手动「检查更新」时，才会发起网络请求。AI 密钥仅存于本机不参与同步，公网接口强制要求 HTTPS 才发送密钥，局域网自定义 HTTP 接口请仅在可信内网中使用。\n\n" +
                 "• 许可与分发：Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断，支持 Apple 原生 iCloud 同步）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"

@@ -31,7 +31,7 @@ struct MacSettingsView: View {
     @State private var learnFreq: Bool = true
     @State private var learnNewWord: Bool = true
     @State private var brandCaseAutocorrect: Bool = true
-    @State private var smartPunct: Bool = false
+    @State private var smartPunct: Bool = true
     @State private var pairCompletion: Bool = false
     @State private var urlEmailCompletion: Bool = true
     @State private var partialCommitBrackets: Bool = true
@@ -43,9 +43,10 @@ struct MacSettingsView: View {
     @State private var shiftCommitAscii: Bool = true
     @State private var enterKeyBehavior: String = "commit_raw"
     @State private var secondThirdCandKey: String = "none"
-    @State private var pageCommaPeriod: Bool = true
+    @State private var pageCommaPeriod: Bool = false
     @State private var pageMinusEqual: Bool = true
     @State private var pageBrackets: Bool = false
+    @State private var pageMouseWheel: Bool = true
 
     // 3. Appearance & Skins (fixes Dark Mode light-skin lockout + full layout controls)
     @State private var themeId: String = "porcelain_slate_light"
@@ -77,6 +78,8 @@ struct MacSettingsView: View {
     // 5. AI & Per-App Compatibility
     @State private var aiEnabled: Bool = false
     @State private var aiTimeoutMs: Double = 8000
+    @State private var aiModelName: String = ""
+    @State private var aiSendContext: Bool = false
     @State private var draftAiUrl: String = ""
     @State private var draftAiToken: String = ""
     @State private var lastNormalizedDraftToken: String = ""
@@ -324,6 +327,8 @@ struct MacSettingsView: View {
                 Toggle("方括号（[ ]）翻页（需关闭上方「以词定字」）", isOn: $pageBrackets)
                     .disabled(partialCommitBrackets)
                     .onChange(of: pageBrackets) { _ in persistSettings() }
+                Toggle("候选窗鼠标滚轮翻页", isOn: $pageMouseWheel)
+                    .onChange(of: pageMouseWheel) { _ in persistSettings() }
 
                 Picker("第二、三候选词快捷键", selection: $secondThirdCandKey) {
                     Text("无（仅数字键 1–9）").tag("none")
@@ -334,8 +339,10 @@ struct MacSettingsView: View {
 
             Section("星语全平台统一内置快捷键") {
                 shortcutRow("Tab", "AI 混输改写（需先在「AI 与应用」页启用）")
-                shortcutRow("Ctrl + Shift + R", "类搜狗人名模式（百家姓+人名用字，全拼/双拼通用，选定自动记忆）")
+                shortcutRow("Ctrl + Shift + R", "智能人名模式（百家姓+人名用字，全拼/双拼通用，选定自动记忆）")
                 shortcutRow("Shift + U（空闲时）", "拆字与五笔画反查（附读音注释；连打 USB/UI 等大写自动直出英文）")
+                shortcutRow("v + 数字/算式（全拼空闲时）", "V 模式万能输入（人民币大写、算式求值、日期时间、罗马数字）")
+                shortcutRow("Ctrl + Shift + E", "颜文字与快捷表情选择器")
                 shortcutRow("Ctrl + C（组词中）", "临时展开 / 收起拆字提示（平时不干扰复制）")
                 shortcutRow("Ctrl + Shift + F", "切换台湾正体中文")
                 shortcutRow("Ctrl + Shift + J", "切换完整日语模式（组词时 F6–F10 转换假名与全半角）")
@@ -690,11 +697,14 @@ struct MacSettingsView: View {
             Section("中·英·日 AI 混输（按需 Tab 触发 · 默认关闭零联网）") {
                 Toggle("启用 Tab 键触发 AI 混输", isOn: $aiEnabled)
                     .onChange(of: aiEnabled) { _ in persistSettings() }
-                TextField("推理接口地址（自托管 NAS / Ollama / OpenAI 兼容）", text: $draftAiUrl)
+                TextField("推理接口地址（支持 /v1/convert · OpenAI /chat/completions · Ollama）", text: $draftAiUrl)
                     .disabled(aiBusy)
                     .onChange(of: draftAiUrl) { _ in
                         if !isLoading { aiDraftEditGen &+= 1 }
                     }
+                TextField("模型名称（OpenAI / Ollama 协议必填，如 qwen2.5:7b / gpt-4o-mini）", text: $aiModelName)
+                    .disabled(aiBusy)
+                    .onChange(of: aiModelName) { _ in persistSettings() }
                 SecureField("API Token（仅本地保存）", text: $draftAiToken)
                     .disabled(aiBusy)
                     .onChange(of: draftAiToken) { newVal in
@@ -709,6 +719,8 @@ struct MacSettingsView: View {
                             }
                         }
                     }
+                Toggle("发送近 32 字本机已上屏上文提升 AI 语义准确度（默认关，本地脱敏）", isOn: $aiSendContext)
+                    .onChange(of: aiSendContext) { _ in persistSettings() }
                 HStack {
                     Text("请求超时 \(Int(aiTimeoutMs)) ms").frame(width: 130, alignment: .leading)
                     Slider(value: $aiTimeoutMs, in: 1500...20000, step: 500)
@@ -875,7 +887,7 @@ struct MacSettingsView: View {
             learnFreq = (inp["learn_freq"] as? Bool) ?? true
             learnNewWord = (inp["learn_new_word"] as? Bool) ?? true
             brandCaseAutocorrect = (inp["brand_case_autocorrect"] as? Bool) ?? true
-            smartPunct = (inp["smart_punct_after_number"] as? Bool) ?? false
+            smartPunct = (inp["smart_punct_after_number"] as? Bool) ?? true
             pairCompletion = (inp["symbol_pair_completion"] as? Bool) ?? false
             urlEmailCompletion = (inp["url_email_completion"] as? Bool) ?? true
             partialCommitBrackets = (inp["partial_commit_brackets"] as? Bool) ?? true
@@ -891,9 +903,10 @@ struct MacSettingsView: View {
             shiftCommitAscii = (hk["shift_commit_ascii"] as? Bool) ?? true
             enterKeyBehavior = (hk["enter_key_behavior"] as? String) ?? "commit_raw"
             secondThirdCandKey = (hk["second_third_cand_key"] as? String) ?? "none"
-            pageCommaPeriod = (hk["page_comma_period"] as? Bool) ?? true
+            pageCommaPeriod = (hk["page_comma_period"] as? Bool) ?? false
             pageMinusEqual = (hk["page_minus_equal"] as? Bool) ?? true
             pageBrackets = (hk["page_brackets"] as? Bool) ?? false
+            pageMouseWheel = (hk["page_mouse_wheel"] as? Bool) ?? true
         }
         if let ap = s["appearance"] as? [String: Any] {
             themeId = (ap["theme"] as? String) ?? "porcelain_slate_light"
@@ -927,6 +940,8 @@ struct MacSettingsView: View {
         if let ai = s["ai"] as? [String: Any] {
             aiEnabled = (ai["enabled"] as? Bool) ?? false
             aiTimeoutMs = Double((ai["timeout_ms"] as? Int) ?? 8000)
+            aiModelName = (ai["model_name"] as? String) ?? ""
+            aiSendContext = (ai["send_context"] as? Bool) ?? false
             let url = (ai["endpoint_url"] as? String) ?? ""
             let tok = (ai["api_token"] as? String) ?? ""
             committedAiUrl = url
@@ -1178,7 +1193,7 @@ struct MacSettingsView: View {
                     "super_jianpin": true, "last_initial_enabled": true, "partial_commit_brackets": true,
                     "emoji_enabled": true, "full_pinyin_preedit": true, "learn_freq": true,
                     "learn_new_word": true, "brand_case_autocorrect": true,
-                    "smart_punct_after_number": false, "symbol_pair_completion": false, "url_email_completion": true,
+                    "smart_punct_after_number": true, "symbol_pair_completion": false, "url_email_completion": true,
                     "fuzzy": ["enabled": false],
                 ],
                 "appearance": [
@@ -1190,8 +1205,8 @@ struct MacSettingsView: View {
                 ],
                 "hotkeys": [
                     "cn_en_switch": "shift", "shift_commit_ascii": true, "enter_key_behavior": "commit_raw",
-                    "second_third_cand_key": "none", "page_comma_period": true,
-                    "page_minus_equal": true, "page_brackets": false,
+                    "second_third_cand_key": "none", "page_comma_period": false,
+                    "page_minus_equal": true, "page_brackets": false, "page_mouse_wheel": true,
                 ],
                 "app_compat": [
                     "per_app_state_memory": true,
@@ -1330,6 +1345,7 @@ struct MacSettingsView: View {
         let snapPageCP = pageCommaPeriod
         let snapPageME = pageMinusEqual
         let snapPageBr = pageBrackets
+        let snapPageWheel = pageMouseWheel
 
         let snapThemeId = themeId
         let snapDarkThemeId = darkThemeId
@@ -1350,6 +1366,8 @@ struct MacSettingsView: View {
 
         let snapAiEnabled = aiEnabled
         let snapAiTimeout = Int(aiTimeoutMs)
+        let snapAiModelName = aiModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapAiSendContext = aiSendContext
         let snapPerApp = perAppStateMemory
         let snapEnApps = englishDefaultApps
         let eng = engine
@@ -1391,6 +1409,7 @@ struct MacSettingsView: View {
             hk["page_comma_period"] = snapPageCP
             hk["page_minus_equal"] = snapPageME
             hk["page_brackets"] = snapPageBr
+            hk["page_mouse_wheel"] = snapPageWheel
             s["hotkeys"] = hk
 
             var ap = (s["appearance"] as? [String: Any]) ?? [:]
@@ -1426,6 +1445,8 @@ struct MacSettingsView: View {
             var ai = (s["ai"] as? [String: Any]) ?? [:]
             ai["enabled"] = snapAiEnabled
             ai["timeout_ms"] = snapAiTimeout
+            ai["model_name"] = snapAiModelName
+            ai["send_context"] = snapAiSendContext
             var clearedTok = false
             var committedOut: (url: String, token: String, origin: String, reqSeq: UInt64, editGen: UInt64)? = nil
             if let ov = overrideAi {

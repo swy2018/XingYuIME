@@ -264,7 +264,7 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
 
         <p className="field-hint" style={{ marginBottom: 12 }}>
-          以下 18 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇、搜狗转换词库）或纯中文词表 <code>.txt</code>。
+          以下 18 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇或开源转换词库）或纯中文词表 <code>.txt</code>。
         </p>
 
         <div className="switch-list">

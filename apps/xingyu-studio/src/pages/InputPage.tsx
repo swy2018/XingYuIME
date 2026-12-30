@@ -11,7 +11,7 @@ const SCHEMAS = [
   {
     id: "wanxiang_pro",
     title: "万象 · 小鹤双拼（简）",
-    desc: "主力方案：小鹤双拼 + 辅助码 + 搜狗末字声母 + 十余年个人词频",
+    desc: "主力方案：小鹤双拼 + 辅助码 + 尾声母整句 + 成熟商业级离线词库",
   },
   {
     id: "wanxiang_pro_tw",
@@ -37,7 +37,7 @@ export const InputPage: React.FC<InputPageProps> = ({
         <div>
           <h1 className="page-title">输入方案与习惯</h1>
           <p className="page-desc">
-            集合搜狗顺手习惯与小鹤双拼/音形高效输入，全部偏好跨 5 端自动同步。
+            融合成熟商业级桌面输入习惯与小鹤双拼/音形高效输入，全部偏好本地保存并支持跨端一键迁移。
           </p>
         </div>
       </div>
@@ -82,7 +82,7 @@ export const InputPage: React.FC<InputPageProps> = ({
           <div>
             <h2 className="card-title">每页候选词数量</h2>
             <p className="card-subtitle">
-              推荐 7 或 9 候选，减少翻页次数，横排视野更接近搜狗桌面版。
+              推荐 7 或 9 候选，减少翻页次数，横排视野清晰紧凑。
             </p>
           </div>
           <div className="segmented" role="group" aria-label="每页候选词数量">
@@ -122,7 +122,7 @@ export const InputPage: React.FC<InputPageProps> = ({
             onChange={(v) => onPatchInput({ chaifen_default_on: !v })}
           />
           <SwitchRow
-            title="搜狗式末字声母简拼（如 bir → 比如）"
+            title="尾声母简拼整句（如 bir → 比如、womkt → 我明天）"
             description="仅允许最后一个字只打声母，严禁全声母乱匹配（拒绝 rwkk）"
             checked={inp.last_initial_enabled}
             onChange={(v) => onPatchInput({ last_initial_enabled: v })}
@@ -141,7 +141,7 @@ export const InputPage: React.FC<InputPageProps> = ({
           />
           <SwitchRow
             title="候选内嵌 Emoji 与完整国旗（含 🇹🇼）"
-            description="像苹果输入法一样在候选中直接提供 Emoji 与彩色国旗，拒绝图片表情包"
+            description="在候选中直接提供语义 Emoji 与常用符号提示，拒绝图片表情包"
             checked={inp.emoji_enabled}
             onChange={(v) => onPatchInput({ emoji_enabled: v })}
           />

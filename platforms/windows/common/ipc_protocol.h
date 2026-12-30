@@ -104,6 +104,8 @@ inline constexpr uint32_t kRespFlagFullShape = 1u << 11;
 inline constexpr uint32_t kRespFlagCapGracefulFlush = 1u << 12; // WIN02-E: Ping advertises atomic FlushUserFreq+GracefulShutdown support
 inline constexpr uint32_t kRespFlagCapKeyWithCaret = 1u << 13;  // F09: Server accepts 24-byte KeyWithCaretPayload on KeyDown
 inline constexpr uint32_t kRespFlagNoInlinePreedit = 1u << 14;  // WIN01: Focused process is in app_compat.non_inline_apps -> disable host inline composition
+inline constexpr uint32_t kRespFlagSmartPunctNum = 1u << 15;    // BUG-WIN-DIG: Pass half-width '.' / ':' straight through after idle digits
+inline constexpr uint32_t kRespFlagMixedUpperStart = 1u << 16;  // BUG-MIX-01: Builtin engine accepts idle Shift+A..Z for mixed CN+EN / tech tokens
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode

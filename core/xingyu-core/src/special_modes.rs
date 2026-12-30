@@ -39,7 +39,7 @@ pub struct PersonalBackupImportReport {
 pub enum SpecialOverlayMode {
     #[default]
     None,
-    /// Class Sogou Chinese Name Mode (`Ctrl+Shift+R` or `toggle_mode(6)`)
+    /// Commercial-grade Chinese Name Mode (`Ctrl+Shift+R` or `toggle_mode(6)`)
     Name {
         raw: String,
         page_no: usize,
@@ -47,6 +47,18 @@ pub enum SpecialOverlayMode {
     },
     /// `Shift+U` Radical & 5-Stroke Reverse Lookup Mode (`Shift+U` when idle or `toggle_mode(7)`)
     Radical {
+        raw: String,
+        page_no: usize,
+        highlighted: usize,
+    },
+    /// Desktop `v`-mode: financial RMB uppercase numerals, safe math evaluator, date/time, Roman numerals
+    VMagic {
+        raw: String,
+        page_no: usize,
+        highlighted: usize,
+    },
+    /// Built-in Kaomoji picker (`Ctrl+Shift+E` / `toggle_mode(8)`)
+    Kaomoji {
         raw: String,
         page_no: usize,
         highlighted: usize,
@@ -66,10 +78,21 @@ impl SpecialOverlayMode {
         matches!(self, Self::Radical { .. })
     }
 
+    pub fn is_vmagic(&self) -> bool {
+        matches!(self, Self::VMagic { .. })
+    }
+
+    pub fn is_kaomoji(&self) -> bool {
+        matches!(self, Self::Kaomoji { .. })
+    }
+
     pub fn raw(&self) -> &str {
         match self {
             Self::None => "",
-            Self::Name { raw, .. } | Self::Radical { raw, .. } => raw.as_str(),
+            Self::Name { raw, .. }
+            | Self::Radical { raw, .. }
+            | Self::VMagic { raw, .. }
+            | Self::Kaomoji { raw, .. } => raw.as_str(),
         }
     }
 }
@@ -659,4 +682,388 @@ pub fn merge_custom_phrases(
             existing.push(p.clone());
         }
     }
+}
+
+// =============================================================================
+// 3. Desktop v-Mode (Financial RMB Uppercase, Math Calculator, Date/Time, Roman)
+// =============================================================================
+
+fn num_to_cn_group(mut n: u64, upper: bool) -> String {
+    let digs: &[char] = if upper {
+        &['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖']
+    } else {
+        &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+    };
+    let units: &[char] = if upper {
+        &['\0', '拾', '佰', '仟']
+    } else {
+        &['\0', '十', '百', '千']
+    };
+    let mut parts = [0u64; 4];
+    for p in parts.iter_mut().rev() {
+        *p = n % 10;
+        n /= 10;
+    }
+    let mut out = String::new();
+    let mut need_zero = false;
+    for (idx, &d) in parts.iter().enumerate() {
+        let u = units[3 - idx];
+        if d == 0 {
+            if !out.is_empty() {
+                need_zero = true;
+            }
+        } else {
+            if need_zero {
+                out.push(digs[0]);
+                need_zero = false;
+            }
+            if !upper && d == 1 && u == '十' && out.is_empty() {
+                out.push('十');
+            } else {
+                out.push(digs[d as usize]);
+                if u != '\0' {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn integer_to_chinese(n: u64, upper: bool) -> String {
+    if n == 0 {
+        return "零".to_string();
+    }
+    let sections = [
+        (1_0000_0000_0000u64, "兆"),
+        (1_0000_0000u64, "亿"),
+        (1_0000u64, "万"),
+        (1u64, ""),
+    ];
+    let mut rem = n;
+    let mut out = String::new();
+    let mut need_zero = false;
+    for &(div, label) in &sections {
+        let g = rem / div;
+        rem %= div;
+        if g == 0 {
+            if !out.is_empty() {
+                need_zero = true;
+            }
+            continue;
+        }
+        if !out.is_empty() && (need_zero || g < 1000) {
+            out.push('零');
+        }
+        out.push_str(&num_to_cn_group(g, upper));
+        out.push_str(label);
+        need_zero = false;
+    }
+    out
+}
+
+pub fn format_rmb_uppercase(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let (int_s, frac_s) = match s.split_once('.') {
+        Some((a, b)) => {
+            if b.contains('.') || b.len() > 2 {
+                return None;
+            }
+            (a, b)
+        }
+        None => (s, ""),
+    };
+    if int_s.is_empty() || int_s.len() > 14 {
+        return None;
+    }
+    let int_val: u64 = int_s.parse().ok()?;
+    let digs = ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'];
+    let mut out = format!("{}元", integer_to_chinese(int_val, true));
+    let jiao = frac_s.as_bytes().first().map(|&b| (b - b'0') as usize).unwrap_or(0);
+    let fen = frac_s.as_bytes().get(1).map(|&b| (b - b'0') as usize).unwrap_or(0);
+    if jiao == 0 && fen == 0 {
+        out.push('整');
+    } else {
+        if jiao > 0 {
+            out.push(digs[jiao]);
+            out.push('角');
+        } else if int_val > 0 {
+            out.push('零');
+        }
+        if fen > 0 {
+            out.push(digs[fen]);
+            out.push('分');
+        }
+    }
+    Some(out)
+}
+
+fn eval_simple_math(expr: &str) -> Option<f64> {
+    // Safe zero-dependency recursive-descent arithmetic evaluator (+ - * / % ^ parentheses)
+    let bytes: Vec<u8> = expr.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'))
+    {
+        return None;
+    }
+    struct Parser<'a> {
+        b: &'a [u8],
+        pos: usize,
+        depth: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn parse_expr(&mut self) -> Option<f64> {
+            let mut v = self.parse_term()?;
+            while self.pos < self.b.len() {
+                match self.b[self.pos] {
+                    b'+' => {
+                        self.pos += 1;
+                        v += self.parse_term()?;
+                    }
+                    b'-' => {
+                        self.pos += 1;
+                        v -= self.parse_term()?;
+                    }
+                    _ => break,
+                }
+            }
+            Some(v)
+        }
+        fn parse_term(&mut self) -> Option<f64> {
+            let mut v = self.parse_power()?;
+            while self.pos < self.b.len() {
+                match self.b[self.pos] {
+                    b'*' => {
+                        self.pos += 1;
+                        v *= self.parse_power()?;
+                    }
+                    b'/' => {
+                        self.pos += 1;
+                        let r = self.parse_power()?;
+                        if r.abs() < 1e-12 {
+                            return None;
+                        }
+                        v /= r;
+                    }
+                    b'%' => {
+                        self.pos += 1;
+                        let r = self.parse_power()?;
+                        if r.abs() < 1e-12 {
+                            return None;
+                        }
+                        v %= r;
+                    }
+                    _ => break,
+                }
+            }
+            Some(v)
+        }
+        fn parse_power(&mut self) -> Option<f64> {
+            let base = self.parse_unary()?;
+            if self.pos < self.b.len() && self.b[self.pos] == b'^' {
+                self.pos += 1;
+                let exp = self.parse_power()?;
+                if exp.abs() > 100.0 {
+                    return None;
+                }
+                return Some(base.powf(exp));
+            }
+            Some(base)
+        }
+        fn parse_unary(&mut self) -> Option<f64> {
+            if self.depth > 16 || self.pos >= self.b.len() {
+                return None;
+            }
+            if self.b[self.pos] == b'-' {
+                self.pos += 1;
+                return Some(-self.parse_unary()?);
+            }
+            if self.b[self.pos] == b'+' {
+                self.pos += 1;
+                return self.parse_unary();
+            }
+            if self.b[self.pos] == b'(' {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_expr()?;
+                self.depth -= 1;
+                if self.pos >= self.b.len() || self.b[self.pos] != b')' {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(v);
+            }
+            let start = self.pos;
+            let mut dots = 0usize;
+            while self.pos < self.b.len()
+                && (self.b[self.pos].is_ascii_digit() || self.b[self.pos] == b'.')
+            {
+                if self.b[self.pos] == b'.' {
+                    dots += 1;
+                }
+                self.pos += 1;
+            }
+            if self.pos == start || dots > 1 {
+                return None;
+            }
+            std::str::from_utf8(&self.b[start..self.pos]).ok()?.parse::<f64>().ok()
+        }
+    }
+    let mut p = Parser { b: &bytes, pos: 0, depth: 0 };
+    let val = p.parse_expr()?;
+    if p.pos != bytes.len() || !val.is_finite() {
+        return None;
+    }
+    Some(val)
+}
+
+fn to_roman(mut n: u64) -> Option<String> {
+    if n == 0 || n > 3999 {
+        return None;
+    }
+    let tbl = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(v, sym) in &tbl {
+        while n >= v {
+            out.push_str(sym);
+            n -= v;
+        }
+    }
+    Some(out)
+}
+
+pub fn generate_vmagic_candidates(raw: &str) -> Vec<CandidateItem> {
+    let mut out: Vec<CandidateItem> = Vec::new();
+    let mut push = |text: String, comment: &str| {
+        if !text.is_empty() && !out.iter().any(|c| c.text == text) {
+            out.push(CandidateItem {
+                text,
+                comment: comment.to_string(),
+                kind: "vmagic".to_string(),
+                is_pinned: false,
+            });
+        }
+    };
+    let s = raw.trim();
+    let now = chrono::Local::now();
+    if s.is_empty() || matches!(s.to_ascii_lowercase().as_str(), "d" | "date" | "rq" | "sj" | "t" | "time") {
+        push(now.format("%Y年%m月%d日").to_string(), "日期");
+        push(now.format("%Y-%m-%d").to_string(), "ISO");
+        push(now.format("%H:%M:%S").to_string(), "时间");
+        push(now.format("%Y-%m-%d %H:%M").to_string(), "日期时间");
+        push(now.format("%Y/%m/%d").to_string(), "斜杠");
+        push(now.timestamp().to_string(), "时间戳");
+        return out;
+    }
+    // Arithmetic expression (e.g. `123*45`, `(100+25)/5`)
+    if let Some(val) = eval_simple_math(s) {
+        let formatted = if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+            format!("{}", val.round() as i64)
+        } else {
+            let tmp = format!("{:.6}", val);
+            tmp.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        push(formatted.clone(), "计算结果");
+        push(format!("{s}={formatted}"), "完整算式");
+    }
+    // Financial RMB uppercase & standard Chinese numerals (e.g. `320`, `1234.56`)
+    if let Some(rmb) = format_rmb_uppercase(s) {
+        push(rmb, "人民币大写");
+    }
+    if let Ok(iv) = s.parse::<u64>() {
+        if iv <= 9_999_999_999_999 {
+            push(integer_to_chinese(iv, false), "中文小写");
+            push(integer_to_chinese(iv, true), "中文大写");
+        }
+        if let Some(rom) = to_roman(iv) {
+            push(rom, "罗马数字");
+        }
+    }
+    // Date format `2026.12.30`
+    let dot_parts: Vec<&str> = s.split('.').collect();
+    if dot_parts.len() == 3
+        && dot_parts[0].len() == 4
+        && dot_parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            dot_parts[0].parse::<u32>(),
+            dot_parts[1].parse::<u32>(),
+            dot_parts[2].parse::<u32>(),
+        ) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                push(format!("{y}年{m}月{d}日"), "中文日期");
+                push(format!("{y:04}-{m:02}-{d:02}"), "ISO日期");
+                push(format!("{y:04}/{m:02}/{d:02}"), "斜杠日期");
+            }
+        }
+    }
+    drop(push);
+    if out.is_empty() {
+        out.push(CandidateItem {
+            text: format!("v{s}"),
+            comment: "原码".to_string(),
+            kind: "vmagic".to_string(),
+            is_pinned: false,
+        });
+    }
+    out
+}
+
+// =============================================================================
+// 4. Built-in Kaomoji Picker (`Ctrl+Shift+E` works on both Desktop & BuiltinEngine)
+// =============================================================================
+
+const BUILTIN_KAOMOJI: &[(&str, &str, &str)] = &[
+    ("(・ω・)", "卖萌", "maimeng meng cute cat"),
+    ("(｡•̀ᴗ-)✧", "wink", "wink zhayang"),
+    ("(◍•ᴗ•◍)", "开心", "kaixin happy joy smile"),
+    ("(≧▽≦)", "大笑", "daxiao laugh haha lol"),
+    ("(ノへ￣、)", "委屈", "weiqu sad aggrieved"),
+    ("(╯°□°）╯︵ ┻━┻", "掀桌", "xianzhuo table flip angry"),
+    ("┬─┬ノ( º _ ºノ)", "放好", "fanghao table calm"),
+    ("¯\\_(ツ)_/¯", "摊手", "tanshou shrug dunno"),
+    ("(๑•̀ㅂ•́)و✧", "加油", "jiayou fight go ok"),
+    ("(つд⊂)", "捂眼", "wuyan shy hide"),
+    ("(￣▽￣)ノ", "打招呼", "dazhaohu hi hello bye"),
+    ("(⊙_⊙)?", "疑惑", "yihuo what huh question"),
+    ("(´・ω・`)", "无辜", "wugu innocent"),
+    ("(*^▽^*)", "微笑", "weixiao smile happy"),
+    ("(T_T)", "流泪", "liulei cry ku tears"),
+    ("(>_<)", "捂脸", "wulian sorry oops"),
+    ("(￣^￣)ゞ", "敬礼", "jingli salute yes sir"),
+    ("(づ｡◕‿‿◕｡)づ", "抱抱", "baobao hug love"),
+    ("(｀・ω・´)", "认真", "renzhen serious"),
+    ("(´∀｀*)", "害羞", "haixiu shy blush"),
+    ("o(*￣︶￣*)o", "得意", "deyi proud smug"),
+    ("ヽ(✿ﾟ▽ﾟ)ノ", "撒花", "sahua yay celebrate"),
+    ("Σ( ° △ °|||)", "震惊", "zhenjing shock omg"),
+    ("(¬_¬)", "无语", "wuyu speechless meh"),
+    ("(๑´ڡ`๑)", "馋", "chan yummy eat food"),
+    ("(｡･ω･｡)ﾉ♡", "比心", "bixin love heart"),
+    ("(￣o￣) . z Z", "睡觉", "shuijiao sleep zzz tired"),
+];
+
+pub fn generate_kaomoji_candidates(raw: &str) -> Vec<CandidateItem> {
+    let q = raw.trim().to_ascii_lowercase();
+    BUILTIN_KAOMOJI
+        .iter()
+        .filter(|(_, tag, aliases)| q.is_empty() || tag.contains(q.as_str()) || aliases.contains(q.as_str()))
+        .map(|&(k, tag, _)| CandidateItem {
+            text: k.to_string(),
+            comment: tag.to_string(),
+            kind: "kaomoji".to_string(),
+            is_pinned: false,
+        })
+        .collect()
 }

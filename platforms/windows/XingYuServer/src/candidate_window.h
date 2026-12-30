@@ -108,6 +108,7 @@ public:
     std::function<void(int, uint32_t)> on_select_candidate;
     std::function<void(const HoverActionEvent&)> on_hover_action;
     std::function<void()> on_open_settings;
+    std::function<void(int)> on_scroll_page;
     std::function<void()> on_render_failed;
 
 private:
@@ -164,6 +165,7 @@ private:
     int hovered_pill_btn_ = -1;
     bool hovered_settings_btn_ = false;
     bool tracking_mouse_ = false;
+    int wheel_accum_ = 0;
 
     // W13: Pressed pointer identity captured on WM_LBUTTONDOWN and verified on WM_LBUTTONUP
     enum class PressKind { None, Candidate, Pill, SettingsBtn };

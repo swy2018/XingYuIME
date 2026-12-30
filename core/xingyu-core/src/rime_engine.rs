@@ -129,6 +129,9 @@ pub struct CompositionSnapshot {
     /// Contextual next-word predictions when idle after committing a word (mobile prediction strip).
     #[serde(default)]
     pub next_word_predictions: Vec<String>,
+    /// Authoritative core gate: true when active buffer is a literal URL/email/domain/identifier passthrough.
+    #[serde(default)]
+    pub is_raw_passthrough: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1240,6 +1243,7 @@ impl RimeEngine {
                     candidate_next_words: Vec::new(),
                     t9_syllables: Vec::new(),
                     next_word_predictions: Vec::new(),
+                    is_raw_passthrough: false,
                 },
                 Vec::new(),
                 "123456789".into(),
@@ -1315,6 +1319,7 @@ impl RimeEngine {
                     candidate_next_words: Vec::new(),
                     t9_syllables: Vec::new(),
                     next_word_predictions: Vec::new(),
+                    is_raw_passthrough: false,
                 },
                 sources,
                 "123456789".to_string(),
@@ -1461,6 +1466,8 @@ impl RimeEngine {
             self.display_highlight.min(displayed_cands.len() - 1) as i32
         };
 
+        let is_raw_passthrough = !raw_code.is_empty()
+            && crate::is_active_url_email_or_ident(&raw_code.to_ascii_lowercase(), is_ja_mode);
         (
             CompositionSnapshot {
                 schema_id,
@@ -1488,6 +1495,7 @@ impl RimeEngine {
                 candidate_next_words,
                 t9_syllables: Vec::new(),
                 next_word_predictions: Vec::new(),
+                is_raw_passthrough,
             },
             displayed_sources,
             select_keys,

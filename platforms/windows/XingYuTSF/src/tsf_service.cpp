@@ -2338,8 +2338,14 @@ bool XingYuTextService::ShouldEatKeyDown(
         return finish(!focus_synced_ && !shift && vk >= 'A' && vk <= 'Z');
     }
     if (!shift && vk >= 'A' && vk <= 'Z') return finish(true);
-    // Idle Shift+U -> Radical & 5-Stroke Lookup Mode (core auto-commits "U<ch>" on acronyms like USB/UI)
-    if (shift && !cached_ja_mode_ && vk == 'U') return finish(true);
+    // Idle Shift+U -> Radical & 5-Stroke Lookup Mode (core auto-commits "U<ch>" on acronyms like USB/UI);
+    // BUG-MIX-01: When builtin engine is active, idle Shift+A..Z also starts mixed CN+EN / tech token composition.
+    if (shift && !cached_ja_mode_ && (vk == 'U' || (cached_mixed_upper_start_ && vk >= 'A' && vk <= 'Z'))) return finish(true);
+    // BUG-WIN-DIG: After typing an idle literal digit (0-9), let '.' or ':' pass through as half-width ASCII when smart_punct_after_number is on.
+    if (last_idle_digit_ && cached_smart_punct_num_ && !cached_ja_mode_ && !cached_full_shape_ &&
+        ((vk == VK_OEM_PERIOD && !shift) || (vk == VK_OEM_1 && shift))) {
+        return false;
+    }
     if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return finish(true);
     if (cached_full_shape_) {
         // TSF02: Route ALL printable ASCII/OEM keys (including Shift+[ / Shift+] / Shift+\) to full-width converter
@@ -2372,6 +2378,8 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
     cached_ctrl_switch_ = (flags & xingyu::ipc::kRespFlagCtrlSwitch) != 0;
     cached_ai_loading_ = (flags & xingyu::ipc::kRespFlagAiLoading) != 0;
     cached_no_inline_preedit_ = (flags & xingyu::ipc::kRespFlagNoInlinePreedit) != 0;
+    cached_smart_punct_num_ = (flags & xingyu::ipc::kRespFlagSmartPunctNum) != 0;
+    cached_mixed_upper_start_ = (flags & xingyu::ipc::kRespFlagMixedUpperStart) != 0;
     server_supports_key_with_caret_ = (flags & xingyu::ipc::kRespFlagCapKeyWithCaret) != 0;
     if (revision > 0) last_revision_ = revision;
 
@@ -2527,6 +2535,7 @@ void XingYuTextService::SendFocusOut() {
     cached_composing_ = false;
     cached_ai_loading_ = false;
     focus_synced_ = false;
+    last_idle_digit_ = false;
     CancelPendingModifierTaps();
     UpdateAiPollTimer();
     if (need_ipc) {
@@ -3337,6 +3346,7 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
     cached_composing_ = false;
     cached_ai_loading_ = false;
     focus_synced_ = false;
+    last_idle_digit_ = false;
     CancelPendingModifierTaps();
     UpdateAiPollTimer();
     auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0);
@@ -3474,7 +3484,19 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
         if ((ks[VK_SHIFT] & 0x80) != 0) shift_cancelled_ = true;
         if ((ks[VK_CONTROL] & 0x80) != 0) ctrl_cancelled_ = true;
     }
-    *pfEaten = ShouldEatKeyDown(pic, wParam, lParam, ks, true) ? TRUE : FALSE;
+    bool eat = ShouldEatKeyDown(pic, wParam, lParam, ks, true);
+    bool ctrl_held = (ks[VK_CONTROL] & 0x80) != 0;
+    bool shift_held = (ks[VK_SHIFT] & 0x80) != 0;
+    bool alt_held = (ks[VK_MENU] & 0x80) != 0;
+    bool win_held = (ks[VK_LWIN] & 0x80) != 0 || (ks[VK_RWIN] & 0x80) != 0;
+    if (!eat && !cached_composing_ && !cached_ascii_mode_ && !cached_full_shape_ &&
+        !ctrl_held && !shift_held && !alt_held && !win_held &&
+        ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9))) {
+        last_idle_digit_ = true;
+    } else {
+        last_idle_digit_ = false;
+    }
+    *pfEaten = eat ? TRUE : FALSE;
     return S_OK;
 }
 

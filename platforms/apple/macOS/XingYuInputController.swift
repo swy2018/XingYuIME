@@ -368,8 +368,18 @@ final class XingYuInputController: IMKInputController {
                 }
                 return true
             }
-            let isUrlRaw = snap.rawInput.contains("://") || snap.rawInput.hasPrefix("www.") || snap.rawInput.contains("@")
-            if keycode >= 0x31 && keycode <= 0x39 && !isUrlRaw && !(snap.modeBadge == "拆" && snap.rawInput == "U") { // Digits 1-9 (skip URL & U+digit anti-acronym!)
+            let isUrlRaw = snap.isRawPassthrough || snap.candidates.first?.kind == "raw_url"
+            let isTechDigitCont = keycode >= 0x30 && keycode <= 0x39
+                && snap.rawInput.contains(where: { $0.isUppercase })
+                && snap.rawInput.utf8.allSatisfy { b in
+                    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                        || b == 45 || b == 95 || b == 43 || b == 35 || b == 47
+                }
+                && (keycode == 0x30
+                    || Int(keycode - 0x31) >= snap.candidates.count
+                    || snap.rawInput.last.map { $0.isNumber || $0 == "-" || $0 == "_" || $0 == "/" } == true
+                    || (snap.rawInput.count >= 2 && snap.rawInput.allSatisfy { $0.isUppercase } && snap.candidates.allSatisfy { $0.text.allSatisfy { $0.isASCII } }))
+            if keycode >= 0x31 && keycode <= 0x39 && !isUrlRaw && !isTechDigitCont && snap.modeBadge != "V" && !(snap.modeBadge == "拆" && snap.rawInput == "U") { // Digits 1-9 (skip URL/tech-alnum, VMagic & U+digit anti-acronym!)
                 let idx = Int(keycode - 0x31)
                 if idx < snap.candidates.count {
                     let res = AppDelegate.sharedEngine.selectCandidate(index: idx, revision: renderedRev)
@@ -490,6 +500,17 @@ final class XingYuInputController: IMKInputController {
         let boundGen = activationGen
         AppDelegate.candidatePanel.onOpenSettings = {
             AppDelegate.shared?.openSettingsWindow()
+        }
+        AppDelegate.candidatePanel.onScrollPage = { [weak self] next in
+            guard AppDelegate.cachedPageMouseWheel,
+                  let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen,
+                  !self.clearOnSecureInputIfNeeded(),
+                  let client = self.resolvedClient() else { return }
+            let kc: Int32 = next ? 0xFF56 : 0xFF55
+            let res = AppDelegate.sharedEngine.processKey(keycode: kc, mask: 0, sensitive: false)
+            self.applyState(res, to: client)
         }
         AppDelegate.candidatePanel.onSelectCandidate = { [weak self] idx, renderedRev in
             guard let self = self,
@@ -644,7 +665,9 @@ final class XingYuInputController: IMKInputController {
         lastRevision = res.revision
 
         if snap.isComposing {
-            let (inlineText, strippedPrefixUtf8) = Self.inlinePreeditForEditorWithOffset(snap)
+            let bundleId = (client.bundleIdentifier() ?? "").lowercased()
+            let suppressInline = !bundleId.isEmpty && AppDelegate.cachedNonInlineApps.contains(bundleId)
+            let (inlineText, strippedPrefixUtf8) = suppressInline ? ("", 0) : Self.inlinePreeditForEditorWithOffset(snap)
             let utf16Len = inlineText.utf16.count
             // R21: Both Rime and BuiltinEngine now emit cursorPos in UTF-8 bytes of snap.preedit;
             // adjust by any stripped leading tag ("〔人名〕 ") and map via utf16Offset so mid-composition

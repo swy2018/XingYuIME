@@ -743,7 +743,7 @@ bool CandidateWindow::Render() {
     }
 
     if (state_.ai_loading && fmt_comment_) {
-        std::wstring ai_lbl = state_.ai_status.empty() ? L"✨ AI 思考中..." : state_.ai_status;
+        std::wstring ai_lbl = state_.ai_status.empty() ? L"AI 思考中..." : state_.ai_status;
         D2D1_RECT_F ai_rect = D2D1::RectF(panel_rect_.right - 174.0f, panel_rect_.top + pad_y, panel_rect_.right - 64.0f, panel_rect_.top + pad_y + 22.0f);
         brush->SetColor(th.accent_color);
         d2d_ctx_->DrawText(ai_lbl.c_str(), static_cast<UINT32>(ai_lbl.size()), fmt_comment_.Get(), ai_rect, brush);
@@ -835,7 +835,7 @@ bool CandidateWindow::Render() {
     // keep the candidate window visible with a clean hint instead of vanishing mid-sentence!
     if (state_.candidates.empty() && !state_.preedit.empty() && fmt_comment_) {
         std::wstring hint = state_.ai_loading
-            ? L"✨ AI 混输思考中..."
+            ? L"AI 混输思考中..."
             : (settings_.ai_enabled ? L"按 Tab 启用 AI 混输 · Enter 上屏原文" : L"Enter 上屏原文");
         D2D1_RECT_F hint_rect = D2D1::RectF(
             panel_rect_.left + pad_x,
@@ -1381,6 +1381,27 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
+        }
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        short delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta != 0 && on_scroll_page && state_.is_composing) {
+            if ((wheel_accum_ > 0 && delta < 0) || (wheel_accum_ < 0 && delta > 0)) {
+                wheel_accum_ = 0;
+            }
+            wheel_accum_ += delta;
+            while (wheel_accum_ >= WHEEL_DELTA) {
+                wheel_accum_ -= WHEEL_DELTA;
+                on_scroll_page(-1);
+            }
+            while (wheel_accum_ <= -WHEEL_DELTA) {
+                wheel_accum_ += WHEEL_DELTA;
+                on_scroll_page(1);
+            }
+        } else {
+            wheel_accum_ = 0;
         }
         return 0;
     }

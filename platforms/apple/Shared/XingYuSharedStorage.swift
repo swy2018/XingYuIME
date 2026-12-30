@@ -1000,6 +1000,7 @@ public final class XingYuSharedStorage {
             let rawTok = (ai["api_token"] as? String) ?? ""
             hostHasToken = !rawTok.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ai["api_token"] = ""
+            ai["send_context"] = false
             dict["ai"] = ai
         }
 

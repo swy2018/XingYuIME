@@ -111,7 +111,7 @@ impl Default for InputSettings {
             learn_new_word: true,
             pinyin_correction: false,
             symbol_pair_completion: false,
-            smart_punct_after_number: false,
+            smart_punct_after_number: true,
             url_email_completion: true,
             brand_case_autocorrect: true,
             mobile_layout: "qwerty".to_string(),
@@ -226,6 +226,10 @@ pub struct AiSettings {
     pub api_token: String,
     pub timeout_ms: u64,
     pub model_label: String,
+    /// Optional model identifier sent to OpenAI-compatible (`/chat/completions`) or Ollama (`/api/generate`) endpoints
+    pub model_name: String,
+    /// Opt-in privacy-bounded local rolling context (max 60 chars in current non-sensitive field, never persisted)
+    pub send_context: bool,
 }
 
 impl Default for AiSettings {
@@ -238,6 +242,8 @@ impl Default for AiSettings {
             api_token: String::new(),
             timeout_ms: 8000,
             model_label: "UnimeType 0.8B".to_string(),
+            model_name: String::new(),
+            send_context: false,
         }
     }
 }
@@ -272,7 +278,7 @@ impl Default for HotkeySettings {
             shift_commit_ascii: true,
             enter_key_behavior: "commit_raw".to_string(),
             second_third_cand_key: "none".to_string(),
-            page_comma_period: true,
+            page_comma_period: false,
             page_minus_equal: true,
             page_brackets: false,
             page_mouse_wheel: true,
@@ -473,6 +479,8 @@ impl XingYuSettings {
             let local_ai_enabled = self.ai.enabled;
             let local_ai_endpoint = self.ai.endpoint_url.clone();
             let local_ai_token = self.ai.api_token.clone();
+            let local_ai_model = self.ai.model_name.clone();
+            let local_ai_send_ctx = self.ai.send_context;
             let local_sync = self.sync.clone();
             let local_app_compat = self.app_compat.clone();
             let local_custom_phrases = self.dict.custom_phrases.clone();
@@ -480,6 +488,8 @@ impl XingYuSettings {
             self.ai.enabled = local_ai_enabled;
             self.ai.endpoint_url = local_ai_endpoint;
             self.ai.api_token = local_ai_token;
+            self.ai.model_name = local_ai_model;
+            self.ai.send_context = local_ai_send_ctx;
             self.sync = local_sync;
             self.app_compat = local_app_compat;
             if !self.sync.sync_prefs {

@@ -30,7 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static var cachedPartialCommitBrackets: Bool = true
     static var cachedPageBrackets: Bool = false
+    static var cachedPageMouseWheel: Bool = true
     static var cachedCnEnSwitch: String = "shift"
+    static var cachedNonInlineApps: Set<String> = []
 
     static func isSystemDarkMode() -> Bool {
         NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -45,9 +47,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sdict = sharedEngine.settingsDict()
         let inp = sdict["input"] as? [String: Any]
         let hk = sdict["hotkeys"] as? [String: Any]
+        let ac = sdict["app_compat"] as? [String: Any]
         cachedPartialCommitBrackets = (inp?["partial_commit_brackets"] as? Bool) ?? true
         cachedPageBrackets = (hk?["page_brackets"] as? Bool) ?? false
+        cachedPageMouseWheel = (hk?["page_mouse_wheel"] as? Bool) ?? true
         cachedCnEnSwitch = (hk?["cn_en_switch"] as? String) ?? "shift"
+        let rawNonInline = (ac?["non_inline_apps"] as? [String]) ?? []
+        cachedNonInlineApps = Set(rawNonInline.map { $0.lowercased() })
     }
 
     static func main() {

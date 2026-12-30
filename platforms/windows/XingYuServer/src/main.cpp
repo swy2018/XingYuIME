@@ -960,6 +960,9 @@ struct AppContext {
     std::mutex tray_pt_mu;
     std::atomic<bool> shutting_down{ false };
     std::atomic<bool> rime_init_done{ true };
+    std::atomic<bool> rime_active{ false };
+    std::atomic<bool> smart_punct_after_number{ true };
+    std::atomic<bool> page_mouse_wheel{ true };
     ULONGLONG last_studio_launch_tick = 0;
 
     static std::string ToLowerAscii(std::string s) {
@@ -1254,11 +1257,17 @@ struct AppContext {
         return matched;
     }
 
-    static uint32_t ComputeStateFlags(
-        const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}, bool no_inline_preedit = false) {
+    uint32_t ComputeStateFlags(
+        const JsonValue* snap, bool shift_switch, const std::string& cn_en_switch = {}, bool no_inline_preedit = false) const {
         uint32_t flags = xingyu::ipc::kRespFlagCapKeyWithCaret;
         if (no_inline_preedit) {
             flags |= xingyu::ipc::kRespFlagNoInlinePreedit;
+        }
+        if (smart_punct_after_number.load(std::memory_order_acquire)) {
+            flags |= xingyu::ipc::kRespFlagSmartPunctNum;
+        }
+        if (!rime_active.load(std::memory_order_acquire)) {
+            flags |= xingyu::ipc::kRespFlagMixedUpperStart;
         }
         if (!cn_en_switch.empty()) {
             if (cn_en_switch == "shift") {
@@ -1337,6 +1346,16 @@ struct AppContext {
                 if (JsonParser(settings_str).Parse(sroot) && sroot.IsObject()) {
                     if (const JsonValue* ai = sroot.Get("ai"); ai && ai->IsObject()) {
                         if (auto* en = ai->Get("enabled")) rs.ai_enabled = en->AsBool(false);
+                    }
+                    if (const JsonValue* inp = sroot.Get("input"); inp && inp->IsObject()) {
+                        if (auto* sp = inp->Get("smart_punct_after_number")) {
+                            smart_punct_after_number.store(sp->AsBool(true), std::memory_order_release);
+                        }
+                    }
+                    if (const JsonValue* hk = sroot.Get("hotkeys"); hk && hk->IsObject()) {
+                        if (auto* mw = hk->Get("page_mouse_wheel")) {
+                            page_mouse_wheel.store(mw->AsBool(true), std::memory_order_release);
+                        }
                     }
                 }
                 auto fb_cfg = ParseFloatingBarConfig(settings_str);
@@ -1979,6 +1998,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_XINGYU_RELOAD_SETTINGS:
         app->last_rendered_rev = 0;
         app->ApplyRenderSettingsOnUiThread();
+        app->RefreshFromCoreOnUiThread();
         return 0;
     case WM_XINGYU_SHOW_DEMO:
         app->last_rendered_rev = 0;
@@ -2310,6 +2330,47 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         app.OpenStudioSettings();
     };
 
+    app.cand_win.on_scroll_page = [&](int dir) {
+        if (!app.page_mouse_wheel.load(std::memory_order_acquire)) return;
+        app.shared_state.BumpUiInteract();
+        {
+            std::lock_guard<std::mutex> lk(app.state_mu);
+            if (app.demo_mode) return;
+        }
+        if (!app.core || !app.ffi.process_key) return;
+        {
+            std::lock_guard<std::mutex> tx(app.tx_mu);
+            if (app.shutting_down.load(std::memory_order_acquire)) return;
+            if (app.active_owner_conn_id == 0 || app.active_owner_session_id == 0) return;
+            int kc = (dir > 0) ? 0xFF56 : 0xFF55; // X11 Page_Down / Page_Up
+            if (char* js = app.ffi.process_key(app.core, kc, 0)) {
+                JsonValue root;
+                if (JsonParser(js).Parse(root) && root.IsObject()) {
+                    const JsonValue* snap_val = root.Get("snapshot");
+                    uint32_t rev = root.Get("revision") ? static_cast<uint32_t>(root.Get("revision")->AsNumber(0)) : 0;
+                    bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
+                    std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
+                    auto snap = ParseSnapshotObj(snap_val);
+                    snap.revision = rev;
+                    auto bar = AppContext::ParseBarStatus(snap_val);
+                    uint32_t flags = app.ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
+                    if (rev >= app.last_published_rev) {
+                        if (rev > 0) app.last_published_rev = rev;
+                        app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id, app.active_owner_pid);
+                        std::lock_guard<std::mutex> lk(app.state_mu);
+                        app.pending_state = std::move(snap);
+                        app.pending_state_rev = rev;
+                        app.pending_bar_status = bar;
+                    }
+                }
+                app.ffi.free_string(js);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
+            }
+        }
+    };
+
     app.cand_win.on_render_failed = [&]() {
         // UI02: Invalidate coalescing cache and trigger bounded deduplicated recovery retry
         app.ScheduleUiRenderRetryLockedOnUiThread();
@@ -2370,7 +2431,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
+                    uint32_t flags = app.ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                     if (rev >= app.last_published_rev) {
                         if (rev > 0) app.last_published_rev = rev;
                         app.shared_state.Publish(flags, snap.is_composing, rev, app.active_owner_session_id, app.active_owner_pid);
@@ -2453,7 +2514,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     auto snap = ParseSnapshotObj(snap_val);
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
-                    uint32_t flags = AppContext::ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
+                    uint32_t flags = app.ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                     if (!commit.empty()) {
                         app.pending_mouse_commits.push_back({
                             app.next_mouse_commit_seq++,
@@ -2682,7 +2743,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (JsonParser(js).Parse(root) && root.IsObject()) {
                 bool sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
                 std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
-                out.state_flags = AppContext::ComputeStateFlags(root.Get("snapshot"), sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
+                out.state_flags = app.ComputeStateFlags(root.Get("snapshot"), sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
                 if (auto* rv = root.Get("revision")) out.state_revision = static_cast<uint32_t>(rv->AsNumber(0));
             }
             app.ffi.free_string(js);
@@ -2704,7 +2765,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         snap.revision = out.state_revision;
         auto bar = AppContext::ParseBarStatus(snap_val);
         out.is_composing = snap.is_composing;
-        out.state_flags = AppContext::ComputeStateFlags(snap_val, shift_sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
+        out.state_flags = app.ComputeStateFlags(snap_val, shift_sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
         if (snap_val && snap_val->IsObject()) {
             if (auto* pv = snap_val->Get("preedit")) out.preedit_utf8 = pv->AsString();
         }
@@ -3371,12 +3432,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 user = std::move(rime_user_utf8)]() {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 if (!app.shutting_down.load(std::memory_order_acquire)) {
-                    attach_fn(core_for_rime, dll.c_str(), shared.c_str(), user.c_str());
+                    int ok = attach_fn(core_for_rime, dll.c_str(), shared.c_str(), user.c_str());
+                    app.rime_active.store(ok != 0, std::memory_order_release);
                 }
                 app.rime_init_done.store(true, std::memory_order_release);
                 if (!app.shutting_down.load(std::memory_order_acquire)) {
                     if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                        PostMessageW(h, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
                     }
                 }
             });

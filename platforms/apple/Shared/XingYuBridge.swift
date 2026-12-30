@@ -48,6 +48,7 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let candidateNextWords: [String?]
     public let t9Syllables: [String]
     public let nextWordPredictions: [String]
+    public let isRawPassthrough: Bool
     public let aiLoading: Bool
     public let aiStatus: String
 
@@ -74,6 +75,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         case candidateNextWords = "candidate_next_words"
         case t9Syllables = "t9_syllables"
         case nextWordPredictions = "next_word_predictions"
+        case isRawPassthrough = "is_raw_passthrough"
         case aiLoading = "ai_loading"
         case aiStatus = "ai_status"
     }
@@ -102,6 +104,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.candidateNextWords = (try? c.decode([String?].self, forKey: .candidateNextWords)) ?? []
         self.t9Syllables = (try? c.decode([String].self, forKey: .t9Syllables)) ?? []
         self.nextWordPredictions = (try? c.decode([String].self, forKey: .nextWordPredictions)) ?? []
+        self.isRawPassthrough = (try? c.decode(Bool.self, forKey: .isRawPassthrough)) ?? false
         self.aiLoading = (try? c.decode(Bool.self, forKey: .aiLoading)) ?? false
         self.aiStatus = (try? c.decode(String.self, forKey: .aiStatus)) ?? ""
     }
@@ -751,6 +754,17 @@ public final class XingYuEngine {
 
     public func clearPredictions() -> KeyResult {
         candidateAction(action: "clear_predictions", schemaId: "", code: "", word: "", fromPos: 1, neighbor: "")
+    }
+
+    /// Read-only in-memory preceding-context sync for contextual next-word prediction (never persisted or learned).
+    public func syncContext(_ textBefore: String) -> KeyResult {
+        candidateAction(action: "sync_context", schemaId: "", code: "", word: textBefore, fromPos: 1, neighbor: "")
+    }
+
+    /// Enable continuous unpaginated candidate stream (up to 160 candidates) for native mobile infinite scrolling.
+    @discardableResult
+    public func setContinuousCandidates(_ enabled: Bool) -> KeyResult {
+        candidateAction(action: "set_continuous_candidates", schemaId: "", code: enabled ? "1" : "0", word: "", fromPos: 1, neighbor: "")
     }
 
     /// IC07D: Force strict replacement of in-memory user_freq & user_bigrams from disk (no max-merge)

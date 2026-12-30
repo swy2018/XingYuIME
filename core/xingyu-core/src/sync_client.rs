@@ -347,6 +347,8 @@ impl SyncClient {
             sanitized.ai.enabled = false;
             sanitized.ai.endpoint_url.clear();
             sanitized.ai.api_token.clear();
+            sanitized.ai.model_name.clear();
+            sanitized.ai.send_context = false;
             sanitized.sync.server_url.clear();
             sanitized.sync.allow_lan_http = false;
             sanitized.app_compat = crate::settings::AppCompatSettings::default();

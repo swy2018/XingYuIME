@@ -57,7 +57,7 @@ export const AiPage: React.FC<AiPageProps> = ({
             <div>
               <h2 className="card-title">中英日 AI 混输网关</h2>
               <p className="card-subtitle">
-                支持连接兼容星语转换协议（POST /v1/convert）的本机或私有 NAS 推理网关（如本地 Ollama / UnimeType 3.0 2B 网关），全异步非阻塞请求，打字绝不卡顿。
+                兼容星语转换协议（POST /v1/convert）、OpenAI（/v1/chat/completions）与本地 Ollama（/api/generate、/api/chat），一次返回 3–5 个 N-best 候选并自动脱敏密钥/手机号/身份证号，全异步非阻塞请求。
               </p>
             </div>
           </div>
@@ -82,11 +82,17 @@ export const AiPage: React.FC<AiPageProps> = ({
             checked={ai.enabled}
             onChange={(v) => onPatchAi({ enabled: v })}
           />
+          <SwitchRow
+            title="显式触发时附带本机最近上屏上下文（可选）"
+            description="默认关闭；开启后仅在您手动按 Tab 触发 AI 改写时附带最多 32 字本机已上屏前文，并经本地脱敏过滤器清洗"
+            checked={Boolean(ai.send_context)}
+            onChange={(v) => onPatchAi({ send_context: v })}
+          />
         </div>
 
         <div className="grid-2">
           <label className="field">
-            <span className="field-label">星语转换网关地址（POST JSON raw_code → text）</span>
+            <span className="field-label">推理接口地址（星语 /v1/convert · OpenAI · Ollama）</span>
             <input
               className="input"
               placeholder="http://127.0.0.1:18790/v1/convert"
@@ -107,13 +113,23 @@ export const AiPage: React.FC<AiPageProps> = ({
           </label>
 
           <label className="field">
+            <span className="field-label">模型名称（OpenAI / Ollama 接口必填，星语网关可留空）</span>
+            <input
+              className="input"
+              placeholder="如 qwen3:4b / gpt-4o-mini（星语网关可留空）"
+              value={ai.model_name ?? ""}
+              onChange={(e) => onPatchAi({ model_name: e.target.value })}
+            />
+          </label>
+
+          <label className="field">
             <span className="field-label">触发策略</span>
             <select
               className="select"
               value="on_demand_tab"
               onChange={(e) => onPatchAi({ trigger_mode: e.target.value })}
             >
-              <option value="on_demand_tab">按需 Tab / ✨AI 显式触发（零后台打扰）</option>
+              <option value="on_demand_tab">按需 Tab / AI 显式触发（零后台打扰）</option>
             </select>
           </label>
 

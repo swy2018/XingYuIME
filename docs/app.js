@@ -6,12 +6,12 @@ const $ = (sel) => document.querySelector(sel);
 
 const SKINS = [
   { id: 'porcelain_slate_light', name: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'], tagline: ['品牌蓝白 · 侧边强调条', 'Brand blue & white · bar highlight', 'ブランド青白・バー強調'], fill: 'solid', bg: '#F8FBFF', bg2: '#EEF5FF', angle: 135, border: '#D5E2F2', bw: 1, divider: false, divColor: '#DCE6F4', preedit: '#182233', text: '#182233', label: '#5B6E8C', comment: '#64748B', hStyle: 'bar', hBg: '#EAF2FF', hBorder: '#BFD7FA', hText: '#0F3D8A', hLabel: '#2563EB', accent: '#2563EB', radius: 10, hRadius: 7, px: 14, py: 10 },
-  { id: 'cloud_mist_light', name: ['雾霭纯白', 'Cloud Mist', 'クラウドホワイト'], tagline: ['净白清爽 · 柔和浅灰高亮', 'Crisp white · soft pill highlight', '純白・ソフトピル強調'], fill: 'solid', bg: '#FFFFFF', bg2: '#F8FAFC', angle: 180, border: '#E2E8F0', bw: 1, divider: true, divColor: '#EEF2F7', preedit: '#0F172A', text: '#111827', label: '#64748B', comment: '#64748B', hStyle: 'pill', hBg: '#F1F5F9', hBorder: '#CBD5E1', hText: '#0F172A', hLabel: '#0284C7', accent: '#0284C7', radius: 11, hRadius: 8, px: 14, py: 10 },
+  { id: 'cloud_mist_light', name: ['雾霭纯白', 'Cloud Mist', 'クラウドホワイト'], tagline: ['净白清爽 · 柔和浅灰高亮', 'Crisp white · soft pill highlight', '純白・ソフトピル強調'], fill: 'solid', bg: '#FFFFFF', bg2: '#F8FAFC', angle: 180, border: '#E2E8F0', bw: 1, divider: true, divColor: '#EEF2F7', preedit: '#0F172A', text: '#111827', label: '#64748B', comment: '#64748B', hStyle: 'pill', hBg: '#F1F5F9', hBorder: '#CBD5E1', hText: '#0F172A', hLabel: '#0369A1', accent: '#0369A1', radius: 11, hRadius: 8, px: 14, py: 10 },
   { id: 'minimal_line', name: ['极简素线', 'Minimal Line', 'ミニマルライン'], tagline: ['无重框轻盈 · 下划线高亮', 'Ultra-clean · underline highlight', '極簡・アンダーライン'], fill: 'solid', bg: '#FCFCFD', bg2: '#FCFCFD', angle: 180, border: '#E5E7EB', bw: 1, divider: true, divColor: '#F1F5F9', preedit: '#111827', text: '#1F2937', label: '#6B7280', comment: '#6B7280', hStyle: 'underline', hBg: '#F3F4F6', hBorder: '#E5E7EB', hText: '#111827', hLabel: '#111827', accent: '#111827', radius: 6, hRadius: 4, px: 14, py: 9 },
   { id: 'classic_block', name: ['经典方正', 'Classic Block', 'クラシックブロック'], tagline: ['传统精悍 · 整块反色高亮', 'Traditional · solid block highlight', 'クラシック・反転ブロック'], fill: 'solid', bg: '#FFFFFF', bg2: '#FFFFFF', angle: 180, border: '#B8C4D4', bw: 1, divider: true, divColor: '#E2E8F0', preedit: '#1E293B', text: '#1E293B', label: '#475569', comment: '#64748B', hStyle: 'block', hBg: '#1D4ED8', hBorder: '#1D4ED8', hText: '#FFFFFF', hLabel: '#DBEAFE', accent: '#1D4ED8', radius: 4, hRadius: 4, px: 12, py: 9 },
   { id: 'matcha_forest', name: ['竹影森绿', 'Matcha Forest', '竹影グリーン'], tagline: ['暖白宣底 · 护眼墨绿竖条', 'Warm paper · forest green bar', '温白・森林グリーン'], fill: 'linear', bg: '#FAFDF9', bg2: '#F0F7F1', angle: 145, border: '#C9DEC9', bw: 1, divider: false, divColor: '#D7E8D8', preedit: '#1B3B2B', text: '#1E3A2B', label: '#4F7560', comment: '#5C7C6A', hStyle: 'bar', hBg: '#E1F2E6', hBorder: '#A7D5B6', hText: '#11422A', hLabel: '#15803D', accent: '#15803D', radius: 10, hRadius: 7, px: 14, py: 10 },
   { id: 'retro_ink_paper', name: ['宣纸朱印', 'Ink Paper', '和紙朱印'], tagline: ['温润古纸 · 浓墨朱红描边', 'Warm ivory · vermilion outline', '和紙風・朱色アウトライン'], fill: 'linear', bg: '#FBF7EE', bg2: '#F4ECDC', angle: 165, border: '#DCCCB0', bw: 1.2, divider: true, divColor: '#E5D8BF', preedit: '#2D251E', text: '#261F19', label: '#786652', comment: '#85715B', hStyle: 'outline', hBg: '#F8EFE0', hBorder: '#B83B2A', hText: '#8F2618', hLabel: '#B83B2A', accent: '#B83B2A', radius: 6, hRadius: 5, px: 14, py: 10 },
-  { id: 'sakura_blossom', name: ['樱落粉黛', 'Sakura Blossom', '桜ブロッサム'], tagline: ['樱粉柔光渐变 · 实心胶囊', 'Soft sakura gradient · pill', '桜グラデ・ピル強調'], fill: 'linear', bg: '#FFF8FB', bg2: '#FFEAF2', angle: 135, border: '#F5C6D8', bw: 1, divider: false, divColor: '#F8D5E2', preedit: '#4A2334', text: '#3F1F2D', label: '#9B627A', comment: '#9B627A', hStyle: 'pill', hBg: '#D94682', hBorder: '#D94682', hText: '#FFFFFF', hLabel: '#FFE4EF', accent: '#D94682', radius: 14, hRadius: 9, px: 15, py: 10 },
+  { id: 'sakura_blossom', name: ['樱落粉黛', 'Sakura Blossom', '桜ブロッサム'], tagline: ['樱粉柔光渐变 · 实心胶囊', 'Soft sakura gradient · pill', '桜グラデ・ピル強調'], fill: 'linear', bg: '#FFF8FB', bg2: '#FFEAF2', angle: 135, border: '#F5C6D8', bw: 1, divider: false, divColor: '#F8D5E2', preedit: '#4A2334', text: '#3F1F2D', label: '#9B627A', comment: '#9B627A', hStyle: 'pill', hBg: '#BE185D', hBorder: '#BE185D', hText: '#FFFFFF', hLabel: '#FFE4EF', accent: '#BE185D', radius: 14, hRadius: 9, px: 15, py: 10 },
   { id: 'sunset_amber', name: ['落日琥珀', 'Sunset Amber', '夕陽アンバー'], tagline: ['暖杏渐变 · 焦糖橘红胶囊', 'Warm apricot · amber pill', '暖杏グラデ・琥珀ピル'], fill: 'linear', bg: '#FFFBF5', bg2: '#FEF0DC', angle: 130, border: '#F3CFA5', bw: 1, divider: false, divColor: '#F4DBBD', preedit: '#432312', text: '#3B1F10', label: '#9A6140', comment: '#9A6140', hStyle: 'pill', hBg: '#C2410C', hBorder: '#C2410C', hText: '#FFFFFF', hLabel: '#FFEDD5', accent: '#C2410C', radius: 12, hRadius: 8, px: 15, py: 10 },
   { id: 'aurora_mist', name: ['极光流霞', 'Aurora Mist', 'オーロラミスト'], tagline: ['星海蓝紫渐变 · 柔和胶囊', 'Indigo night gradient · pill', '星海ブルー紫・ダーク'], fill: 'linear', bg: '#151D38', bg2: '#241B44', angle: 135, border: '#3E4A7A', bw: 1, divider: false, divColor: '#303A64', preedit: '#EBF1FF', text: '#E6ECFF', label: '#9BA9D4', comment: '#9BA9D4', hStyle: 'pill', hBg: '#4F46E5', hBorder: '#818CF8', hText: '#FFFFFF', hLabel: '#E0E7FF', accent: '#818CF8', radius: 14, hRadius: 9, px: 15, py: 11 },
   { id: 'porcelain_slate_dark', name: ['星夜深蓝', 'Starlight Dark', '星夜ネイビー'], tagline: ['深海藏青 · 低眩光竖条', 'Low-glare deep navy · bar', '低グレア深紺・バー強調'], fill: 'solid', bg: '#161F31', bg2: '#1D2840', angle: 160, border: '#2B3A55', bw: 1, divider: false, divColor: '#26344E', preedit: '#E5ECF6', text: '#E5ECF6', label: '#8CA0C0', comment: '#94A3B8', hStyle: 'bar', hBg: '#213252', hBorder: '#3B598A', hText: '#FFFFFF', hLabel: '#60A5FA', accent: '#60A5FA', radius: 10, hRadius: 7, px: 14, py: 10 },
@@ -35,9 +35,9 @@ const SCENARIOS = {
       { text: '我明', comment: '' },
     ],
     hint: [
-      'v1.1.8 通用尾声母整句引擎：小鹤双拼打 womkt（全拼 jintianws）无需敲完末字韵母即出整句；桌面端保留双输入框同步，移动端切换原生单行清爽候选栏。',
-      'v1.1.8 universal trailing-initial Viterbi: Xiaohe womkt or Quanpin jintianws completes full sentences immediately — dual-box preedit on desktop, clean single-row native bar on mobile.',
-      'v1.1.8 汎用末尾子音 Viterbi：語尾子音から文全体を高精度予測。デスクトップは同時プレエディット、モバイルは単行ネイティブ候補バーで快適に。',
+      'v1.1.9 零拷贝 30 万+ 词库与 53 万+ N-gram 模型：全拼/双拼尾声母整句、中英混输与中文数词亚毫秒直出；桌面端保留双输入框同步，移动端为系统级单行原生体验。',
+      'v1.1.9 zero-copy 300k+ lexicon & 530k+ N-grams: sub-ms trailing-initial sentences, mixed CN+EN, and Chinese numerals — dual-box preedit on desktop, system-grade single-row native bar on mobile.',
+      'v1.1.9 ゼロコピー30万語辞書＆53万 N-gram：末尾子音文変換・中英混在・漢数字を1ms未満で処理。デスクトップ同時表示、モバイルはシステム級単行バー。',
     ],
   },
   quanpin: {
@@ -92,7 +92,7 @@ const SCENARIOS = {
       { text: '李薇', comment: '人名模式' },
     ],
     hint: [
-      'Ctrl+Shift+R 进入搜狗级中文人名模式（liwei → 李伟/李威/李薇）；Shift+U 按偏旁部首或五笔编码直接反查不认识的生僻字。',
+      'Ctrl+Shift+R 进入智能中文人名模式（liwei → 李伟/李威/李薇）；Shift+U 按偏旁部首或五笔编码直接反查不认识的生僻字。',
       'Ctrl+Shift+R enters Chinese Name Mode (liwei → 李伟/李薇); Shift+U looks up unfamiliar characters by radicals or 5-stroke components.',
       'Ctrl+Shift+R で人名特化モード、Shift+U で読みの分からない漢字を部首・五筆パーツから直接逆引きできます。',
     ],
@@ -102,16 +102,16 @@ const SCENARIOS = {
     inline: 'wobacomfyuijpjbleantigravity',
     preedit: 'wobacomfyuijpjbleantigravity',
     fullpy: '[UnimeType 3.0 2B]',
-    badge: '✨AI',
+    badge: 'AI',
     cands: [
-      { text: '我把 ComfyUI 接进了 Antigravity', comment: '✨ AI 780ms' },
+      { text: '我把 ComfyUI 接进了 Antigravity', comment: 'AI 780ms' },
       { text: '我把', comment: '' },
       { text: '握把', comment: '' },
     ],
     hint: [
-      '接入本地或家庭 NAS 的 UnimeType 3.0 2B 模型，自动识别专有名词大小写与中英盘古空格；移动端底行 ⚙ 在组词时动态切换为 ✨AI 一键触发。',
-      'Optional self-hosted UnimeType 3.0 2B converts long CN/EN/JP sentences with smart casing; mobile bottom ⚙ seamlessly morphs into ✨AI while composing.',
-      '自ホストの UnimeType 3.0 2B 連携で日中英長文を自動整形。モバイルでは入力中に底行の ⚙ が ✨AI へ切り替わります。',
+      '接入本地或家庭 NAS 的星语 /v1/convert、OpenAI 或 Ollama 模型，返回多条 N-best 候选并自动脱敏；移动端底行 ⚙ 在组词时动态切换为极简 AI 图标一键触发。',
+      'Optional self-hosted /v1/convert, OpenAI, or Ollama endpoint returns N-best mixed CN/EN/JP candidates with local PII scrubbing; mobile bottom ⚙ seamlessly morphs into a minimalist AI key while composing.',
+      '自ホストの /v1/convert・OpenAI・Ollama 連携で日中英長文を N-best 自動整形。モバイルでは入力中に底行の ⚙ がミニマルな AI キーへ切り替わります。',
     ],
   },
   symbol: {
@@ -199,9 +199,9 @@ const WORKFLOWS = {
     chrome: ['星语设置中心 · 私有 AI 混输', 'XingYu Studio — Private AI Transliteration', 'XingYu Studio — AI 変換'],
     title: ['私有本地 / NAS AI 混输，长句一次成文', 'Private local/NAS AI for long mixed sentences', 'プライベート AI による日中英長文一括変換'],
     desc: [
-      '默认关闭，日常打字绝不联网；按需接入兼容星语转换协议（POST /v1/convert）的本机或家庭 NAS 推理网关（如 UnimeType 3.0 2B），仅在显式按下 Tab / ✨AI 时触发异步混输。AI 关闭或不可用时 100% 无感回退本地离线引擎。',
-      'Disabled by default for 100% offline typing. Optionally connect a self-hosted local or home-NAS gateway speaking XingYu’s /v1/convert JSON protocol (e.g. UnimeType 3.0 2B)—invoked strictly on explicit Tab / ✨AI trigger, with instant offline fallback.',
-      '初期状態は無効で常時オフライン動作。星語変換プロトコル（POST /v1/convert）対応のローカル／自宅 NAS ゲートウェイ（UnimeType 3.0 2B 等）へ接続した場合も、Tab / ✨AI の明示操作時のみ非同期変換し、未接続時はローカル変換へ即座にフォールバックします。',
+      '默认关闭，日常打字绝不联网；按需接入兼容星语 /v1/convert、OpenAI /chat/completions 或本地 Ollama 接口，仅在显式按下 Tab / AI 时触发异步混输，请求前自动脱敏敏感信息。',
+      'Disabled by default for 100% offline typing. Optionally connect a /v1/convert, OpenAI, or local Ollama endpoint — invoked strictly on explicit Tab / AI trigger with local PII scrubbing and instant offline fallback.',
+      '初期状態は無効で常時オフライン動作。/v1/convert・OpenAI・Ollama へ任意接続可能で、Tab / AI の明示操作時のみローカル PII 除去付きで非同期変換します。',
     ],
     spec1: ['UnimeType 3.0 2B 仅占约 1.9 GB 内存，响应敏捷', 'UnimeType 3.0 2B runs in ~1.9 GB RAM with fast response', 'UnimeType 3.0 2B は約 1.9GB RAM で軽快動作'],
     spec2: ['密码框自动阻断一切 AI 发送，支持私有 Bearer 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
@@ -217,7 +217,7 @@ let activeScenario = 'trailing';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.8';
+let hydratedTag = 'v1.1.9';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -496,7 +496,7 @@ function renderPlayground() {
             { t: '，' },
             { t: lang === 'en' ? 'space' : '空格', w: 'w-space' },
             { t: '。' },
-            { t: sc.badge === '拆' ? '⚙' : '✨AI', primary: sc.badge !== '拆', sp: sc.badge === '拆', w: 'w-ai' },
+            { t: sc.badge === '拆' ? '⚙' : 'AI', primary: sc.badge !== '拆', sp: sc.badge === '拆', w: 'w-ai' },
             { t: lang === 'en' ? 'Done' : '确认', primary: true, w: 'w-ret' },
           ],
         },
@@ -611,7 +611,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.8';
+      : 'v1.1.9';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');
@@ -630,8 +630,10 @@ async function hydrateLatestRelease() {
     const winSetup = findExact(winSetupName);
     const winSha = findExact(`${winSetupName}.sha256`);
     const winZip = findExact(`XingYuIME-${ver}-Windows-Portable-x64-x86.zip`);
-    const macDmg = findAsset(/^XingYuIME-.*macOS-Universal2-.*\.dmg$/i);
-    const macZip = findAsset(/^XingYuIME-.*macOS-Universal2-.*\.zip$/i);
+    const macDmg = findAsset(/^XingYuIME-.*macOS-Universal2-signed-notarized\.dmg$/i)
+      || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.dmg$/i);
+    const macZip = findAsset(/^XingYuIME-.*macOS-Universal2-signed-notarized\.zip$/i)
+      || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.zip$/i);
     // WEB07: Strictly match the official persistent-signed Android APK (never match ephemeral -community.apk)
     const androidApk = findExact(androidApkName);
     const androidSha = findExact(`${androidApkName}.sha256`);

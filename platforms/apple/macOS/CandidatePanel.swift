@@ -2,10 +2,25 @@ import AppKit
 import SwiftUI
 
 /// P0-1: Always accept first-mouse clicks inside `.nonactivatingPanel` so tapping a candidate,
-/// the settings gear, or hover pill buttons NEVER drops the first click!
+/// the settings gear, or hover pill buttons NEVER drops the first click; also support trackpad/mouse-wheel paging!
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    var onScrollPage: ((Bool) -> Void)?
+    private var lastWheelTime: CFTimeInterval = 0
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard event.momentumPhase.isEmpty else { return }
+        let dy = event.scrollingDeltaY
+        let dx = event.scrollingDeltaX
+        let delta = abs(dy) >= abs(dx) ? dy : dx
+        if abs(delta) < 1.5 { return }
+        let now = CACurrentMediaTime()
+        if now - lastWheelTime < 0.14 { return }
+        lastWheelTime = now
+        onScrollPage?(delta < 0)
     }
 }
 
@@ -81,6 +96,7 @@ final class CandidatePanelController {
     var onSelectCandidate: ((Int, UInt64) -> Void)?
     var onCandidateAction: ((String, CompositionSnapshot, UInt64, Int, CandidateItem) -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onScrollPage: ((Bool) -> Void)?
 
     init() {
         let view = CandidatePanelView(
@@ -125,6 +141,9 @@ final class CandidatePanelController {
         hoverPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         hoverPanel.contentView = hoverHosting
 
+        hosting.onScrollPage = { [weak self] next in
+            self?.onScrollPage?(next)
+        }
         state.onMeasuredSize = { [weak self] size in
             guard let self = self else { return }
             self.lastMeasuredSize = size
@@ -506,7 +525,7 @@ struct CandidatePanelView: View {
                         .fixedSize(horizontal: true, vertical: true)
 
                     if snap.aiLoading {
-                        Text(snap.aiStatus.isEmpty ? "✨ AI 思考中..." : snap.aiStatus)
+                        Text(snap.aiStatus.isEmpty ? "AI 思考中..." : snap.aiStatus)
                             .font(.system(size: 13.0, weight: .medium))
                             .foregroundColor(pal.accentColor)
                             .lineLimit(1)

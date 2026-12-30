@@ -2,6 +2,7 @@ pub mod ai_client;
 pub mod builtin_engine;
 pub mod extra_dicts;
 pub mod ja_dict;
+pub mod lm_store;
 pub mod phrases;
 pub mod prefs;
 pub mod rime_engine;
@@ -135,12 +136,28 @@ pub(crate) fn is_active_url_prefix(lower: &str) -> bool {
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
         || lower.starts_with("file:/")
         || lower.starts_with("mailto:")
+        || lower.starts_with("localhost:")
         || lower.starts_with("www.")
         || matches!(
             lower,
-            "http:" | "http:/" | "https:" | "https:/" | "ftp:" | "ftp:/" | "file:"
+            "http:"
+                | "http:/"
+                | "https:"
+                | "https:/"
+                | "ftp:"
+                | "ftp:/"
+                | "ssh:"
+                | "ssh:/"
+                | "ws:"
+                | "ws:/"
+                | "wss:"
+                | "wss:/"
+                | "file:"
         )
 }
 
@@ -148,8 +165,9 @@ pub(crate) fn is_active_url_or_email(lower: &str) -> bool {
     is_active_url_prefix(lower) || lower.contains('@')
 }
 
-/// R09a + R09c: True once an active URL, email, or ASCII email-local/identifier (`a_b`, `a+b`, `a.b`, `a-b`)
-/// is being typed in non-Japanese mode so subsequent digits (`tag_123`) & long local-parts aren't hijacked by selection!
+/// R09a + R09c: True once an active URL, email, domain/filename (`github.com`, `README.md`, `Cargo.toml`),
+/// or ASCII email-local/identifier (`a_b`, `a+b`, `a.b`, `a-b`) is being typed in non-Japanese mode
+/// so subsequent digits (`tag_123`) & long local-parts aren't hijacked by selection or Chinese decoding!
 pub(crate) fn is_active_url_email_or_ident(lower: &str, is_ja_mode: bool) -> bool {
     if is_active_url_or_email(lower) {
         return true;
@@ -162,17 +180,80 @@ pub(crate) fn is_active_url_email_or_ident(lower: &str, is_ja_mode: bool) -> boo
         || lower.contains('.')
         || (!is_ja_mode && lower.contains('-'));
     has_sep
-        && lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && lower.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b':' | b'?' | b'=' | b'&' | b'%' | b'#')
+        })
+}
+
+/// F05 / R02: True when `raw` is a mixed CN+EN sentence carrying uppercase tech tokens
+/// (e.g. `woysC++xpddma`, `uiyskkjpjmControl+c`, `C++xpddma`) rather than a URL/email/TitleCase filename.
+pub(crate) fn is_mixed_tech_sentence(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("://")
+        && !raw.contains('@')
+        && !raw.contains('.')
+        && raw.bytes().any(|b| b.is_ascii_uppercase())
+        && raw.bytes().any(|b| b.is_ascii_lowercase())
+        && (raw.as_bytes()[0].is_ascii_lowercase() || raw.contains('+') || raw.contains('#'))
+}
+
+fn is_ascii_en_or_domain_stem(raw: &str, lower: &str) -> bool {
+    if lower.is_empty() || is_mixed_tech_sentence(raw) {
+        return false;
+    }
+    if !lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    // Uppercase-started filenames/identifiers (`README.md`, `Cargo.toml`, `Info.plist`)
+    if raw.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+        return true;
+    }
+    // Already contains digits or identifier separators (`v2.0`, `dev_2026`, `rust-lang`)
+    if lower
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'-' | b'.'))
+    {
+        return true;
+    }
+    // Recognized English/domain word in zero-copy LmStore (`github`, `google`, `apple`, `user`, `hello`, `rust`, `youtube`).
+    // F03: Exclude any lowercase string that cleanly segments into valid Mandarin Chinese pinyin syllables
+    // (`you`, `wan`, `man`, `ban`, `fan`, `men`, `she`, `can`, `song`, `long`, `wang`, `yang`, `ping`, `name`, `mama`, ...)
+    // unless it is in the explicit domain/email stem allowlist!
+    if lower.len() >= 3 {
+        const EXTRA_DOMAIN_STEMS: &[&str] = &[
+            "www", "github", "gitlab", "google", "apple", "baidu", "zhihu", "bilibili",
+            "xiaohongshu", "taobao", "douyin", "weibo", "qq", "163", "gmail", "icloud",
+            "outlook", "foxmail", "youtube", "reddit", "wikipedia", "openai", "anthropic",
+            "deepmind", "localhost", "npmjs", "pypi", "crates", "docs", "rust", "python",
+            "zhangsan", "lisi", "wangwu", "suwan", "alice", "bob", "charlie", "david",
+            "eva", "frank", "grace", "henry", "admin", "support", "service", "noreply",
+            "feedback", "billing", "security", "info", "dev", "user", "team", "hello",
+            "index", "styles", "package", "cargo", "readme", "build", "main", "app",
+        ];
+        if EXTRA_DOMAIN_STEMS.contains(&lower) {
+            return true;
+        }
+        if !crate::builtin_engine::is_pure_valid_quanpin(lower) {
+            if let Some(lm) = crate::lm_store::LmStore::global() {
+                if lm.lookup_en_exact(lower).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
     let lower = raw.to_ascii_lowercase();
-    let active_url = is_active_url_or_email(&lower);
+    let active_url = !is_mixed_tech_sentence(raw)
+        && (is_active_url_or_email(&lower) || is_active_url_email_or_ident(&lower, false));
     if active_url {
-        // Note: Exclude '[' and ']' because wanxiang_pro's lua_processor@*wanxiang.super_processor
-        // runs before recognizer and interprets '['/']' as select-first/last-char, destroying the URL!
+        // Note: Exclude '[' and ']' on Rime because wanxiang.super_processor intercepts brackets.
         return matches!(
             next_ch,
             ':' | '.'
@@ -198,8 +279,17 @@ fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
         );
     }
     match next_ch {
-        ':' => matches!(lower.as_str(), "http" | "https" | "ftp" | "mailto" | "file"),
-        '.' => lower.contains('@') || lower.contains('.') || lower == "www",
+        ':' => matches!(
+            lower.as_str(),
+            "http" | "https" | "ftp" | "mailto" | "file" | "ssh" | "ws" | "wss" | "localhost"
+        ),
+        '.' => {
+            lower.contains('@')
+                || lower.contains('.')
+                || lower == "www"
+                || is_ascii_en_or_domain_stem(raw, &lower)
+        }
+        '-' => is_ascii_en_or_domain_stem(raw, &lower),
         // R09a: Allow email/identifier local-part '_' / '+' and initial '@' (never conflicting with paging hotkeys)
         '_' | '+' => {
             !lower.is_empty()
@@ -1530,7 +1620,9 @@ impl XingYuCore {
             let special_raw = match &self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, .. } => raw.clone(),
                 special_modes::SpecialOverlayMode::Radical { raw, .. } => format!("U{raw}"),
-                special_modes::SpecialOverlayMode::None => String::new(),
+                special_modes::SpecialOverlayMode::VMagic { raw, .. } => format!("v{raw}"),
+                special_modes::SpecialOverlayMode::Kaomoji { .. }
+                | special_modes::SpecialOverlayMode::None => String::new(),
             };
             self.special_mode = special_modes::SpecialOverlayMode::None;
             if !special_raw.is_empty() && self.settings.hotkeys.shift_commit_ascii {
@@ -1583,7 +1675,7 @@ impl XingYuCore {
     /// Mode commands: 0=CN/EN, 1=Taiwan Traditional, 2=Full Japanese, 3=CN/EN punct,
     /// 4=accent picker, 5=full/half shape, 6=Name Mode (Ctrl+Shift+R), 7=Radical/Stroke Mode (Shift+U), 8=Chaifen hint (Ctrl+C)
     pub fn toggle_mode(&mut self, cmd: u32) {
-        if !matches!(cmd, 3 | 5 | 6 | 7 | 8) {
+        if !matches!(cmd, 3 | 5 | 6 | 7 | 8 | 9 | 10) {
             self.special_mode = special_modes::SpecialOverlayMode::None;
         }
         match cmd {
@@ -1771,6 +1863,42 @@ impl XingYuCore {
                     r.set_option("chaifen_switch", next);
                 } else {
                     let _ = self.builtin.toggle_chaifen();
+                }
+            }
+            9 => {
+                // Toggle built-in Kaomoji picker (`Ctrl+Shift+E`)
+                if self.special_mode.is_kaomoji() {
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                } else {
+                    if let Some(r) = self.rime.as_mut() {
+                        r.clear();
+                    } else {
+                        self.builtin.clear();
+                    }
+                    self.special_mode = special_modes::SpecialOverlayMode::Kaomoji {
+                        raw: String::new(),
+                        page_no: 0,
+                        highlighted: 0,
+                    };
+                }
+            }
+            10 => {
+                // Toggle Desktop v-Mode (financial RMB uppercase, math, date/time)
+                if self.special_mode.is_vmagic() {
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                } else {
+                    if let Some(r) = self.rime.as_mut() {
+                        r.clear();
+                        r.set_option("ascii_mode", false);
+                    } else {
+                        self.builtin.clear();
+                        self.builtin.set_option("ascii_mode", false);
+                    }
+                    self.special_mode = special_modes::SpecialOverlayMode::VMagic {
+                        raw: String::new(),
+                        page_no: 0,
+                        highlighted: 0,
+                    };
                 }
             }
             _ => {}
@@ -2031,20 +2159,27 @@ impl XingYuCore {
     fn apply_ai_result_locked(st: &mut AiOverlayState, res: AiResult) {
         st.loading = false;
         st.status.clear();
-        let tag = if res.mode == "ja" { "✨日AI" } else { "✨AI" };
+        let tag = if res.mode == "ja" { "AI日" } else { "AI" };
         let comment = format!("{tag} {}ms", res.latency_ms);
-        if !st.candidates.iter().any(|c| c.text == res.text) {
-            st.candidates.insert(
-                0,
-                CandidateItem {
-                    text: res.text,
-                    comment,
-                    kind: "ai_mixed".into(),
-                    is_pinned: false,
-                },
-            );
-            st.candidates.truncate(5);
+        let list: Vec<String> = if res.candidates.is_empty() {
+            vec![res.text]
+        } else {
+            res.candidates
+        };
+        for text in list.into_iter().rev() {
+            if !text.is_empty() && !st.candidates.iter().any(|c| c.text == text) {
+                st.candidates.insert(
+                    0,
+                    CandidateItem {
+                        text,
+                        comment: comment.clone(),
+                        kind: "ai_mixed".into(),
+                        is_pinned: false,
+                    },
+                );
+            }
         }
+        st.candidates.truncate(5);
     }
 
     pub fn is_special_mode_active(&self) -> bool {
@@ -2226,7 +2361,7 @@ impl XingYuCore {
         let ctrl = (mask & (1 << 2)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
-        // Global Ctrl+Shift shortcuts (Taiwan Traditional / Full Japanese / Name Mode)
+        // Global Ctrl+Shift shortcuts (Taiwan Traditional / Full Japanese / Name Mode / Kaomoji)
         if !is_release && ctrl && shift && !alt {
             if keycode == b'F' as i32 || keycode == b'f' as i32 {
                 self.toggle_mode(1);
@@ -2238,6 +2373,10 @@ impl XingYuCore {
             }
             if keycode == b'R' as i32 || keycode == b'r' as i32 {
                 self.toggle_mode(6);
+                return (true, None);
+            }
+            if keycode == b'E' as i32 || keycode == b'e' as i32 {
+                self.toggle_mode(9);
                 return (true, None);
             }
         }
@@ -2299,6 +2438,35 @@ impl XingYuCore {
                 .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
             if !is_ascii_now {
                 self.special_mode = special_modes::SpecialOverlayMode::Radical {
+                    raw: String::new(),
+                    page_no: 0,
+                    highlighted: 0,
+                };
+                self.displayed_history.clear();
+                self.bump_revision();
+                return (true, None);
+            }
+        }
+
+        // Idle lowercase `v` in Quanpin Chinese mode enters Desktop v-Mode (financial RMB uppercase,
+        // safe arithmetic calculator, date/time, Roman numerals) — never collides with Shuangpin `v=zh`!
+        if !is_release
+            && !was_composing
+            && !ctrl
+            && !alt
+            && !shift
+            && !lock
+            && before_schema != "jaroomaji"
+            && self.settings.input.input_mode != "shuangpin"
+            && keycode == b'v' as i32
+        {
+            let is_ascii_now = self
+                .rime
+                .as_ref()
+                .map(|r| r.get_option("ascii_mode"))
+                .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
+            if !is_ascii_now {
+                self.special_mode = special_modes::SpecialOverlayMode::VMagic {
                     raw: String::new(),
                     page_no: 0,
                     highlighted: 0,
@@ -2433,9 +2601,24 @@ impl XingYuCore {
             0x20 | 0xFF09 | 0xFF0D | 0xFF51..=0xFF56
         ) || ((0x21..=0x7E).contains(&effective_keycode) && !is_plain_alpha);
 
+        let is_shifted_punct = !is_release
+            && shift
+            && !ctrl
+            && !alt
+            && self.rime.is_none()
+            && !in_accent
+            && (0x21..=0x7E).contains(&effective_keycode)
+            && matches!(
+                (effective_keycode as u8) as char,
+                '!' | '?' | ':' | '(' | ')' | '<' | '>' | '"'
+            );
+
         if was_composing
             && needs_pre_snapshot
-            && ((!is_release && !shift && !ctrl && !alt) || is_shift_space || is_shifted_digit)
+            && ((!is_release && !shift && !ctrl && !alt)
+                || is_shift_space
+                || is_shifted_digit
+                || is_shifted_punct)
         {
             let custom_phrases = self.current_custom_phrases();
             let snap_and_keys = {
@@ -2691,6 +2874,7 @@ impl XingYuCore {
                         && snap.raw_input.rsplit('\'').next().map(|t| t.len() % 2 == 1).unwrap_or(false);
 
                     let is_active_url = (self.rime.is_some() || self.settings.input.url_email_completion)
+                        && !(self.rime.is_none() && is_mixed_tech_sentence(&before_raw))
                         && is_active_url_email_or_ident(&before_raw.to_ascii_lowercase(), snap.is_ja_mode);
                     let selected_idx = if effective_keycode == 0x20 {
                         Some(snap.highlighted_index.max(0) as usize)
@@ -2710,7 +2894,21 @@ impl XingYuCore {
                     } else if !is_t9_active && (0x21..=0x7E).contains(&effective_keycode) {
                         let ch = (effective_keycode as u8) as char;
                         let is_url_digit = ch.is_ascii_digit() && is_active_url;
-                        if is_url_digit {
+                        let is_tech_alnum_digit = ch.is_ascii_digit()
+                            && self.rime.is_none()
+                            && before_raw.bytes().any(|b| b.is_ascii_uppercase())
+                            && before_raw.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'#' | b'/')
+                            })
+                            && (ch == '0'
+                                || before_raw.ends_with(|c: char| {
+                                    c.is_ascii_digit() || matches!(c, '-' | '_' | '/')
+                                })
+                                || ((ch as u8).saturating_sub(b'1') as usize >= snap.candidates.len())
+                                || (before_raw.len() >= 2
+                                    && before_raw.bytes().all(|b| b.is_ascii_uppercase())
+                                    && snap.candidates.iter().all(|c| c.text.is_ascii())));
+                        if is_url_digit || is_tech_alnum_digit {
                             None
                         } else {
                             let effective_keys = if select_keys.is_empty() {
@@ -2735,6 +2933,101 @@ impl XingYuCore {
                             // RIME02D / RAW04B: Swallow out-of-bounds select keys on ANY page with native
                             // candidates (not only overflow subpage!) so deleting #9 cannot let '9' commit deleted item!
                             return (true, None);
+                        }
+                    }
+
+                    // PUNC02 (BuiltinEngine Smart Punctuation Auto-Commit While Composing):
+                    // When typing punctuation `, . ! ? : ; ( ) \ < > "` while composing a Chinese/Japanese sentence
+                    // (and NOT actively paging, NOT URL/email continuation, NOT Shuangpin `;` speller, NOT Xiaohe `/`),
+                    // auto-commit the highlighted candidate #1 + mapped punctuation (matching commercial desktop IMEs)!
+                    if self.rime.is_none()
+                        && !is_t9_active
+                        && !is_active_url
+                        && (0x21..=0x7E).contains(&effective_keycode)
+                    {
+                        let ch = (effective_keycode as u8) as char;
+                        let is_commit_punct = matches!(
+                            ch,
+                            ',' | '.' | '!' | '?' | ':' | ';' | '(' | ')' | '\\' | '<' | '>' | '"'
+                        );
+                        let is_single_letter_email_dot = ch == '.'
+                            && self.settings.input.url_email_completion
+                            && !self.settings.hotkeys.page_comma_period
+                            && before_raw.len() == 1
+                            && before_raw.as_bytes()[0].is_ascii_alphabetic();
+                        let is_url_cont = (self.settings.input.url_email_completion
+                            && looks_like_url_or_email(&before_raw, ch))
+                            || is_single_letter_email_dot;
+                        let is_sp_semi = ch == ';'
+                            && !snap.is_ja_mode
+                            && self.settings.input.input_mode == "shuangpin"
+                            && matches!(
+                                self.settings.input.shuangpin_scheme.as_str(),
+                                "ms" | "sogou" | "ziguang"
+                            );
+                        let is_active_paging = (ch == ','
+                            && self.settings.hotkeys.page_comma_period
+                            && snap.page_no > 0)
+                            || (ch == '.'
+                                && self.settings.hotkeys.page_comma_period
+                                && !snap.is_last_page);
+                        if is_commit_punct && !is_url_cont && !is_sp_semi && !is_active_paging {
+                            let hi = (snap.highlighted_index.max(0) as usize)
+                                .min(snap.candidates.len().saturating_sub(1));
+                            self.record_displayed_sources(snap_rev, sources);
+                            let committed = self
+                                .select_displayed_candidate_at_revision(hi, Some(snap_rev))
+                                .unwrap_or_default();
+                            // If a partial candidate only consumed prefix, drain remaining syllables with top-1 too
+                            let mut full_commit = committed;
+                            let mut drain_guard = 0;
+                            while !self.builtin.raw_input().is_empty() && drain_guard < 8 {
+                                let d_rev = self.state_revision.load(Ordering::Acquire);
+                                let d_phrases = self.current_custom_phrases();
+                                let (d_snap, d_src, _) = self.builtin.snapshot_with_sources(
+                                    &self.settings,
+                                    &self.prefs,
+                                    &[],
+                                    &d_phrases,
+                                    false,
+                                    "",
+                                );
+                                if d_snap.candidates.is_empty() {
+                                    break;
+                                }
+                                self.record_displayed_sources(d_rev, d_src);
+                                if let Some(part) =
+                                    self.select_displayed_candidate_at_revision(0, Some(d_rev))
+                                {
+                                    full_commit.push_str(&part);
+                                } else {
+                                    break;
+                                }
+                                drain_guard += 1;
+                            }
+                            if let Some(mut punct) = self.builtin.map_punctuation_for_commit(ch) {
+                                if self.settings.input.symbol_pair_completion && !snap.is_ja_mode {
+                                    let paired = match punct.as_str() {
+                                        "（" => Some("（）"),
+                                        "《" => Some("《》"),
+                                        "“" => Some("“”"),
+                                        "(" => Some("()"),
+                                        _ => None,
+                                    };
+                                    if let Some(p) = paired {
+                                        if p == "“”" {
+                                            self.builtin.reset_quote_open_after_pair();
+                                        }
+                                        punct = p.to_string();
+                                    }
+                                }
+                                full_commit.push_str(&punct);
+                            }
+                            self.builtin.reset_prediction_context();
+                            self.last_was_digit = false;
+                            self.displayed_history.clear();
+                            self.bump_revision();
+                            return (true, Some(full_commit));
                         }
                     }
                 }
@@ -2890,8 +3183,10 @@ impl XingYuCore {
                     "《" => Some("《》"),
                     "「" => Some("「」"),
                     "“" => Some("“”"),
+                    "‘" => Some("‘’"),
                     "(" => Some("()"),
                     "[" => Some("[]"),
+                    "{" => Some("{}"),
                     _ => None,
                 };
                 if let Some(p) = paired {
@@ -2930,9 +3225,12 @@ impl XingYuCore {
 
     /// Non-blocking async AI trigger: bumps revision and invokes registered wake callback when ready.
     pub fn trigger_ai_async(&mut self, context: Option<String>) -> Result<(), String> {
-        // A05: Enforce explicit opt-in ai.enabled gate at core boundary
+        // A05 + F17: Enforce explicit opt-in ai.enabled gate & block special overlay modes (Name/Radical/VMagic/Kaomoji)
         if !self.settings.ai.enabled {
             return Err("AI 混输未启用".into());
+        }
+        if !matches!(self.special_mode, special_modes::SpecialOverlayMode::None) {
+            return Err("当前特殊输入模式不支持 AI 混输".into());
         }
         let raw_code = self.active_raw_input();
         if raw_code.len() < 2 {
@@ -2957,13 +3255,21 @@ impl XingYuCore {
             .lock()
             .map(|st| st.candidates.iter().map(|c| c.text.clone()).collect())
             .unwrap_or_default();
+        let effective_context = context.or_else(|| {
+            if self.settings.ai.send_context {
+                self.builtin.recent_context_tail(32)
+            } else {
+                None
+            }
+        });
         let req = AiRequest {
             raw_code,
             mode,
             input_mode: Some(self.settings.input.input_mode.clone()),
             shuangpin_scheme: Some(self.settings.input.shuangpin_scheme.clone()),
-            context,
+            context: effective_context,
             rejected_outputs: rejected,
+            model_name: self.settings.ai.model_name.clone(),
             brand_case_autocorrect: self.settings.input.brand_case_autocorrect,
         };
         if let Some(r) = self.rime.as_mut() {
@@ -3015,9 +3321,12 @@ impl XingYuCore {
     }
 
     pub fn trigger_ai_blocking(&mut self, context: Option<String>) -> Result<AiResult, String> {
-        // A05: Enforce explicit opt-in ai.enabled gate at core boundary
+        // A05 + F17: Enforce explicit opt-in ai.enabled gate & block special overlay modes
         if !self.settings.ai.enabled {
             return Err("AI 混输未启用".into());
+        }
+        if !matches!(self.special_mode, special_modes::SpecialOverlayMode::None) {
+            return Err("当前特殊输入模式不支持 AI 混输".into());
         }
         let raw_code = self.active_raw_input();
         if raw_code.len() < 2 {
@@ -3038,13 +3347,21 @@ impl XingYuCore {
             .lock()
             .map(|st| st.candidates.iter().map(|c| c.text.clone()).collect())
             .unwrap_or_default();
+        let effective_context = context.or_else(|| {
+            if self.settings.ai.send_context {
+                self.builtin.recent_context_tail(32)
+            } else {
+                None
+            }
+        });
         let req = AiRequest {
             raw_code,
             mode,
             input_mode: Some(self.settings.input.input_mode.clone()),
             shuangpin_scheme: Some(self.settings.input.shuangpin_scheme.clone()),
-            context,
+            context: effective_context,
             rejected_outputs: rejected,
+            model_name: self.settings.ai.model_name.clone(),
             brand_case_autocorrect: self.settings.input.brand_case_autocorrect,
         };
         let url = self.settings.ai.endpoint_url.clone();
@@ -3211,13 +3528,58 @@ impl XingYuCore {
                         *highlighted,
                     )
                 }
+                special_modes::SpecialOverlayMode::VMagic {
+                    raw,
+                    page_no,
+                    highlighted,
+                } => {
+                    let pre = if raw.is_empty() {
+                        "v 〔数字大写/算式/日期：如 v1234.56 / v12*34 / vdate〕".to_string()
+                    } else {
+                        format!("v{raw}")
+                    };
+                    let items = special_modes::generate_vmagic_candidates(raw);
+                    (
+                        "V".to_string(),
+                        pre,
+                        format!("v{raw}"),
+                        items,
+                        *page_no,
+                        *highlighted,
+                    )
+                }
+                special_modes::SpecialOverlayMode::Kaomoji {
+                    raw,
+                    page_no,
+                    highlighted,
+                } => {
+                    let pre = if raw.is_empty() {
+                        "颜文字 〔1-9 选词 / 翻页 / Esc 退出〕".to_string()
+                    } else {
+                        format!("颜文字: {raw}")
+                    };
+                    let items = special_modes::generate_kaomoji_candidates(raw);
+                    (
+                        "颜".to_string(),
+                        pre,
+                        format!("/ywz{raw}"),
+                        items,
+                        *page_no,
+                        *highlighted,
+                    )
+                }
             };
 
         let total = all_items.len();
-        let max_page = total.saturating_sub(1) / page_size;
-        let cur_page = page_no.min(max_page);
-        let start = cur_page * page_size;
-        let end = (start + page_size).min(total);
+        let (cur_page, start, end) = if self.builtin.continuous_candidates() {
+            (0usize, 0usize, total)
+        } else {
+            let max_page = total.saturating_sub(1) / page_size;
+            let cur_page = page_no.min(max_page);
+            let start = cur_page * page_size;
+            let end = (start + page_size).min(total);
+            (cur_page, start, end)
+        };
         let page_items: Vec<CandidateItem> = if start < end {
             all_items[start..end].to_vec()
         } else {
@@ -3259,6 +3621,7 @@ impl XingYuCore {
             candidate_next_words: vec![None; n],
             t9_syllables: Vec::new(),
             next_word_predictions: Vec::new(),
+            is_raw_passthrough: false,
         };
         Some((snap, sources))
     }
@@ -3301,7 +3664,7 @@ impl XingYuCore {
             }
         }
 
-        // Enter commits raw buffer (or "U" in empty Radical mode) and exits
+        // Enter commits raw buffer (or "U"/"v" in empty Radical/VMagic mode) and exits
         if keycode == 0xFF0D {
             let out = match &self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, .. } => {
@@ -3310,7 +3673,11 @@ impl XingYuCore {
                 special_modes::SpecialOverlayMode::Radical { raw, .. } => {
                     Some(format!("U{raw}"))
                 }
-                special_modes::SpecialOverlayMode::None => None,
+                special_modes::SpecialOverlayMode::VMagic { raw, .. } => {
+                    Some(format!("v{raw}"))
+                }
+                special_modes::SpecialOverlayMode::Kaomoji { .. }
+                | special_modes::SpecialOverlayMode::None => None,
             };
             self.special_mode = special_modes::SpecialOverlayMode::None;
             self.displayed_history.clear();
@@ -3322,7 +3689,9 @@ impl XingYuCore {
         if keycode == 0xFF08 {
             match &mut self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
-                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted } => {
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::VMagic { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Kaomoji { raw, page_no, highlighted } => {
                     if raw.is_empty() {
                         self.special_mode = special_modes::SpecialOverlayMode::None;
                     } else {
@@ -3352,17 +3721,26 @@ impl XingYuCore {
             special_modes::SpecialOverlayMode::Radical { raw, .. } => {
                 special_modes::lookup_radical_candidates(raw, is_traditional, 64).len()
             }
+            special_modes::SpecialOverlayMode::VMagic { raw, .. } => {
+                special_modes::generate_vmagic_candidates(raw).len()
+            }
+            special_modes::SpecialOverlayMode::Kaomoji { raw, .. } => {
+                special_modes::generate_kaomoji_candidates(raw).len()
+            }
             special_modes::SpecialOverlayMode::None => 0,
         };
 
-        // Space or 1..9 selects candidate and exits
+        // Space or 1..9 selects candidate and exits (in VMagic, digits build numbers/math so only Space/Enter select!)
         let select_idx = if keycode == 0x20 {
             if snap.candidates.is_empty() {
                 None
             } else {
                 Some(snap.highlighted_index.max(0) as usize)
             }
-        } else if !shift && (b'1' as i32..=b'9' as i32).contains(&keycode) {
+        } else if !self.special_mode.is_vmagic()
+            && !shift
+            && (b'1' as i32..=b'9' as i32).contains(&keycode)
+        {
             Some((keycode - b'1' as i32) as usize)
         } else {
             None
@@ -3377,18 +3755,28 @@ impl XingYuCore {
             return (true, None);
         }
 
-        // Arrow & paging navigation
+        // Arrow & paging navigation (in VMagic, '-' / '=' / '.' / ',' belong to math/date input, not paging!)
         let is_prev_page = keycode == 0xFF55
-            || (self.settings.hotkeys.page_minus_equal && keycode == b'-' as i32)
-            || (self.settings.hotkeys.page_comma_period && keycode == b',' as i32);
+            || (!self.special_mode.is_vmagic()
+                && self.settings.hotkeys.page_minus_equal
+                && keycode == b'-' as i32)
+            || (!self.special_mode.is_vmagic()
+                && self.settings.hotkeys.page_comma_period
+                && keycode == b',' as i32);
         let is_next_page = keycode == 0xFF56
-            || (self.settings.hotkeys.page_minus_equal && keycode == b'=' as i32)
-            || (self.settings.hotkeys.page_comma_period && keycode == b'.' as i32);
+            || (!self.special_mode.is_vmagic()
+                && self.settings.hotkeys.page_minus_equal
+                && keycode == b'=' as i32)
+            || (!self.special_mode.is_vmagic()
+                && self.settings.hotkeys.page_comma_period
+                && keycode == b'.' as i32);
         if matches!(keycode, 0xFF51..=0xFF54) || is_prev_page || is_next_page {
             let max_page = total.saturating_sub(1) / page_size;
             let page_len = snap.candidates.len();
             if let special_modes::SpecialOverlayMode::Name { page_no, highlighted, .. }
-            | special_modes::SpecialOverlayMode::Radical { page_no, highlighted, .. } =
+            | special_modes::SpecialOverlayMode::Radical { page_no, highlighted, .. }
+            | special_modes::SpecialOverlayMode::VMagic { page_no, highlighted, .. }
+            | special_modes::SpecialOverlayMode::Kaomoji { page_no, highlighted, .. } =
                 &mut self.special_mode
             {
                 if is_prev_page {
@@ -3422,11 +3810,27 @@ impl XingYuCore {
             return (true, None);
         }
 
-        // Alphabetic query input (and `'` separator / scheme-legal `;` in Name mode)
+        // Query input (Name/Radical: alpha; VMagic: digits, math operators, dots, alpha; Kaomoji: alpha filter)
         if (0x21..=0x7E).contains(&keycode) {
             let mut ch = (keycode as u8) as char;
             if lock && !shift && ch.is_ascii_uppercase() {
                 ch = ch.to_ascii_lowercase();
+            }
+            if let special_modes::SpecialOverlayMode::VMagic { raw, page_no, highlighted } =
+                &mut self.special_mode
+            {
+                if ch.is_ascii_alphanumeric()
+                    || matches!(ch, '.' | '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')')
+                {
+                    if raw.len() < 48 {
+                        raw.push(ch);
+                        *page_no = 0;
+                        *highlighted = 0;
+                    }
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                }
+                return (true, None);
             }
             let allow_semi_in_name = self.special_mode.is_name()
                 && ch == ';'
@@ -3441,7 +3845,8 @@ impl XingYuCore {
             {
                 let lc = ch.to_ascii_lowercase();
                 if let special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
-                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted } =
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Kaomoji { raw, page_no, highlighted } =
                     &mut self.special_mode
                 {
                     if raw.len() < 32 {
@@ -3464,10 +3869,12 @@ impl XingYuCore {
         let _ = self.builtin.flush_user_freq();
         let (freq, bigrams) = self.builtin.export_user_freq_and_bigrams();
         let mut portable_settings = self.settings.clone();
-        // B01: Strictly strip device-local AI secrets/endpoints and LAN sync credentials before export!
+        // B01 + F10: Strictly strip device-local AI secrets/endpoints/context-opt-in and LAN sync credentials before export!
         portable_settings.ai.enabled = false;
         portable_settings.ai.endpoint_url.clear();
         portable_settings.ai.api_token.clear();
+        portable_settings.ai.model_name.clear();
+        portable_settings.ai.send_context = false;
         portable_settings.sync.server_url.clear();
         portable_settings.sync.allow_lan_http = false;
         let backup = special_modes::PersonalBackupV1 {
@@ -5376,25 +5783,17 @@ mod grapheme_tests {
         let (_, idle_snap) = core.snapshot_atomic();
         let preds = idle_snap.unwrap().next_word_predictions;
         assert!(
-            preds.iter().all(|p| p.chars().count() == 1),
-            "Chinese predictions must be single characters only, got {preds:?}"
+            preds.iter().any(|p| p == "请问" || p == "吗" || p == "呀"),
+            "expected contextual next predictions after '你好', got {preds:?}"
         );
-        assert!(
-            preds.iter().any(|p| p == "吗" || p == "呀" || p == "请"),
-            "expected single-char next predictions after '你好', got {preds:?}"
-        );
-        // Commit a predicted character ("我") and verify chained single-char predictions update!
+        // Commit a predicted character ("我") and verify chained contextual predictions update!
         let next_w = core.builtin.commit_predicted_word("我", true, true);
         assert_eq!(next_w, "我");
         let (_, chain_snap) = core.snapshot_atomic();
         let chain_preds = chain_snap.unwrap().next_word_predictions;
         assert!(
-            chain_preds.iter().all(|p| p.chars().count() == 1),
-            "chained Chinese predictions must be single characters only, got {chain_preds:?}"
-        );
-        assert!(
             chain_preds.iter().any(|p| p == "的" || p == "们" || p == "在"),
-            "expected chained single-char predictions after '我', got {chain_preds:?}"
+            "expected chained contextual predictions after '我', got {chain_preds:?}"
         );
         // Idle Backspace clears prediction context cleanly
         let _ = core.process_key_mapped(0xFF08, 0);
@@ -5563,23 +5962,15 @@ mod grapheme_tests {
             !cn_preds.iter().any(|p| p.contains("しました")),
             "PR01 leaked Japanese prediction in CN mode: {cn_preds:?}"
         );
-        assert!(
-            cn_preds.iter().all(|p| p.chars().count() == 1),
-            "CN predictions must be single chars: {cn_preds:?}"
-        );
-        assert!(cn_preds.iter().any(|p| p == "一" || p == "了"), "CN 了解 preds: {cn_preds:?}");
+        assert!(cn_preds.iter().any(|p| p == "一下" || p == "了"), "CN 了解 preds: {cn_preds:?}");
 
-        // PR02: Traditional Chinese commits ('請問', '我們', '天氣') retain single-char predictions in Traditional
+        // PR02: Traditional Chinese commits ('請問', '我們', '天氣') retain contextual predictions in Traditional
         core.toggle_mode(1); // enter Taiwan Traditional
         core.builtin.record_external_commit("請問", true, true);
         let tw_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
         assert!(
-            tw_preds.iter().all(|p| p.chars().count() == 1),
-            "TW predictions must be single chars: {tw_preds:?}"
-        );
-        assert!(
-            tw_preds.iter().any(|p| p == "這" || p == "一" || p == "現"),
-            "PR02 missing Traditional single-char predictions for 請問: {tw_preds:?}"
+            tw_preds.iter().any(|p| p == "一下" || p == "這個" || p == "這" || p == "一"),
+            "PR02 missing Traditional contextual predictions for 請問: {tw_preds:?}"
         );
         core.toggle_mode(1); // back to Simplified
 
@@ -5747,9 +6138,8 @@ mod grapheme_tests {
         let (_, br_c) = core.process_key_mapped(b'[' as i32, 0);
         assert_eq!(br_c.as_deref(), Some("我"));
         let after_br_preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
-        assert_eq!(
-            after_br_preds.first().map(|s| s.as_str()),
-            Some("的"),
+        assert!(
+            after_br_preds.iter().any(|p| p == "们" || p == "的"),
             "PR05 did not switch predictions to '我' context: {after_br_preds:?}"
         );
         assert!(

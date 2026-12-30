@@ -1,7 +1,90 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+const MAX_AI_LRU_ENTRIES: usize = 256;
+
+/// Pre-upload PII / secret scrubber: blocks API keys, OAuth tokens, JWTs, private keys,
+/// credit-card/ID numbers, 11-digit mobile numbers, email addresses, and explicit credential
+/// assignments from ever leaving the device.
+pub fn contains_sensitive_secret(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "aiza", "akia", "xoxb-", "xoxp-",
+        "bearer ", "-----begin ", "password=", "passwd=", "secret=", "api_key=", "apikey=",
+        "token=", "access_token=", "private_key",
+    ];
+    if PREFIXES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // JWT pattern (`eyJ... . eyJ... . ...`)
+    if text.contains("eyJ") && text.matches('.').count() >= 2 {
+        return true;
+    }
+    // Email address pattern (`local@domain.tld`)
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'@' && idx > 0 && idx + 3 < bytes.len() {
+            let before_ok = bytes[idx - 1].is_ascii_alphanumeric()
+                || matches!(bytes[idx - 1], b'.' | b'_' | b'-' | b'+');
+            if before_ok {
+                let mut j = idx + 1;
+                let mut has_dot = false;
+                let mut after_dot = 0usize;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'-'))
+                {
+                    if bytes[j] == b'.' {
+                        if j > idx + 1 {
+                            has_dot = true;
+                            after_dot = 0;
+                        }
+                    } else if has_dot && bytes[j].is_ascii_alphabetic() {
+                        after_dot += 1;
+                    }
+                    j += 1;
+                }
+                if has_dot && after_dot >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    // 15..19 contiguous digits (card / ID number) OR bounded 11-digit mainland CN mobile (`1[3-9]\d{9}`)
+    let mut digit_run = 0usize;
+    let mut pure_digits: [u8; 16] = [0; 16];
+    let mut pure_len = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 15 {
+                return true;
+            }
+            if pure_len < pure_digits.len() {
+                pure_digits[pure_len] = ch as u8;
+            }
+            pure_len += 1;
+        } else {
+            if pure_len == 11 && pure_digits[0] == b'1' && (b'3'..=b'9').contains(&pure_digits[1]) {
+                return true;
+            }
+            pure_len = 0;
+            if ch != '-' && ch != ' ' {
+                digit_run = 0;
+            }
+        }
+    }
+    if pure_len == 11 && pure_digits[0] == b'1' && (b'3'..=b'9').contains(&pure_digits[1]) {
+        return true;
+    }
+    false
+}
 
 /// Trims whitespace and strips an accidental leading `Bearer ` prefix (case-insensitive)
 /// so pasting `Bearer <token>` into a settings box never sends `Authorization: Bearer Bearer ...`.
@@ -81,12 +164,16 @@ pub struct AiRequest {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub rejected_outputs: Vec<String>,
     #[serde(skip)]
+    pub model_name: String,
+    #[serde(skip)]
     pub brand_case_autocorrect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiResult {
     pub text: String,
+    #[serde(default)]
+    pub candidates: Vec<String>,
     pub latency_ms: u64,
     pub mode: String,
 }
@@ -117,6 +204,7 @@ pub struct AiClient {
     generation: AtomicU64,
     last_fail_epoch: AtomicI64,
     cooldown_sec: i64,
+    lru_cache: Mutex<VecDeque<(String, Vec<String>)>>,
 }
 
 impl AiClient {
@@ -139,6 +227,45 @@ impl AiClient {
             generation: AtomicU64::new(0),
             last_fail_epoch: AtomicI64::new(0),
             cooldown_sec: 5,
+            lru_cache: Mutex::new(VecDeque::with_capacity(MAX_AI_LRU_ENTRIES)),
+        }
+    }
+
+    fn cache_key(endpoint: &str, req: &AiRequest) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            endpoint,
+            req.model_name.trim(),
+            req.brand_case_autocorrect as u8,
+            req.mode,
+            req.input_mode.as_deref().unwrap_or(""),
+            req.shuangpin_scheme.as_deref().unwrap_or(""),
+            req.raw_code,
+            req.context.as_deref().unwrap_or(""),
+        )
+    }
+
+    fn lru_get(&self, key: &str) -> Option<Vec<String>> {
+        let mut guard = self.lru_cache.lock().ok()?;
+        let pos = guard.iter().position(|(k, _)| k == key)?;
+        let item = guard.remove(pos)?;
+        let vals = item.1.clone();
+        guard.push_front(item);
+        Some(vals)
+    }
+
+    fn lru_put(&self, key: String, vals: Vec<String>) {
+        if vals.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.lru_cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                guard.remove(pos);
+            }
+            if guard.len() >= MAX_AI_LRU_ENTRIES {
+                guard.pop_back();
+            }
+            guard.push_front((key, vals));
         }
     }
 
@@ -163,6 +290,68 @@ impl AiClient {
             .await
     }
 
+    fn parse_nbest_lines(raw_text: &str, brand_case: bool, is_cn_mixed: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let trimmed = raw_text.trim();
+        // Accept JSON array `["候選1", "候選2"]` or newline-separated lines
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+                for s in arr {
+                    let clean = polish_ai_output(s.trim(), brand_case, is_cn_mixed);
+                    if !clean.is_empty() && !out.contains(&clean) {
+                        out.push(clean);
+                        if out.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+        for line in trimmed.lines() {
+            let mut s = line.trim();
+            // Strip ONLY explicit list markers (`1. `, `2) `, `1、`, `- `, `* `, `• `) so real
+            // leading numbers like `2026年发布会` or `5080显卡` are NEVER corrupted!
+            if let Some(rest) = s
+                .strip_prefix("- ")
+                .or_else(|| s.strip_prefix("* "))
+                .or_else(|| s.strip_prefix("• "))
+            {
+                s = rest.trim_start();
+            } else {
+                let digit_prefix_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digit_prefix_len > 0 && digit_prefix_len <= 2 {
+                    let after_digits = &s[digit_prefix_len..];
+                    if let Some(rest) = after_digits
+                        .strip_prefix(". ")
+                        .or_else(|| after_digits.strip_prefix(") "))
+                        .or_else(|| after_digits.strip_prefix('、'))
+                        .or_else(|| after_digits.strip_prefix('.'))
+                        .or_else(|| after_digits.strip_prefix(')'))
+                    {
+                        if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_digit() {
+                            s = rest.trim_start();
+                        }
+                    }
+                }
+            }
+            let s = s.trim_matches('"').trim();
+            if s.is_empty() || s.starts_with("```") {
+                continue;
+            }
+            let clean = polish_ai_output(s, brand_case, is_cn_mixed);
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     pub async fn convert_with_gen(
         &self,
         endpoint_url: &str,
@@ -176,6 +365,31 @@ impl AiClient {
             Err(_e) if endpoint_url.trim().is_empty() => return Err(AiError::NotConfigured),
             Err(e) => return Err(AiError::Http(e)),
         };
+        // Pre-upload PII / secret scrubber
+        if contains_sensitive_secret(&req.raw_code)
+            || req
+                .context
+                .as_deref()
+                .map(contains_sensitive_secret)
+                .unwrap_or(false)
+        {
+            return Err(AiError::Http("隐私保护：检测到疑似密钥或敏感凭证，已拦截本地外发".into()));
+        }
+        // Serve instant LRU hit when no explicit retry/rejection is requested
+        let cache_key = Self::cache_key(&clean_url, &req);
+        if req.rejected_outputs.is_empty() {
+            if let Some(cached) = self.lru_get(&cache_key) {
+                if let Some(first) = cached.first().cloned() {
+                    return Ok(AiResult {
+                        text: first,
+                        candidates: cached,
+                        latency_ms: 0,
+                        mode: req.mode,
+                    });
+                }
+            }
+        }
+
         let now = chrono::Utc::now().timestamp();
         let last_fail = self.last_fail_epoch.load(Ordering::Relaxed);
         if last_fail > 0 && (now - last_fail) < self.cooldown_sec {
@@ -187,16 +401,89 @@ impl AiClient {
 
         let norm_token = normalize_api_token(api_token);
         let started = Instant::now();
+        // R06: Parse URL path properly so query strings (e.g. Azure OpenAI `/chat/completions?api-version=...`) match consistently!
+        let path_lower = reqwest::Url::parse(&clean_url)
+            .map(|u| u.path().trim_end_matches('/').to_ascii_lowercase())
+            .unwrap_or_else(|_| clean_url.trim_end_matches('/').to_ascii_lowercase());
+        let is_openai_chat = path_lower.ends_with("/chat/completions");
+        let is_ollama_gen = path_lower.ends_with("/api/generate");
+        let is_ollama_chat = path_lower.ends_with("/api/chat");
+
         let mut builder = self
             .http
             .post(&clean_url)
-            .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)))
-            .json(&req);
+            .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)));
         if !norm_token.is_empty() {
             builder = builder.bearer_auth(norm_token);
         }
 
-        let resp = match builder.send().await {
+        let resp = if is_openai_chat || is_ollama_gen || is_ollama_chat {
+            let ctx_part = req
+                .context
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| format!(" Preceding context: 「{}」.", c.trim()))
+                .unwrap_or_default();
+            let rej_part = if req.rejected_outputs.is_empty() {
+                String::new()
+            } else {
+                format!(" Avoid repeating: {:?}.", req.rejected_outputs)
+            };
+            let sys_prompt = if req.mode == "ja" {
+                format!(
+                    "You are an ultra-concise Japanese Romaji/Kana/Kanji IME decoder. Convert the raw Romaji/ASCII input into the top 1 to 3 most natural Japanese (Kanji/Kana/mixed English) candidates. Output ONLY the candidates, one per line, with no numbering or explanation.{ctx_part}{rej_part}"
+                )
+            } else {
+                let scheme_desc = match req.input_mode.as_deref() {
+                    Some("shuangpin") => format!(
+                        "Chinese Shuangpin ({})",
+                        req.shuangpin_scheme.as_deref().unwrap_or("xiaohe")
+                    ),
+                    _ => "Chinese Pinyin / mixed English".to_string(),
+                };
+                format!(
+                    "You are an ultra-concise IME decoder for {scheme_desc}. Convert the raw keystrokes into the top 1 to 3 most natural Chinese/English-mixed candidates (preserving exact tech brand casing like iPhone, GitHub, Docker, TestFlight). Output ONLY the candidates, one per line, with no numbering or explanation.{ctx_part}{rej_part}"
+                )
+            };
+            let model = if !req.model_name.trim().is_empty() {
+                req.model_name.trim().to_string()
+            } else {
+                "gpt-4o-mini".to_string()
+            };
+            let payload = if is_openai_chat {
+                serde_json::json!({
+                    "model": model,
+                    "temperature": 0.0,
+                    "max_tokens": 128,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": req.raw_code}
+                    ]
+                })
+            } else if is_ollama_chat {
+                serde_json::json!({
+                    "model": model,
+                    "stream": false,
+                    "options": {"temperature": 0.0, "num_predict": 128},
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": req.raw_code}
+                    ]
+                })
+            } else {
+                serde_json::json!({
+                    "model": model,
+                    "stream": false,
+                    "options": {"temperature": 0.0, "num_predict": 128},
+                    "prompt": format!("{sys_prompt}\nInput: {}\nOutput:", req.raw_code)
+                })
+            };
+            builder.json(&payload).send().await
+        } else {
+            builder.json(&req).send().await
+        };
+
+        let resp = match resp {
             Ok(r) => r,
             Err(e) => {
                 if self.current_generation() != my_gen {
@@ -223,27 +510,64 @@ impl AiClient {
             return Err(AiError::Cancelled);
         }
 
-        let raw_text = val
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if raw_text == "UNIMETYPE_NO_ALTERNATIVE" {
+        let is_cn_mixed = req.mode != "ja";
+        let mut cands: Vec<String> = Vec::new();
+        if is_openai_chat {
+            let content = val
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
+        } else if is_ollama_chat {
+            let content = val
+                .pointer("/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
+        } else if is_ollama_gen {
+            let content = val.get("response").and_then(|v| v.as_str()).unwrap_or("");
+            cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
+        } else {
+            // XingYu `/v1/convert` (supports both `text` and optional N-best `candidates: [...]`)
+            let raw_text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if raw_text == "UNIMETYPE_NO_ALTERNATIVE" {
+                return Err(AiError::NoAlternative);
+            }
+            if let Some(arr) = val.get("candidates").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let clean = polish_ai_output(s, req.brand_case_autocorrect, is_cn_mixed);
+                        if !clean.is_empty() && !cands.contains(&clean) {
+                            cands.push(clean);
+                            if cands.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !raw_text.is_empty() {
+                let first = polish_ai_output(raw_text, req.brand_case_autocorrect, is_cn_mixed);
+                if !first.is_empty() && !cands.contains(&first) {
+                    cands.insert(0, first);
+                }
+            }
+            if cands.is_empty() {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("empty response");
+                return Err(AiError::Http(err.to_string()));
+            }
+        }
+
+        if cands.is_empty() {
             return Err(AiError::NoAlternative);
         }
-        if raw_text.is_empty() {
-            let err = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("empty response");
-            return Err(AiError::Http(err.to_string()));
+        if req.rejected_outputs.is_empty() {
+            self.lru_put(cache_key, cands.clone());
         }
-        let text = if req.mode == "ja" {
-            polish_ai_output(&raw_text, req.brand_case_autocorrect, false)
-        } else {
-            polish_ai_output(&raw_text, req.brand_case_autocorrect, true)
-        };
-
+        let text = cands[0].clone();
         let latency_ms = val
             .get("latency_ms")
             .and_then(|v| v.as_u64())
@@ -251,6 +575,7 @@ impl AiClient {
 
         Ok(AiResult {
             text,
+            candidates: cands,
             latency_ms,
             mode: req.mode,
         })
@@ -300,6 +625,7 @@ impl AiClient {
                         shuangpin_scheme: None,
                         context: None,
                         rejected_outputs: Vec::new(),
+                        model_name: String::new(),
                         brand_case_autocorrect: true,
                     };
                     let mut auth_req = self
@@ -358,12 +684,14 @@ impl AiClient {
     }
 }
 
-/// R14: Parse endpoint URL properly so query strings/trailing slashes like
-/// `/v1/convert?tenant=test` still map to `/health` while POST auth probing preserves `&clean`.
+/// R14 + F08: Parse endpoint URL properly so XingYu `/v1/convert`, OpenAI `/chat/completions`,
+/// and Ollama `/api/generate` / `/api/chat` map to GET-capable health/list endpoints without HTTP 405!
 fn derive_health_check_target(clean_url: &str) -> (bool, String) {
     if let Ok(mut parsed) = reqwest::Url::parse(clean_url) {
         let trimmed_path = parsed.path().trim_end_matches('/').to_string();
-        if let Some(prefix) = trimmed_path.strip_suffix("/v1/convert") {
+        let lower_path = trimmed_path.to_ascii_lowercase();
+        if lower_path.ends_with("/v1/convert") {
+            let prefix = &trimmed_path[..trimmed_path.len() - "/v1/convert".len()];
             let health_path = if prefix.is_empty() {
                 "/health".to_string()
             } else {
@@ -373,6 +701,25 @@ fn derive_health_check_target(clean_url: &str) -> (bool, String) {
             parsed.set_query(None);
             parsed.set_fragment(None);
             return (true, parsed.to_string());
+        }
+        if lower_path.ends_with("/chat/completions") {
+            let prefix = &trimmed_path[..trimmed_path.len() - "/chat/completions".len()];
+            parsed.set_path(&format!("{prefix}/models"));
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return (false, parsed.to_string());
+        }
+        if lower_path.ends_with("/api/generate") || lower_path.ends_with("/api/chat") {
+            let suffix_len = if lower_path.ends_with("/api/generate") {
+                "/api/generate".len()
+            } else {
+                "/api/chat".len()
+            };
+            let prefix = &trimmed_path[..trimmed_path.len() - suffix_len];
+            parsed.set_path(&format!("{prefix}/api/tags"));
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            return (false, parsed.to_string());
         }
         return (false, clean_url.to_string());
     }

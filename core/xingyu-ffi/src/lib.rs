@@ -876,6 +876,56 @@ pub extern "C" fn xingyu_candidate_action(
                     snapshot: snap,
                 });
             }
+            "set_continuous_candidates" => {
+                let enabled = cd != "false" && cd != "0";
+                core.builtin.set_continuous_candidates(enabled);
+                core.clear_displayed_history();
+                core.bump_revision();
+                let (rev, snap) = core.snapshot_atomic();
+                return to_c_json(&ActionReply {
+                    ok: true,
+                    error: None,
+                    revision: rev,
+                    shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+                    cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+                    snapshot: snap,
+                });
+            }
+            "sync_context" => {
+                if !account_matches(&core, nb) {
+                    let (rev, snap) = core.snapshot_atomic();
+                    return to_c_json(&ActionReply {
+                        ok: false,
+                        error: Some("account_mismatch".into()),
+                        revision: rev,
+                        shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+                        cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+                        snapshot: snap,
+                    });
+                }
+                let ok = if core.rime.is_none()
+                    && !core.is_special_mode_active()
+                    && !core.builtin.is_composing()
+                {
+                    let changed = core.builtin.set_editor_context(wd);
+                    if changed {
+                        core.clear_displayed_history();
+                        core.bump_revision();
+                    }
+                    true
+                } else {
+                    false
+                };
+                let (rev, snap) = core.snapshot_atomic();
+                return to_c_json(&ActionReply {
+                    ok,
+                    error: None,
+                    revision: rev,
+                    shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+                    cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+                    snapshot: snap,
+                });
+            }
             "migrate_legacy_merge" | "migrate_legacy_detach" => {
                 // MIG07 + AND14b: Distinguish migrated(true) vs no_legacy_session(false) vs real error!
                 let merge = act == "migrate_legacy_merge";
@@ -3330,9 +3380,98 @@ mod ffi_round1_tests {
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
             .collect();
         assert!(
-            starter_preds.len() >= 6 && &starter_preds[..6] == ["的", "也", "在", "是", "们", "不"],
-            "F02 starter commit '我' must immediately chain single-char predictions: {starter_preds:?}"
+            starter_preds.len() >= 6 && starter_preds.iter().any(|p| p == "们") && starter_preds.iter().any(|p| p == "的"),
+            "F02 starter commit '我' must immediately chain contextual predictions: {starter_preds:?}"
         );
+        // Contextual editor sync (`三区11号楼二`) predicts building words (`单元`, `楼`, `号`, `层`, `会议室`)
+        // AND URL/token sync clears predictions!
+        let act_sync = CString::new("sync_context").unwrap();
+        let ctx_addr = CString::new("三区11号楼二").unwrap();
+        let sync_ok = take_json(xingyu_candidate_action(
+            h,
+            act_sync.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
+            ctx_addr.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
+        assert_eq!(sync_ok["ok"], true);
+        let addr_preds: Vec<String> = sync_ok["snapshot"]["next_word_predictions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(
+            addr_preds.iter().any(|p| p == "单元")
+                && addr_preds.iter().any(|p| p == "楼")
+                && addr_preds.iter().any(|p| p == "会议室"),
+            "sync_context('三区11号楼二') must predict address words (单元/楼/会议室): {addr_preds:?}"
+        );
+        let ctx_url = CString::new("https://a.cn/?token=secret123").unwrap();
+        let sync_url = take_json(xingyu_candidate_action(
+            h,
+            act_sync.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
+            ctx_url.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
+        assert_eq!(
+            sync_url["snapshot"]["next_word_predictions"].as_array().unwrap().len(),
+            0,
+            "sync_context must clear predictions on URL/token text"
+        );
+        // Continuous mobile candidate stream delivers ALL single chars (>20 items) without pagination
+        // and supports selecting candidate at deep index > 9!
+        let act_cont = CString::new("set_continuous_candidates").unwrap();
+        let one_c = CString::new("1").unwrap();
+        let _ = take_json(xingyu_candidate_action(
+            h,
+            act_cont.as_ptr(),
+            empty.as_ptr(),
+            one_c.as_ptr(),
+            empty.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
+        for b in b"baoerkechajin" {
+            let _ = take_json(xingyu_process_key(h, *b as c_int, 0));
+        }
+        let cont_snap = take_json(xingyu_get_snapshot_json(h));
+        let cont_cands: Vec<String> = cont_snap["snapshot"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(
+            cont_cands.len() >= 25,
+            "continuous mobile mode must deliver ALL bao chars without pagination, got {} ({cont_cands:?})",
+            cont_cands.len()
+        );
+        assert!(
+            !cont_cands.iter().any(|c| c == "包而可查" || c == "包而可"),
+            "must NOT dump synthetic Viterbi prefix gibberish: {cont_cands:?}"
+        );
+        // Select deep single-char candidate (e.g. `保` at index > 0) and confirm partial commit advances cleanly!
+        let bao_idx = cont_cands.iter().position(|c| c == "保").expect("must contain 保");
+        let pick_bao = take_json(xingyu_select_candidate(h, bao_idx as c_int));
+        assert_eq!(pick_bao["commit"], "保");
+        assert_eq!(pick_bao["snapshot"]["is_composing"], true);
+        let _ = xingyu_clear_composition(h);
+        let zero_c = CString::new("0").unwrap();
+        let _ = take_json(xingyu_candidate_action(
+            h,
+            act_cont.as_ptr(),
+            empty.as_ptr(),
+            zero_c.as_ptr(),
+            empty.as_ptr(),
+            1,
+            empty.as_ptr(),
+        ));
         // Clear predictions before proceeding to special-mode & composition tests
         let _ = take_json(xingyu_candidate_action(
             h,
@@ -3458,6 +3597,7 @@ mod ffi_round1_tests {
             if let Ok(mut core) = arc.lock() {
                 core.push_ai_result(xingyu_core::ai_client::AiResult {
                     text: "旧AI候选".into(),
+                    candidates: vec!["旧AI候选".into()],
                     mode: "mixed".into(),
                     latency_ms: 10,
                 });

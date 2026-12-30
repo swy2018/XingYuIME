@@ -20,8 +20,10 @@ const KERNEL_FIXED_HOTKEYS: {
   { id: "toggle_tw", shortcut: "Ctrl+Shift+F", title: "切换台湾正体中文", desc: "不切系统输入法直出台湾正体（仅转换字形，不替换地域用词）" },
   { id: "toggle_ja", shortcut: "Ctrl+Shift+J", title: "切换完整日语输入模式", desc: "QWERTY 罗马音/假名/汉字转换，组词时支持 F6 平假名 / F7 片假名 / F8 半角片假名 / F9 全角英数 / F10 半角英数" },
   { id: "accent_picker", shortcut: "Ctrl+Shift+'", title: "呼出戴帽字母面板", desc: "é / è / ê / ç / ñ / ü 等欧洲变音字母" },
-  { id: "name_mode", shortcut: "Ctrl+Shift+R", title: "人名模式（百家姓+人名用字）", desc: "类搜狗人名组词，支持全拼与 8 套双拼，选中后自动记入个人词库" },
+  { id: "name_mode", shortcut: "Ctrl+Shift+R", title: "智能人名模式（百家姓+人名用字）", desc: "支持全拼与 8 套双拼专精人名组词，选中后自动记入个人词库" },
   { id: "radical_lookup", shortcut: "Shift+U", title: "拆字与五笔画反查（附读音）", desc: "空闲时按 Shift+U 输入部件拼音（如 huohuohuo→焱）或 hspzn 五笔画；连打大写缩写（如 USB/UI）自动直出英文" },
+  { id: "v_magic", shortcut: "v（全拼空闲）", title: "V 模式（中文数字/金额/日期/算式）", desc: "全拼模式下空闲输入 v 进入数字转大写、人民币金额、日期与四则计算（如 v1234、v2026.5.1、v(3+5)*2）" },
+  { id: "kaomoji", shortcut: "Ctrl+Shift+E", title: "颜文字快捷面板", desc: "按需呼出精选颜文字面板，日常打字零干扰" },
   { id: "toggle_chaifen", shortcut: "Ctrl+C", title: "组词中临时展开/收起拆字提示", desc: "仅在打字组词中生效，不冲突日常复制操作" },
 ];
 
@@ -137,6 +139,16 @@ export const KeysPage: React.FC<KeysPageProps> = ({
                 }}
               />
               <span>方括号 ( [ ] )</span>
+            </label>
+            <label className="check-pill">
+              <input
+                type="checkbox"
+                checked={hk.page_mouse_wheel}
+                onChange={(e) =>
+                  onPatchHotkeys({ page_mouse_wheel: e.target.checked })
+                }
+              />
+              <span>候选窗鼠标滚轮翻页</span>
             </label>
           </div>
         </div>

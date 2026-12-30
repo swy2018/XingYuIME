@@ -282,6 +282,9 @@ private:
     bool cached_ctrl_switch_ = false;
     bool cached_ai_loading_ = false;
     bool cached_no_inline_preedit_ = false;
+    bool cached_smart_punct_num_ = true;
+    bool cached_mixed_upper_start_ = true;
+    bool last_idle_digit_ = false;
     bool server_supports_key_with_caret_ = false;
     bool focus_synced_ = false;
 

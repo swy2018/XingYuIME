@@ -153,6 +153,8 @@ export interface AiSettings {
   api_token: string;
   timeout_ms: number;
   model_label: string;
+  model_name?: string;
+  send_context?: boolean;
 }
 
 export interface HotkeySettings {
