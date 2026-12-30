@@ -22,7 +22,7 @@ const SKINS = [
 
 const SCENARIOS = {
   trailing: {
-    editor: ['本周四产品评审，', 'Thursday design review, ', '木曜のレビュー、'],
+    editor: ['本周四架构评审，', 'Thursday architecture review, ', '木曜の設計レビュー、'],
     inline: 'womkt',
     preedit: "wo'mk't",
     fullpy: "[wo'ming't…]",
@@ -35,13 +35,13 @@ const SCENARIOS = {
       { text: '我明', comment: '' },
     ],
     hint: [
-      'v1.2.0 零拷贝 44 万+ 词库、107 万+ N-gram 与 100% 本地离线自我进化引擎：亚毫秒整句、中英混输与数词直出；桌面端热更新免重启，移动端系统级原生单行体验。',
-      'v1.2.0 zero-copy 440k+ lexicon, 1.07M+ N-grams & 100% local offline Self-Evolution: sub-ms sentences, mixed CN+EN, and numerals — hot-swap desktop core & system-grade single-row mobile bar.',
-      'v1.2.0 ゼロコピー44万語辞書・107万 N-gram＆ローカル自己進化：1ms未満の文変換・中英混在・漢数字。デスクトップはホットスワップ対応、モバイルはシステム級単行バー。',
+      '44 万+ 商用级离线词库与 107 万+ 高阶 N-gram 模型：全拼与八大双拼通用尾声母整句、中英混排与中文数词亚毫秒级精准直出。',
+      '440k+ offline lexicon & 1.07M+ statistical N-grams: sub-millisecond trailing-initial sentences, mixed CN+EN, and Chinese numerals across Quanpin and 8 Shuangpin schemes.',
+      '44万語超のオフライン辞書と107万 N-gram：全拼・8種双拼の末尾子音文変換・中英混在・漢数字を1ミリ秒未満で高精度変換。',
     ],
   },
   quanpin: {
-    editor: ['今晚把设计稿发给你，', 'Sending the draft tonight, ', '今夜デザイン案を送ります、'],
+    editor: ['今晚把设计稿发给你，', 'Sending the specification tonight, ', '今夜仕様書を送ります、'],
     inline: 'jintianws',
     preedit: 'jin tian w s',
     fullpy: '[超级简拼 · 尾声母]',
@@ -54,9 +54,9 @@ const SCENARIOS = {
       { text: '进天', comment: '' },
     ],
     hint: [
-      '默认全拼支持超级简拼（jtws / smsh）与多音节尾声母补全（jintianws → 今天晚上、womingtianq → 我明天去）。',
-      'Default Quanpin supports super-shorthand (jtws / smsh) and multi-syllable trailing initial completion (jintianws → 今天晚上).',
-      'デフォルト全拼はスーパー略語（jtws / smsh）と多音節末尾子音補完に対応しています。',
+      '默认全拼开箱即用，支持多字声母超级简拼与尾声母补全，输入更少按键即可完整命中长短句。',
+      'Out-of-the-box Quanpin supports multi-syllable shorthand and trailing-initial completion for fewer keystrokes.',
+      '標準の全拼は多音節の頭文字略語と末尾子音補完に対応し、少ない打鍵で長文を変換できます。',
     ],
   },
   shuangpin: {
@@ -73,9 +73,9 @@ const SCENARIOS = {
       { text: '悲剧', comment: '' },
     ],
     hint: [
-      '小鹤双拼等八套方案单键 a/e/o 直接出「啊/呃/哦」，[ / ] 以词定字，严格区分平翘舌（z/c/s vs v/i/u），移动端默认收起双拼展开释放阅读空间。',
-      '8 Shuangpin schemes with single-key a/e/o vowels, [ / ] partial commit, strict flat/retroflex separation, and uncluttered mobile preedit.',
-      '8種の双拼で単キー a/e/o、[ / ] 単字確定、そり舌音の厳密分離に対応。モバイルは展開表示を初期オフでスッキリ表示。',
+      '内置八套主流双拼方案，桌面端支持 [ / ] 以词定字与全拼展开对照，移动端保持清爽单行候选交互。',
+      'Eight built-in Shuangpin layouts with [ / ] partial-character selection on desktop and an uncluttered single-row bar on mobile.',
+      '8種の双拼配列を内蔵。デスクトップでは [ / ] による語中単字確定、モバイルではすっきりした単行候補表示を実現。',
     ],
   },
   special: {
@@ -92,45 +92,45 @@ const SCENARIOS = {
       { text: '李薇', comment: '人名模式' },
     ],
     hint: [
-      'Ctrl+Shift+R 进入智能中文人名模式（liwei → 李伟/李威/李薇）；Shift+U 按偏旁部首或五笔编码直接反查不认识的生僻字。',
-      'Ctrl+Shift+R enters Chinese Name Mode (liwei → 李伟/李薇); Shift+U looks up unfamiliar characters by radicals or 5-stroke components.',
-      'Ctrl+Shift+R で人名特化モード、Shift+U で読みの分からない漢字を部首・五筆パーツから直接逆引きできます。',
+      'Ctrl+Shift+R 进入中文人名专精模式；Shift+U 按偏旁部首直接反查生僻字并附结构提示，人名结果自动融入本地自进化词库。',
+      'Ctrl+Shift+R activates Chinese Name Mode; Shift+U looks up unfamiliar characters by components with structural hints.',
+      'Ctrl+Shift+R で人名特化モード、Shift+U で読みの分からない漢字を部首パーツから直接逆引きできます。',
     ],
   },
   ai: {
-    editor: ['更新日志：', 'Release note: ', '更新メモ：'],
-    inline: 'wobacomfyuijpjbleantigravity',
-    preedit: 'wobacomfyuijpjbleantigravity',
-    fullpy: '[UnimeType 3.0 2B]',
+    editor: ['工作纪要：', 'Meeting note: ', '議事メモ：'],
+    inline: 'ba zui xin de jia gou wen dang tong bu dao GitHub',
+    preedit: 'ba zui xin de jia gou wen dang tong bu dao GitHub',
+    fullpy: '[私有 AI 混输 · 请求前脱敏]',
     badge: 'AI',
     cands: [
-      { text: '我把 ComfyUI 接进了 Antigravity', comment: 'AI 780ms' },
-      { text: '我把', comment: '' },
-      { text: '握把', comment: '' },
+      { text: '把最新的架构文档同步到 GitHub', comment: 'AI 优选' },
+      { text: '把最新的架构文档同步到GitHub', comment: '' },
+      { text: '把最新架构文档同步到 GitHub', comment: '' },
     ],
     hint: [
-      '接入本地或家庭 NAS 的星语 /v1/convert、OpenAI 或 Ollama 模型，返回多条 N-best 候选并自动脱敏；移动端底行 ⚙ 在组词时动态切换为极简 AI 图标一键触发。',
-      'Optional self-hosted /v1/convert, OpenAI, or Ollama endpoint returns N-best mixed CN/EN/JP candidates with local PII scrubbing; mobile bottom ⚙ seamlessly morphs into a minimalist AI key while composing.',
-      '自ホストの /v1/convert・OpenAI・Ollama 連携で日中英長文を N-best 自動整形。モバイルでは入力中に底行の ⚙ がミニマルな AI キーへ切り替わります。',
+      '平时 100% 离线零干扰；显式按下 Tab 或移动端 AI 键直连私有网关、OpenAI 兼容接口或本地 Ollama，请求离机前自动脱敏敏感字段。',
+      '100% offline by default; press Tab or the mobile AI key to invoke your self-hosted gateway, OpenAI-compatible API, or local Ollama with pre-dispatch PII scrubbing.',
+      '普段は完全オフライン。Tab / AI キーの明示操作時のみ自ホスト・OpenAI 互換・Ollama へローカル PII 除去付きで接続します。',
     ],
   },
   symbol: {
-    editor: ['新设备与链接：', 'Hardware & URLs: ', '機材とリンク：'],
+    editor: ['设备与链接：', 'Hardware & URLs: ', '機材とリンク：'],
     inline: 'macbookpro',
     preedit: 'macbookpro / https://... / α',
-    fullpy: '[智能纠错 & 网址零学习]',
+    fullpy: '[品牌大小写 & 网址不入库]',
     badge: '中',
     cands: [
-      { text: 'MacBook Pro', comment: '品牌纠错' },
+      { text: 'MacBook Pro', comment: '品牌保持' },
       { text: 'https://github.com', comment: '不入词库' },
-      { text: 'α', comment: 'aaerfa' },
-      { text: '△', comment: 'sjjnxk' },
-      { text: '✅', comment: 'dv' },
+      { text: 'α', comment: '希腊字母' },
+      { text: '△', comment: '几何符号' },
+      { text: '✅', comment: '常用符号' },
     ],
     hint: [
-      '内置希腊/数学符号与品牌大小写纠错；输入网址、邮箱或含 ?token= 链接时数字标点不截断且严格禁止写入个人词频。',
-      'Built-in math/Greek symbols and brand auto-casing; URLs and emails commit cleanly without breaking on digits or entering learned history.',
-      '記号・ブランド名自動補正に加え、URL やメールアドレス（トークン含む）は学習辞書へ一切記録されません。',
+      '自动保持主流科技品牌与专业缩写大小写；输入网址、邮箱或含令牌的链接时直通上屏，绝不写入本地词频与自进化词库。',
+      'Preserves technical brand casing automatically; URLs, emails, and tokenized links commit cleanly without ever entering learned history.',
+      '技術ブランド名の大文字小文字を自動補正。URL やメールアドレスは学習辞書へ一切記録されません。',
     ],
   },
   japanese: {
@@ -147,8 +147,8 @@ const SCENARIOS = {
       { text: 'hoshinoerika', comment: 'F10 半英' },
     ],
     hint: [
-      'Ctrl+Shift+J 秒切专业日语模式，支持长复合罗马音分词、lla/xtsu 小假名及 F6–F10 假名/全半角英数转换；Ctrl+Shift+F 切换台湾正体。',
-      'Ctrl+Shift+J switches to pro Japanese mode with compound Romaji segmentation, lla/xtsu small kana, and F6–F10 script conversion; Ctrl+Shift+F toggles Taiwan Traditional.',
+      'Ctrl+Shift+J 秒切专业日语输入，支持复合罗马音智能分词、小假名与 F6–F10 假名/全半角英数转换；Ctrl+Shift+F 切换台湾正体。',
+      'Ctrl+Shift+J switches to pro Japanese mode with compound Romaji segmentation, small kana, and F6–F10 script conversion; Ctrl+Shift+F toggles Taiwan Traditional.',
       'Ctrl+Shift+J で複合語変換・小仮名・F6〜F10 文字種変換対応の日本語モードへ、Ctrl+Shift+F で台湾正体へ即時切替。',
     ],
   },
@@ -160,52 +160,52 @@ const WORKFLOWS = {
     chrome: ['星语设置中心 · 输入方案与双拼', 'XingYu Studio — Input Schemes', 'XingYu Studio — 入力方式'],
     title: ['全拼与八大双拼一键热切', 'Quanpin & 8 Shuangpin schemes with instant hot-swap', '全拼と8種の双拼をワンクリック切替'],
     desc: [
-      '默认全拼开箱即用，也内置小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等八套主流双拼方案，小鹤/自然码/微软等方案支持单键 a/e/o 直出，并具备 [ / ] 以词定字与全屏游戏兼容。',
-      'Out-of-the-box Quanpin plus 8 built-in Shuangpin schemes with single-key a/e/o vowels on non-conflicting layouts (Xiaohe, Ziranma, Microsoft, etc.), bracket partial commit, explicit Shift-uppercase shape filter, and fullscreen game compatibility.',
-      '初期状態で全拼がすぐ使え、小鶴・自然碼・MS など8種の双拼を内蔵。非衝突配列での単キー a/e/o、[ / ] 単字確定、ゲーム互換も備えます。',
+      '默认全拼开箱即用，内置八套主流双拼方案，完整支持模糊音、零声母优化、品牌大小写保持与全屏应用智能兼容，并可在快捷键页自由改键。',
+      'Out-of-the-box Quanpin plus eight built-in Shuangpin schemes with fuzzy Pinyin, brand casing protection, fullscreen app compatibility, and customizable hotkeys.',
+      '初期状態で全拼がすぐ使え、8種の双拼配列を内蔵。あいまい音・ブランド名補正・全画面アプリ互換・自由なショートカット設定を備えます。',
     ],
-    spec1: ['全拼简拼 · 8 套双拼 · 零声母单键优化 · 11 组模糊音', 'Quanpin shorthand · 8 Shuangpin · Single-key vowels · Fuzzy Pinyin', '全拼・8種双拼・単キー母音・11組あいまい音'],
-    spec2: ['全屏与无边框游戏自动防吞键，终端自动默认英文', 'Auto non-inline mode in fullscreen games; English default in terminals', '全画面ゲーム自動非インライン、ターミナル自動英語'],
-    spec3: ['品牌大小写纠错（macbookpro → MacBook Pro）与邮箱网址补全', 'Brand casing correction (macbookpro → MacBook Pro) & URL completion', 'ブランド名自動補正とメール/URL 補完'],
+    spec1: ['全拼简拼 · 8 套双拼方案 · 零声母优化 · 模糊音支持', 'Quanpin shorthand · 8 Shuangpin layouts · Fuzzy Pinyin', '全拼・8種双拼・ゼロ声母最適化・あいまい音対応'],
+    spec2: ['全屏游戏与高帧率应用自动防遮挡，终端默认切换英文', 'Fullscreen app protection; English default in terminals', '全画面アプリ自動非インライン、ターミナル自動英語'],
+    spec3: ['科技品牌大小写保持、中文数词量词与网址邮箱直通', 'Technical brand casing, Chinese numerals & URL/email passthrough', '技術ブランド補正・漢数字・メール/URL 直通'],
   },
   appearance: {
     img: 'studio-appearance',
     chrome: ['星语设置中心 · 外观与悬浮栏', 'XingYu Studio — Appearance & Floating Bar', 'XingYu Studio — 外観設定'],
-    title: ['13 套内置皮肤与 1:1 实时预览', '13 built-in themes with 1:1 live preview', '13種の内蔵テーマと 1:1 リアルタイムプレビュー'],
+    title: ['13 套内置主题与 1:1 实时预览', '13 built-in themes with 1:1 live preview', '13種の内蔵テーマと 1:1 リアルタイムプレビュー'],
     desc: [
-      '涵盖浅色蓝白、深色暗夜、宣纸、樱花、极光、赛博、高对比等 13 套内置皮肤，支持自由微调圆角、渐变、高亮样式、字重与悬浮状态栏按钮，悬停候选词即可一键置顶或删词。',
-      'Includes 13 curated light, dark, creative, and WCAG AAA high-contrast skins. Customize gradients, highlight styles, typography weight, opacity, and floating bar buttons with instant hot-reload.',
+      '涵盖浅色、深色、渐变、极简与 WCAG AAA 高对比共 13 套主题，支持自由微调圆角、高亮样式、字重、间距与悬浮栏按钮；悬停候选词即可置顶、取消置顶或隐去。',
+      'Thirteen curated light, dark, creative, and WCAG AAA high-contrast skins. Tune corners, highlights, typography weight, spacing, and floating bar actions with instant hot-reload.',
       'ライト・ダーク・和紙・桜・ハイコントラストまで13種を標準収録。角丸・ハイライト様式・フォント太さ・フローティングバーをリアルタイム調整。',
     ],
-    spec1: ['跟随系统深浅色自动切换 · 支持保存个人自定义皮肤', 'System Light/Dark auto-switching · Save custom skin presets', 'OS 外観モード連動・カスタムテーマ保存対応'],
-    spec2: ['极简任务栏与无冗余托盘设计，全屏自动隐藏状态栏', 'Clean desktop presence with auto-hide floating bar in fullscreen', '冗長なトレイ常駐を廃し、全画面時は自動非表示'],
-    spec3: ['鼠标悬停候选词一键置顶首位、删词或还原默认排序', 'Hover any candidate to pin to #1, hide, or reset order', '候補ホバーで1位固定・非表示・初期化を実行'],
+    spec1: ['跟随系统深浅色自动切换 · 支持保存个人自定义主题', 'System Light/Dark auto-switching · Save custom skin presets', 'OS 外観モード連動・カスタムテーマ保存対応'],
+    spec2: ['克制极简的桌面呈现，全屏状态自动隐藏悬浮条', 'Clean desktop presence with auto-hide floating bar in fullscreen', 'ミニマルな常駐設計、全画面時は自動非表示'],
+    spec3: ['悬停候选词即可置顶首位、取消置顶或还原默认排序', 'Hover any candidate to pin, unpin, hide, or reset ordering', '候補ホバーで固定・解除・非表示・初期化を実行'],
   },
   dict: {
     img: 'studio-dict',
-    chrome: ['星语设置中心 · 专业词库、短语与自我进化', 'XingYu Studio — Dictionaries & Local Self-Evolution', 'XingYu Studio — 専門辞書とローカル自己進化'],
-    title: ['18 套开源专业词库 & 100% 本地自我进化管理', '18 open-source dicts & 100% local self-evolution control', '18種の専門辞書とローカル自己進化管理'],
+    chrome: ['星语设置中心 · 词库、短语与本地自进化', 'XingYu Studio — Dictionaries & Self-Evolution', 'XingYu Studio — 専門辞書と自己進化'],
+    title: ['本地自进化管理与 18 套开源专业词库', 'Local self-evolution manager & 18 open-source dicts', 'ローカル自己進化管理と18種の専門辞書'],
     desc: [
-      '内置 100% 本地离线自我进化统计面板（实时查看自动合成新词与退格纠错规则，支持单条遗忘或一键清空）；提供 18 套合规商用开源扩展词库按需一键下载（紧凑 Arena 索引内存直降 65%）及五端本地 .dict.yaml / .txt / .tsv 导入。',
-      'Built-in 100% local offline Self-Evolution manager (inspect learned phrases & backspace corrections, forget any single entry, or clear all), 18 commercial-safe open-source specialty dictionaries with compact Arena storage (-65% RAM), and 5-platform local .dict.yaml / .txt / .tsv custom import.',
-      '100%ローカル自己進化の可視化パネル（学習語彙・誤変換補正の確認、個別忘却、一括リセット）、18種の商用利用可能な専門辞書（省メモリ Arena 索引）、全5端末でのローカル辞書インポートに対応します。',
+      '可视化查看本地自我进化词频、自动合成短语与退格纠错规则，支持单条精准遗忘与一键清空；提供 18 套商业合规开源专业词库按需装卸（紧凑内存索引）及五端标准词表本地导入。',
+      'Inspect local self-evolution frequencies, synthesized phrases, and correction rules — forget single entries or clear all anytime. Install 18 commercial-safe open-source specialty dicts with compact Arena storage or import local .dict.yaml / .txt / .tsv files.',
+      'ローカル自己進化の語彙統計・自動合成語・修正ルールを可視化し、個別忘却や一括リセットに対応。18種の専門辞書（省メモリ設計）やローカル標準辞書のインポートもワンクリックで行えます。',
     ],
-    spec1: ['本地自我进化透明可控：严格纯中文隐私清洗，绝不记录密码、邮箱与网址', 'Transparent local self-evolution: pure-CJK PII scrubbing never stores passwords, emails, or URLs', 'ローカル自己進化は完全可視化・純CJKフィルタで機密情報を一切記録しません'],
-    spec2: ['全五端支持导入雾凇、白霜等本地 .dict.yaml / .txt / .tsv 自定义词库，自动标注拼音', 'Import local Rime .dict.yaml / .txt / .tsv custom dicts on all 5 platforms with auto Pinyin annotation', '全プラットフォームでローカル .dict.yaml / .txt / .tsv 辞書を取込可能（拼音自動付与）'],
-    spec3: ['个人词库、词频与导入词库 100% 留存本机（iOS/iPadOS 可选 Apple 原生 iCloud 同步）', 'Personal freqs & imported dicts stay local (optional native Apple iCloud KVS on iOS/iPadOS)', '個人辞書・学習頻度・取込辞書はローカル完結（iOS/iPadOS は純正 iCloud 同期対応）'],
+    spec1: ['本地自我进化 100% 离线：纯中文脱敏清洗，随时可遗忘或清空', '100% offline self-evolution: pure-CJK scrubbing, forgettable & clearable', '100%ローカル自己進化：純CJKフィルタで機密除外、いつでも忘却可能'],
+    spec2: ['18 套开源专业词库按需下载，五端支持标准 .dict.yaml / .txt / .tsv 本地导入', '18 open-source dicts on demand; import standard .dict.yaml / .txt / .tsv on all 5 platforms', '18種の専門辞書と全5端末での標準辞書インポートに対応'],
+    spec3: ['个人词库与自进化数据一键 JSON 导出/导入跨端迁移（自动剥离本机密钥）', 'Portable JSON export/import across all platforms (local secrets stripped)', '個人辞書・自己進化データを JSON 形式で全端末間へ安全に移行'],
   },
   ai: {
     img: 'studio-ai',
-    chrome: ['星语设置中心 · 私有 AI 混输', 'XingYu Studio — Private AI Transliteration', 'XingYu Studio — AI 変換'],
-    title: ['私有本地 / NAS AI 混输，长句一次成文', 'Private local/NAS AI for long mixed sentences', 'プライベート AI による日中英長文一括変換'],
+    chrome: ['星语设置中心 · 私有 AI 混输', 'XingYu Studio — Private AI Transliteration', 'XingYu Studio — プライベート AI'],
+    title: ['按需私有 AI 混输，长句一次成文', 'Opt-in private AI for complex multilingual sentences', 'オンデマンド AI による日中英長文一括変換'],
     desc: [
-      '默认关闭，日常打字绝不联网；按需接入兼容星语 /v1/convert、OpenAI /chat/completions 或本地 Ollama 接口，仅在显式按下 Tab / AI 时触发异步混输，请求前自动脱敏敏感信息。',
-      'Disabled by default for 100% offline typing. Optionally connect a /v1/convert, OpenAI, or local Ollama endpoint — invoked strictly on explicit Tab / AI trigger with local PII scrubbing and instant offline fallback.',
-      '初期状態は無効で常時オフライン動作。/v1/convert・OpenAI・Ollama へ任意接続可能で、Tab / AI の明示操作時のみローカル PII 除去付きで非同期変換します。',
+      '默认关闭、绝不后台联网；按需接入自建推理网关、OpenAI 兼容接口或本地 Ollama，仅在显式按下 Tab / AI 时触发异步混输，离机前自动脱敏所有敏感信息。',
+      'Disabled by default with zero background network calls. Connect your self-hosted gateway, OpenAI-compatible API, or local Ollama — invoked strictly on Tab / AI with pre-dispatch PII scrubbing and instant offline fallback.',
+      '初期オフで常時オフライン動作。自ホスト・OpenAI 互換・Ollama へ任意接続でき、Tab / AI の明示操作時のみローカル PII 除去付きで非同期変換します。',
     ],
-    spec1: ['UnimeType 3.0 2B 仅占约 1.9 GB 内存，响应敏捷', 'UnimeType 3.0 2B runs in ~1.9 GB RAM with fast response', 'UnimeType 3.0 2B は約 1.9GB RAM で軽快動作'],
-    spec2: ['密码框自动阻断一切 AI 发送，支持私有 Bearer 鉴权', 'Strict password-field bypass & optional Bearer token auth', 'パスワード欄は完全送信抑止、Bearer 認証対応'],
-    spec3: ['离线内置通用尾声母 Viterbi 整句引擎与二元联想，断网照样精准', 'Built-in offline universal trailing-initial Viterbi & bigram LM stay accurate offline', 'オフライン時も汎用末尾子音 Viterbi と 2-gram 予測で高精度変換'],
+    spec1: ['兼容标准对话接口、本地 Ollama 与自建转换服务，多候选优选', 'Supports OpenAI-compatible APIs, local Ollama, and custom gateways with N-best output', 'OpenAI 互換・ローカル Ollama・自ホスト API に対応し複数候補を提示'],
+    spec2: ['密码框与敏感信息双重拦截，访问令牌仅留本机永不同步', 'Password bypass + local PII scrubber; API tokens stay strictly on-device', 'パスワード欄バイパス＋ローカル PII 除去、トークンは端末内限定'],
+    spec3: ['内置本地缓存与亚毫秒级离线引擎兜底，断网依旧从容精准', 'Local LRU cache plus sub-ms offline fallback keep typing fluid even offline', 'ローカルキャッシュとオフラインエンジンによりオフライン時も快適'],
   },
 };
 
@@ -219,7 +219,6 @@ let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
 let hydratedTag = 'v1.2.0';
 let hydratedSizes = { win: '', android: '', mac: '' };
-// 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
 const skinButtons = new Map();
 
@@ -318,7 +317,7 @@ function applyLanguage() {
     ? 'XingYu IME — Native Trilingual (CN/EN/JP) Input Method'
     : lang === 'ja'
       ? '星語入力 · XingYu IME — 日中英3言語対応ネイティブ入力メソッド'
-      : '星语输入法 · XingYu IME — 中英日三语五端输入法';
+      : '星语输入法 · XingYu IME — 中英日三语五端原生输入法';
 
   const btn = $('#language');
   if (btn) btn.textContent = LANG_LABEL[lang];
@@ -442,7 +441,6 @@ function renderPlayground() {
     list.append(item);
   });
 
-  // Render live 13-skin Android/iOS native single-row mobile keyboard preview (zero dual preedit box!)
   if (mob) {
     const shellBg = sk.fill === 'linear' ? `linear-gradient(${sk.angle}deg, ${sk.bg2}, ${sk.bg})` : sk.bg2;
     mob.style.background = shellBg;
@@ -501,8 +499,6 @@ function renderPlayground() {
           ],
         },
       ];
-      const darkIds = new Set(['aurora_mist', 'porcelain_slate_dark', 'obsidian_ink_dark', 'cyber_neon', 'high_contrast']);
-      const isDarkSkin = darkIds.has(sk.id);
       const capBg = isDarkSkin ? 'rgb(255 255 255 / 0.11)' : '#ffffff';
       const spBg = isDarkSkin ? 'rgb(255 255 255 / 0.06)' : sk.divColor;
       const onAccent = sk.id === 'high_contrast' || sk.id === 'cyber_neon' ? '#071225' : '#ffffff';
@@ -634,7 +630,6 @@ async function hydrateLatestRelease() {
       || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.dmg$/i);
     const macZip = findAsset(/^XingYuIME-.*macOS-Universal2-signed-notarized\.zip$/i)
       || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.zip$/i);
-    // WEB07: Strictly match the official persistent-signed Android APK (never match ephemeral -community.apk)
     const androidApk = findExact(androidApkName);
     const androidSha = findExact(`${androidApkName}.sha256`);
     const checksums = findExact('SHA256SUMS.txt');
@@ -672,7 +667,6 @@ async function hydrateLatestRelease() {
         }
       }
     } else {
-      // WEB07: Never pretend a community-only release has the official signed APK; disable direct links honestly
       androidReleaseState = 'missing';
       hydratedSizes.android = '';
       if (androidBtn) {
