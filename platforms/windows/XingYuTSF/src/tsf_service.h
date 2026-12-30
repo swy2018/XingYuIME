@@ -23,11 +23,16 @@ inline constexpr GUID GUID_XingYuProfile = {
 class XingYuTextService final
     : public ITfTextInputProcessorEx
     , public ITfKeyEventSink
+    , public ITfKeyTraceEventSink
     , public ITfThreadMgrEventSink
     , public ITfCompositionSink {
 public:
-    XingYuTextService();
+    explicit XingYuTextService(bool hosted_by_shim = false, uint32_t session_seq_override = 0);
     ~XingYuTextService();
+
+    // Hot-swap support when hosted inside permanent XingYuTSF.dll Shim
+    bool IsIdleForHotSwap() const;
+    ITfLangBarItemButton* GetLangBarButtonAddRef();
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -46,6 +51,11 @@ public:
     STDMETHODIMP OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
     STDMETHODIMP OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
     STDMETHODIMP OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* pfEaten) override;
+
+    // ITfKeyTraceEventSink (receives raw KeyDown/KeyUp across Native TSF RichEdit/Chromium/Edge/Electron/UWP
+    // even when OnTestKeyDown returns *pfEaten=FALSE, with zero WM_KEYUP interference!)
+    STDMETHODIMP OnKeyTraceDown(WPARAM wParam, LPARAM lParam) override;
+    STDMETHODIMP OnKeyTraceUp(WPARAM wParam, LPARAM lParam) override;
 
     // ITfThreadMgrEventSink
     STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
@@ -156,6 +166,15 @@ private:
     void ArmMouseTapGuard();
     void DisarmMouseTapGuard();
     void CancelPendingModifierTaps();
+    void InitKeyTraceSink();
+    void UninitKeyTraceSink();
+    ITfContext* ResolveLiveTapContext(ITfContext* pic);
+    void TryArmShiftTap(ITfContext* pic, UINT sh, LPARAM lParam, bool from_key_trace);
+    void TryArmCtrlTap(ITfContext* pic, UINT ct, LPARAM lParam, bool from_key_trace);
+    void TryCompleteShiftTap(ITfContext* pic, UINT released_vk, bool from_key_trace);
+    void TryCompleteCtrlTap(ITfContext* pic, UINT released_vk, bool from_key_trace);
+    void SyncHotkeyTable();
+    bool MatchesConfiguredHotkey(UINT vk, bool ctrl, bool shift, bool alt, bool caps_on) const;
 
     // TSF Composition & UIElement management (strictly called on STA thread)
     bool CommitText(ITfContext* pic, const std::string& utf8, bool allow_overflow_reserve = false);
@@ -176,6 +195,7 @@ private:
     static LRESULT CALLBACK PollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     std::atomic<ULONG> ref_count_{ 1 };
+    bool hosted_by_shim_ = false;
     ITfThreadMgr* thread_mgr_ = nullptr;
     ITfUIElementMgr* ui_elem_mgr_ = nullptr;
     ITfLangBarItemMgr* langbar_mgr_ = nullptr;
@@ -244,6 +264,12 @@ private:
     HANDLE shm_handle_ = nullptr;
     const xingyu::ipc::SharedImeState* shm_view_ = nullptr;
     LONG last_shm_seq_ = 0;
+    HANDLE hk_shm_handle_ = nullptr;
+    const xingyu::ipc::SharedHotkeyTable* hk_shm_view_ = nullptr;
+    LONG last_hk_shm_seq_ = 0;
+    uint32_t cached_hotkeys_[xingyu::ipc::kMaxSharedHotkeys]{};
+    uint32_t cached_hotkey_count_ = 0;
+    DWORD key_trace_sink_cookie_ = TF_INVALID_COOKIE;
 
     HWND poll_hwnd_ = nullptr;
     bool ai_poll_running_ = false;
@@ -276,6 +302,7 @@ private:
     bool cached_ascii_punct_ = false;
     bool cached_full_shape_ = false;
     bool cached_ja_mode_ = false;
+    bool cached_radical_mode_ = false;
     bool cached_shift_switch_ = true;
     bool cached_lshift_switch_ = true;
     bool cached_rshift_switch_ = true;
@@ -293,12 +320,21 @@ private:
     ULONGLONG passthrough_injected_until_ = 0;
 
     // Independent left/right Shift & Ctrl tap state machines (balanced KeyDown/KeyUp, zero stuck modifiers in games!)
+    int key_trace_depth_ = 0; // W1: blocks re-entrant hot-swap while OnKeyTrace*/TryArm*/TryComplete* is on stack
     UINT shift_tap_vk_ = 0;
     ULONGLONG shift_press_tick_ = 0;
     bool shift_cancelled_ = false;
+    UINT shift_rollover_vk_ = 0;
+    LPARAM shift_rollover_up_lp_ = 0;
+    ULONGLONG shift_rollover_up_tick_ = 0;
+    UINT last_nonmod_down_vk_ = 0;
+    ULONGLONG last_nonmod_down_tick_ = 0;
     UINT ctrl_tap_vk_ = 0;
     ULONGLONG ctrl_press_tick_ = 0;
     bool ctrl_cancelled_ = false;
+    UINT ctrl_rollover_vk_ = 0;
+    LPARAM ctrl_rollover_up_lp_ = 0;
+    ULONGLONG ctrl_rollover_up_tick_ = 0;
     LONG mod_tap_ui_seq_ = 0;
     HWND mod_tap_fg_hwnd_ = nullptr;
 
@@ -311,6 +347,7 @@ private:
     LPARAM sens_handoff_lp_ = 0;
     int64_t sens_handoff_us_ = 0;
     ContextSensitivity sens_handoff_val_ = ContextSensitivity::Unverified;
+    int64_t last_eaten_test_keydown_us_ = 0; // B4: blocks hot-swap between eaten OnTestKeyDown & paired OnKeyDown even when Unverified
 
     std::string proc_basename_utf8_;
 };

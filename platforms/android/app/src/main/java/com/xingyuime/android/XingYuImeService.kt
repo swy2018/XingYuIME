@@ -658,6 +658,13 @@ class XingYuImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         inputSessionGen += 1L
+        if (extraDictsDroppedByTrim && nativeHandle != 0L) {
+            val h = nativeHandle
+            extraDictsDroppedByTrim = false
+            XingYuCoreHolder.coreIo.execute {
+                runCatching { XingYuNative.reloadSettings(h) }
+            }
+        }
         safeDismissCandidateDialog()
         val sameField = restarting &&
             info?.packageName == lastEditorPackage &&
@@ -2360,7 +2367,7 @@ class XingYuImeService : InputMethodService() {
                         updateLettersKeyboardDynamicLabels()
                     }
                     inlineAccentTarget = null
-                    renderInlineAccentStrip()
+                    renderTopArea()
                 }
             }
             accentPopupStrip.addView(btn)
@@ -2373,7 +2380,7 @@ class XingYuImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             setOnClickListener {
                 inlineAccentTarget = null
-                renderInlineAccentStrip()
+                renderTopArea()
             }
         }
         accentPopupStrip.addView(closeBtn)
@@ -2894,7 +2901,18 @@ class XingYuImeService : InputMethodService() {
                         val (origIdx, cand, span) = rowItems[i]
                         val isTopHi = expandedFilterTab == 0 && origIdx == snap.highlightedIndex
                         cell.visibility = View.VISIBLE
-                        cell.text = cand.text
+                        val showCmt = cand.comment.isNotEmpty() &&
+                            (cand.kind == "radical" || snap.chaifenActive || showCommentBadges || cand.kind == "ai_mixed" || cand.kind == "ja_convert")
+                        if (showCmt) {
+                            val combined = "${cand.text} ${cand.comment}"
+                            val sp = android.text.SpannableString(combined)
+                            val cStart = cand.text.length + 1
+                            sp.setSpan(android.text.style.RelativeSizeSpan(0.62f), cStart, combined.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sp.setSpan(android.text.style.ForegroundColorSpan(skin.commentColor), cStart, combined.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            cell.text = sp
+                        } else {
+                            cell.text = cand.text
+                        }
                         cell.typeface = if (isTopHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                         cell.isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                         cell.setTextColor(if (isTopHi) hiText else skin.textColor)
@@ -3836,6 +3854,12 @@ class XingYuImeService : InputMethodService() {
             KeyEvent.KEYCODE_DPAD_DOWN -> if (composing) { sendNativeKey(0xFF54, 0); return true }
             KeyEvent.KEYCODE_PAGE_UP -> if (composing) { sendNativeKey(0xFF55, 0); return true }
             KeyEvent.KEYCODE_PAGE_DOWN -> if (composing) { sendNativeKey(0xFF56, 0); return true }
+            // A19: Hardware keyboard F6-F10 Japanese script conversion parity
+            KeyEvent.KEYCODE_F6 -> if (composing && snap?.isJaMode == true) { sendNativeKey(0xFFC3, 0); return true }
+            KeyEvent.KEYCODE_F7 -> if (composing && snap?.isJaMode == true) { sendNativeKey(0xFFC4, 0); return true }
+            KeyEvent.KEYCODE_F8 -> if (composing && snap?.isJaMode == true) { sendNativeKey(0xFFC5, 0); return true }
+            KeyEvent.KEYCODE_F9 -> if (composing && snap?.isJaMode == true) { sendNativeKey(0xFFC6, 0); return true }
+            KeyEvent.KEYCODE_F10 -> if (composing && snap?.isJaMode == true) { sendNativeKey(0xFFC7, 0); return true }
         }
         val uni = event.unicodeChar
         if (uni in 0x21..0x7E) {
@@ -3868,9 +3892,11 @@ class XingYuImeService : InputMethodService() {
 
     private fun handleLetterTap(ch: Char) {
         mainHandler.removeCallbacks(aiPoller)
+        val hadAccentStrip = (inlineAccentTarget != null)
         inlineAccentTarget = null
         dismissQuickMenuIfOpen()
         if (nativeHandle == 0L || sensitiveField || currentSnapshot?.isAsciiMode == true) {
+            if (hadAccentStrip) renderTopArea()
             if (!ensureHostComposingReleased()) return
             safeIc { it.commitText(ch.toString(), 1) }
             lastEnSpaceMs = 0L
@@ -4332,8 +4358,41 @@ class XingYuImeService : InputMethodService() {
         return true
     }
 
+    // A06 + D10: Release optional specialty extra dicts ONLY under genuine memory pressure
+    // (exclude TRIM_MEMORY_UI_HIDDEN==20 which fires on every keyboard hide/app switch!), and reload on next show.
+    @Volatile private var extraDictsDroppedByTrim: Boolean = false
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        val isPressure = (level >= TRIM_MEMORY_RUNNING_LOW && level < TRIM_MEMORY_UI_HIDDEN) ||
+            level >= TRIM_MEMORY_MODERATE
+        if (isPressure && nativeHandle != 0L) {
+            val h = nativeHandle
+            XingYuCoreHolder.coreIo.execute {
+                val dropped = runCatching { XingYuNative.dropExtraDicts(h) }.getOrDefault(0)
+                if (dropped == 1) {
+                    extraDictsDroppedByTrim = true
+                    val snapRaw = runCatching { XingYuNative.getSnapshotJson(h) }.getOrNull()
+                    if (snapRaw != null) {
+                        val res = XingYuCoreHolder.parseKeyResult(snapRaw)
+                        mainHandler.post {
+                            if (nativeHandle == h) applyKeyResult(res)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        @Suppress("DEPRECATION")
+        onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
+    }
+
     private fun showCandidateActionMenu(snap: CompositionSnapshot, idx: Int, cand: CandidateItem) {
-        if (sensitiveField || !::rootContainer.isInitialized || !rootContainer.isAttachedToWindow || !isInputViewShown) return
+        if (sensitiveField || cand.kind != "native" || !::rootContainer.isInitialized || !rootContainer.isAttachedToWindow || !isInputViewShown) return
         val dialogSessionGen = inputSessionGen
         val dialogRev = currentRevision
         val dialogAcctKey = activeAccountKey
@@ -4343,13 +4402,21 @@ class XingYuImeService : InputMethodService() {
         val neighborPrev = snap.candidatePrevWords.getOrNull(idx) ?: snap.candidates.getOrNull(idx - 1)?.text ?: ""
         val neighborNext = snap.candidateNextWords.getOrNull(idx) ?: snap.candidates.getOrNull(idx + 1)?.text ?: ""
 
-        // AND04 + AND13b: In incognito / IME_FLAG_NO_PERSONALIZED_LEARNING fields or unknown account state, hide all persistent preference mutations!
+        // AND04 + AND13b + A16 + A21: Guard native kind, hide dead boundary arrows, and support cancel-pin!
         val canMutatePrefs = !noPersonalizedLearning && dialogAcctKey != null
         val entries = ArrayList<Pair<String, () -> Unit>>(5)
         if (canMutatePrefs) {
-            entries.add("📌 固定到首位" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
-            entries.add("◀ 前移一位" to { runCandidateAction("up", snap, cand.text, coreRank, neighborPrev, dialogSessionGen, dialogRev, dialogAcctKey) })
-            entries.add("▶ 后移一位" to { runCandidateAction("down", snap, cand.text, coreRank, neighborNext, dialogSessionGen, dialogRev, dialogAcctKey) })
+            if (cand.isPinned) {
+                entries.add("📌 取消置顶" to { runCandidateAction("clear_word", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+            } else {
+                entries.add("📌 固定到首位" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+            }
+            if (neighborPrev.isNotEmpty()) {
+                entries.add("◀ 前移一位" to { runCandidateAction("up", snap, cand.text, coreRank, neighborPrev, dialogSessionGen, dialogRev, dialogAcctKey) })
+            }
+            if (neighborNext.isNotEmpty()) {
+                entries.add("▶ 后移一位" to { runCandidateAction("down", snap, cand.text, coreRank, neighborNext, dialogSessionGen, dialogRev, dialogAcctKey) })
+            }
             entries.add("🗑 删词隐藏" to { runCandidateAction("delete", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
             entries.add("↺ 还原该编码默认排序" to { runCandidateAction("reset", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
         }

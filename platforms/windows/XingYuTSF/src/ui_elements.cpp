@@ -283,7 +283,6 @@ XingYuCandidateUIElement::~XingYuCandidateUIElement() {
         doc_mgr_->Release();
         doc_mgr_ = nullptr;
     }
-    --g_dll_ref_count;
 }
 
 void XingYuCandidateUIElement::SetDocumentMgr(ITfDocumentMgr* pdim) {
@@ -334,7 +333,10 @@ STDMETHODIMP_(ULONG) XingYuCandidateUIElement::AddRef() { return ++ref_count_; }
 
 STDMETHODIMP_(ULONG) XingYuCandidateUIElement::Release() {
     ULONG r = --ref_count_;
-    if (r == 0) delete this;
+    if (r == 0) {
+        delete this;
+        --g_dll_ref_count;
+    }
     return r;
 }
 
@@ -475,7 +477,6 @@ XingYuReadingUIElement::~XingYuReadingUIElement() {
         ctx_->Release();
         ctx_ = nullptr;
     }
-    --g_dll_ref_count;
 }
 
 void XingYuReadingUIElement::SetContext(ITfContext* pic) {
@@ -506,7 +507,10 @@ STDMETHODIMP_(ULONG) XingYuReadingUIElement::AddRef() { return ++ref_count_; }
 
 STDMETHODIMP_(ULONG) XingYuReadingUIElement::Release() {
     ULONG r = --ref_count_;
-    if (r == 0) delete this;
+    if (r == 0) {
+        delete this;
+        --g_dll_ref_count;
+    }
     return r;
 }
 
@@ -583,7 +587,6 @@ XingYuLangBarButton::~XingYuLangBarButton() {
         sink_->Release();
         sink_ = nullptr;
     }
-    --g_dll_ref_count;
 }
 
 void XingYuLangBarButton::SetModeBadge(wchar_t badge_char, const wchar_t* tooltip) {
@@ -591,7 +594,11 @@ void XingYuLangBarButton::SetModeBadge(wchar_t badge_char, const wchar_t* toolti
     badge_ = badge_char;
     if (tooltip) tooltip_ = tooltip;
     if (changed && sink_) {
-        sink_->OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
+        // R4: Pin sink_ across re-entrant host OnUpdate callbacks
+        ITfLangBarItemSink* s = sink_;
+        s->AddRef();
+        s->OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
+        s->Release();
     }
 }
 
@@ -615,7 +622,10 @@ STDMETHODIMP_(ULONG) XingYuLangBarButton::AddRef() { return ++ref_count_; }
 
 STDMETHODIMP_(ULONG) XingYuLangBarButton::Release() {
     ULONG r = --ref_count_;
-    if (r == 0) delete this;
+    if (r == 0) {
+        delete this;
+        --g_dll_ref_count;
+    }
     return r;
 }
 

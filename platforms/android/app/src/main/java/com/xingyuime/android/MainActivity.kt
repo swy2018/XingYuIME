@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var activePrefsCache: JSONArray? = null
     private var activePrefsLoading: Boolean = false
     private var activePrefsContainer: LinearLayout? = null
+    private var evoStatsTv: TextView? = null
     private var backupStatusTv: TextView? = null
     private var mainScrollView: ScrollView? = null
     private var sandboxEditText: EditText? = null
@@ -103,7 +104,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.1.9"
+    private var cachedAppVersion: String = "1.2.0"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -728,6 +729,7 @@ class MainActivity : AppCompatActivity() {
         switchImeBtn = null
         extraDictsContainer = null
         activePrefsContainer = null
+        evoStatsTv = null
         backupStatusTv = null
         sandboxEditText = null
         contentContainer.removeAllViews()
@@ -1319,6 +1321,24 @@ class MainActivity : AppCompatActivity() {
                     .put("learn_freq", v)
             }
         })
+        modeCard.addView(makeSwitchRow("本地自造词与二元联想自进化（离线存储）", inputObj.optBoolean("learn_new_word", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("learn_new_word", v)
+            }
+        })
+        modeCard.addView(makeSwitchRow("品牌与专业词大小写规范（iPhone / GitHub）", inputObj.optBoolean("brand_case_autocorrect", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("brand_case_autocorrect", v)
+            }
+        })
+        modeCard.addView(makeSwitchRow("网址与邮箱续打识别（www. / @ / https://）", inputObj.optBoolean("url_email_completion", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("url_email_completion", v)
+            }
+        })
         contentContainer.addView(modeCard)
 
         // 3. Fuzzy Pinyin Card
@@ -1499,6 +1519,69 @@ class MainActivity : AppCompatActivity() {
             }
         }
         contentContainer.addView(phrasesCard)
+
+        // 7.5 Local Self-Evolution Management Card (100% offline, privacy-safe)
+        val evoCard = makeCard("本地自进化词库（100% 离线学习 · 隐私安全）")
+        val evoTv = makeSubtitle("正在读取自进化统计…")
+        evoStatsTv = evoTv
+        evoCard.addView(evoTv)
+        evoCard.addView(makeSubtitle("自动从多段组词、人名、撤回重打纠错与分应用词频中离线进化（严格过滤密码/数字/网址/英文凭据，绝不联网上传）。"))
+        val forgetInput = makeFieldInput("输入要遗忘的词条（如误打词）", "")
+        evoCard.addView(forgetInput)
+        val evoBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        evoBtnRow.addView(makeActionButton("遗忘该词", primary = false) {
+            val h = nativeHandle
+            val w = forgetInput.text.toString().trim()
+            if (h == 0L || w.isEmpty()) {
+                toast("请输入要遗忘的词条")
+                return@makeActionButton
+            }
+            val appCtx = applicationContext
+            XingYuCoreHolder.coreIo.execute {
+                val ok = runCatching {
+                    JSONObject(XingYuNative.forgetLearnedWord(h, w)).optBoolean("ok", false)
+                }.getOrDefault(false)
+                if (ok) XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        forgetInput.setText("")
+                        toast(if (ok) "已遗忘「$w」" else "遗忘失败")
+                        refreshEvolutionStatsAsync()
+                    }
+                }
+            }
+        })
+        evoBtnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        evoBtnRow.addView(makeActionButton("清空学习记录", primary = false, danger = true) {
+            val h = nativeHandle
+            if (h == 0L) return@makeActionButton
+            AlertDialog.Builder(this)
+                .setTitle("确认清空本地学习与自进化记录？")
+                .setMessage("将清空本机动态词频、二元联想、自造词组与纠错降权记录（不影响自定义短语与扩展词库）。")
+                .setPositiveButton("清空") { _, _ ->
+                    val appCtx = applicationContext
+                    XingYuCoreHolder.coreIo.execute {
+                        val ok = runCatching {
+                            JSONObject(XingYuNative.clearLearnedData(h)).optBoolean("ok", false)
+                        }.getOrDefault(false)
+                        if (ok) XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                toast(if (ok) "已清空本地学习记录" else "清空失败")
+                                refreshEvolutionStatsAsync()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        })
+        evoCard.addView(evoBtnRow)
+        contentContainer.addView(evoCard)
+        refreshEvolutionStatsAsync()
 
         // 7. Active Candidate Prefs Manager Card (pinned / reordered / deleted entries)
         val prefsCard = makeCard("候选词置顶 / 调序 / 删词记录")
@@ -2317,7 +2400,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.1.9"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.2.0"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -2767,6 +2850,9 @@ class MainActivity : AppCompatActivity() {
                         inp.put("smart_punct_after_number", true)
                         inp.put("symbol_pair_completion", false)
                         inp.put("learn_freq", true)
+                        inp.put("learn_new_word", true)
+                        inp.put("brand_case_autocorrect", true)
+                        inp.put("url_email_completion", true)
                         inp.put("mobile_layout", "qwerty")
                         inp.put("keyboard_height", "normal")
                         inp.put("one_handed_mode", "off")
@@ -2909,6 +2995,28 @@ class MainActivity : AppCompatActivity() {
                         backupStatusTv?.text = "❌ 导入失败：$err"
                         toast("导入失败：$err")
                     }
+                }
+            }
+        }
+    }
+
+    private fun refreshEvolutionStatsAsync() {
+        val h = nativeHandle
+        if (h == 0L) return
+        XingYuCoreHolder.coreIo.execute {
+            val obj = runCatching { JSONObject(XingYuNative.getSelfEvolutionStatsJson(h)) }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val tv = evoStatsTv ?: return@runOnUiThread
+                if (obj != null) {
+                    val lw = obj.optInt("learned_words", 0)
+                    val lb = obj.optInt("learned_bigrams", 0)
+                    val sp = obj.optInt("synthesized_phrases", 0)
+                    val cr = obj.optInt("correction_rules", 0)
+                    val aa = obj.optInt("adapted_apps", 0)
+                    tv.text = "已学习词频 $lw · 二元联想 $lb · 自造词组 $sp · 纠错降权 $cr · 适配应用 $aa"
+                } else {
+                    tv.text = "暂无本地学习记录"
                 }
             }
         }

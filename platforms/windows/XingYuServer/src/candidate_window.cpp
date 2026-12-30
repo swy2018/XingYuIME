@@ -508,7 +508,7 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
-            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical) && !c.comment.empty()) {
+            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical || c.is_ja_convert) && !c.comment.empty()) {
                 csz = measure_layout(c.comment, fmt_comment_.Get(), cl.comment);
             }
             cand_layouts_.push_back(std::move(cl));
@@ -539,7 +539,7 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
-            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical) && !c.comment.empty()) {
+            if ((settings_.show_comment_badges || state_.chaifen_active || c.is_ai || c.is_radical || c.is_ja_convert) && !c.comment.empty()) {
                 csz = measure_layout(c.comment, fmt_comment_.Get(), cl.comment);
             }
             cand_layouts_.push_back(std::move(cl));
@@ -570,20 +570,26 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         panel_rect_.right - 8.0f,
         panel_rect_.top + pad_y + 22.0f);
 
-    // Compute floating hover action micro-pill directly above hovered candidate!
+    // Compute floating hover action micro-pill directly above hovered native candidate (A08 + A21)!
     pill_buttons_.clear();
     hover_pill_rect_ = {};
     if (settings_.hover_toolbar_enabled && hover_toolbar_cand_ >= 0 &&
-        hover_toolbar_cand_ < static_cast<int>(cand_rects_.size())) {
+        hover_toolbar_cand_ < static_cast<int>(cand_rects_.size()) &&
+        hover_toolbar_cand_ < static_cast<int>(state_.candidates.size()) &&
+        state_.candidates[hover_toolbar_cand_].is_native) {
         const auto& cr = cand_rects_[hover_toolbar_cand_];
+        const auto& hc = state_.candidates[hover_toolbar_cand_];
         struct Spec { const char* id; const wchar_t* lbl; };
-        const Spec specs[] = {
-            { "pin",    L"📌置顶" },
-            { "delete", L"🗑️删词" },
-            { "up",     L"⬅️" },
-            { "down",   L"➡️" },
-            { "reset",  L"↩️" },
-        };
+        std::vector<Spec> specs;
+        specs.push_back(hc.is_pinned ? Spec{ "clear_word", L"📌取消置顶" } : Spec{ "pin", L"📌置顶" });
+        specs.push_back({ "delete", L"🗑️删词" });
+        if (!hc.prev_word_utf8.empty()) {
+            specs.push_back({ "up", L"⬅️" });
+        }
+        if (!hc.next_word_utf8.empty()) {
+            specs.push_back({ "down", L"➡️" });
+        }
+        specs.push_back({ "reset", L"↩️" });
         float px = 6.0f;
         std::vector<PillBtn> tmp;
         for (const auto& sp : specs) {
@@ -1212,7 +1218,9 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (new_cand != hovered_cand_) {
             hovered_cand_ = new_cand;
             KillTimer(hwnd_, kHoverTimerId);
-            if (new_cand >= 0 && settings_.hover_toolbar_enabled) {
+            bool new_cand_native = (new_cand >= 0 && new_cand < static_cast<int>(state_.candidates.size()) &&
+                                    state_.candidates[new_cand].is_native);
+            if (new_cand_native && settings_.hover_toolbar_enabled) {
                 KillTimer(hwnd_, kHidePillTimerId);
                 SetTimer(hwnd_, kHoverTimerId, settings_.hover_delay_ms, nullptr);
             } else if (hover_toolbar_cand_ >= 0) {
@@ -1233,7 +1241,10 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kHoverTimerId) {
             KillTimer(hwnd_, kHoverTimerId);
-            if (hovered_cand_ >= 0 && hovered_cand_ != hover_toolbar_cand_) {
+            if (hovered_cand_ >= 0 &&
+                hovered_cand_ < static_cast<int>(state_.candidates.size()) &&
+                state_.candidates[hovered_cand_].is_native &&
+                hovered_cand_ != hover_toolbar_cand_) {
                 // W13: Cancel armed toolbar-button press or different-candidate press, while preserving
                 // a valid pointer press held on the same candidate item!
                 if (press_kind_ == PressKind::Pill ||
@@ -1301,18 +1312,24 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (PtInRectF(b.rect, x, y)) {
                 if (hover_toolbar_cand_ >= 0 &&
                     hover_toolbar_cand_ < static_cast<int>(state_.candidates.size())) {
+                    const auto& target_c = state_.candidates[hover_toolbar_cand_];
                     press_kind_ = PressKind::Pill;
                     press_cand_idx_ = hover_toolbar_cand_;
+                    press_native_rank_ = target_c.native_rank;
                     press_rev_ = state_.revision;
                     press_action_ = b.action;
                     press_schema_id_ = state_.schema_id;
                     press_raw_input_ = state_.raw_input;
-                    press_word_utf8_ = state_.candidates[hover_toolbar_cand_].raw_text_utf8;
+                    press_word_utf8_ = target_c.raw_text_utf8;
                     press_neighbor_utf8_.clear();
-                    if (b.action == "up" && hover_toolbar_cand_ > 0) {
-                        press_neighbor_utf8_ = state_.candidates[hover_toolbar_cand_ - 1].raw_text_utf8;
-                    } else if (b.action == "down" && hover_toolbar_cand_ + 1 < static_cast<int>(state_.candidates.size())) {
-                        press_neighbor_utf8_ = state_.candidates[hover_toolbar_cand_ + 1].raw_text_utf8;
+                    if (b.action == "up") {
+                        press_neighbor_utf8_ = !target_c.prev_word_utf8.empty()
+                            ? target_c.prev_word_utf8
+                            : (hover_toolbar_cand_ > 0 ? state_.candidates[hover_toolbar_cand_ - 1].raw_text_utf8 : "");
+                    } else if (b.action == "down") {
+                        press_neighbor_utf8_ = !target_c.next_word_utf8.empty()
+                            ? target_c.next_word_utf8
+                            : (hover_toolbar_cand_ + 1 < static_cast<int>(state_.candidates.size()) ? state_.candidates[hover_toolbar_cand_ + 1].raw_text_utf8 : "");
                     }
                 }
                 return 0;
@@ -1352,6 +1369,7 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                         HoverActionEvent ev{};
                         ev.action = press_action_;
                         ev.candidate_index = press_cand_idx_;
+                        ev.native_rank = press_native_rank_;
                         ev.rendered_revision = press_rev_;
                         ev.schema_id = press_schema_id_;
                         ev.raw_input = press_raw_input_;

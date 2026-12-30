@@ -7,6 +7,7 @@ import type {
   DictSettings,
   ExtraDictStatus,
   PrefRecord,
+  SelfEvolutionStats,
   XingYuSettings,
 } from "../types";
 
@@ -48,10 +49,27 @@ export const DictPage: React.FC<DictPageProps> = ({
   const [busy, setBusy] = useState(false);
   const [extraDicts, setExtraDicts] = useState<ExtraDictStatus[]>([]);
   const [busyDictId, setBusyDictId] = useState<string | null>(null);
+  const [evoStats, setEvoStats] = useState<SelfEvolutionStats | null>(null);
+  const [forgetWordInput, setForgetWordInput] = useState("");
+  const [evoStatus, setEvoStatus] = useState("");
+  const [evoBusy, setEvoBusy] = useState(false);
   const [dictSourceFilter, setDictSourceFilter] = useState<
     "all" | "wanxiang" | "zhwiki" | "thuocl" | "custom"
   >("all");
   const listReqSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getSelfEvolutionStats()
+      .then((s) => {
+        if (!cancelled) setEvoStats(s);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // BAR03-G: Version-tag listExtraDicts queries so late responses can NEVER overwrite a newer install/remove list!
   useEffect(() => {
@@ -296,6 +314,103 @@ export const DictPage: React.FC<DictPageProps> = ({
             Windows / macOS / Android 无需联网账号，您的个人词频、二元联想、自定义短语与置顶/删词记忆全部仅保存在本机目录，绝不上传任何第三方服务器，公开安装包中不包含任何个人词库。
           </span>
         </div>
+      </section>
+
+      {/* 1.2 本地自进化词库管理（100% 离线隐私安全） */}
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">本地自进化词库（100% 离线学习）</h2>
+            <p className="card-subtitle">
+              自动从多段组词、人名、撤回重打纠错与分应用词频中持续进化；严格过滤密码、数字、网址、邮箱与英文凭据，仅存本机并随个人备份互通。
+            </p>
+          </div>
+          <span className="badge badge-ok">
+            {evoStats
+              ? `词频 ${evoStats.learned_words} · 自造词 ${evoStats.synthesized_phrases} · 纠错 ${evoStats.correction_rules}`
+              : "读取中…"}
+          </span>
+        </div>
+
+        {evoStats && (
+          <p className="field-hint" style={{ marginBottom: 10 }}>
+            二元联想：{evoStats.learned_bigrams} 条 · 已自适应应用：{evoStats.adapted_apps} 个
+            {evoStats.top_phrases.length > 0
+              ? ` · 近期高频自造词：${evoStats.top_phrases
+                  .slice(0, 6)
+                  .map((p) => p.word)
+                  .join("、")}`
+              : ""}
+          </p>
+        )}
+
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            className="input"
+            style={{ flex: "1 1 220px" }}
+            placeholder="输入要遗忘的词条（如误打词）"
+            value={forgetWordInput}
+            onChange={(e) => setForgetWordInput(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={evoBusy || !forgetWordInput.trim()}
+            onClick={async () => {
+              const w = forgetWordInput.trim();
+              if (!w) return;
+              setEvoBusy(true);
+              try {
+                const res = await api.forgetLearnedWord(w);
+                setEvoStats(res.data);
+                setForgetWordInput("");
+                setEvoStatus(
+                  res.reload_status === "failed"
+                    ? `⚠️ 已从磁盘遗忘「${w}」，但通知正在运行的输入法服务重载失败，请稍后重试或重启输入法`
+                    : `已从本机学习词库遗忘「${w}」`
+                );
+              } catch (err) {
+                setEvoStatus(`遗忘失败：${String(err)}`);
+              } finally {
+                setEvoBusy(false);
+              }
+            }}
+          >
+            遗忘该词
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={evoBusy}
+            onClick={async () => {
+              if (!window.confirm("确认清空本机所有动态词频、二元联想、自造词组与纠错降权记录？（不影响自定义短语与扩展词库）")) {
+                return;
+              }
+              setEvoBusy(true);
+              try {
+                const res = await api.clearLearnedData();
+                setEvoStats(res.data);
+                setEvoStatus(
+                  res.reload_status === "failed"
+                    ? "⚠️ 已清空磁盘学习记录，但通知正在运行的输入法服务重载失败，请稍后重试或重启输入法"
+                    : "已清空本机全部动态学习与自进化记录"
+                );
+              } catch (err) {
+                setEvoStatus(`清空失败：${String(err)}`);
+              } finally {
+                setEvoBusy(false);
+              }
+            }}
+          >
+            <Trash2 size={14} />
+            清空学习记录
+          </button>
+        </div>
+        {evoStatus && (
+          <p className="field-hint" style={{ marginTop: 8 }}>
+            {evoStatus}
+          </p>
+        )}
       </section>
 
       {/* 1.5 专业扩展词库与本地自定义导入 */}

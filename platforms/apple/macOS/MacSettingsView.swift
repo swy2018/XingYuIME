@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -47,6 +48,19 @@ struct MacSettingsView: View {
     @State private var pageMinusEqual: Bool = true
     @State private var pageBrackets: Bool = false
     @State private var pageMouseWheel: Bool = true
+    @State private var customHotkeys: [String: String] = [
+        "ai_trigger": "Tab",
+        "toggle_tw": "Ctrl+Shift+F",
+        "toggle_ja": "Ctrl+Shift+J",
+        "accent_picker": "Ctrl+Shift+'",
+        "toggle_name_mode": "Ctrl+Shift+R",
+        "toggle_radical": "Shift+U",
+        "kaomoji": "Ctrl+Shift+E",
+        "toggle_chaifen": "Ctrl+C",
+    ]
+    @State private var recordingHotkeyKey: String? = nil
+    @State private var hotkeyError: String = ""
+    @State private var hotkeyMonitor: Any? = nil
 
     // 3. Appearance & Skins (fixes Dark Mode light-skin lockout + full layout controls)
     @State private var themeId: String = "porcelain_slate_light"
@@ -74,6 +88,9 @@ struct MacSettingsView: View {
     @State private var newPrefCode: String = ""
     @State private var newPrefWord: String = ""
     @State private var backupStatus: String = ""
+    @State private var evoStats: [String: Any] = [:]
+    @State private var forgetWordInput: String = ""
+    @State private var evoStatus: String = ""
 
     // 5. AI & Per-App Compatibility
     @State private var aiEnabled: Bool = false
@@ -114,6 +131,17 @@ struct MacSettingsView: View {
         ("l_n", "l ↔ n"), ("f_h", "f ↔ h"), ("r_l", "r ↔ l"),
         ("an_ang", "an ↔ ang"), ("en_eng", "en ↔ eng"), ("in_ing", "in ↔ ing"),
         ("ian_iang", "ian ↔ iang"), ("uan_uang", "uan ↔ uang"),
+    ]
+
+    private let customizableHotkeySpecs: [(key: String, def: String, scope: String, title: String, desc: String)] = [
+        ("ai_trigger", "Tab", "composing", "AI 混输改写", "组词中按需触发（需先在「AI 与应用」页启用）"),
+        ("toggle_tw", "Ctrl+Shift+F", "global", "切换台湾正体中文", "不切系统输入法直出台湾正体字形"),
+        ("toggle_ja", "Ctrl+Shift+J", "global", "切换完整日语模式", "组词时支持 F6–F10 假名与全半角转换"),
+        ("accent_picker", "Ctrl+Shift+'", "global", "呼出欧洲变音字母选择器", "é / è / ç / ñ / ü 等变音字母"),
+        ("toggle_name_mode", "Ctrl+Shift+R", "global", "智能人名模式", "百家姓+人名用字，全拼/双拼通用，选定自动记忆"),
+        ("toggle_radical", "Shift+U", "idle_cn", "拆字与五笔画反查", "中文空闲时触发（默认 Shift+U，连打 USB/UI 自动直出英文）"),
+        ("kaomoji", "Ctrl+Shift+E", "global", "颜文字与快捷表情选择器", "按需呼出颜文字面板，日常打字零干扰"),
+        ("toggle_chaifen", "Ctrl+C", "composing", "组词中展开/收起拆字提示", "仅在中文组词中生效，平时不干扰复制"),
     ]
 
     private let sidebarItems: [(id: Int, title: String, icon: String)] = [
@@ -179,7 +207,7 @@ struct MacSettingsView: View {
             Group {
                 switch selectedTab {
                 case 0: inputTab
-                case 1: hotkeysTab
+                case 1: hotkeysTab.onDisappear { stopHotkeyRecording() }
                 case 2: skinsTab
                 case 3: dictsTab
                 case 4: aiTab
@@ -190,6 +218,14 @@ struct MacSettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { loadFromEngine() }
+        .onDisappear { stopHotkeyRecording() }
+        .onChange(of: selectedTab) { _ in stopHotkeyRecording() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            stopHotkeyRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            stopHotkeyRecording()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .xingYuSettingsWindowDidOpen)) { _ in
             if !backupBusy { loadFromEngine() }
         }
@@ -337,33 +373,187 @@ struct MacSettingsView: View {
                 .onChange(of: secondThirdCandKey) { _ in persistSettings() }
             }
 
-            Section("星语全平台统一内置快捷键") {
-                shortcutRow("Tab", "AI 混输改写（需先在「AI 与应用」页启用）")
-                shortcutRow("Ctrl + Shift + R", "智能人名模式（百家姓+人名用字，全拼/双拼通用，选定自动记忆）")
-                shortcutRow("Shift + U（空闲时）", "拆字与五笔画反查（附读音注释；连打 USB/UI 等大写自动直出英文）")
-                shortcutRow("v + 数字/算式（全拼空闲时）", "V 模式万能输入（人民币大写、算式求值、日期时间、罗马数字）")
-                shortcutRow("Ctrl + Shift + E", "颜文字与快捷表情选择器")
-                shortcutRow("Ctrl + C（组词中）", "临时展开 / 收起拆字提示（平时不干扰复制）")
-                shortcutRow("Ctrl + Shift + F", "切换台湾正体中文")
-                shortcutRow("Ctrl + Shift + J", "切换完整日语模式（组词时 F6–F10 转换假名与全半角）")
-                shortcutRow("Ctrl + Shift + '", "呼出欧洲变音字母选择器（é / è / ç / ñ / ü）")
+            Section {
+                if !hotkeyError.isEmpty {
+                    Text(hotkeyError)
+                        .font(.callout)
+                        .foregroundColor(.red)
+                }
+                ForEach(customizableHotkeySpecs, id: \.key) { spec in
+                    customizableShortcutRow(spec: spec)
+                }
+                HStack {
+                    Text("v + 数字/算式（全拼空闲时）：V 模式万能输入（人民币大写、算式求值、日期、罗马数字）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("恢复默认快捷键") {
+                        stopHotkeyRecording()
+                        for spec in customizableHotkeySpecs {
+                            customHotkeys[spec.key] = spec.def
+                        }
+                        hotkeyError = ""
+                        persistSettings()
+                    }
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("自定义功能快捷键（点击按钮后按新组合键；Backspace 清空禁用，Esc 取消）")
             }
         }
         .formStyle(.grouped)
     }
 
-    private func shortcutRow(_ key: String, _ desc: String) -> some View {
-        HStack {
-            Text(key)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.accentColor.opacity(0.12))
-                .cornerRadius(5)
-            Text(desc)
-                .font(.callout)
-                .foregroundColor(.secondary)
+    private func customizableShortcutRow(spec: (key: String, def: String, scope: String, title: String, desc: String)) -> some View {
+        let isRec = (recordingHotkeyKey == spec.key)
+        let current = (customHotkeys[spec.key] ?? spec.def).trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(spec.title).font(.system(size: 13, weight: .medium))
+                Text(spec.desc).font(.caption).foregroundColor(.secondary)
+            }
             Spacer()
+            Button {
+                if isRec {
+                    stopHotkeyRecording()
+                } else {
+                    startHotkeyRecording(for: spec)
+                }
+            } label: {
+                Text(isRec ? "请按键…" : (current.isEmpty ? "已禁用" : current))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .frame(minWidth: 112)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(isRec ? Color.accentColor : Color.accentColor.opacity(0.12))
+                    .foregroundColor(isRec ? .white : .primary)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+
+            if !current.isEmpty && !isRec {
+                Button {
+                    customHotkeys[spec.key] = ""
+                    hotkeyError = ""
+                    persistSettings()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("清空并禁用此快捷键")
+            }
+        }
+    }
+
+    private func stopHotkeyRecording() {
+        if let mon = hotkeyMonitor {
+            NSEvent.removeMonitor(mon)
+            hotkeyMonitor = nil
+        }
+        recordingHotkeyKey = nil
+    }
+
+    private static func mapMacKeyCodeToToken(_ keyCode: Int) -> String? {
+        switch keyCode {
+        case kVK_Tab: return "Tab"
+        case kVK_Space: return "Space"
+        case kVK_F1: return "F1"; case kVK_F2: return "F2"; case kVK_F3: return "F3"
+        case kVK_F4: return "F4"; case kVK_F5: return "F5"; case kVK_F6: return "F6"
+        case kVK_F7: return "F7"; case kVK_F8: return "F8"; case kVK_F9: return "F9"
+        case kVK_F10: return "F10"; case kVK_F11: return "F11"; case kVK_F12: return "F12"
+        case kVK_ANSI_A: return "A"; case kVK_ANSI_B: return "B"; case kVK_ANSI_C: return "C"
+        case kVK_ANSI_D: return "D"; case kVK_ANSI_E: return "E"; case kVK_ANSI_F: return "F"
+        case kVK_ANSI_G: return "G"; case kVK_ANSI_H: return "H"; case kVK_ANSI_I: return "I"
+        case kVK_ANSI_J: return "J"; case kVK_ANSI_K: return "K"; case kVK_ANSI_L: return "L"
+        case kVK_ANSI_M: return "M"; case kVK_ANSI_N: return "N"; case kVK_ANSI_O: return "O"
+        case kVK_ANSI_P: return "P"; case kVK_ANSI_Q: return "Q"; case kVK_ANSI_R: return "R"
+        case kVK_ANSI_S: return "S"; case kVK_ANSI_T: return "T"; case kVK_ANSI_U: return "U"
+        case kVK_ANSI_V: return "V"; case kVK_ANSI_W: return "W"; case kVK_ANSI_X: return "X"
+        case kVK_ANSI_Y: return "Y"; case kVK_ANSI_Z: return "Z"
+        case kVK_ANSI_0: return "0"; case kVK_ANSI_1: return "1"; case kVK_ANSI_2: return "2"
+        case kVK_ANSI_3: return "3"; case kVK_ANSI_4: return "4"; case kVK_ANSI_5: return "5"
+        case kVK_ANSI_6: return "6"; case kVK_ANSI_7: return "7"; case kVK_ANSI_8: return "8"
+        case kVK_ANSI_9: return "9"
+        case kVK_ANSI_Quote: return "'"; case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Comma: return ","; case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Slash: return "/"; case kVK_ANSI_Minus: return "-"
+        case kVK_ANSI_Equal: return "="; case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"; case kVK_ANSI_Backslash: return "\\"
+        case kVK_ANSI_Grave: return "`"
+        default: return nil
+        }
+    }
+
+    private func startHotkeyRecording(for spec: (key: String, def: String, scope: String, title: String, desc: String)) {
+        stopHotkeyRecording()
+        hotkeyError = ""
+        recordingHotkeyKey = spec.key
+        hotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let kc = Int(event.keyCode)
+            let ctrl = flags.contains(.control)
+            let shift = flags.contains(.shift)
+            let alt = flags.contains(.option)
+            let cmd = flags.contains(.command)
+
+            if kc == kVK_Escape && !ctrl && !shift && !alt && !cmd {
+                stopHotkeyRecording()
+                return nil
+            }
+            if (kc == kVK_Delete || kc == kVK_ForwardDelete) && !ctrl && !shift && !alt && !cmd {
+                customHotkeys[spec.key] = ""
+                hotkeyError = ""
+                stopHotkeyRecording()
+                persistSettings()
+                return nil
+            }
+            if cmd {
+                hotkeyError = "不支持 Command (⌘) 作为输入法快捷键，请使用 Control / Option / Shift 组合"
+                return nil
+            }
+            guard let tok = Self.mapMacKeyCodeToToken(kc) else {
+                hotkeyError = "暂不支持该按键，请使用字母、数字、常用符号、Tab、Space 或 F1–F12"
+                return nil
+            }
+            let isFn = tok.hasPrefix("F") && tok.count >= 2 && Int(tok.dropFirst()) != nil
+            let isAlpha = tok.count == 1 && tok.first!.isLetter
+            let hasCA = ctrl || alt
+            if alt && !ctrl && !shift && (tok == "Tab" || tok == "F4") {
+                hotkeyError = "不可占用系统保留快捷键（Option+Tab / Option+F4）"
+                return nil
+            }
+            if spec.scope == "global" && !hasCA && !isFn {
+                hotkeyError = "全局快捷键需包含 Control / Option 组合键，或使用 F1–F12"
+                return nil
+            }
+            if spec.scope == "composing" && !hasCA && !isFn && tok != "Tab" {
+                hotkeyError = "组词快捷键支持 Tab、F1–F12 或包含 Control / Option 的组合键"
+                return nil
+            }
+            if spec.scope == "idle_cn" && !hasCA && !isFn && !(shift && !ctrl && !alt && isAlpha) {
+                hotkeyError = "反查快捷键支持 Shift+字母、F1–F12 或包含 Control / Option 的组合键"
+                return nil
+            }
+            var parts: [String] = []
+            if ctrl { parts.append("Ctrl") }
+            if alt { parts.append("Alt") }
+            if shift { parts.append("Shift") }
+            parts.append(tok)
+            let formatted = parts.joined(separator: "+")
+
+            if let dup = customizableHotkeySpecs.first(where: {
+                $0.key != spec.key &&
+                (customHotkeys[$0.key] ?? $0.def).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == formatted.lowercased()
+            }) {
+                hotkeyError = "快捷键 \(formatted) 与「\(dup.title)」冲突，请换一个组合键"
+                return nil
+            }
+            customHotkeys[spec.key] = formatted
+            hotkeyError = ""
+            stopHotkeyRecording()
+            persistSettings()
+            return nil
         }
     }
 
@@ -604,6 +794,49 @@ struct MacSettingsView: View {
                             .buttonStyle(.borderless)
                         }
                     }
+                }
+            }
+
+            Section("本地自进化词库（100% 离线学习 · 隐私安全）") {
+                let lw = (evoStats["learned_words"] as? Int) ?? 0
+                let lb = (evoStats["learned_bigrams"] as? Int) ?? 0
+                let sp = (evoStats["synthesized_phrases"] as? Int) ?? 0
+                let cr = (evoStats["correction_rules"] as? Int) ?? 0
+                let aa = (evoStats["adapted_apps"] as? Int) ?? 0
+                Text("已学习词频 \(lw) · 二元联想 \(lb) · 自造词组 \(sp) · 纠错降权 \(cr) · 适配应用 \(aa)")
+                    .font(.subheadline)
+                Text("自动记录您的多段组词、人名、撤回重打纠错与分应用词频（严格过滤密码/数字/网址/英文凭据，仅存本机，随备份互通）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    TextField("输入要遗忘的词条（如误打词）", text: $forgetWordInput)
+                    Button("遗忘该词") {
+                        let w = forgetWordInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !w.isEmpty else { return }
+                        Self.settingsTxQueue.async {
+                            let ok = engine.forgetLearnedWord(w)
+                            let fresh = engine.selfEvolutionStatsDict()
+                            DispatchQueue.main.async {
+                                evoStats = fresh
+                                forgetWordInput = ""
+                                evoStatus = ok ? "✅ 已从本机学习词库遗忘「\(w)」" : "❌ 遗忘失败"
+                            }
+                        }
+                    }
+                    Button("清空学习记录") {
+                        Self.settingsTxQueue.async {
+                            let ok = engine.clearLearnedData()
+                            let fresh = engine.selfEvolutionStatsDict()
+                            DispatchQueue.main.async {
+                                evoStats = fresh
+                                evoStatus = ok ? "✅ 已清空本机所有动态学习与自进化记录" : "❌ 清空失败"
+                            }
+                        }
+                    }
+                    .foregroundColor(.red)
+                }
+                if !evoStatus.isEmpty {
+                    Text(evoStatus).font(.footnote).foregroundColor(.secondary)
                 }
             }
 
@@ -907,6 +1140,11 @@ struct MacSettingsView: View {
             pageMinusEqual = (hk["page_minus_equal"] as? Bool) ?? true
             pageBrackets = (hk["page_brackets"] as? Bool) ?? false
             pageMouseWheel = (hk["page_mouse_wheel"] as? Bool) ?? true
+            var loadedHk: [String: String] = [:]
+            for spec in customizableHotkeySpecs {
+                loadedHk[spec.key] = (hk[spec.key] as? String) ?? spec.def
+            }
+            customHotkeys = loadedHk
         }
         if let ap = s["appearance"] as? [String: Any] {
             themeId = (ap["theme"] as? String) ?? "porcelain_slate_light"
@@ -962,6 +1200,14 @@ struct MacSettingsView: View {
         }
         refreshExtraDicts()
         refreshActivePrefs()
+        refreshEvolutionStats()
+    }
+
+    private func refreshEvolutionStats() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let stats = engine.selfEvolutionStatsDict()
+            DispatchQueue.main.async { evoStats = stats }
+        }
     }
 
     private func refreshExtraDicts() {
@@ -1207,6 +1453,9 @@ struct MacSettingsView: View {
                     "cn_en_switch": "shift", "shift_commit_ascii": true, "enter_key_behavior": "commit_raw",
                     "second_third_cand_key": "none", "page_comma_period": false,
                     "page_minus_equal": true, "page_brackets": false, "page_mouse_wheel": true,
+                    "ai_trigger": "Tab", "toggle_tw": "Ctrl+Shift+F", "toggle_ja": "Ctrl+Shift+J",
+                    "accent_picker": "Ctrl+Shift+'", "toggle_name_mode": "Ctrl+Shift+R",
+                    "toggle_radical": "Shift+U", "kaomoji": "Ctrl+Shift+E", "toggle_chaifen": "Ctrl+C",
                 ],
                 "app_compat": [
                     "per_app_state_memory": true,
@@ -1346,6 +1595,7 @@ struct MacSettingsView: View {
         let snapPageME = pageMinusEqual
         let snapPageBr = pageBrackets
         let snapPageWheel = pageMouseWheel
+        let snapCustomHotkeys = customHotkeys
 
         let snapThemeId = themeId
         let snapDarkThemeId = darkThemeId
@@ -1410,6 +1660,9 @@ struct MacSettingsView: View {
             hk["page_minus_equal"] = snapPageME
             hk["page_brackets"] = snapPageBr
             hk["page_mouse_wheel"] = snapPageWheel
+            for (k, v) in snapCustomHotkeys {
+                hk[k] = v
+            }
             s["hotkeys"] = hk
 
             var ap = (s["appearance"] as? [String: Any]) ?? [:]

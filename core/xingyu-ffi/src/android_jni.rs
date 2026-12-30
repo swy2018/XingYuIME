@@ -5,11 +5,12 @@
 
 use crate::{
     XingYuHandle, xingyu_ai_health, xingyu_auth_login, xingyu_auth_logout, xingyu_auth_register,
-    xingyu_candidate_action, xingyu_clear_composition, xingyu_close, xingyu_delete_account,
-    xingyu_delete_account_for, xingyu_drop_extra_dicts, xingyu_export_personal_backup_json,
-    xingyu_flush_user_freq, xingyu_focus_app,
-    xingyu_free_string, xingyu_get_active_prefs_json, xingyu_get_builtin_skins_json,
-    xingyu_get_resolved_skin_for_mode_json, xingyu_get_resolved_skin_json, xingyu_get_session_json,
+    xingyu_candidate_action, xingyu_clear_composition, xingyu_clear_learned_data, xingyu_close,
+    xingyu_delete_account, xingyu_delete_account_for, xingyu_drop_extra_dicts,
+    xingyu_export_personal_backup_json, xingyu_flush_user_freq, xingyu_focus_app,
+    xingyu_forget_learned_word, xingyu_free_string, xingyu_get_active_prefs_json,
+    xingyu_get_builtin_skins_json, xingyu_get_resolved_skin_for_mode_json,
+    xingyu_get_resolved_skin_json, xingyu_get_self_evolution_stats_json, xingyu_get_session_json,
     xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_import_custom_dict,
     xingyu_import_personal_backup_json,
     xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
@@ -543,5 +544,37 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_importPersonalBac
         raw.as_ptr(),
         if replace_settings != 0 { 1 } else { 0 },
     );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_getSelfEvolutionStatsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = xingyu_get_self_evolution_stats_json(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_forgetLearnedWord(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    word: JString,
+) -> jstring {
+    let w = jstr_to_cstring(&mut env, word);
+    let ptr = xingyu_forget_learned_word(handle as *mut XingYuHandle, w.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_clearLearnedData(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = xingyu_clear_learned_data(handle as *mut XingYuHandle);
     cptr_to_jstring(&mut env, ptr)
 }

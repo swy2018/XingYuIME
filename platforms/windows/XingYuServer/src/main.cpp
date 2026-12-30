@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
+#include <userenv.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -55,6 +56,7 @@ struct FfiApi {
     decltype(&xingyu_get_state_revision) get_state_revision = nullptr;
     decltype(&xingyu_focus_app) focus_app = nullptr;
     decltype(&xingyu_shift_tap) shift_tap = nullptr;
+    decltype(&xingyu_ctrl_tap) ctrl_tap = nullptr;
     decltype(&xingyu_toggle_mode) toggle_mode = nullptr;
     decltype(&xingyu_process_key) process_key = nullptr;
     decltype(&xingyu_process_key_ex) process_key_ex = nullptr;
@@ -83,6 +85,7 @@ struct FfiApi {
         get_state_revision = reinterpret_cast<decltype(get_state_revision)>(GetProcAddress(mod, "xingyu_get_state_revision"));
         focus_app = reinterpret_cast<decltype(focus_app)>(GetProcAddress(mod, "xingyu_focus_app"));
         shift_tap = reinterpret_cast<decltype(shift_tap)>(GetProcAddress(mod, "xingyu_shift_tap"));
+        ctrl_tap = reinterpret_cast<decltype(ctrl_tap)>(GetProcAddress(mod, "xingyu_ctrl_tap"));
         toggle_mode = reinterpret_cast<decltype(toggle_mode)>(GetProcAddress(mod, "xingyu_toggle_mode"));
         process_key = reinterpret_cast<decltype(process_key)>(GetProcAddress(mod, "xingyu_process_key"));
         process_key_ex = reinterpret_cast<decltype(process_key_ex)>(GetProcAddress(mod, "xingyu_process_key_ex"));
@@ -584,13 +587,35 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
 
     if (auto* arr_val = snap->Get("candidates"); arr_val && arr_val->IsArray()) {
         const auto& arr = std::get<JsonArray>(arr_val->data);
-        for (const auto& item : arr) {
+        const JsonArray* ranks_arr = nullptr;
+        const JsonArray* prevs_arr = nullptr;
+        const JsonArray* nexts_arr = nullptr;
+        if (auto* r = snap->Get("candidate_native_ranks"); r && r->IsArray()) ranks_arr = &std::get<JsonArray>(r->data);
+        if (auto* p = snap->Get("candidate_prev_words"); p && p->IsArray()) prevs_arr = &std::get<JsonArray>(p->data);
+        if (auto* n = snap->Get("candidate_next_words"); n && n->IsArray()) nexts_arr = &std::get<JsonArray>(n->data);
+        for (size_t idx = 0; idx < arr.size(); ++idx) {
+            const auto& item = arr[idx];
             if (!item.IsObject()) continue;
             std::string txt = item.Get("text") ? item.Get("text")->AsString() : "";
             std::string cmt = item.Get("comment") ? item.Get("comment")->AsString() : "";
             std::string kind = item.Get("kind") ? item.Get("kind")->AsString() : "";
             bool pinned = item.Get("is_pinned") ? item.Get("is_pinned")->AsBool(false) : false;
-            st.candidates.push_back({ Utf8ToWide(txt), Utf8ToWide(cmt), txt, kind == "ai_mixed", pinned, kind == "radical" });
+            int nrank = (ranks_arr && idx < ranks_arr->size()) ? static_cast<int>((*ranks_arr)[idx].AsNumber(0)) : 0;
+            std::string prev_w = (prevs_arr && idx < prevs_arr->size()) ? (*prevs_arr)[idx].AsString() : "";
+            std::string next_w = (nexts_arr && idx < nexts_arr->size()) ? (*nexts_arr)[idx].AsString() : "";
+            xingyu::ui::CandidateView cv{};
+            cv.text = Utf8ToWide(txt);
+            cv.comment = Utf8ToWide(cmt);
+            cv.raw_text_utf8 = txt;
+            cv.is_ai = (kind == "ai_mixed");
+            cv.is_pinned = pinned;
+            cv.is_radical = (kind == "radical");
+            cv.is_native = (kind == "native");
+            cv.is_ja_convert = (kind == "ja_convert");
+            cv.native_rank = nrank;
+            cv.prev_word_utf8 = std::move(prev_w);
+            cv.next_word_utf8 = std::move(next_w);
+            st.candidates.push_back(std::move(cv));
         }
     }
     return st;
@@ -793,8 +818,9 @@ public:
         std::wstring owner_sid = GetCurrentUserSidString();
         if (owner_sid.empty()) return;
 
-        // Owner full access; AppContainer & Low-IL read-only (zero tamper risk from sandboxed apps)
-        std::wstring sddl = L"D:(A;;GA;;;" + owner_sid + L")(A;;GR;;;AC)S:(ML;;NW;;;LW)";
+        // B7: Owner full access; AppContainer read-only; Medium-IL No-Write-Up blocks Low-IL sandboxes
+        // from FILE_MAP_WRITE while preserving FILE_MAP_READ for Low-IL/AC clients and Medium/High-IL writers.
+        std::wstring sddl = L"D:(A;;GA;;;" + owner_sid + L")(A;;GR;;;AC)S:(ML;;NW;;;ME)";
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return;
         SECURITY_ATTRIBUTES sa{ sizeof(sa), sd, FALSE };
@@ -802,6 +828,10 @@ public:
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedImeState), name.c_str());
         std::wstring legacy_name = xingyu::ipc::GetLegacySessionStateShmName();
         legacy_mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedImeStateV2), legacy_name.c_str());
+        std::wstring core_gen_name = xingyu::ipc::GetSessionCoreGenShmName();
+        core_gen_mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedCoreGeneration), core_gen_name.c_str());
+        std::wstring hotkeys_name = xingyu::ipc::GetSessionHotkeysShmName();
+        hotkeys_mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(xingyu::ipc::SharedHotkeyTable), hotkeys_name.c_str());
         LocalFree(sd);
         if (mapping_) {
             view_ = static_cast<xingyu::ipc::SharedImeState*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedImeState)));
@@ -837,6 +867,112 @@ public:
                 InterlockedIncrement(&legacy_view_->seqlock); // next even = stable
             }
         }
+        if (core_gen_mapping_) {
+            core_gen_view_ = static_cast<xingyu::ipc::SharedCoreGeneration*>(
+                MapViewOfFile(core_gen_mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedCoreGeneration)));
+        }
+        if (hotkeys_mapping_) {
+            hotkeys_view_ = static_cast<xingyu::ipc::SharedHotkeyTable*>(
+                MapViewOfFile(hotkeys_mapping_, FILE_MAP_WRITE, 0, 0, sizeof(xingyu::ipc::SharedHotkeyTable)));
+        }
+    }
+
+    static bool IsValidCoreDllFilename(const std::wstring& name) {
+        constexpr const wchar_t* kPrefix = L"XingYuTSFCore";
+        constexpr size_t kPrefixLen = 13;
+        constexpr const wchar_t* kSuffix = L".dll";
+        constexpr size_t kSuffixLen = 4;
+        if (name.size() < kPrefixLen + kSuffixLen || name.size() > 128) return false;
+        if (name.compare(0, kPrefixLen, kPrefix) != 0) return false;
+        if (name.compare(name.size() - kSuffixLen, kSuffixLen, kSuffix) != 0) return false;
+        const size_t mid_len = name.size() - kPrefixLen - kSuffixLen;
+        if (mid_len == 0) return true;
+        if (mid_len < 2 || name[kPrefixLen] != L'_') return false;
+        wchar_t prev = 0;
+        for (size_t i = kPrefixLen + 1; i < name.size() - kSuffixLen; ++i) {
+            wchar_t ch = name[i];
+            bool ok = (ch >= L'A' && ch <= L'Z') ||
+                      (ch >= L'a' && ch <= L'z') ||
+                      (ch >= L'0' && ch <= L'9') ||
+                      ch == L'.' || ch == L'_' || ch == L'-';
+            if (!ok) return false;
+            if (ch == L'.' && prev == L'.') return false;
+            prev = ch;
+        }
+        return prev != L'.';
+    }
+
+    static std::string ReadActiveCoreTag(const std::wstring& dir) {
+        std::wstring path = dir + L"\\XingYuTSFCore.active";
+        HANDLE hf = CreateFileW(
+            path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                return "XingYuTSFCore.dll";
+            }
+            return {}; // B8: Fail closed on sharing/access error instead of falling back to unversioned name!
+        }
+        BY_HANDLE_FILE_INFORMATION fi{};
+        bool attr_ok = (GetFileInformationByHandle(hf, &fi) != FALSE) &&
+                       ((fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0);
+        LARGE_INTEGER fsize{};
+        bool size_ok = attr_ok && (GetFileSizeEx(hf, &fsize) != FALSE) && fsize.QuadPart > 0 && fsize.QuadPart <= 256;
+        char buf[260]{};
+        DWORD rd = 0;
+        bool ok = size_ok && (ReadFile(hf, buf, static_cast<DWORD>(fsize.QuadPart), &rd, nullptr) != FALSE) &&
+                  (rd == static_cast<DWORD>(fsize.QuadPart));
+        CloseHandle(hf);
+        if (!ok) return {};
+        size_t s = 0, e = rd;
+        if (e >= 3 && static_cast<unsigned char>(buf[0]) == 0xEF &&
+            static_cast<unsigned char>(buf[1]) == 0xBB && static_cast<unsigned char>(buf[2]) == 0xBF) {
+            s = 3;
+        }
+        while (s < e && (buf[s] == ' ' || buf[s] == '\t' || buf[s] == '\r' || buf[s] == '\n')) ++s;
+        while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t' || buf[e - 1] == '\r' || buf[e - 1] == '\n')) --e;
+        return std::string(buf + s, buf + e);
+    }
+
+    void PublishCoreGeneration(const std::wstring& exe_dir) {
+        if (!core_gen_view_) return;
+        std::string combined = ReadActiveCoreTag(exe_dir) + "|" + ReadActiveCoreTag(exe_dir + L"\\x86");
+        uint32_t fnv = 2166136261u;
+        for (unsigned char c : combined) {
+            fnv ^= static_cast<uint32_t>(c);
+            fnv *= 16777619u;
+        }
+        if ((ReadAcquire(&core_gen_view_->seqlock) & 1) == 0) {
+            InterlockedIncrement(&core_gen_view_->seqlock); // odd = writing
+        }
+        MemoryBarrier();
+        core_gen_view_->version = xingyu::ipc::kCoreGenShmVersion;
+        LONG next_gen = ReadNoFence(&core_gen_view_->core_gen) + 1;
+        if (next_gen == 0) next_gen = 1;
+        core_gen_view_->core_gen = next_gen;
+        core_gen_view_->active_hash = static_cast<LONG>(fnv);
+        MemoryBarrier();
+        InterlockedIncrement(&core_gen_view_->seqlock); // even = stable
+    }
+
+    void PublishHotkeys(const uint32_t* entries, uint32_t count) {
+        std::lock_guard<std::mutex> lk(hotkeys_mu_);
+        if (!hotkeys_view_) return;
+        uint32_t n = (count > xingyu::ipc::kMaxSharedHotkeys) ? xingyu::ipc::kMaxSharedHotkeys : count;
+        if ((ReadAcquire(&hotkeys_view_->seqlock) & 1) == 0) {
+            InterlockedIncrement(&hotkeys_view_->seqlock); // odd = writing
+        }
+        MemoryBarrier();
+        hotkeys_view_->version = xingyu::ipc::kHotkeysShmVersion;
+        hotkeys_view_->count = static_cast<LONG>(n);
+        hotkeys_view_->reserved = 0;
+        for (uint32_t i = 0; i < xingyu::ipc::kMaxSharedHotkeys; ++i) {
+            hotkeys_view_->entries[i] = (i < n && entries) ? entries[i] : 0u;
+        }
+        MemoryBarrier();
+        InterlockedIncrement(&hotkeys_view_->seqlock); // even = stable
     }
 
     void BumpUiInteract() {
@@ -874,6 +1010,10 @@ public:
         if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
         if (legacy_view_) { UnmapViewOfFile(legacy_view_); legacy_view_ = nullptr; }
         if (legacy_mapping_) { CloseHandle(legacy_mapping_); legacy_mapping_ = nullptr; }
+        if (core_gen_view_) { UnmapViewOfFile(core_gen_view_); core_gen_view_ = nullptr; }
+        if (core_gen_mapping_) { CloseHandle(core_gen_mapping_); core_gen_mapping_ = nullptr; }
+        if (hotkeys_view_) { UnmapViewOfFile(hotkeys_view_); hotkeys_view_ = nullptr; }
+        if (hotkeys_mapping_) { CloseHandle(hotkeys_mapping_); hotkeys_mapping_ = nullptr; }
     }
 
 private:
@@ -881,7 +1021,57 @@ private:
     xingyu::ipc::SharedImeState* view_ = nullptr;
     HANDLE legacy_mapping_ = nullptr;
     xingyu::ipc::SharedImeStateV2* legacy_view_ = nullptr;
+    HANDLE core_gen_mapping_ = nullptr;
+    xingyu::ipc::SharedCoreGeneration* core_gen_view_ = nullptr;
+    HANDLE hotkeys_mapping_ = nullptr;
+    xingyu::ipc::SharedHotkeyTable* hotkeys_view_ = nullptr;
+    std::mutex hotkeys_mu_;
 };
+
+// Best-effort startup cleanup of previously unloaded versioned Core DLLs.
+// Strictly skipped while .xingyu_install.lock exists (or unverifiable -> fail closed!) and validates active allowlist.
+void CleanupStaleTsfCoreDlls(const std::wstring& exe_dir) {
+    if (exe_dir.empty()) return;
+    DWORD lock_attrs = GetFileAttributesW((exe_dir + L"\\.xingyu_install.lock").c_str());
+    if (lock_attrs != INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    DWORD lock_err = GetLastError();
+    if (lock_err != ERROR_FILE_NOT_FOUND && lock_err != ERROR_PATH_NOT_FOUND) {
+        return; // B8: Fail closed on transient sharing/access error while Setup renews lock!
+    }
+    auto clean_dir = [](const std::wstring& dir) {
+        std::wstring active_path = dir + L"\\XingYuTSFCore.active";
+        DWORD act_attrs = GetFileAttributesW(active_path.c_str());
+        if (act_attrs == INVALID_FILE_ATTRIBUTES ||
+            (act_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            return;
+        }
+        std::string active_utf8 = SharedStatePublisher::ReadActiveCoreTag(dir);
+        if (active_utf8.empty()) return;
+        std::wstring active_name = Utf8ToWide(active_utf8);
+        if (!SharedStatePublisher::IsValidCoreDllFilename(active_name)) {
+            return; // B8: Strict allowlist blocks malformed or relative active paths
+        }
+        DWORD target_attrs = GetFileAttributesW((dir + L"\\" + active_name).c_str());
+        if (target_attrs == INVALID_FILE_ATTRIBUTES ||
+            (target_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+            return; // Never delete older cores if active target is missing or reparse point!
+        }
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE hfind = FindFirstFileW((dir + L"\\XingYuTSFCore*.dll").c_str(), &fd);
+        if (hfind == INVALID_HANDLE_VALUE) return;
+        do {
+            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
+            if (_wcsicmp(fd.cFileName, active_name.c_str()) == 0) continue;
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); // Locked files fail silently until unloaded
+        } while (FindNextFileW(hfind, &fd));
+        FindClose(hfind);
+    };
+    clean_dir(exe_dir);
+    clean_dir(exe_dir + L"\\x86");
+}
 
 struct AppContext {
     FfiApi ffi;
@@ -963,7 +1153,198 @@ struct AppContext {
     std::atomic<bool> rime_active{ false };
     std::atomic<bool> smart_punct_after_number{ true };
     std::atomic<bool> page_mouse_wheel{ true };
+    // Atomically packed configured AI trigger (bit 63 = valid & ai.enabled, bits 32..62 = mod_mask, bits 0..31 = x11 keycode)
+    // for zero-tearing W06 unverified-context blocking synchronized under tx_mu on startup and ReloadSettings.
+    std::atomic<uint64_t> ai_trigger_packed{ 0 };
     ULONGLONG last_studio_launch_tick = 0;
+
+    static uint64_t PackAiTrigger(int32_t kc, int32_t mod_mask) {
+        return (1ULL << 63) |
+               ((static_cast<uint64_t>(static_cast<uint32_t>(mod_mask)) & 0x7FFFFFFFULL) << 32) |
+               static_cast<uint64_t>(static_cast<uint32_t>(kc));
+    }
+
+    void SyncHotkeysFromSettingsJson(const std::string& settings_str, bool* out_ai_enabled = nullptr) {
+        JsonValue sroot;
+        if (!JsonParser(settings_str).Parse(sroot) || !sroot.IsObject()) return;
+        bool ai_enabled = false;
+        if (const JsonValue* ai = sroot.Get("ai"); ai && ai->IsObject()) {
+            if (auto* en = ai->Get("enabled")) ai_enabled = en->AsBool(false);
+        }
+        if (out_ai_enabled) *out_ai_enabled = ai_enabled;
+        if (const JsonValue* inp = sroot.Get("input"); inp && inp->IsObject()) {
+            if (auto* sp = inp->Get("smart_punct_after_number")) {
+                smart_punct_after_number.store(sp->AsBool(true), std::memory_order_release);
+            }
+        }
+        if (const JsonValue* hk = sroot.Get("hotkeys"); hk && hk->IsObject()) {
+            if (auto* mw = hk->Get("page_mouse_wheel")) {
+                page_mouse_wheel.store(mw->AsBool(true), std::memory_order_release);
+            }
+            auto get_hk_str = [&](const char* key, const char* def_val) -> std::string {
+                if (auto* v = hk->Get(key)) return v->AsString(def_val);
+                return def_val;
+            };
+            std::vector<uint32_t> packed_hotkeys;
+            packed_hotkeys.reserve(xingyu::ipc::kMaxSharedHotkeys);
+            auto push_hk = [&](const std::string& s, uint32_t scope, uint32_t extra) {
+                uint32_t entry = 0;
+                if (ParseHotkeySpec(s, scope, extra, entry) && packed_hotkeys.size() < xingyu::ipc::kMaxSharedHotkeys) {
+                    packed_hotkeys.push_back(entry);
+                }
+            };
+            push_hk(get_hk_str("toggle_tw", "Ctrl+Shift+F"), xingyu::ipc::kHkScopeGlobal, 0u);
+            push_hk(get_hk_str("toggle_ja", "Ctrl+Shift+J"), xingyu::ipc::kHkScopeGlobal, 0u);
+            push_hk(get_hk_str("accent_picker", "Ctrl+Shift+'"), xingyu::ipc::kHkScopeGlobal, 0u);
+            push_hk(get_hk_str("toggle_name_mode", "Ctrl+Shift+R"), xingyu::ipc::kHkScopeGlobal, 0u);
+            push_hk(get_hk_str("kaomoji", "Ctrl+Shift+E"), xingyu::ipc::kHkScopeGlobal, 0u);
+            push_hk(get_hk_str("toggle_radical", "Shift+U"), xingyu::ipc::kHkScopeIdleChinese, 0u);
+            push_hk(get_hk_str("toggle_chaifen", "Ctrl+C"), xingyu::ipc::kHkScopeComposingChinese, 0u);
+            uint32_t ai_entry = 0;
+            int32_t ai_kc = 0, ai_mask = 0;
+            if (ai_enabled && ParseHotkeySpec(get_hk_str("ai_trigger", "Tab"), xingyu::ipc::kHkScopeComposing, xingyu::ipc::kHkFlagAiTrigger, ai_entry, &ai_kc, &ai_mask)) {
+                if (packed_hotkeys.size() < xingyu::ipc::kMaxSharedHotkeys) packed_hotkeys.push_back(ai_entry);
+                ai_trigger_packed.store(PackAiTrigger(ai_kc, ai_mask), std::memory_order_release);
+            } else {
+                ai_trigger_packed.store(0ULL, std::memory_order_release);
+            }
+            shared_state.PublishHotkeys(packed_hotkeys.data(), static_cast<uint32_t>(packed_hotkeys.size()));
+        }
+    }
+
+    // Must be called under tx_mu (or before IPC starts) so W06 & TSF SharedHotkeyTable stay synchronously aligned with core!
+    void SyncHotkeysFromCoreLocked() {
+        if (!core || !ffi.get_settings_json) return;
+        if (char* sjs = ffi.get_settings_json(core)) {
+            std::string settings_str(sjs);
+            ffi.free_string(sjs);
+            SyncHotkeysFromSettingsJson(settings_str, nullptr);
+        }
+    }
+
+    static int32_t NormalizeHotkeyKeycode(int32_t kc) {
+        if (kc >= 'A' && kc <= 'Z') return kc + 32;
+        switch (kc) {
+        case '"': return '\''; case ':': return ';'; case '<': return ','; case '>': return '.';
+        case '?': return '/'; case '_': return '-'; case '+': return '='; case '{': return '[';
+        case '}': return ']'; case '|': return '\\'; case '~': return '`';
+        case '!': return '1'; case '@': return '2'; case '#': return '3'; case '$': return '4';
+        case '%': return '5'; case '^': return '6'; case '&': return '7'; case '*': return '8';
+        case '(': return '9'; case ')': return '0';
+        default: return kc;
+        }
+    }
+
+    static bool ParseHotkeySpec(const std::string& raw, uint32_t scope, uint32_t extra_flags,
+                                uint32_t& out_packed, int32_t* out_x11 = nullptr, int32_t* out_mask = nullptr) {
+        auto trim = [](std::string s) {
+            size_t b = 0, e = s.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+            return s.substr(b, e - b);
+        };
+        std::string spec = trim(raw);
+        if (spec.empty()) return false;
+        std::string low_all = ToLowerAscii(spec);
+        if (low_all == "none" || low_all == "off" || low_all == "disabled") return false;
+
+        std::vector<std::string> tokens;
+        bool trailing_plus = false;
+        std::string work = spec;
+        if (work == "+") {
+            trailing_plus = true;
+            work.clear();
+        } else if (work.size() >= 2 && work.compare(work.size() - 2, 2, "++") == 0) {
+            trailing_plus = true;
+            work.resize(work.size() - 2);
+        }
+        if (!work.empty()) {
+            size_t start = 0;
+            while (start <= work.size()) {
+                size_t pos = work.find('+', start);
+                std::string tok = trim(pos == std::string::npos ? work.substr(start) : work.substr(start, pos - start));
+                if (tok.empty()) return false;
+                tokens.push_back(std::move(tok));
+                if (pos == std::string::npos) break;
+                start = pos + 1;
+            }
+        }
+        if (trailing_plus) tokens.push_back("+");
+        if (tokens.empty()) return false;
+
+        bool ctrl = false, shift = false, alt = false;
+        std::string key_tok;
+        for (const auto& t : tokens) {
+            std::string lt = ToLowerAscii(t);
+            if (lt == "ctrl" || lt == "control") { ctrl = true; continue; }
+            if (lt == "shift") { shift = true; continue; }
+            if (lt == "alt" || lt == "option" || lt == "opt") { alt = true; continue; }
+            if (lt == "cmd" || lt == "command" || lt == "meta" || lt == "win" || lt == "super") return false;
+            if (!key_tok.empty()) return false;
+            key_tok = t;
+        }
+        if (key_tok.empty()) return false;
+
+        std::string lk = ToLowerAscii(key_tok);
+        UINT vk = 0;
+        int32_t kc = 0;
+        if (lk == "tab") { vk = VK_TAB; kc = 0xFF09; }
+        else if (lk == "space") { vk = VK_SPACE; kc = 0x20; }
+        else if (lk == "'" || lk == "\"" || lk == "quote" || lk == "apostrophe") { vk = VK_OEM_7; kc = '\''; }
+        else if (lk == ";" || lk == ":" || lk == "semicolon") { vk = VK_OEM_1; kc = ';'; }
+        else if (lk == "," || lk == "<" || lk == "comma") { vk = VK_OEM_COMMA; kc = ','; }
+        else if (lk == "." || lk == ">" || lk == "period") { vk = VK_OEM_PERIOD; kc = '.'; }
+        else if (lk == "/" || lk == "?" || lk == "slash") { vk = VK_OEM_2; kc = '/'; }
+        else if (lk == "-" || lk == "_" || lk == "minus") { vk = VK_OEM_MINUS; kc = '-'; }
+        else if (lk == "=" || lk == "+" || lk == "equal" || lk == "plus") { vk = VK_OEM_PLUS; kc = '='; }
+        else if (lk == "[" || lk == "{" || lk == "bracketleft") { vk = VK_OEM_4; kc = '['; }
+        else if (lk == "]" || lk == "}" || lk == "bracketright") { vk = VK_OEM_6; kc = ']'; }
+        else if (lk == "\\" || lk == "|" || lk == "backslash") { vk = VK_OEM_5; kc = '\\'; }
+        else if (lk == "`" || lk == "~" || lk == "backquote" || lk == "grave") { vk = VK_OEM_3; kc = '`'; }
+        else if (lk.size() >= 2 && lk.size() <= 3 && lk[0] == 'f') {
+            int n = 0;
+            for (size_t i = 1; i < lk.size(); ++i) {
+                if (lk[i] < '0' || lk[i] > '9') { n = -1; break; }
+                n = n * 10 + (lk[i] - '0');
+            }
+            if (n < 1 || n > 12) return false;
+            vk = static_cast<UINT>(VK_F1 + (n - 1));
+            kc = 0xFFBE + (n - 1);
+        } else if (key_tok.size() == 1) {
+            unsigned char ch = static_cast<unsigned char>(key_tok[0]);
+            if (std::isalpha(ch)) {
+                vk = static_cast<UINT>(std::toupper(ch));
+                kc = static_cast<int32_t>(std::tolower(ch));
+            } else if (std::isdigit(ch)) {
+                vk = static_cast<UINT>(ch);
+                kc = static_cast<int32_t>(ch);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        if (alt && !ctrl && !shift && (vk == VK_TAB || vk == VK_F4)) return false;
+        bool is_fn = (vk >= VK_F1 && vk <= VK_F12);
+        bool is_alpha = (vk >= 'A' && vk <= 'Z');
+        bool has_ca = (ctrl || alt);
+        bool allowed = false;
+        if (scope == xingyu::ipc::kHkScopeGlobal) allowed = has_ca || is_fn;
+        else if (scope == xingyu::ipc::kHkScopeComposing || scope == xingyu::ipc::kHkScopeComposingChinese) allowed = has_ca || is_fn || vk == VK_TAB;
+        else if (scope == xingyu::ipc::kHkScopeIdleChinese) allowed = has_ca || is_fn || (shift && !ctrl && !alt && is_alpha);
+        if (!allowed) return false;
+
+        out_packed = (vk & xingyu::ipc::kHkVkMask) |
+            (ctrl ? xingyu::ipc::kHkModCtrl : 0u) |
+            (shift ? xingyu::ipc::kHkModShift : 0u) |
+            (alt ? xingyu::ipc::kHkModAlt : 0u) |
+            ((scope << xingyu::ipc::kHkScopeShift) & xingyu::ipc::kHkScopeMask) |
+            extra_flags;
+        if (out_x11) *out_x11 = kc;
+        if (out_mask) *out_mask = (shift ? (1 << 0) : 0) | (ctrl ? (1 << 2) : 0) | (alt ? (1 << 3) : 0);
+        return true;
+    }
 
     static std::string ToLowerAscii(std::string s) {
         for (char& c : s) {
@@ -1289,6 +1670,7 @@ struct AppContext {
         if (auto* v = snap->Get("is_ja_mode"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagModeJa;
         if (auto* v = snap->Get("is_ascii_punct"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagAsciiPunct;
         if (auto* v = snap->Get("is_full_shape"); v && v->AsBool(false)) flags |= xingyu::ipc::kRespFlagFullShape;
+        if (auto* v = snap->Get("mode_badge"); v && v->AsString("") == "\xE6\x8B\x86") flags |= xingyu::ipc::kRespFlagRadicalMode;
         return flags;
     }
 
@@ -1338,26 +1720,18 @@ struct AppContext {
             has_rs = true;
         }
         if (ffi.get_settings_json) {
-            if (char* sjs = ffi.get_settings_json(core)) {
-                std::string settings_str(sjs);
-                ffi.free_string(sjs);
-                // W25: Pass real ai.enabled state to candidate window so zero-candidate hint matches actual Tab capability
-                JsonValue sroot;
-                if (JsonParser(settings_str).Parse(sroot) && sroot.IsObject()) {
-                    if (const JsonValue* ai = sroot.Get("ai"); ai && ai->IsObject()) {
-                        if (auto* en = ai->Get("enabled")) rs.ai_enabled = en->AsBool(false);
-                    }
-                    if (const JsonValue* inp = sroot.Get("input"); inp && inp->IsObject()) {
-                        if (auto* sp = inp->Get("smart_punct_after_number")) {
-                            smart_punct_after_number.store(sp->AsBool(true), std::memory_order_release);
-                        }
-                    }
-                    if (const JsonValue* hk = sroot.Get("hotkeys"); hk && hk->IsObject()) {
-                        if (auto* mw = hk->Get("page_mouse_wheel")) {
-                            page_mouse_wheel.store(mw->AsBool(true), std::memory_order_release);
-                        }
-                    }
+            std::string settings_str;
+            {
+                // R2-05: Serialize settings read + hotkey/W06 publish under tx_mu with IPC ReloadSettings
+                // so a stale UI-thread read can never regress ai_trigger_packed or SharedHotkeyTable.
+                std::lock_guard<std::mutex> tx(tx_mu);
+                if (char* sjs = ffi.get_settings_json(core)) {
+                    settings_str.assign(sjs);
+                    ffi.free_string(sjs);
+                    SyncHotkeysFromSettingsJson(settings_str, &rs.ai_enabled);
                 }
+            }
+            if (!settings_str.empty()) {
                 auto fb_cfg = ParseFloatingBarConfig(settings_str);
                 auto next_wl = ParseGameWhitelist(settings_str);
                 {
@@ -1497,24 +1871,166 @@ struct AppContext {
         }
     }
 
-    // Official Microsoft COM de-elevation via desktop explorer's IShellDispatch2::ShellExecute,
-    // with CreateProcessWithTokenW (desktop shell token) and direct ShellExecuteW fallbacks.
-    // Avoids the broken `explorer.exe "<path with spaces>"` CLI quirk on Windows 11!
+    static void EnableCurrentProcessPrivilege(const wchar_t* priv_name) {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+        LUID luid{};
+        if (LookupPrivilegeValueW(nullptr, priv_name, &luid)) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+        CloseHandle(tok);
+    }
+
+    static bool IsProcessTokenUnelevated(DWORD pid) {
+        if (pid == 0) return false;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hp) return false;
+        HANDLE ht = nullptr;
+        bool unelevated = false;
+        if (OpenProcessToken(hp, TOKEN_QUERY, &ht) && ht) {
+            TOKEN_ELEVATION te{};
+            DWORD len = 0;
+            if (GetTokenInformation(ht, TokenElevation, &te, sizeof(te), &len) && te.TokenIsElevated == 0) {
+                unelevated = true;
+            }
+            CloseHandle(ht);
+        }
+        CloseHandle(hp);
+        return unelevated;
+    }
+
+    // Launch xingyu-studio.exe strictly at normal Medium-IL even when XingYuServer.exe runs elevated via Task Scheduler.
+    // Order: direct ShellExecuteW when confirmed unelevated -> CreateProcessWithTokenW (with SE_IMPERSONATE_NAME +
+    // WinSta0\Default + user environment block) -> desktop Explorer COM IShellDispatch2::ShellExecute fallback.
+    // R07 fail-closed: never falls through to direct ShellExecuteW unless TokenElevation confirms NOT elevated,
+    // and enforces unelevated shell token verification on BOTH Method A and Method B unless TokenElevationTypeDefault is confirmed!
     static bool LaunchExecutableDeElevated(const std::wstring& exe_path) {
         std::wstring work_dir = std::filesystem::path(exe_path).parent_path().wstring();
-        // Method A: Desktop Explorer COM IShellDispatch2::ShellExecute (always launches at Medium-IL)
+        const wchar_t* work_dir_ptr = work_dir.empty() ? nullptr : work_dir.c_str();
+
+        HANDLE cur_tok = nullptr;
+        bool confirmed_not_elevated = false;
+        bool confirmed_non_split_default = false;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &cur_tok)) {
+            TOKEN_ELEVATION elev{};
+            DWORD elen = 0;
+            if (GetTokenInformation(cur_tok, TokenElevation, &elev, sizeof(elev), &elen) &&
+                elev.TokenIsElevated == 0) {
+                confirmed_not_elevated = true;
+            }
+            TOKEN_ELEVATION_TYPE etype = TokenElevationTypeFull;
+            DWORD tlen = 0;
+            if (GetTokenInformation(cur_tok, TokenElevationType, &etype, sizeof(etype), &tlen) &&
+                etype == TokenElevationTypeDefault) {
+                confirmed_non_split_default = true;
+            }
+            CloseHandle(cur_tok);
+        }
+        if (confirmed_not_elevated) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, work_dir_ptr, SW_SHOWNORMAL);
+            return reinterpret_cast<INT_PTR>(res) > 32;
+        }
+        const bool require_unelevated_shell = !confirmed_non_split_default;
+
+        // Method A (Primary for elevated server): Duplicate desktop shell's Medium-IL token via CreateProcessWithTokenW
+        EnableCurrentProcessPrivilege(SE_IMPERSONATE_NAME);
+        if (HWND shell_w = GetShellWindow()) {
+            DWORD shell_pid = 0;
+            GetWindowThreadProcessId(shell_w, &shell_pid);
+            if (shell_pid != 0) {
+                if (HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid)) {
+                    HANDLE htok = nullptr;
+                    bool tok_ok = OpenProcessToken(hproc, TOKEN_DUPLICATE | TOKEN_QUERY, &htok) ||
+                                  OpenProcessToken(hproc, TOKEN_DUPLICATE, &htok);
+                    if (tok_ok && htok) {
+                        HANDLE hprim = nullptr;
+                        if (DuplicateTokenEx(
+                                htok,
+                                TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                                nullptr, SecurityImpersonation, TokenPrimary, &hprim)) {
+                            // R07 fail-closed: unless confirmed TokenElevationTypeDefault, require shell token TokenIsElevated==0
+                            if (require_unelevated_shell) {
+                                TOKEN_ELEVATION shell_elev{};
+                                DWORD selen = 0;
+                                bool shell_unelevated =
+                                    GetTokenInformation(hprim, TokenElevation, &shell_elev, sizeof(shell_elev), &selen) &&
+                                    shell_elev.TokenIsElevated == 0;
+                                if (!shell_unelevated) {
+                                    CloseHandle(hprim);
+                                    CloseHandle(htok);
+                                    CloseHandle(hproc);
+                                    return false;
+                                }
+                            }
+                            LPVOID env_block = nullptr;
+                            DWORD create_flags = 0;
+                            if (CreateEnvironmentBlock(&env_block, hprim, FALSE)) {
+                                create_flags |= CREATE_UNICODE_ENVIRONMENT;
+                            }
+                            wchar_t desktop[] = L"WinSta0\\Default";
+                            STARTUPINFOW si{ sizeof(si) };
+                            si.lpDesktop = desktop;
+                            si.dwFlags = STARTF_USESHOWWINDOW;
+                            si.wShowWindow = SW_SHOWNORMAL;
+                            PROCESS_INFORMATION pi{};
+                            std::wstring cmdline = L"\"" + exe_path + L"\"";
+                            BOOL ok = CreateProcessWithTokenW(
+                                hprim, 0, exe_path.c_str(), cmdline.data(),
+                                create_flags, env_block, work_dir_ptr, &si, &pi);
+                            if (env_block) DestroyEnvironmentBlock(env_block);
+                            CloseHandle(hprim);
+                            CloseHandle(htok);
+                            CloseHandle(hproc);
+                            if (ok) {
+                                AllowSetForegroundWindow(pi.dwProcessId);
+                                CloseHandle(pi.hThread);
+                                CloseHandle(pi.hProcess);
+                                return true;
+                            }
+                            goto try_shell_com_fallback;
+                        }
+                        CloseHandle(htok);
+                    }
+                    CloseHandle(hproc);
+                }
+            }
+        }
+    try_shell_com_fallback:
+        // Method B (Fallback if seclogon is disabled): Desktop Explorer COM IShellDispatch2::ShellExecute
         {
             IShellWindows* psw = nullptr;
             if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&psw))) && psw) {
                 VARIANT vEmpty{};
                 VariantInit(&vEmpty);
-                VARIANT vLoc{};
-                vLoc.vt = VT_I4;
-                vLoc.lVal = CSIDL_DESKTOP;
                 long lhwnd = 0;
                 IDispatch* pdisp = nullptr;
-                HRESULT hr = psw->FindWindowSW(&vLoc, &vEmpty, SWC_DESKTOP, &lhwnd, SWFO_NEEDDISPATCH, &pdisp);
-                if (SUCCEEDED(hr) && pdisp) {
+                HRESULT hr = psw->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &lhwnd, SWFO_NEEDDISPATCH, &pdisp);
+                if (FAILED(hr) || !pdisp) {
+                    if (pdisp) {
+                        pdisp->Release();
+                        pdisp = nullptr;
+                    }
+                    lhwnd = 0;
+                    VARIANT vLoc{};
+                    vLoc.vt = VT_I4;
+                    vLoc.lVal = CSIDL_DESKTOP;
+                    hr = psw->FindWindowSW(&vLoc, &vEmpty, SWC_DESKTOP, &lhwnd, SWFO_NEEDDISPATCH, &pdisp);
+                }
+                bool com_ok = false;
+                bool com_shell_allowed = !require_unelevated_shell;
+                if (SUCCEEDED(hr) && pdisp && require_unelevated_shell && lhwnd != 0) {
+                    DWORD com_pid = 0;
+                    HWND com_hwnd = reinterpret_cast<HWND>(static_cast<LONG_PTR>(lhwnd));
+                    if (com_hwnd && GetWindowThreadProcessId(com_hwnd, &com_pid) != 0 && com_pid != 0) {
+                        com_shell_allowed = IsProcessTokenUnelevated(com_pid);
+                    }
+                }
+                if (SUCCEEDED(hr) && pdisp && com_shell_allowed) {
                     IServiceProvider* psp = nullptr;
                     if (SUCCEEDED(pdisp->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
                         IShellBrowser* psb = nullptr;
@@ -1529,11 +2045,15 @@ struct AppContext {
                                         if (SUCCEEDED(psfv->get_Application(&pdispApp)) && pdispApp) {
                                             IShellDispatch2* psd = nullptr;
                                             if (SUCCEEDED(pdispApp->QueryInterface(IID_PPV_ARGS(&psd))) && psd) {
+                                                AllowSetForegroundWindow(ASFW_ANY);
                                                 BSTR bFile = SysAllocString(exe_path.c_str());
                                                 VARIANT vArgs{}, vDir{}, vVerb{}, vShow{};
                                                 VariantInit(&vArgs);
-                                                vDir.vt = VT_BSTR;
-                                                vDir.bstrVal = SysAllocString(work_dir.c_str());
+                                                VariantInit(&vDir);
+                                                if (!work_dir.empty()) {
+                                                    vDir.vt = VT_BSTR;
+                                                    vDir.bstrVal = SysAllocString(work_dir.c_str());
+                                                }
                                                 vVerb.vt = VT_BSTR;
                                                 vVerb.bstrVal = SysAllocString(L"open");
                                                 vShow.vt = VT_I4;
@@ -1543,16 +2063,7 @@ struct AppContext {
                                                 VariantClear(&vDir);
                                                 VariantClear(&vVerb);
                                                 psd->Release();
-                                                pdispApp->Release();
-                                                psfv->Release();
-                                                pdispBg->Release();
-                                                psv->Release();
-                                                psb->Release();
-                                                psp->Release();
-                                                pdisp->Release();
-                                                psw->Release();
-                                                if (SUCCEEDED(hr_exec)) return true;
-                                                goto try_token_fallback;
+                                                com_ok = SUCCEEDED(hr_exec);
                                             }
                                             pdispApp->Release();
                                         }
@@ -1566,65 +2077,13 @@ struct AppContext {
                         }
                         psp->Release();
                     }
-                    pdisp->Release();
                 }
+                if (pdisp) pdisp->Release();
                 psw->Release();
+                return com_ok;
             }
         }
-    try_token_fallback:
-        // Method B: Duplicate desktop shell's Medium-IL token via CreateProcessWithTokenW
-        if (HWND shell_w = GetShellWindow()) {
-            DWORD shell_pid = 0;
-            GetWindowThreadProcessId(shell_w, &shell_pid);
-            if (shell_pid != 0) {
-                if (HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid)) {
-                    HANDLE htok = nullptr;
-                    if (OpenProcessToken(hproc, TOKEN_DUPLICATE, &htok)) {
-                        HANDLE hprim = nullptr;
-                        if (DuplicateTokenEx(
-                                htok,
-                                TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-                                nullptr, SecurityImpersonation, TokenPrimary, &hprim)) {
-                            STARTUPINFOW si{ sizeof(si) };
-                            PROCESS_INFORMATION pi{};
-                            std::wstring cmdline = L"\"" + exe_path + L"\"";
-                            BOOL ok = CreateProcessWithTokenW(
-                                hprim, 0, exe_path.c_str(), cmdline.data(),
-                                0, nullptr, work_dir.c_str(), &si, &pi);
-                            if (ok) {
-                                CloseHandle(pi.hThread);
-                                CloseHandle(pi.hProcess);
-                                CloseHandle(hprim);
-                                CloseHandle(htok);
-                                CloseHandle(hproc);
-                                return true;
-                            }
-                            CloseHandle(hprim);
-                        }
-                        CloseHandle(htok);
-                    }
-                    CloseHandle(hproc);
-                }
-            }
-        }
-        // Method C: Direct ShellExecuteW ONLY when token query succeeds AND confirms NOT elevated (R07: fail-closed
-        // so elevated XingYuServer can never spawn xingyu-studio.exe at High IL if COM/token queries fail!).
-        HANDLE cur_tok = nullptr;
-        bool confirmed_not_elevated = false;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &cur_tok)) {
-            TOKEN_ELEVATION elev{};
-            DWORD elen = 0;
-            if (GetTokenInformation(cur_tok, TokenElevation, &elev, sizeof(elev), &elen) &&
-                elev.TokenIsElevated == 0) {
-                confirmed_not_elevated = true;
-            }
-            CloseHandle(cur_tok);
-        }
-        if (!confirmed_not_elevated) {
-            return false;
-        }
-        HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, work_dir.c_str(), SW_SHOWNORMAL);
-        return reinterpret_cast<INT_PTR>(res) > 32;
+        return false;
     }
 
     void OpenStudioSettings() {
@@ -1649,8 +2108,9 @@ struct AppContext {
             L"apps\\xingyu-studio\\src-tauri\\target\\debug\\xingyu-studio.exe",
         });
         if (!studio.empty()) {
-            last_studio_launch_tick = now;
-            LaunchExecutableDeElevated(studio);
+            if (LaunchExecutableDeElevated(studio)) {
+                last_studio_launch_tick = now;
+            }
         }
     }
 
@@ -2196,6 +2656,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     app.host_hwnd.store(host_w, std::memory_order_release);
 
     app.shared_state.Open();
+    app.shared_state.PublishCoreGeneration(app.exe_dir);
+    CleanupStaleTsfCoreDlls(app.exe_dir);
     // W09 + R2-13: Distinguish HWND creation from transient D3D/DComp device readiness so recovery timer stays active!
     app.cand_ready = app.cand_win.Create(hinst);
     if (!app.cand_ready) {
@@ -2418,10 +2880,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (app.shutting_down.load(std::memory_order_acquire)) return;
             // W12: Block hover-toolbar preference mutation during disconnect grace period (no active owner connection)
             if (app.active_owner_conn_id == 0 || app.active_owner_session_id == 0) return;
-            // RUST01: Use exact rendered candidate identity captured from CandidateWindow frame
+            // RUST01 + A08: Use exact global native rank and cross-page neighbor captured from CandidateWindow frame
+            int eff_pos = (ev.native_rank > 0) ? ev.native_rank : (ev.candidate_index + 1);
             if (char* js = app.ffi.candidate_action(
                     app.core, ev.action.c_str(), ev.schema_id.c_str(), ev.raw_input.c_str(),
-                    ev.word_utf8.c_str(), ev.candidate_index + 1, ev.neighbor_utf8.c_str())) {
+                    ev.word_utf8.c_str(), eff_pos, ev.neighbor_utf8.c_str())) {
                 JsonValue root;
                 if (JsonParser(js).Parse(root) && root.IsObject()) {
                     const JsonValue* snap_val = root.Get("snapshot");
@@ -2851,6 +3314,26 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return out;
         }
 
+        if (type == xingyu::ipc::MsgType::ReplaceUserFreq) {
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) {
+                    out.handled = false;
+                    return out;
+                }
+                if (app.core && app.ffi.candidate_action) {
+                    if (char* js = app.ffi.candidate_action(app.core, "replace_user_freq_from_disk", "", "", "", 1, "")) {
+                        JsonValue root;
+                        ok = JsonParser(js).Parse(root) && root.IsObject() && root.Get("ok") && root.Get("ok")->AsBool(false);
+                        app.ffi.free_string(js);
+                    }
+                }
+            }
+            out.handled = ok;
+            return out;
+        }
+
         if (type == xingyu::ipc::MsgType::ReloadSettings) {
             bool ok = false;
             {
@@ -2861,6 +3344,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 }
                 if (app.core && app.ffi.reload_settings) {
                     ok = (app.ffi.reload_settings(app.core) != 0);
+                    if (ok) {
+                        // D2: Synchronously update W06 ai_trigger_packed and SharedHotkeyTable under tx_mu
+                        // so no keystroke can observe stale AI/hotkey state before the UI thread processes WM_XINGYU_RELOAD_SETTINGS.
+                        app.SyncHotkeysFromCoreLocked();
+                    }
                 }
             }
             if (ok) {
@@ -3271,6 +3759,26 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             return out;
         }
+        if (type == xingyu::ipc::MsgType::CtrlTap && app.core && (app.ffi.ctrl_tap || app.ffi.toggle_mode)) {
+            if (!can_mutate_locked(conn_id, client_pid, hdr)) {
+                fill_authentic_flags_locked(out);
+                out.handled = false;
+                return out;
+            }
+            char* js = app.ffi.ctrl_tap ? app.ffi.ctrl_tap(app.core) : app.ffi.toggle_mode(app.core, 0);
+            if (js) {
+                publish_from_ffi_locked(hdr, js, out, false, true, false);
+                app.ffi.free_string(js);
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+                }
+            }
+            if (!app.pending_mouse_commits.empty()) {
+                out.state_flags |= xingyu::ipc::kRespFlagPendingCommit;
+            }
+            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+            return out;
+        }
         if (type == xingyu::ipc::MsgType::ToggleMode && payload.size() == sizeof(uint32_t) &&
             app.core && app.ffi.toggle_mode) {
             if (!can_mutate_locked(conn_id, client_pid, hdr)) {
@@ -3355,9 +3863,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (sensitive || (hdr.flags & xingyu::ipc::kReqFlagUnverifiedAiBlocked) != 0) {
                 app.owner_ai_allowed = false;
             }
-            // W06: Block Tab AI if context sensitivity was unverified/sensitive at any point during this epoch,
-            // returning authentic is_composing/preedit/snapshot (NOT default is_composing=false!) while handled=false!
-            if (kp.keycode == 0xFF09 && !app.owner_ai_allowed) {
+            // W06: Block configured AI trigger (KeyDown press only) if context sensitivity was unverified/sensitive
+            // at any point during this epoch, returning authentic is_composing/preedit/snapshot while handled=false!
+            uint64_t packed_ai = app.ai_trigger_packed.load(std::memory_order_acquire);
+            bool is_press = (kp.mask & (1 << 30)) == 0;
+            bool is_configured_ai_key = is_press && ((packed_ai & (1ULL << 63)) != 0) &&
+                AppContext::NormalizeHotkeyKeycode(kp.keycode) == static_cast<int32_t>(static_cast<uint32_t>(packed_ai & 0xFFFFFFFFULL)) &&
+                (kp.mask & ((1 << 0) | (1 << 2) | (1 << 3))) == static_cast<int32_t>((packed_ai >> 32) & 0x7FFFFFFFULL);
+            if (is_configured_ai_key && !app.owner_ai_allowed) {
                 if (app.ffi.get_snapshot_json) {
                     if (char* js = app.ffi.get_snapshot_json(app.core)) {
                         publish_from_ffi_locked(hdr, js, out, false, false, false);

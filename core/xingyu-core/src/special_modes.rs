@@ -21,6 +21,8 @@ pub struct PersonalBackupV1 {
     pub builtin_user_freq: BTreeMap<String, u32>,
     #[serde(default)]
     pub builtin_user_bigrams: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub builtin_user_evolution: crate::evolution::UserEvolutionData,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +52,9 @@ pub enum SpecialOverlayMode {
         raw: String,
         page_no: usize,
         highlighted: usize,
+        /// Uppercase ASCII letter when entered via a plain `Shift+<Letter>` hotkey (for anti-acronym
+        /// passthrough like `UI`/`USB`/`U2`); `None` when entered via Ctrl/Alt/Fn or menu toggle.
+        trigger_char: Option<char>,
     },
     /// Desktop `v`-mode: financial RMB uppercase numerals, safe math evaluator, date/time, Roman numerals
     VMagic {

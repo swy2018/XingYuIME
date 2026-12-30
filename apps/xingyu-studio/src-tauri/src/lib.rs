@@ -926,8 +926,7 @@ async fn list_extra_dicts(state: State<'_, AppState>) -> Result<Vec<xingyu_core:
 
 type BuiltExtraMaps = (
     String,
-    std::collections::HashMap<String, Vec<(String, u32)>>,
-    std::collections::HashMap<String, Vec<(String, u32)>>,
+    xingyu_core::builtin_engine::ExtraDictStore,
     std::collections::HashMap<String, (usize, bool)>,
 );
 
@@ -973,7 +972,7 @@ fn sync_studio_extra_dicts_from_disk(
                 if bu == u_ext && ben == en_ids && maps.0 == live_sig {
                     let old = core
                         .builtin
-                        .swap_extra_dict_maps(maps.0, maps.1, maps.2, maps.3);
+                        .swap_extra_dict_maps(maps.0, maps.1, maps.2);
                     let res = (core.list_extra_dicts(), core.settings.clone());
                     drop(core);
                     drop(old);
@@ -1472,6 +1471,80 @@ async fn download_and_launch_update(
     }
 }
 
+#[tauri::command]
+async fn get_self_evolution_stats(
+    state: State<'_, AppState>,
+) -> Result<xingyu_core::evolution::SelfEvolutionStats, String> {
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // Flush any live XingYuServer in-memory learning first, then reload strictly from disk so Studio shows live stats!
+        let _ = send_pipe_command_detailed(18, 5_000);
+        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+        let _ = core.builtin_replace_user_freq_from_disk();
+        Ok(core.self_evolution_stats())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn forget_learned_word(
+    state: State<'_, AppState>,
+    word: String,
+) -> Result<SaveOutcome<xingyu_core::evolution::SelfEvolutionStats>, String> {
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if send_pipe_command_detailed(18, 5_000) == PipeSendStatus::CommFailed {
+            return Err("无法与正在运行的星语服务同步词频，请稍后重试".to_string());
+        }
+        let stats = {
+            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+            core.builtin_replace_user_freq_from_disk()?;
+            core.forget_learned_word(&word)?;
+            core.self_evolution_stats()
+        };
+        let reload_status = match send_pipe_command_detailed(22, 10_000) {
+            PipeSendStatus::Ok => "ok",
+            PipeSendStatus::NotRunning => "not_running",
+            PipeSendStatus::CommFailed => "failed",
+        };
+        Ok(SaveOutcome {
+            data: stats,
+            reload_status,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_learned_data(
+    state: State<'_, AppState>,
+) -> Result<SaveOutcome<xingyu_core::evolution::SelfEvolutionStats>, String> {
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if send_pipe_command_detailed(18, 5_000) == PipeSendStatus::CommFailed {
+            return Err("无法与正在运行的星语服务同步词频，请稍后重试".to_string());
+        }
+        let stats = {
+            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+            core.clear_all_learned_data()?;
+            core.self_evolution_stats()
+        };
+        let reload_status = match send_pipe_command_detailed(22, 10_000) {
+            PipeSendStatus::Ok => "ok",
+            PipeSendStatus::NotRunning => "not_running",
+            PipeSendStatus::CommFailed => "failed",
+        };
+        Ok(SaveOutcome {
+            data: stats,
+            reload_status,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1512,6 +1585,9 @@ pub fn run() {
             ping_ime_server,
             check_app_update,
             download_and_launch_update,
+            get_self_evolution_stats,
+            forget_learned_word,
+            clear_learned_data,
         ])
         .run(tauri::generate_context!())
         .expect("error while running XingYu Studio");

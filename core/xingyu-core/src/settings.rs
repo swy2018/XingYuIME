@@ -269,6 +269,8 @@ pub struct HotkeySettings {
     pub kaomoji: String,
     pub toggle_chaifen: String,
     pub ai_trigger: String,
+    pub toggle_name_mode: String,
+    pub toggle_radical: String,
 }
 
 impl Default for HotkeySettings {
@@ -289,7 +291,202 @@ impl Default for HotkeySettings {
             kaomoji: "Ctrl+Shift+E".to_string(),
             toggle_chaifen: "Ctrl+C".to_string(),
             ai_trigger: "Tab".to_string(),
+            toggle_name_mode: "Ctrl+Shift+R".to_string(),
+            toggle_radical: "Shift+U".to_string(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyScope {
+    /// Active globally whenever XingYu IME is focused (requires Ctrl/Alt or F1-F12)
+    Global,
+    /// Active only during composition (allows Tab, F1-F12, or Ctrl/Alt combos)
+    ComposingOnly,
+    /// Active only when idle in Chinese mode (allows Shift+<letter>, F1-F12, or Ctrl/Alt combos)
+    IdleChineseOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// Canonical X11/IBus keycode (lowercase letter, unshifted ASCII punct, 0x20 Space, 0xFF09 Tab, 0xFFBE..=0xFFC9 F1..F12)
+    pub keycode: i32,
+    /// Windows Virtual-Key code
+    pub win_vk: u16,
+}
+
+/// Normalize an incoming X11/IBus keycode to its unshifted, lowercase base key for hotkey matching.
+pub fn normalize_hotkey_keycode(keycode: i32) -> i32 {
+    if (b'A' as i32..=b'Z' as i32).contains(&keycode) {
+        return keycode + 32;
+    }
+    match keycode {
+        0x22 => 0x27, // '"' -> '\''
+        0x3A => 0x3B, // ':' -> ';'
+        0x3C => 0x2C, // '<' -> ','
+        0x3E => 0x2E, // '>' -> '.'
+        0x3F => 0x2F, // '?' -> '/'
+        0x5F => 0x2D, // '_' -> '-'
+        0x2B => 0x3D, // '+' -> '='
+        0x7B => 0x5B, // '{' -> '['
+        0x7D => 0x5D, // '}' -> ']'
+        0x7C => 0x5C, // '|' -> '\\'
+        0x7E => 0x60, // '~' -> '`'
+        0x21 => b'1' as i32,
+        0x40 => b'2' as i32,
+        0x23 => b'3' as i32,
+        0x24 => b'4' as i32,
+        0x25 => b'5' as i32,
+        0x5E => b'6' as i32,
+        0x26 => b'7' as i32,
+        0x2A => b'8' as i32,
+        0x28 => b'9' as i32,
+        0x29 => b'0' as i32,
+        _ => keycode,
+    }
+}
+
+impl ParsedHotkey {
+    pub fn parse_scoped(spec: &str, scope: HotkeyScope) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            return None;
+        }
+        // Handle literal '+' key at end (e.g. "Ctrl++", "Ctrl+Shift++")
+        let mut tokens: Vec<&str> = Vec::new();
+        let mut work = trimmed;
+        let mut trailing_plus = false;
+        if work == "+" {
+            trailing_plus = true;
+            work = "";
+        } else if let Some(prefix) = work.strip_suffix("++") {
+            trailing_plus = true;
+            work = prefix;
+        }
+        if !work.is_empty() {
+            for part in work.split('+') {
+                let p = part.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                tokens.push(p);
+            }
+        }
+        if trailing_plus {
+            tokens.push("+");
+        }
+        if tokens.is_empty() {
+            return None;
+        }
+
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut key_token: Option<&str> = None;
+
+        for tok in tokens {
+            let low = tok.to_ascii_lowercase();
+            match low.as_str() {
+                "ctrl" | "control" | "⌃" => ctrl = true,
+                "shift" | "⇧" => shift = true,
+                "alt" | "option" | "opt" | "⌥" => alt = true,
+                "cmd" | "command" | "meta" | "win" | "super" | "⌘" => return None,
+                _ => {
+                    if key_token.is_some() {
+                        return None;
+                    }
+                    key_token = Some(tok);
+                }
+            }
+        }
+
+        let key_str = key_token?;
+        let key_low = key_str.to_ascii_lowercase();
+        let (keycode, win_vk): (i32, u16) = match key_low.as_str() {
+            "tab" => (0xFF09, 0x09),
+            "space" => (0x20, 0x20),
+            "'" | "\"" | "quote" | "apostrophe" => (b'\'' as i32, 0xDE),
+            ";" | ":" | "semicolon" => (b';' as i32, 0xBA),
+            "," | "<" | "comma" => (b',' as i32, 0xBC),
+            "." | ">" | "period" => (b'.' as i32, 0xBE),
+            "/" | "?" | "slash" => (b'/' as i32, 0xBF),
+            "-" | "_" | "minus" => (b'-' as i32, 0xBD),
+            "=" | "+" | "equal" | "plus" => (b'=' as i32, 0xBB),
+            "[" | "{" | "bracketleft" => (b'[' as i32, 0xDB),
+            "]" | "}" | "bracketright" => (b']' as i32, 0xDD),
+            "\\" | "|" | "backslash" => (b'\\' as i32, 0xDC),
+            "`" | "~" | "backquote" | "grave" => (b'`' as i32, 0xC0),
+            _ if key_low.starts_with('f') && key_low.len() >= 2 && key_low.len() <= 3 => {
+                let n: u16 = key_low[1..].parse().ok()?;
+                if !(1..=12).contains(&n) {
+                    return None;
+                }
+                (0xFFBE + (n as i32 - 1), 0x70 + (n - 1))
+            }
+            _ if key_str.len() == 1 => {
+                let b = key_str.as_bytes()[0];
+                if b.is_ascii_alphabetic() {
+                    (b.to_ascii_lowercase() as i32, b.to_ascii_uppercase() as u16)
+                } else if b.is_ascii_digit() {
+                    (b as i32, b as u16)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+
+        // Block OS-reserved system combos (Alt+Tab, Alt+F4)
+        if alt && !ctrl && !shift && (keycode == 0xFF09 || keycode == 0xFFC1) {
+            return None;
+        }
+
+        let is_fn = (0xFFBE..=0xFFC9).contains(&keycode);
+        let is_alpha = (b'a' as i32..=b'z' as i32).contains(&keycode);
+        let has_ctrl_or_alt = ctrl || alt;
+
+        let allowed = match scope {
+            HotkeyScope::Global => has_ctrl_or_alt || is_fn,
+            HotkeyScope::ComposingOnly => has_ctrl_or_alt || is_fn || keycode == 0xFF09,
+            HotkeyScope::IdleChineseOnly => {
+                has_ctrl_or_alt || is_fn || (shift && !ctrl && !alt && is_alpha)
+            }
+        };
+        if !allowed {
+            return None;
+        }
+
+        Some(Self {
+            ctrl,
+            shift,
+            alt,
+            keycode,
+            win_vk,
+        })
+    }
+
+    pub fn is_plain_shift_alpha(&self) -> bool {
+        !self.ctrl && !self.alt && self.shift && (b'a' as i32..=b'z' as i32).contains(&self.keycode)
+    }
+
+    pub fn matches_key(&self, keycode: i32, mask: i32) -> bool {
+        if (mask & (1 << 30)) != 0 {
+            return false;
+        }
+        let shift = (mask & (1 << 0)) != 0;
+        let ctrl = (mask & (1 << 2)) != 0;
+        let alt = (mask & (1 << 3)) != 0;
+        if ctrl != self.ctrl || shift != self.shift || alt != self.alt {
+            return false;
+        }
+        normalize_hotkey_keycode(keycode) == self.keycode
     }
 }
 
@@ -330,12 +527,12 @@ impl Default for DictSettings {
             auto_update_hours: 8,
             use_extended_dicts: true,
             custom_phrases: vec![
-                CustomPhraseEntry { abbr: "rq".into(), rank: 1, text: "$year-$month-$day".into(), enabled: true },
-                CustomPhraseEntry { abbr: "sj".into(), rank: 1, text: "$hour:$minute".into(), enabled: true },
-                CustomPhraseEntry { abbr: "aerfa".into(), rank: 1, text: "α".into(), enabled: true },
-                CustomPhraseEntry { abbr: "qiuhe".into(), rank: 1, text: "∑".into(), enabled: true },
-                CustomPhraseEntry { abbr: "sanjiao".into(), rank: 1, text: "△".into(), enabled: true },
-                CustomPhraseEntry { abbr: "dui".into(), rank: 1, text: "✅".into(), enabled: true },
+                CustomPhraseEntry { abbr: "rq".into(), rank: 2, text: "$year-$month-$day".into(), enabled: true },
+                CustomPhraseEntry { abbr: "sj".into(), rank: 2, text: "$hour:$minute".into(), enabled: true },
+                CustomPhraseEntry { abbr: "aerfa".into(), rank: 2, text: "α".into(), enabled: true },
+                CustomPhraseEntry { abbr: "qiuhe".into(), rank: 2, text: "∑".into(), enabled: true },
+                CustomPhraseEntry { abbr: "sanjiao".into(), rank: 2, text: "△".into(), enabled: true },
+                CustomPhraseEntry { abbr: "dui".into(), rank: 2, text: "✅".into(), enabled: true },
             ],
             enabled_extra_dicts: Vec::new(),
         }
@@ -646,5 +843,43 @@ mod tests {
         assert!(parsed.app_compat.auto_game_compat);
         assert!(parsed.appearance.floating_bar.show_floating_bar);
         assert!(!parsed.dict.custom_phrases.is_empty());
+        assert_eq!(parsed.hotkeys.toggle_name_mode, "Ctrl+Shift+R");
+        assert_eq!(parsed.hotkeys.toggle_radical, "Shift+U");
+    }
+
+    #[test]
+    fn parsed_hotkey_handles_defaults_custom_combos_and_guards() {
+        let tw = ParsedHotkey::parse_scoped("Ctrl+Shift+F", HotkeyScope::Global).unwrap();
+        assert!(tw.matches_key(b'F' as i32, (1 << 0) | (1 << 2)));
+        assert!(tw.matches_key(b'f' as i32, (1 << 0) | (1 << 2) | (1 << 1))); // CapsLock ignored
+        assert!(!tw.matches_key(b'F' as i32, (1 << 0) | (1 << 2) | (1 << 30))); // Release rejected
+
+        let acc = ParsedHotkey::parse_scoped("Ctrl+Shift+'", HotkeyScope::Global).unwrap();
+        assert!(acc.matches_key(b'"' as i32, (1 << 0) | (1 << 2)));
+        assert!(acc.matches_key(b'\'' as i32, (1 << 0) | (1 << 2)));
+        assert_eq!(acc.win_vk, 0xDE);
+
+        let alt_combo = ParsedHotkey::parse_scoped("Ctrl+Alt+T", HotkeyScope::Global).unwrap();
+        assert!(alt_combo.matches_key(b't' as i32, (1 << 2) | (1 << 3)));
+        assert!(!alt_combo.matches_key(b't' as i32, 1 << 2));
+
+        let fn_key = ParsedHotkey::parse_scoped("F4", HotkeyScope::ComposingOnly).unwrap();
+        assert!(fn_key.matches_key(0xFFC1, 0));
+        assert_eq!(fn_key.win_vk, 0x73);
+
+        let rad = ParsedHotkey::parse_scoped("Shift+U", HotkeyScope::IdleChineseOnly).unwrap();
+        assert!(rad.is_plain_shift_alpha());
+        assert!(rad.matches_key(b'U' as i32, 1 << 0));
+
+        // Guardrails: reject bare letters/Tab globally, OS Alt+Tab / Alt+F4, Cmd/Win, and empty/none
+        assert!(ParsedHotkey::parse_scoped("", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("none", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("A", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("Shift+A", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("Tab", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("Tab", HotkeyScope::ComposingOnly).is_some());
+        assert!(ParsedHotkey::parse_scoped("Alt+Tab", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("Alt+F4", HotkeyScope::Global).is_none());
+        assert!(ParsedHotkey::parse_scoped("Cmd+K", HotkeyScope::Global).is_none());
     }
 }

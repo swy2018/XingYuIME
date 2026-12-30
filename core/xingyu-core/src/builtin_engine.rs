@@ -1623,6 +1623,7 @@ pub(crate) fn segment_quanpin(raw: &str) -> Vec<String> {
             }
         }
         let mut pos = 0usize;
+        let part_start_idx = out.len();
         while pos < n {
             let next = dp[pos].2;
             if next <= pos {
@@ -1630,6 +1631,44 @@ pub(crate) fn segment_quanpin(raw: &str) -> Vec<String> {
             }
             out.push(part[pos..next].to_string());
             pos = next;
+        }
+        // QP03: Disambiguate `ng|a/e/o` vs `n|g(a/e/o)` (e.g. `sange` -> `san ge` 三个, `yange` -> `yan ge` 严格,
+        // `dange` -> `dan ge` 单个, `bange` -> `ban ge` 半个) while preserving genuine `ng|V` words like `ming e` 名额!
+        if out.len() > part_start_idx + 1 {
+            let lm = crate::lm_store::LmStore::global();
+            let pair_freq = |a: &str, b: &str| -> u64 {
+                let k = format!("{a} {b}");
+                let mut best = lex
+                    .by_full_py
+                    .get(k.as_str())
+                    .and_then(|l| l.first())
+                    .map(|&(_, wt)| wt as u64)
+                    .unwrap_or(0);
+                if let Some(store) = lm {
+                    if let Some((_, wt)) = store.lookup_py(k.as_str(), 2, 1).into_iter().next() {
+                        if wt > best {
+                            best = wt;
+                        }
+                    }
+                }
+                best
+            };
+            for idx in part_start_idx..(out.len() - 1) {
+                if out[idx].ends_with("ng") && matches!(out[idx + 1].as_str(), "e" | "a" | "o") {
+                    let left_n = &out[idx][..out[idx].len() - 1];
+                    let right_gv = format!("g{}", out[idx + 1]);
+                    if lex.valid_syllables.contains(left_n)
+                        && lex.valid_syllables.contains(right_gv.as_str())
+                    {
+                        let w_ng = pair_freq(&out[idx], &out[idx + 1]);
+                        let w_ngv = pair_freq(left_n, &right_gv);
+                        if w_ngv >= w_ng {
+                            out[idx] = left_n.to_string();
+                            out[idx + 1] = right_gv;
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -1648,6 +1687,16 @@ pub(crate) fn is_pure_valid_quanpin(s: &str) -> bool {
     }
     let syls = segment_quanpin(s);
     !syls.is_empty() && syls.iter().all(|tok| lex.valid_syllables.contains(tok.as_str()))
+}
+
+/// D04: True when `s` is pure lowercase ASCII that decodes cleanly in the active Shuangpin scheme
+/// covering the entire string (so Shuangpin words like `dark`=打扰, `baby`=把柄, `main`=马超 still select with 1–9).
+pub(crate) fn is_pure_valid_shuangpin(scheme: &str, s: &str) -> bool {
+    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let (full, _, consumed) = decode_shuangpin(scheme, s, false);
+    !full.is_empty() && consumed == s.len()
 }
 
 fn expand_fuzzy_syllable(syl: &str, f: &FuzzyPinyinSettings) -> Vec<String> {
@@ -1840,6 +1889,55 @@ fn to_full_width(ch: char) -> char {
     }
 }
 
+/// Compact interned arena store for optional specialty dictionaries (`shici`, `wuzhong`, `zhwiki`, etc.).
+/// Stores every unique word ONCE in a contiguous UTF-8 byte arena (`words_arena` + `word_offsets`) and indexes
+/// both `by_full_py` and `by_joined` with exact-sized boxed `(word_id, weight)` slices — slashing desktop heap
+/// RSS by ~70–80% vs dual `HashMap<String, Vec<(String, u32)>>`!
+#[derive(Default)]
+pub struct ExtraDictStore {
+    words_arena: String,
+    word_offsets: Vec<u32>,
+    by_full_py: HashMap<Box<str>, Box<[(u32, u32)]>>,
+    by_joined: HashMap<Box<str>, Box<[(u32, u32)]>>,
+}
+
+impl ExtraDictStore {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_full_py.is_empty() && self.by_joined.is_empty()
+    }
+
+    #[inline]
+    pub fn word(&self, id: u32) -> &str {
+        let i = id as usize;
+        let start = self.word_offsets[i] as usize;
+        let end = self.word_offsets[i + 1] as usize;
+        &self.words_arena[start..end]
+    }
+
+    #[inline]
+    pub fn lookup_full_py<'a>(&'a self, key: &str) -> Option<impl Iterator<Item = (&'a str, u32)> + 'a> {
+        self.by_full_py
+            .get(key)
+            .map(move |slice| slice.iter().map(move |&(id, wt)| (self.word(id), wt)))
+    }
+
+    #[inline]
+    pub fn lookup_joined<'a>(&'a self, key: &str) -> Option<impl Iterator<Item = (&'a str, u32)> + 'a> {
+        let slice = self.by_joined.get(key).or_else(|| self.by_full_py.get(key))?;
+        Some(slice.iter().map(move |&(id, wt)| (self.word(id), wt)))
+    }
+}
+
+#[derive(Clone)]
+struct LastCommitTrace {
+    full_py: String,
+    word_simp: String,
+    char_len: usize,
+    at_ms: i64,
+    backspaces_seen: usize,
+}
+
 pub(crate) struct UserFreqStateSnapshot {
     user_freq: HashMap<String, u32>,
     user_freq_updated_at_ms: i64,
@@ -1849,6 +1947,10 @@ pub(crate) struct UserFreqStateSnapshot {
     dirty_bigrams: bool,
     async_bigrams_pending: bool,
     async_bigrams_seq: u64,
+    evolution: crate::evolution::UserEvolutionData,
+    dirty_evolution: bool,
+    async_evolution_pending: bool,
+    async_evolution_seq: u64,
 }
 
 pub struct BuiltinEngine {
@@ -1879,6 +1981,20 @@ pub struct BuiltinEngine {
     dirty_bigrams: bool,
     async_bigrams_pending: bool,
     async_bigrams_seq: u64,
+    evolution: crate::evolution::UserEvolutionData,
+    evolution_path: PathBuf,
+    dirty_evolution: bool,
+    async_evolution_pending: bool,
+    async_evolution_seq: u64,
+    active_app_key: String,
+    /// Volatile in-memory state for multi-segment & sequential auto-phrase synthesis and backspace-retype learning.
+    partial_syls: Vec<String>,
+    partial_text: String,
+    prev_commit_syls: Vec<String>,
+    prev_commit_word: String,
+    prev_commit_ms: i64,
+    last_commit_trace: Option<LastCommitTrace>,
+    pending_retype: Option<(String, String, i64)>,
     last_committed_word: String,
     /// Rolling committed clause context (up to 32 chars) from our own commits ONLY (eligible for opt-in AI context).
     recent_context: String,
@@ -1888,8 +2004,7 @@ pub struct BuiltinEngine {
     /// BG07: Tracks whether `last_committed_word` was committed while learning was enabled so toggling
     /// learning back ON can NEVER retroactively learn a bigram starting with a non-learnable word.
     last_committed_learnable: bool,
-    extra_by_full_py: HashMap<String, Vec<(String, u32)>>,
-    extra_by_joined: HashMap<String, Vec<(String, u32)>>,
+    extra_dicts: ExtraDictStore,
     loaded_extra_stats: HashMap<String, (usize, bool)>,
     loaded_extra_sig: String,
     /// Mobile (Android/iOS) continuous candidate stream (up to 160 items, zero pagination) vs Desktop paginated (5..=9).
@@ -1981,6 +2096,8 @@ impl BuiltinEngine {
         let (user_freq, user_freq_updated_at_ms) = Self::load_user_freq_map(&user_freq_path);
         let user_bigrams_path = profile_dir.join("builtin_user_bigrams.json");
         let user_bigrams = Self::load_user_bigrams_map(&user_bigrams_path);
+        let evolution_path = profile_dir.join("builtin_user_evolution.json");
+        let evolution = crate::evolution::UserEvolutionData::load_lenient(&evolution_path);
         Self {
             raw_buffer: String::new(),
             raw_is_t9: false,
@@ -2008,19 +2125,181 @@ impl BuiltinEngine {
             dirty_bigrams: false,
             async_bigrams_pending: false,
             async_bigrams_seq: 0,
+            evolution,
+            evolution_path,
+            dirty_evolution: false,
+            async_evolution_pending: false,
+            async_evolution_seq: 0,
+            active_app_key: String::new(),
+            partial_syls: Vec::new(),
+            partial_text: String::new(),
+            prev_commit_syls: Vec::new(),
+            prev_commit_word: String::new(),
+            prev_commit_ms: 0,
+            last_commit_trace: None,
+            pending_retype: None,
             last_committed_word: String::new(),
             recent_context: String::new(),
             editor_context: String::new(),
             last_committed_learnable: false,
-            extra_by_full_py: HashMap::new(),
-            extra_by_joined: HashMap::new(),
+            extra_dicts: ExtraDictStore::default(),
             loaded_extra_stats: HashMap::new(),
             loaded_extra_sig: String::new(),
             continuous_candidates: false,
         }
     }
 
-    /// MIG02: Strictly validate existing on-disk user_freq & user_bigrams files before flushing
+    pub(crate) fn reset_volatile_evolution_session(&mut self) {
+        self.partial_syls.clear();
+        self.partial_text.clear();
+        self.prev_commit_syls.clear();
+        self.prev_commit_word.clear();
+        self.prev_commit_ms = 0;
+        self.last_commit_trace = None;
+        self.pending_retype = None;
+    }
+
+    pub fn set_active_app(&mut self, app_id: &str) {
+        self.active_app_key = crate::evolution::normalize_app_key(app_id).unwrap_or_default();
+        self.reset_volatile_evolution_session();
+    }
+
+    pub fn evolution_path(&self) -> &Path {
+        &self.evolution_path
+    }
+
+    pub fn export_user_evolution(&self) -> crate::evolution::UserEvolutionData {
+        self.evolution.clone()
+    }
+
+    pub fn self_evolution_stats(&self) -> crate::evolution::SelfEvolutionStats {
+        self.evolution.stats(&self.user_freq, &self.user_bigrams)
+    }
+
+    /// A21: Forget a single learned word across user_freq, user_bigrams, and self-evolution tables.
+    pub fn forget_learned_word(&mut self, word: &str) -> std::io::Result<bool> {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let simp = to_simplified_lookup_key(trimmed);
+        let mut changed = false;
+        if self.user_freq.remove(trimmed).is_some() {
+            changed = true;
+            self.dirty_freq = true;
+        }
+        if simp != trimmed && self.user_freq.remove(&simp).is_some() {
+            changed = true;
+            self.dirty_freq = true;
+        }
+        let bg_before = self.user_bigrams.len();
+        self.user_bigrams.retain(|k, _| {
+            let mut sp = k.split('\t');
+            let _lang = sp.next();
+            let prev = sp.next().unwrap_or("");
+            let next = sp.next().unwrap_or("");
+            prev != trimmed && next != trimmed && prev != simp && next != simp
+        });
+        if self.user_bigrams.len() != bg_before {
+            changed = true;
+            self.dirty_bigrams = true;
+            self.async_bigrams_pending = true;
+            self.async_bigrams_seq = 0;
+        }
+        if self.evolution.forget_word(&simp) || (simp != trimmed && self.evolution.forget_word(trimmed)) {
+            changed = true;
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+        }
+        if changed {
+            self.flush_user_freq()?;
+        }
+        Ok(changed)
+    }
+
+    /// A21: Clear all local learned frequencies, bigrams, and self-evolution data for the active profile.
+    pub fn clear_all_learned_data(&mut self) -> std::io::Result<()> {
+        self.user_freq.clear();
+        self.user_bigrams.clear();
+        self.evolution = crate::evolution::UserEvolutionData::new();
+        self.dirty_freq = true;
+        self.dirty_bigrams = true;
+        self.async_bigrams_pending = true;
+        self.async_bigrams_seq = 0;
+        self.dirty_evolution = true;
+        self.async_evolution_pending = true;
+        self.async_evolution_seq = 0;
+        self.last_committed_word.clear();
+        self.recent_context.clear();
+        self.editor_context.clear();
+        self.last_committed_learnable = false;
+        self.reset_volatile_evolution_session();
+        self.flush_user_freq()
+    }
+
+    /// Track idle Backspace presses right after a commit so erasing a mistyped commit and retyping
+    /// the same pinyin automatically demotes the wrong homophone and promotes the corrected word!
+    pub fn record_idle_backspace(&mut self) {
+        if self.ephemeral_no_learn || !self.raw_buffer.is_empty() {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(ref mut trace) = self.last_commit_trace {
+            if now_ms.saturating_sub(trace.at_ms) <= 15_000 {
+                trace.backspaces_seen = trace.backspaces_seen.saturating_add(1);
+                if trace.backspaces_seen >= trace.char_len {
+                    self.pending_retype = Some((
+                        trace.full_py.clone(),
+                        trace.word_simp.clone(),
+                        now_ms,
+                    ));
+                    self.last_commit_trace = None;
+                }
+            } else {
+                self.last_commit_trace = None;
+            }
+        }
+    }
+
+    /// Record an explicit OOV phrase synthesized from Name Mode or accepted AI candidates for `raw_code`.
+    pub fn record_evolved_phrase_for_raw(
+        &mut self,
+        raw_code: &str,
+        word: &str,
+        settings: &XingYuSettings,
+    ) {
+        if self.ephemeral_no_learn
+            || self.is_ja_mode
+            || !settings.input.learn_freq
+            || !settings.input.learn_new_word
+            || raw_code.is_empty()
+        {
+            return;
+        }
+        let simp = to_simplified_lookup_key(word.trim());
+        if !crate::evolution::is_safe_cjk_phrase(&simp) {
+            return;
+        }
+        let lower = raw_code.to_ascii_lowercase();
+        let syls = if settings.input.input_mode == "shuangpin" {
+            decode_shuangpin(&settings.input.shuangpin_scheme, &lower, false).0
+        } else {
+            segment_quanpin(&lower)
+        };
+        if syls.len() != simp.chars().count() {
+            return;
+        }
+        let py_key = syls.join(" ");
+        let day = crate::evolution::today_epoch_day();
+        if self.evolution.record_phrase(&py_key, &simp, 2, day) {
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+        }
+    }
+
+    /// MIG02 + D13: Strictly validate existing on-disk user_freq, user_bigrams, and user_evolution files before flushing
     /// so migration NEVER overwrites a corrupt source file with an empty fallback map!
     pub fn validate_current_user_files_strict(&self) -> std::io::Result<()> {
         for p in [&self.user_freq_path, &self.user_bigrams_path] {
@@ -2037,15 +2316,17 @@ impl BuiltinEngine {
                 Err(e) => return Err(e),
             }
         }
+        let _ = crate::evolution::UserEvolutionData::load_strict(&self.evolution_path)?;
         Ok(())
     }
 
-    /// MIG03 + MIG12: Commit strictly-validated profile maps directly using unified bigram normalization!
+    /// MIG03 + MIG12 + D13: Commit strictly-validated profile maps directly using unified bigram & evolution normalization!
     pub fn commit_switched_profile_maps(
         &mut self,
         profile_dir: &Path,
         mut user_freq: HashMap<String, u32>,
         user_bigrams: HashMap<String, u32>,
+        mut evolution: crate::evolution::UserEvolutionData,
     ) {
         let target = profile_dir.join("builtin_user_freq.json");
         let bg_target = profile_dir.join("builtin_user_bigrams.json");
@@ -2073,6 +2354,14 @@ impl BuiltinEngine {
         self.dirty_bigrams = false;
         self.async_bigrams_pending = false;
         self.async_bigrams_seq = 0;
+        let evo_target = profile_dir.join("builtin_user_evolution.json");
+        evolution.sanitize_and_bound();
+        self.evolution = evolution;
+        self.evolution_path = evo_target;
+        self.dirty_evolution = false;
+        self.async_evolution_pending = false;
+        self.async_evolution_seq = 0;
+        self.reset_volatile_evolution_session();
         self.last_committed_word.clear();
         self.recent_context.clear();
         self.editor_context.clear();
@@ -2090,6 +2379,8 @@ impl BuiltinEngine {
         let (user_freq, updated_at_ms) = Self::load_user_freq_map(&target);
         let bg_target = profile_dir.join("builtin_user_bigrams.json");
         let user_bigrams = Self::load_user_bigrams_map(&bg_target);
+        let evo_target = profile_dir.join("builtin_user_evolution.json");
+        let evolution = crate::evolution::UserEvolutionData::load_lenient(&evo_target);
         self.user_freq = user_freq;
         self.user_freq_path = target;
         self.user_freq_updated_at_ms = updated_at_ms;
@@ -2100,6 +2391,12 @@ impl BuiltinEngine {
         self.dirty_bigrams = false;
         self.async_bigrams_pending = false;
         self.async_bigrams_seq = 0;
+        self.evolution = evolution;
+        self.evolution_path = evo_target;
+        self.dirty_evolution = false;
+        self.async_evolution_pending = false;
+        self.async_evolution_seq = 0;
+        self.reset_volatile_evolution_session();
         self.last_committed_word.clear();
         self.recent_context.clear();
         self.editor_context.clear();
@@ -2117,7 +2414,7 @@ impl BuiltinEngine {
         #[cfg(not(target_os = "ios"))]
         if let Some(q) = USER_FREQ_ASYNC_Q.get() {
             if let Ok(mut pending) = q.state.lock() {
-                for p in [&self.user_freq_path, &self.user_bigrams_path] {
+                for p in [&self.user_freq_path, &self.user_bigrams_path, &self.evolution_path] {
                     if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
                         pending.remove(p);
                     }
@@ -2126,8 +2423,10 @@ impl BuiltinEngine {
         }
         flushed.insert(self.user_freq_path.clone(), seq);
         flushed.insert(self.user_bigrams_path.clone(), seq);
+        flushed.insert(self.evolution_path.clone(), seq);
         let (user_freq, updated_at_ms) = Self::load_user_freq_map(&self.user_freq_path);
         let user_bigrams = Self::load_user_bigrams_map(&self.user_bigrams_path);
+        let evolution = crate::evolution::UserEvolutionData::load_lenient(&self.evolution_path);
         drop(flushed);
         self.user_freq = user_freq;
         self.user_freq_updated_at_ms = updated_at_ms;
@@ -2137,6 +2436,11 @@ impl BuiltinEngine {
         self.dirty_bigrams = false;
         self.async_bigrams_pending = false;
         self.async_bigrams_seq = 0;
+        self.evolution = evolution;
+        self.dirty_evolution = false;
+        self.async_evolution_pending = false;
+        self.async_evolution_seq = 0;
+        self.reset_volatile_evolution_session();
         self.last_committed_word.clear();
         self.recent_context.clear();
         self.editor_context.clear();
@@ -2195,6 +2499,7 @@ impl BuiltinEngine {
             Err(e) => return Err(e),
         };
         let user_bigrams = Self::normalize_user_bigrams_map(raw_bigrams);
+        let evolution = crate::evolution::UserEvolutionData::load_strict(&self.evolution_path)?;
         let updated_at_ms = std::fs::metadata(&self.user_freq_path)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -2206,7 +2511,7 @@ impl BuiltinEngine {
         #[cfg(not(target_os = "ios"))]
         if let Some(q) = USER_FREQ_ASYNC_Q.get() {
             if let Ok(mut pending) = q.state.lock() {
-                for p in [&self.user_freq_path, &self.user_bigrams_path] {
+                for p in [&self.user_freq_path, &self.user_bigrams_path, &self.evolution_path] {
                     if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
                         pending.remove(p);
                     }
@@ -2215,6 +2520,7 @@ impl BuiltinEngine {
         }
         flushed.insert(self.user_freq_path.clone(), seq);
         flushed.insert(self.user_bigrams_path.clone(), seq);
+        flushed.insert(self.evolution_path.clone(), seq);
         drop(flushed);
 
         self.user_freq = user_freq;
@@ -2225,6 +2531,11 @@ impl BuiltinEngine {
         self.dirty_bigrams = false;
         self.async_bigrams_pending = false;
         self.async_bigrams_seq = 0;
+        self.evolution = evolution;
+        self.dirty_evolution = false;
+        self.async_evolution_pending = false;
+        self.async_evolution_seq = 0;
+        self.reset_volatile_evolution_session();
         self.last_committed_word.clear();
         self.recent_context.clear();
         self.editor_context.clear();
@@ -2270,7 +2581,7 @@ impl BuiltinEngine {
         sig
     }
 
-    /// Builds extra-dict lookup maps off-lock so background installs/reloads never stall keystrokes!
+    /// Builds compact interned extra-dict lookup store off-lock so background installs/reloads never stall keystrokes!
     /// DICT03 + DICT04 + PERF03: Propagates real I/O read errors (never commits partial sig) and returns
     /// actual per-dict `(loaded_entries, truncated)` statistics.
     pub fn build_extra_dict_maps(
@@ -2279,36 +2590,40 @@ impl BuiltinEngine {
         enabled_ids: &[String],
     ) -> std::io::Result<(
         String,
-        HashMap<String, Vec<(String, u32)>>,
-        HashMap<String, Vec<(String, u32)>>,
+        ExtraDictStore,
         HashMap<String, (usize, bool)>,
     )> {
         let sig = Self::compute_extra_dicts_sig(data_dir, use_extended_dicts, enabled_ids);
-        let mut by_full_py: HashMap<String, Vec<(String, u32)>> = HashMap::new();
-        let mut by_joined: HashMap<String, Vec<(String, u32)>> = HashMap::new();
         if !use_extended_dicts || enabled_ids.is_empty() {
-            return Ok((sig, by_full_py, by_joined, HashMap::new()));
+            return Ok((sig, ExtraDictStore::default(), HashMap::new()));
         }
-        // D04 + D04b: Track exact final surviving entries & cap-64 evictions independently per index
-        // (so dedup in one index never masks cap-64 eviction in the other index!).
-        let mut by_full_py_tmp: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
-        let mut by_joined_tmp: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+        // D04 + D04b: Intern unique words ONCE during streaming, and track exact final surviving entries
+        // & cap-64 evictions independently per index!
+        let mut words_arena = String::new();
+        let mut word_offsets: Vec<u32> = vec![0];
+        let mut word_intern: HashMap<String, u32> = HashMap::new();
+        let mut by_full_py_tmp: HashMap<Box<str>, Vec<(u32, u32, usize)>> = HashMap::new();
+        let mut by_joined_tmp: HashMap<Box<str>, Vec<(u32, u32, usize)>> = HashMap::new();
         let mut dict_idx_map: HashMap<String, usize> = HashMap::new();
         let mut dict_ids_order: Vec<String> = Vec::new();
         let mut entry_owners: Vec<usize> = Vec::new();
         let mut cap_evicted: Vec<bool> = Vec::new();
 
         fn insert_bounded_tracked(
-            map: &mut HashMap<String, Vec<(String, u32, usize)>>,
+            map: &mut HashMap<Box<str>, Vec<(u32, u32, usize)>>,
             key: String,
-            word: String,
+            wid: u32,
             wt: u32,
             eid: usize,
             cap_evicted: &mut [bool],
         ) {
             const PER_KEY_CAP: usize = 64;
-            let list = map.entry(key).or_default();
-            if let Some(existing) = list.iter_mut().find(|(w, _, _)| *w == word) {
+            let list = if let Some(existing_list) = map.get_mut(key.as_str()) {
+                existing_list
+            } else {
+                map.entry(key.into_boxed_str()).or_default()
+            };
+            if let Some(existing) = list.iter_mut().find(|(w, _, _)| *w == wid) {
                 if wt > existing.1 {
                     existing.1 = wt;
                     existing.2 = eid;
@@ -2316,7 +2631,7 @@ impl BuiltinEngine {
                 return;
             }
             if list.len() < PER_KEY_CAP {
-                list.push((word, wt, eid));
+                list.push((wid, wt, eid));
             } else if let Some((min_idx, &(_, min_wt, min_eid))) = list
                 .iter()
                 .enumerate()
@@ -2324,7 +2639,7 @@ impl BuiltinEngine {
             {
                 if wt > min_wt {
                     cap_evicted[min_eid] = true;
-                    list[min_idx] = (word, wt, eid);
+                    list[min_idx] = (wid, wt, eid);
                 } else {
                     cap_evicted[eid] = true;
                 }
@@ -2345,23 +2660,41 @@ impl BuiltinEngine {
                     dict_idx_map.insert(dict_id.to_string(), idx);
                     idx
                 };
+                let wid = if let Some(&existing_id) = word_intern.get(&word) {
+                    existing_id
+                } else {
+                    let next_end = words_arena.len().saturating_add(word.len());
+                    if next_end > u32::MAX as usize {
+                        return;
+                    }
+                    let id = (word_offsets.len() - 1) as u32;
+                    words_arena.push_str(&word);
+                    word_offsets.push(words_arena.len() as u32);
+                    word_intern.insert(word, id);
+                    id
+                };
                 let eid = entry_owners.len();
                 entry_owners.push(d_idx);
                 cap_evicted.push(false);
-                let joined: String = py.split_whitespace().collect();
+                let has_space = py.contains(' ');
+                let joined: String = if has_space {
+                    py.split_whitespace().collect()
+                } else {
+                    String::new()
+                };
                 insert_bounded_tracked(
                     &mut by_full_py_tmp,
                     py,
-                    word.clone(),
+                    wid,
                     wt,
                     eid,
                     &mut cap_evicted,
                 );
-                if !joined.is_empty() {
+                if has_space && !joined.is_empty() {
                     insert_bounded_tracked(
                         &mut by_joined_tmp,
                         joined,
-                        word,
+                        wid,
                         wt,
                         eid,
                         &mut cap_evicted,
@@ -2369,28 +2702,40 @@ impl BuiltinEngine {
                 }
             },
         )?;
+        drop(word_intern);
+
+        let word_at = |id: u32| -> &str {
+            let i = id as usize;
+            &words_arena[word_offsets[i] as usize..word_offsets[i + 1] as usize]
+        };
 
         let mut survived = vec![false; entry_owners.len()];
-        by_full_py.reserve(by_full_py_tmp.len());
+        let mut by_full_py: HashMap<Box<str>, Box<[(u32, u32)]>> =
+            HashMap::with_capacity(by_full_py_tmp.len());
         for (k, mut list) in by_full_py_tmp {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
             let mut stripped = Vec::with_capacity(list.len());
-            for (w, wt, eid) in list {
+            for (wid, wt, eid) in list {
                 survived[eid] = true;
-                stripped.push((w, wt));
+                stripped.push((wid, wt));
             }
-            by_full_py.insert(k, stripped);
+            by_full_py.insert(k, stripped.into_boxed_slice());
         }
-        by_joined.reserve(by_joined_tmp.len());
+        let mut by_joined: HashMap<Box<str>, Box<[(u32, u32)]>> =
+            HashMap::with_capacity(by_joined_tmp.len());
         for (k, mut list) in by_joined_tmp {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
             let mut stripped = Vec::with_capacity(list.len());
-            for (w, wt, eid) in list {
+            for (wid, wt, eid) in list {
                 survived[eid] = true;
-                stripped.push((w, wt));
+                stripped.push((wid, wt));
             }
-            by_joined.insert(k, stripped);
+            by_joined.insert(k, stripped.into_boxed_slice());
         }
+        words_arena.shrink_to_fit();
+        word_offsets.shrink_to_fit();
+        by_full_py.shrink_to_fit();
+        by_joined.shrink_to_fit();
 
         let mut retained_per_dict = vec![0usize; dict_ids_order.len()];
         let mut evicted_per_dict = vec![false; dict_ids_order.len()];
@@ -2410,41 +2755,38 @@ impl BuiltinEngine {
                 .unwrap_or((0, false));
             stats.insert(dict_id, (ret, budget_trunc || evict));
         }
-        Ok((sig, by_full_py, by_joined, stats))
+        Ok((
+            sig,
+            ExtraDictStore {
+                words_arena,
+                word_offsets,
+                by_full_py,
+                by_joined,
+            },
+            stats,
+        ))
     }
 
     pub fn loaded_extra_stats(&self) -> &HashMap<String, (usize, bool)> {
         &self.loaded_extra_stats
     }
 
-    /// LOCK01 + DICT03: Returns previous large HashMaps via `mem::replace` so callers drop them OUTSIDE the core mutex!
+    /// LOCK01 + DICT03: Returns previous large ExtraDictStore via `mem::replace` so callers drop it OUTSIDE the core mutex!
     pub fn swap_extra_dict_maps(
         &mut self,
         sig: String,
-        by_full_py: HashMap<String, Vec<(String, u32)>>,
-        by_joined: HashMap<String, Vec<(String, u32)>>,
+        store: ExtraDictStore,
         stats: HashMap<String, (usize, bool)>,
-    ) -> (
-        HashMap<String, Vec<(String, u32)>>,
-        HashMap<String, Vec<(String, u32)>>,
-    ) {
+    ) -> ExtraDictStore {
         self.loaded_extra_sig = sig;
         self.loaded_extra_stats = stats;
-        let old_py = std::mem::replace(&mut self.extra_by_full_py, by_full_py);
-        let old_joined = std::mem::replace(&mut self.extra_by_joined, by_joined);
-        (old_py, old_joined)
+        std::mem::replace(&mut self.extra_dicts, store)
     }
 
     /// AP-01 + DICT02 + DICT03 + LOCK01: Releases loaded optional dictionary maps under OS memory pressure.
-    /// Returns `None` when already empty (avoiding spurious revision bumps), or `Some(old_maps)` to drop off-lock.
-    pub fn clear_extra_dicts_memory(
-        &mut self,
-    ) -> Option<(
-        HashMap<String, Vec<(String, u32)>>,
-        HashMap<String, Vec<(String, u32)>>,
-    )> {
-        if self.extra_by_full_py.is_empty()
-            && self.extra_by_joined.is_empty()
+    /// Returns `None` when already empty (avoiding spurious revision bumps), or `Some(old_store)` to drop off-lock.
+    pub fn clear_extra_dicts_memory(&mut self) -> Option<ExtraDictStore> {
+        if self.extra_dicts.is_empty()
             && self.loaded_extra_stats.is_empty()
             && self.loaded_extra_sig.is_empty()
         {
@@ -2452,14 +2794,12 @@ impl BuiltinEngine {
         }
         self.loaded_extra_sig.clear();
         self.loaded_extra_stats.clear();
-        let old_py = std::mem::take(&mut self.extra_by_full_py);
-        let old_joined = std::mem::take(&mut self.extra_by_joined);
-        Some((old_py, old_joined))
+        Some(std::mem::take(&mut self.extra_dicts))
     }
 
     /// EXTRA05 / DICT03 / DICT04: Loads user-enabled downloaded Wanxiang optional specialty dictionaries into
     /// BuiltinEngine overlay, skipping O(N) re-parse when `(use_extended_dicts, enabled_ids, file mtime/len)` is unchanged,
-    /// and preserving previous maps on I/O error!
+    /// and preserving previous store on I/O error!
     pub fn reload_extra_dicts(
         &mut self,
         data_dir: &Path,
@@ -2470,10 +2810,10 @@ impl BuiltinEngine {
         if sig == self.loaded_extra_sig {
             return;
         }
-        if let Ok((built_sig, by_full_py, by_joined, stats)) =
+        if let Ok((built_sig, store, stats)) =
             Self::build_extra_dict_maps(data_dir, use_extended_dicts, enabled_ids)
         {
-            let _old = self.swap_extra_dict_maps(built_sig, by_full_py, by_joined, stats);
+            let _old = self.swap_extra_dict_maps(built_sig, store, stats);
         }
     }
 
@@ -2493,12 +2833,13 @@ impl BuiltinEngine {
     }
 
     pub fn set_ephemeral_no_learn(&mut self, no_learn: bool) {
-        // BG02 / BG07: Never carry context across ephemeral/password-field boundaries into bigram learning.
+        // BG02 / BG07 / D06: Never carry context or volatile evolution state across ephemeral/password-field boundaries.
         if no_learn || self.ephemeral_no_learn != no_learn {
             self.last_committed_word.clear();
             self.recent_context.clear();
-        self.editor_context.clear();
+            self.editor_context.clear();
             self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
         }
         self.ephemeral_no_learn = no_learn;
     }
@@ -2625,8 +2966,9 @@ impl BuiltinEngine {
         if self.is_ja_mode != prev_ja {
             self.last_committed_word.clear();
             self.recent_context.clear();
-        self.editor_context.clear();
+            self.editor_context.clear();
             self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
         }
         if !settings.input.learn_freq || !settings.input.learn_new_word {
             self.last_committed_learnable = false;
@@ -2705,6 +3047,7 @@ impl BuiltinEngine {
 
     pub fn reset_prediction_context(&mut self) -> bool {
         self.last_committed_learnable = false;
+        self.reset_volatile_evolution_session();
         if self.last_committed_word.is_empty() && self.recent_context.is_empty() && self.editor_context.is_empty() {
             return false;
         }
@@ -2831,8 +3174,9 @@ impl BuiltinEngine {
         if self.is_ja_mode != prev_ja {
             self.last_committed_word.clear();
             self.recent_context.clear();
-        self.editor_context.clear();
+            self.editor_context.clear();
             self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
         }
     }
 
@@ -2870,15 +3214,26 @@ impl BuiltinEngine {
         self.raw_is_t9 = false;
         self.page_no = 0;
         self.highlighted_index = 0;
+        self.partial_syls.clear();
+        self.partial_text.clear();
         self.exit_accent_mode();
     }
 
-    fn record_freq(&mut self, word: &str, learn_freq: bool) {
-        if !learn_freq || self.ephemeral_no_learn || word.is_empty() || word.len() > MAX_USER_FREQ_KEY_BYTES {
+    fn record_freq_delta(&mut self, word: &str, delta: u32, learn_freq: bool) {
+        if !learn_freq || self.ephemeral_no_learn || word.is_empty() || word.len() > MAX_USER_FREQ_KEY_BYTES || delta == 0 {
             return;
         }
-        let count = self.user_freq.entry(word.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
+        // A10: Canonicalize Chinese keys via Simplified lookup so Taiwan Traditional commits learn and boost Viterbi DP!
+        let key = if self.is_ja_mode {
+            word.to_string()
+        } else {
+            to_simplified_lookup_key(word)
+        };
+        if key.is_empty() || key.len() > MAX_USER_FREQ_KEY_BYTES {
+            return;
+        }
+        let count = self.user_freq.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(delta).min(50_000);
         while self.user_freq.len() > MAX_USER_FREQ_ENTRIES {
             // Bounded eviction keeps mobile memory flat (<200KB)
             if let Some(min_k) = self
@@ -2892,14 +3247,29 @@ impl BuiltinEngine {
                 break;
             }
         }
+        let day = crate::evolution::today_epoch_day();
+        if crate::evolution::is_safe_cjk_word(&key) {
+            self.evolution.record_word_day(&key, day);
+            if !self.is_ja_mode && !self.active_app_key.is_empty() {
+                let app = self.active_app_key.clone();
+                let _ = self.evolution.record_app_word(&app, &key);
+            }
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+        }
         self.dirty_freq = true;
         self.user_freq_updated_at_ms = chrono::Utc::now().timestamp_millis();
         self.pending_freq_writes = self.pending_freq_writes.saturating_add(1);
     }
 
+    fn record_freq(&mut self, word: &str, learn_freq: bool) {
+        self.record_freq_delta(word, 1, learn_freq);
+    }
+
     fn maybe_enqueue_async_flush(&mut self) {
         // DATA01 + AND-P0-02 + BG03 + BG06: Coalesced non-blocking background flush every 8 commits
-        // AFTER BOTH user_freq AND user_bigrams for the current commit have been updated!
+        // AFTER user_freq, user_bigrams, and user_evolution for the current commit have been updated!
         #[cfg(not(target_os = "ios"))]
         if self.pending_freq_writes >= 8 {
             if let Ok(bytes) = serde_json::to_vec(&self.user_freq) {
@@ -2911,6 +3281,13 @@ impl BuiltinEngine {
                     let seq = enqueue_async_user_freq_flush(self.user_bigrams_path.clone(), bg_bytes);
                     self.async_bigrams_seq = seq;
                     self.async_bigrams_pending = false;
+                }
+            }
+            if self.dirty_evolution && self.async_evolution_pending {
+                if let Ok(evo_bytes) = self.evolution.to_bounded_json_vec() {
+                    let seq = enqueue_async_user_freq_flush(self.evolution_path.clone(), evo_bytes);
+                    self.async_evolution_seq = seq;
+                    self.async_evolution_pending = false;
                 }
             }
         }
@@ -2981,7 +3358,7 @@ impl BuiltinEngine {
             return 620;
         }
         if prev.chars().all(is_num_char) {
-            // Numeral followed by common Chinese unit / classifier (`七十三公里`, `九十六个`, `两百五十兆`, `二单元`, `十一号楼`, `三区`)
+            // Numeral followed by common Chinese unit / classifier (`七十三公里`, `九十六个`, `两百五十兆`, `二单元`, `十一号楼`, `三区`, `八十六室`, `一万七千五百八十九份`)
             if matches!(
                 next,
                 "个" | "条" | "元" | "块" | "公里" | "米" | "斤" | "岁" | "年" | "月" | "日"
@@ -2990,7 +3367,7 @@ impl BuiltinEngine {
                     | "区" | "栋" | "座" | "期" | "版" | "级" | "种" | "套" | "份" | "组" | "轮"
                     | "项" | "周" | "天" | "小时" | "分钟" | "万" | "亿"
             ) {
-                return 520;
+                return 780;
             }
         }
         if !prev.chars().all(is_num_char) || !next.chars().all(is_num_char) {
@@ -3013,7 +3390,26 @@ impl BuiltinEngine {
             c if is_digit(c) => n_first == '零' && prev.chars().count() == 1,
             _ => false,
         };
-        if valid { 720 } else { 0 }
+        if valid { 860 } else { 0 }
+    }
+
+    /// Single-character unit classifiers injected ONLY when a DP predecessor ends with a Chinese numeral,
+    /// ensuring `八十六室` / `一万五千兆` / `一万七千五百八十九份` beat `是` / `找` / `分` even when the
+    /// unit char ranks outside top-6 standalone frequency!
+    fn numeral_unit_candidate(syl: &str) -> Option<(&'static str, u32)> {
+        match syl {
+            "shi" => Some(("室", 280_000)),
+            "zhao" => Some(("兆", 280_000)),
+            "fen" => Some(("份", 480_000)),
+            "miao" => Some(("秒", 240_000)),
+            "ceng" => Some(("层", 180_000)),
+            "dong" => Some(("栋", 160_000)),
+            "hao" => Some(("号", 240_000)),
+            "lou" => Some(("楼", 200_000)),
+            "tai" => Some(("台", 200_000)),
+            "zuo" => Some(("座", 160_000)),
+            _ => None,
+        }
     }
 
     /// Inject exact Chinese numeral 2-syllable words whose homophones (`而是`/`其实`/`就是`/`以前`)
@@ -3233,6 +3629,16 @@ impl BuiltinEngine {
     }
 
     pub fn record_external_commit(&mut self, word: &str, learn_freq: bool, learn_new_word: bool) {
+        self.record_external_commit_inner(word, learn_freq, learn_new_word, true);
+    }
+
+    fn record_external_commit_inner(
+        &mut self,
+        word: &str,
+        learn_freq: bool,
+        learn_new_word: bool,
+        flush_now: bool,
+    ) {
         // BG02 / BG07: Never record or retain commit context during ephemeral/password-field sessions,
         // and only allow bigram learning when BOTH previous and current words were committed with learning enabled!
         if self.ephemeral_no_learn
@@ -3242,8 +3648,9 @@ impl BuiltinEngine {
         {
             self.last_committed_word.clear();
             self.recent_context.clear();
-        self.editor_context.clear();
+            self.editor_context.clear();
             self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
             return;
         }
         let curr_learnable = learn_freq && learn_new_word && !self.ephemeral_no_learn;
@@ -3252,7 +3659,9 @@ impl BuiltinEngine {
             let prev = self.last_committed_word.clone();
             self.record_bigram(&prev, word, learn_freq, learn_new_word);
         }
-        self.maybe_enqueue_async_flush();
+        if flush_now {
+            self.maybe_enqueue_async_flush();
+        }
         if word.len() <= MAX_USER_FREQ_KEY_BYTES {
             self.last_committed_word = word.to_string();
             self.last_committed_learnable = curr_learnable;
@@ -3674,11 +4083,49 @@ impl BuiltinEngine {
             self.async_bigrams_pending = false;
             self.async_bigrams_seq = 0;
         }
+        if self.dirty_evolution {
+            let already_flushed = !self.async_evolution_pending
+                && is_user_freq_path_flushed_at(&self.evolution_path, self.async_evolution_seq);
+            if !already_flushed {
+                let evo_bytes = self
+                    .evolution
+                    .to_bounded_json_vec()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                write_user_freq_atomic_serialized(&self.evolution_path, &evo_bytes)?;
+            }
+            self.dirty_evolution = false;
+            self.async_evolution_pending = false;
+            self.async_evolution_seq = 0;
+        }
         Ok(())
     }
 
-    /// NEW-SYNC01: Reload and max-merge `builtin_user_freq.json` from disk (e.g. after iOS App Group exchange).
+    /// NEW-SYNC01: Reload and max-merge `builtin_user_freq.json`, `builtin_user_bigrams.json`, and
+    /// `builtin_user_evolution.json` from disk (e.g. after iOS App Group exchange).
     pub fn reload_user_freq_from_disk(&mut self) {
+        if let Ok(bg_meta) = std::fs::metadata(&self.user_bigrams_path) {
+            if bg_meta.len() <= MAX_USER_FREQ_FILE_BYTES {
+                if let Ok(raw) = std::fs::read(&self.user_bigrams_path) {
+                    if let Ok(disk_bg) = serde_json::from_slice::<HashMap<String, u32>>(&raw) {
+                        let norm = Self::normalize_user_bigrams_map(disk_bg);
+                        for (k, v) in norm {
+                            let cur = self.user_bigrams.entry(k).or_insert(0);
+                            if v > *cur {
+                                *cur = v;
+                            }
+                        }
+                        if self.user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
+                            self.user_bigrams =
+                                Self::normalize_user_bigrams_map(std::mem::take(&mut self.user_bigrams));
+                        }
+                    }
+                }
+            }
+        }
+        let disk_evo = crate::evolution::UserEvolutionData::load_lenient(&self.evolution_path);
+        if !disk_evo.is_empty() {
+            let _ = self.evolution.merge_from(&disk_evo);
+        }
         let Ok(meta) = std::fs::metadata(&self.user_freq_path) else {
             return;
         };
@@ -3798,6 +4245,10 @@ impl BuiltinEngine {
             dirty_bigrams: self.dirty_bigrams,
             async_bigrams_pending: self.async_bigrams_pending,
             async_bigrams_seq: self.async_bigrams_seq,
+            evolution: self.evolution.clone(),
+            dirty_evolution: self.dirty_evolution,
+            async_evolution_pending: self.async_evolution_pending,
+            async_evolution_seq: self.async_evolution_seq,
         }
     }
 
@@ -3810,15 +4261,20 @@ impl BuiltinEngine {
         self.dirty_bigrams = snap.dirty_bigrams;
         self.async_bigrams_pending = snap.async_bigrams_pending;
         self.async_bigrams_seq = snap.async_bigrams_seq;
+        self.evolution = snap.evolution;
+        self.dirty_evolution = snap.dirty_evolution;
+        self.async_evolution_pending = snap.async_evolution_pending;
+        self.async_evolution_seq = snap.async_evolution_seq;
     }
 
-    /// Codex R3 B03b: Snapshot, strictly validate, merge, and flush `builtin_user_freq.json` +
-    /// `builtin_user_bigrams.json` under a single `user_freq_disk_lock` hold, rolling back ONLY
-    /// files actually written by this transaction (plus in-memory state) on any error.
+    /// Codex R3 B03b: Snapshot, strictly validate, merge, and flush `builtin_user_freq.json`,
+    /// `builtin_user_bigrams.json`, and `builtin_user_evolution.json` under a single `user_freq_disk_lock` hold,
+    /// rolling back ONLY files actually written by this transaction (plus in-memory state) on any error.
     pub(crate) fn merge_and_flush_user_freq_tx(
         &mut self,
         freq: &std::collections::BTreeMap<String, u32>,
         bigrams: &std::collections::BTreeMap<String, u32>,
+        evolution: Option<&crate::evolution::UserEvolutionData>,
     ) -> Result<(usize, usize), String> {
         let mut flushed = user_freq_disk_lock()
             .lock()
@@ -3832,6 +4288,7 @@ impl BuiltinEngine {
         };
         let bak_freq = read_opt(&self.user_freq_path)?;
         let bak_bigrams = read_opt(&self.user_bigrams_path)?;
+        let bak_evo = read_opt(&self.evolution_path)?;
         let disk_freq: std::collections::BTreeMap<String, u32> = match &bak_freq {
             Some(b) => serde_json::from_slice(b)
                 .map_err(|e| format!("本地 builtin_user_freq.json 损坏，已中止导入: {e}"))?,
@@ -3842,12 +4299,25 @@ impl BuiltinEngine {
                 .map_err(|e| format!("本地 builtin_user_bigrams.json 损坏，已中止导入: {e}"))?,
             None => std::collections::BTreeMap::new(),
         };
+        let disk_evo: crate::evolution::UserEvolutionData = match &bak_evo {
+            Some(b) => serde_json::from_slice(b)
+                .map_err(|e| format!("本地 builtin_user_evolution.json 损坏，已中止导入: {e}"))?,
+            None => crate::evolution::UserEvolutionData::new(),
+        };
 
         let prev_state = self.snapshot_user_freq_state();
         if !disk_freq.is_empty() || !disk_bigrams.is_empty() {
             let _ = self.merge_user_freq_and_bigrams(&disk_freq, &disk_bigrams);
         }
         let (f_cnt, b_cnt) = self.merge_user_freq_and_bigrams(freq, bigrams);
+        if !disk_evo.is_empty() {
+            let _ = self.evolution.merge_from(&disk_evo);
+        }
+        if let Some(inc_evo) = evolution {
+            if !inc_evo.is_empty() && self.evolution.merge_from(inc_evo) > 0 {
+                self.dirty_evolution = true;
+            }
+        }
 
         let clear_pending = |path: &Path, seq: u64| {
             #[cfg(not(target_os = "ios"))]
@@ -3906,6 +4376,7 @@ impl BuiltinEngine {
             self.dirty_freq = false;
             self.pending_freq_writes = 0;
         }
+        let mut wrote_bg = false;
         if self.dirty_bigrams {
             let bg_bytes = match serde_json::to_vec(&self.user_bigrams) {
                 Ok(b) => b,
@@ -3934,9 +4405,38 @@ impl BuiltinEngine {
                     None => format!("保存二元联想失败: {e}"),
                 });
             }
+            wrote_bg = true;
             self.dirty_bigrams = false;
             self.async_bigrams_pending = false;
             self.async_bigrams_seq = 0;
+        }
+        if self.dirty_evolution {
+            let evo_bytes = match self.evolution.to_bounded_json_vec() {
+                Ok(b) => b,
+                Err(e) => {
+                    if wrote_freq {
+                        let _ = restore_locked(&mut flushed, &self.user_freq_path, &bak_freq);
+                    }
+                    if wrote_bg {
+                        let _ = restore_locked(&mut flushed, &self.user_bigrams_path, &bak_bigrams);
+                    }
+                    self.restore_user_freq_state(prev_state);
+                    return Err(format!("序列化自进化词库失败: {e}"));
+                }
+            };
+            if let Err(e) = write_locked(&mut flushed, &self.evolution_path, &evo_bytes) {
+                if wrote_freq {
+                    let _ = restore_locked(&mut flushed, &self.user_freq_path, &bak_freq);
+                }
+                if wrote_bg {
+                    let _ = restore_locked(&mut flushed, &self.user_bigrams_path, &bak_bigrams);
+                }
+                self.restore_user_freq_state(prev_state);
+                return Err(format!("保存自进化词库失败: {e}"));
+            }
+            self.dirty_evolution = false;
+            self.async_evolution_pending = false;
+            self.async_evolution_seq = 0;
         }
         Ok((f_cnt, b_cnt))
     }
@@ -4029,10 +4529,18 @@ impl BuiltinEngine {
         }
 
         let lm = crate::lm_store::LmStore::global();
+        let now_day = crate::evolution::today_epoch_day();
         let seed_last = if self.is_traditional && !self.last_committed_word.is_empty() {
             to_simplified_lookup_key(&self.last_committed_word)
         } else {
             self.last_committed_word.clone()
+        };
+        let is_cn_num_char = |c: char| {
+            matches!(
+                c,
+                '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                    | '十' | '百' | '千' | '万' | '亿'
+            )
         };
 
         // dp[i] = top-12 paths (score_centinats, output_text, last_word_simplified)
@@ -4044,11 +4552,15 @@ impl BuiltinEngine {
                 continue;
             }
             let prev_states = dp[i].clone();
+            let prev_has_numeral = prev_states.iter().any(|(_, _, lw)| {
+                !lw.is_empty() && lw.chars().last().is_some_and(is_cn_num_char)
+            });
             let max_span = (n - i).min(7);
             for span in 1..=max_span {
                 let next_i = i + span;
                 let key = syllables[i..next_i].join(" ");
-                let mut span_words: Vec<(&str, u32, i64)> = Vec::with_capacity(12);
+                let mut span_words: Vec<(&str, u32, i64)> = Vec::with_capacity(14);
+                let mut owned_num_word: Option<String> = None;
                 let push_span = |list: &mut Vec<(&'static str, u32, i64)>, w: &'static str, wt: u32, pen: i64| {
                     // Never glue emoji/arrows/symbols into composed Chinese sentences!
                     if !w.chars().all(is_cjk_unified_ideograph) {
@@ -4063,7 +4575,7 @@ impl BuiltinEngine {
                         list.push((w, wt, pen));
                     }
                 };
-                let mut static_words: Vec<(&'static str, u32, i64)> = Vec::with_capacity(12);
+                let mut static_words: Vec<(&'static str, u32, i64)> = Vec::with_capacity(14);
                 let per_span_take = if span == 1 { 6 } else if span <= 3 { 6 } else { 4 };
                 if let Some(list) = lex.by_full_py.get(key.as_str()) {
                     let mut taken = 0usize;
@@ -4088,6 +4600,18 @@ impl BuiltinEngine {
                 if span == 2 {
                     if let Some((num_w, num_wt)) = Self::numeral_span_candidate(key.as_str()) {
                         push_span(&mut static_words, num_w, num_wt, 0);
+                    }
+                }
+                // Inject numeral-conditioned unit classifiers (`八十六室`, `一万五千兆`, `一万七千五百八十九份`)
+                if span == 1 && prev_has_numeral {
+                    if let Some((unit_w, unit_wt)) = Self::numeral_unit_candidate(key.as_str()) {
+                        push_span(&mut static_words, unit_w, unit_wt, 0);
+                    }
+                }
+                // Inject composed compound Chinese numeral sub-spans (`七十三`, `九十六`, `九十八`, `八十六`, `一万五千`)
+                if span >= 3 {
+                    if let Some(num_phrase) = Self::try_compose_chinese_numeral(&syllables[i..next_i]) {
+                        owned_num_word = Some(num_phrase);
                     }
                 }
                 // Trailing-initial completion ONLY on the final syllable (`next_i == n`)!
@@ -4184,40 +4708,80 @@ impl BuiltinEngine {
                 for (t, wt, pen) in static_words {
                     span_words.push((t, wt, pen));
                 }
-                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
-                    for (t, wt) in list.iter().take(3) {
+                if let Some(ref nw) = owned_num_word {
+                    if !span_words.iter().any(|(ew, _, _)| *ew == nw.as_str()) {
+                        span_words.push((nw.as_str(), 2_200_000, 120));
+                    }
+                }
+                if let Some(list) = self.evolution.phrases.get(key.as_str()) {
+                    for lp in list.iter().take(2) {
+                        let eff = crate::evolution::decay_weight(lp.count, lp.last_day, now_day);
+                        if eff >= 0.5 {
+                            let evo_wt = (180_000.0 + eff * 120_000.0).min(4_000_000.0) as u32;
+                            if let Some((_, existing_wt, existing_pen)) =
+                                span_words.iter_mut().find(|(ew, _, _)| *ew == lp.word.as_str())
+                            {
+                                *existing_wt = (*existing_wt).max(evo_wt);
+                                *existing_pen = (*existing_pen).max(80);
+                            } else {
+                                span_words.push((lp.word.as_str(), evo_wt, 80));
+                            }
+                        }
+                    }
+                }
+                if let Some(iter) = self.extra_dicts.lookup_full_py(key.as_str()) {
+                    for (t, wt) in iter.take(3) {
                         if !t.chars().all(is_cjk_unified_ideograph) {
                             continue;
                         }
                         if let Some((_, existing_wt, existing_pen)) =
-                            span_words.iter_mut().find(|(ew, _, _)| *ew == t.as_str())
+                            span_words.iter_mut().find(|(ew, _, _)| *ew == t)
                         {
-                            *existing_wt = (*existing_wt).max(*wt);
+                            *existing_wt = (*existing_wt).max(wt);
                             *existing_pen = (*existing_pen).max(0);
                         } else {
-                            span_words.push((t.as_str(), *wt, 0));
+                            span_words.push((t, wt, 0));
                         }
                     }
                 }
                 if span_words.is_empty() {
                     continue;
                 }
-                // Natural preference for longer attested words (prevents fragmenting 3-7 char places/names/idioms into 1+1+1)
+                // Calibrated log-probability baseline (-1960 ≈ -ln(3.3e8)*100) + multi-span word cohesion bonus
+                // so real 2-char words (`历史`, `提示`, `确认`, `正式`, `耗时`) aren't shredded into `里+是`/`体+是`/`好+是`!
                 let multi_span_bonus: i64 = match span {
-                    2 => 45,
-                    3 => 160,
-                    4 => 290,
-                    5..=7 => 460,
+                    2 => 130,
+                    3 => 240,
+                    4 => 360,
+                    5..=7 => 500,
                     _ => 0,
                 };
                 for (w, wt, pen) in span_words {
-                    let uf = self.user_freq.get(w).copied().unwrap_or(0);
-                    let uf_bonus = if uf > 0 {
-                        (((uf as f64 + 1.0).ln() * 120.0) as i64).min(420)
+                    let uf_eff = self.evolution.decayed_user_freq(&self.user_freq, w, now_day);
+                    let uf_bonus = if uf_eff > 0.05 {
+                        (((uf_eff + 1.0).ln() * 130.0) as i64).min(460)
                     } else {
                         0
                     };
-                    let unigram = (((wt.max(1) as f64).ln() * 100.0) as i64) - 1850 + uf_bonus + pen + multi_span_bonus;
+                    let app_cnt = self.evolution.app_word_count(&self.active_app_key, w);
+                    let app_bonus = if app_cnt > 0 {
+                        (((app_cnt as f64 + 1.0).ln() * 65.0) as i64).min(180)
+                    } else {
+                        0
+                    };
+                    let demo = self.evolution.demotion_penalty(key.as_str(), w, now_day);
+                    let demo_pen = if demo > 0.1 {
+                        -((demo * 180.0).min(680.0) as i64)
+                    } else {
+                        0
+                    };
+                    let unigram = (((wt.max(1) as f64).ln() * 100.0) as i64)
+                        - 1960
+                        + uf_bonus
+                        + app_bonus
+                        + demo_pen
+                        + pen
+                        + multi_span_bonus;
                     for (prev_score, prev_text, prev_last) in &prev_states {
                         // F12: Single zero-alloc octagram transition evaluation per DP edge!
                         let bg = self.bigram_bonus_with_ctx(prev_text.as_str(), prev_last.as_str(), w);
@@ -4550,9 +5114,17 @@ impl BuiltinEngine {
                 }
                 let key = syls.join(" ");
                 let rank_decay = (rank_i as u64) * 20_000;
-                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
-                    for (t, wt) in list.iter().take(12) {
-                        push_cand(t, 6, (*wt as u64).saturating_add(500).saturating_sub(rank_decay), full_len, false);
+                if let Some(list) = self.evolution.phrases.get(key.as_str()) {
+                    let now_day = crate::evolution::today_epoch_day();
+                    for lp in list.iter().take(4) {
+                        let eff = crate::evolution::decay_weight(lp.count, lp.last_day, now_day);
+                        let sc = (400_000.0 + eff * 140_000.0) as u64;
+                        push_cand(&lp.word, 6, sc.saturating_sub(rank_decay), full_len, false);
+                    }
+                }
+                if let Some(iter) = self.extra_dicts.lookup_full_py(key.as_str()) {
+                    for (t, wt) in iter.take(12) {
+                        push_cand(t, 6, (wt as u64).saturating_add(500).saturating_sub(rank_decay), full_len, false);
                     }
                 }
                 if let Some(list) = lex.by_full_py.get(key.as_str()) {
@@ -4748,11 +5320,21 @@ impl BuiltinEngine {
                     {
                         scan_lim += 1;
                     }
-                    // Pass 1: curated brands first
+                    // Pass 1: curated brands first (never let an all-caps acronym like `PR` steal lowercase Chinese
+                    // `d` from `PRde...` to match all-caps `"PRD"`, while allowing exact lowercase case-match like `IPv6`!)
                     for j in (i + 2..=scan_lim).rev() {
                         let cand_slice = &raw[i..j];
                         let cand_lower = cand_slice.to_ascii_lowercase();
-                        if let Some((_, true, _)) = store.lookup_en_exact(&cand_lower) {
+                        if let Some((disp, true, _)) = store.lookup_en_exact(&cand_lower) {
+                            if u_end - i >= 2 && j > u_end {
+                                let next_is_expected_lower = disp
+                                    .as_bytes()
+                                    .get(u_end - i)
+                                    .is_some_and(|&db| db.is_ascii_lowercase() || db.is_ascii_digit());
+                                if !next_is_expected_lower {
+                                    continue;
+                                }
+                            }
                             dict_match_end = Some(j);
                             break;
                         }
@@ -4777,7 +5359,13 @@ impl BuiltinEngine {
                     // If an uppercase acronym + digits/symbols was longer (e.g. `RTX5080`, `UTF-8`, `SHA-256`, `C++`, `Control+c`), extend!
                     let mut e = dm.max(sym_end);
                     // Handle `Control+c` / `Ctrl+v` single-letter shortcut tail right after `+`
-                    if e < full_len && bytes[e] == b'+' && e + 1 < full_len && bytes[e + 1].is_ascii_alphanumeric() {
+                    // (NEVER eat multi-letter Chinese pinyin like `Shift+uuzi` -> `Shift+数字`!)
+                    if e < full_len
+                        && bytes[e] == b'+'
+                        && e + 1 < full_len
+                        && bytes[e + 1].is_ascii_alphanumeric()
+                        && (e + 2 == full_len || !bytes[e + 2].is_ascii_alphabetic())
+                    {
                         e += 2;
                     }
                     e
@@ -4865,9 +5453,11 @@ impl BuiltinEngine {
         }
 
         // Decode each Chinese segment using our upgraded full Viterbi / single-syllable engine!
-        // When followed by an English product/brand token (`Mac`, `iPad`, `iPhone`, `RTX5080`, `Docker`),
-        // disambiguate trailing classifier homophones (e.g. `买了台Mac` > `买了太Mac`, `买了部iPhone` > `买了不iPhone`).
-        let decode_cn_chunk = |chunk: &str, next_is_en: bool| -> (String, Option<String>) {
+        // - When followed by an English product/brand token (`Mac`, `iPad`, `iPhone`, `RTX5080`, `Docker`),
+        //   disambiguate trailing classifier homophones (`买了台Mac` > `买了太Mac`, `买了部iPhone` > `买了不iPhone`).
+        // - When preceded by an English tech token (`Chrome`, `SQL`, `TSF`, `HTTP`, `Python`, `CPU`, `VSCode`),
+        //   disambiguate tech-context homophones (`SQL接口` > `SQL借口`, `在Python里使用功能` > `实用功能`).
+        let decode_cn_chunk = |chunk: &str, prev_is_en: bool, next_is_en: bool| -> (String, Option<String>) {
             let chunk_low = chunk.to_ascii_lowercase();
             let syls = if is_shuangpin {
                 decode_shuangpin(&inp.shuangpin_scheme, &chunk_low, inp.last_initial_enabled).0
@@ -4892,6 +5482,25 @@ impl BuiltinEngine {
                 return (chunk.to_string(), None);
             }
             let full_k = syls.join(" ");
+            // Tech-context disambiguation right after an English tech token (e.g. `Chrome接口`, `SQL接口`, `HTTP接口`)
+            if prev_is_en {
+                let tech_exact: Option<&str> = match full_k.as_str() {
+                    "jie kou" => Some("接口"),
+                    "shi yong" => Some("使用"),
+                    "qu dong" => Some("驱动"),
+                    "pei zhi" => Some("配置"),
+                    "cha jian" => Some("插件"),
+                    "ban ben" => Some("版本"),
+                    "jia gou" => Some("架构"),
+                    _ => None,
+                };
+                if let Some(tw) = tech_exact {
+                    return (
+                        if self.is_traditional { convert_s2tw(tw) } else { tw.to_string() },
+                        None,
+                    );
+                }
+            }
             // Check exact multi-syllable dictionary hit first (prefer highest freq between core TSV and LmStore)
             let mut best_exact: Option<(&str, u64)> = None;
             if let Some(list) = lex.by_full_py.get(full_k.as_str()) {
@@ -4910,7 +5519,7 @@ impl BuiltinEngine {
                 return (if self.is_traditional { convert_s2tw(w) } else { w.to_string() }, None);
             }
             let allow_last_init = inp.last_initial_enabled || (!is_shuangpin && inp.super_jianpin);
-            let want_n = if next_is_en { 6 } else { 2 };
+            let want_n = if next_is_en || prev_is_en { 6 } else { 2 };
             let (mut sents, _) = self.decode_viterbi_sentences_ex(
                 &syls,
                 lex,
@@ -4919,6 +5528,18 @@ impl BuiltinEngine {
                 is_shuangpin,
                 Some(want_n),
             );
+            if prev_is_en && !sents.is_empty() {
+                // Disambiguate tech nouns inside multi-word spans after an English tech token (`CPU里调试接口`, `Python里使用功能`)
+                if full_k.ends_with("jie kou") && sents[0].ends_with("借口") {
+                    let fixed = format!("{}接口", sents[0].trim_end_matches("借口"));
+                    let fixed = if self.is_traditional { convert_s2tw(&fixed) } else { fixed };
+                    sents.insert(0, fixed);
+                } else if full_k.contains("shi yong") && sents[0].contains("实用") && !sents[0].contains("使用") {
+                    let fixed = sents[0].replacen("实用", "使用", 1);
+                    let fixed = if self.is_traditional { convert_s2tw(&fixed) } else { fixed };
+                    sents.insert(0, fixed);
+                }
+            }
             if next_is_en && !sents.is_empty() {
                 let expected_cls: Option<char> = match syls.last().map(|s| s.as_str()).unwrap_or("") {
                     "tai" => Some('台'),
@@ -4988,8 +5609,9 @@ impl BuiltinEngine {
                 combined.push_str(tok);
                 combined_alt.push_str(tok);
             } else {
+                let prev_is_en = idx > 0 && segs[idx - 1].0;
                 let next_is_en = segs.get(idx + 1).is_some_and(|(next_en, _)| *next_en);
-                let (top1, top2) = decode_cn_chunk(seg, next_is_en);
+                let (top1, top2) = decode_cn_chunk(seg, prev_is_en, next_is_en);
                 combined.push_str(&top1);
                 if let Some(alt) = top2 {
                     combined_alt.push_str(&alt);
@@ -5204,11 +5826,30 @@ impl BuiltinEngine {
             consumed
         };
 
-        // QP01 + D15: Rank strictly by (tier, score) and merge duplicates by keeping the best (tier, score)
-        // so higher-weight custom dicts upgrade core words while lower-weight extra entries never demote them!
+        // QP01 + D15 + EVO01: Rank strictly by (tier, score) with time-decayed self-evolution boosts,
+        // per-app domain affinity, implicit correction demotions, and symbol/emoji Top-1 protection!
+        let full_key = if syllables.is_empty() {
+            String::new()
+        } else {
+            syllables.join(" ")
+        };
+        let now_day = crate::evolution::today_epoch_day();
+        let is_non_cjk_symbol = |s: &str| -> bool {
+            !s.is_empty()
+                && !s.is_ascii()
+                && !s.chars().any(is_cjk_unified_ideograph)
+                && !s.chars().any(|c| (0x3040..=0x30FF).contains(&(c as u32)))
+        };
+        let has_exact_cn_full = !full_key.is_empty()
+            && (lex
+                .by_full_py
+                .get(full_key.as_str())
+                .is_some_and(|l| l.iter().any(|(t, _)| !is_non_cjk_symbol(t)))
+                || lm.is_some_and(|s| !s.lookup_py(full_key.as_str(), syllables.len() as u8, 1).is_empty()));
+
         let mut scored: Vec<(String, u8, u64, usize)> = Vec::new();
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut push_cand = |raw_text: &str, tier: u8, base_score: u64, consumed: usize, preconverted: bool| {
+        let mut push_cand = |raw_text: &str, mut tier: u8, mut base_score: u64, consumed: usize, preconverted: bool| {
             let text = if self.is_traditional && !preconverted {
                 convert_s2tw(raw_text)
             } else {
@@ -5217,8 +5858,54 @@ impl BuiltinEngine {
             if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
                 return;
             }
-            let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
-            let total_score = base_score.saturating_add(user_boost);
+            // SYM01: Non-CJK symbols/math/emojis (`©`, `∑`, `Δ`, `🇹🇼`) stay easily reachable (#2..#5)
+            // but NEVER hijack Top-1 from a real CJK word when real Chinese candidates exist!
+            if is_non_cjk_symbol(&text) && tier >= 5 {
+                if has_exact_cn_full || (!is_shuangpin && tier == 5) {
+                    tier = 4;
+                    base_score = base_score.min(500_000);
+                }
+            }
+            // A10 + EVO01: Lookup decayed user_freq using canonical Simplified key (with legacy raw fallback)
+            let simp_key = if self.is_ja_mode {
+                text.as_str()
+            } else if self.is_traditional && preconverted {
+                ""
+            } else if !self.is_traditional {
+                raw_text
+            } else {
+                raw_text
+            };
+            let simp_owned = if simp_key.is_empty() {
+                Some(to_simplified_lookup_key(&text))
+            } else {
+                None
+            };
+            let lk = simp_owned.as_deref().unwrap_or(simp_key);
+            let mut uf_eff = self.evolution.decayed_user_freq(&self.user_freq, lk, now_day);
+            if uf_eff == 0.0 && lk != text.as_str() {
+                uf_eff = self.evolution.decayed_user_freq(&self.user_freq, &text, now_day);
+            }
+            let user_boost = (uf_eff * 50_000.0).min(5_000_000.0) as u64;
+            let app_cnt = self.evolution.app_word_count(&self.active_app_key, lk);
+            let app_boost = if app_cnt > 0 {
+                (((app_cnt as f64 + 1.0).ln() * 90_000.0) as u64).min(450_000)
+            } else {
+                0
+            };
+            let demo = if !full_key.is_empty() && consumed == match_consume {
+                self.evolution.demotion_penalty(full_key.as_str(), lk, now_day)
+            } else {
+                0.0
+            };
+            let mut total_score = base_score.saturating_add(user_boost).saturating_add(app_boost);
+            if demo > 0.1 {
+                let demote_amt = (demo * 260_000.0).min(3_000_000.0) as u64;
+                total_score = total_score.saturating_sub(demote_amt);
+                if demo >= 2.0 && tier == 6 {
+                    tier = 5;
+                }
+            }
             if let Some(&idx) = seen.get(&text) {
                 let entry = &mut scored[idx];
                 if (tier, total_score) > (entry.1, entry.2) {
@@ -5233,15 +5920,22 @@ impl BuiltinEngine {
             }
         };
 
+        // 0. Local Self-Evolution synthesized OOV/personal phrases (`builtin_user_evolution.json`)
+        if !full_key.is_empty() {
+            if let Some(list) = self.evolution.phrases.get(full_key.as_str()) {
+                for lp in list.iter().take(4) {
+                    let eff = crate::evolution::decay_weight(lp.count, lp.last_day, now_day);
+                    if eff > 0.05 {
+                        // OOV phrases or repeated (>=2) personal phrases immediately earn Tier 6 Top-1 eligibility!
+                        let evo_tier = if !has_exact_cn_full || lp.count >= 2 { 6 } else { 5 };
+                        let evo_score = (600_000.0 + eff * 220_000.0).min(8_000_000.0) as u64;
+                        push_cand(&lp.word, evo_tier, evo_score, match_consume, false);
+                    }
+                }
+            }
+        }
+
         // 1. Direct exact joined lookup (tier 6: builtin core + user-enabled Wanxiang specialty dicts)
-        let full_key = if syllables.is_empty() {
-            String::new()
-        } else {
-            syllables.join(" ")
-        };
-        let has_exact_cn_full = !full_key.is_empty()
-            && (lex.by_full_py.contains_key(full_key.as_str())
-                || lm.is_some_and(|s| !s.lookup_py(full_key.as_str(), syllables.len() as u8, 1).is_empty()));
         if let Some(list) = lex.by_joined.get(&lower) {
             for (t, wt) in list.iter().take(48) {
                 if is_shuangpin && !t.chars().any(|c| c.is_ascii_alphabetic() || c == '@' || c == ':') {
@@ -5255,16 +5949,16 @@ impl BuiltinEngine {
             }
         }
         if !is_shuangpin {
-            if let Some(list) = self.extra_by_joined.get(&lower) {
-                for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, *wt as u64, full_len, false);
+            if let Some(iter) = self.extra_dicts.lookup_joined(&lower) {
+                for (t, wt) in iter.take(48) {
+                    push_cand(t, 6, wt as u64, full_len, false);
                 }
             }
         }
         if !full_key.is_empty() {
-            if let Some(list) = self.extra_by_full_py.get(full_key.as_str()) {
-                for (t, wt) in list.iter().take(48) {
-                    push_cand(t, 6, *wt as u64, match_consume, false);
+            if let Some(iter) = self.extra_dicts.lookup_full_py(full_key.as_str()) {
+                for (t, wt) in iter.take(48) {
+                    push_cand(t, 6, wt as u64, match_consume, false);
                 }
             }
         }
@@ -5359,9 +6053,11 @@ impl BuiltinEngine {
                 }
             }
 
-            // 3b. Direct compound Chinese numeral composer (`三百二十`, `三百七十五`, `一千零八十`, `两万五千三百`, `九十九`)
+            // 3b. Direct compound Chinese numeral composer (`三百二十`, `三百七十五`, `一千零八十`, `两万五千三百`, `九十八`, `九十九`)
+            // Tier 6 for >=3-syllable exact compound numerals so `九十八` cleanly beats accidental `就是吧` while
+            // 2-syllable homophones (`其实`/`就是`/`而是`) remain 100% untouched!
             if let Some(num_phrase) = Self::try_compose_chinese_numeral(&syllables) {
-                push_cand(&num_phrase, 5, 1_900_000, match_consume, false);
+                push_cand(&num_phrase, 6, 2_200_000, match_consume, false);
             }
 
             // 4. Offline Viterbi DP multi-word sentence decoder with unigram log-prob + bigram LM (tier 5)
@@ -5469,9 +6165,14 @@ impl BuiltinEngine {
                 let consumed = prefix_raw_bytes(span);
                 let take_lim = if span == 1 { 120 } else { 16 };
                 let tier = if span >= 3 { 3 } else if span == 2 { 2 } else { 1 };
-                if let Some(list) = self.extra_by_full_py.get(key.as_str()) {
-                    for (t, wt) in list.iter().take(take_lim.min(24)) {
-                        push_cand(t, tier, (*wt as u64).saturating_add(500), consumed, false);
+                if let Some(list) = self.evolution.phrases.get(key.as_str()) {
+                    for lp in list.iter().take(4) {
+                        push_cand(&lp.word, tier, (lp.count as u64).saturating_mul(25_000).saturating_add(50_000), consumed, false);
+                    }
+                }
+                if let Some(iter) = self.extra_dicts.lookup_full_py(key.as_str()) {
+                    for (t, wt) in iter.take(take_lim.min(24)) {
+                        push_cand(t, tier, (wt as u64).saturating_add(500), consumed, false);
                     }
                 }
                 if let Some(list) = lex.by_full_py.get(key.as_str()) {
@@ -5747,19 +6448,14 @@ impl BuiltinEngine {
     ) -> (bool, Option<String>) {
         let is_release = (mask & (1 << 30)) != 0;
         let ctrl = (mask & (1 << 2)) != 0;
-        let shift = (mask & (1 << 0)) != 0;
+        let _shift = (mask & (1 << 0)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
         if is_release {
             return (false, None);
         }
 
-        // Ctrl+Shift+' -> accented letter picker
-        if ctrl && shift && !alt && (keycode == 0x27 || keycode == 0x22) {
-            self.enter_accent_mode();
-            return (true, None);
-        }
-
+        // Accent picker hotkey is dispatched centrally by XingYuCore::process_key_mapped (settings.hotkeys.accent_picker)
         if self.accent_mode {
             // AC02: Never swallow Ctrl/Alt shortcuts (Ctrl+C, Ctrl+V, etc.)
             if ctrl || alt {
@@ -6029,7 +6725,13 @@ impl BuiltinEngine {
                 && (crate::looks_like_url_or_email(&self.raw_buffer, ch)
                     || is_nonpaging_email_sep
                     || (ch.is_ascii_digit()
-                        && crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode)));
+                        && (crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode)
+                            || crate::is_email_digit_local_stem(
+                                &self.raw_buffer,
+                                &raw_lower,
+                                &settings.input.input_mode,
+                                &settings.input.shuangpin_scheme,
+                            ))));
             let is_mixed_en_sym = !self.raw_buffer.is_empty()
                 && (matches!(ch, '+' | '#' | '-')
                     || (ch.is_ascii_digit()
@@ -6064,76 +6766,51 @@ impl BuiltinEngine {
                 }
             }
 
-            // Chinese / Japanese punctuation when idle (PU01: separate single/double quotes; PU02: isolated JP punct; PR03: reset prediction context)
+            // Chinese / Japanese punctuation when idle (PU01: separate single/double quotes; PU02: isolated JP punct; PR03 + D06: reset prediction & volatile evolution context)
             if self.raw_buffer.is_empty() && !self.is_ascii_punct {
                 if self.is_ja_mode {
                     if let Some(p) = japanese_punctuation(ch) {
-                        self.last_committed_word.clear();
-                        self.recent_context.clear();
-        self.editor_context.clear();
-                        self.last_committed_learnable = false;
+                        self.reset_prediction_context();
                         return (true, Some(p.to_string()));
                     }
                     if self.is_full_shape {
-                        self.last_committed_word.clear();
-                        self.recent_context.clear();
-        self.editor_context.clear();
-                        self.last_committed_learnable = false;
+                        self.reset_prediction_context();
                         return (true, Some(to_full_width(ch).to_string()));
                     }
-                    // PR04: Any idle printable ASCII pass-through (digits, uppercase, punct) breaks prediction chain!
-                    self.last_committed_word.clear();
-                    self.recent_context.clear();
-        self.editor_context.clear();
-                    self.last_committed_learnable = false;
+                    // PR04: Any idle printable ASCII pass-through (digits, uppercase, punct) breaks prediction & evolution chain!
+                    self.reset_prediction_context();
                     return (false, None);
                 }
                 if ch == '"' {
                     self.double_quote_open = !self.double_quote_open;
-                    self.last_committed_word.clear();
-                    self.recent_context.clear();
-        self.editor_context.clear();
-                    self.last_committed_learnable = false;
+                    self.reset_prediction_context();
                     return (true, Some(if self.double_quote_open { "“" } else { "”" }.into()));
                 }
                 if ch == '\'' {
                     self.single_quote_open = !self.single_quote_open;
-                    self.last_committed_word.clear();
-                    self.recent_context.clear();
-        self.editor_context.clear();
-                    self.last_committed_learnable = false;
+                    self.reset_prediction_context();
                     return (true, Some(if self.single_quote_open { "‘" } else { "’" }.into()));
                 }
                 if let Some(p) = chinese_punctuation(ch) {
-                    self.last_committed_word.clear();
-                    self.recent_context.clear();
-        self.editor_context.clear();
-                    self.last_committed_learnable = false;
+                    self.reset_prediction_context();
                     return (true, Some(p.to_string()));
                 }
             }
             // PU03: Apply full-width conversion when idle + full_shape enabled
             if self.raw_buffer.is_empty() && self.is_full_shape {
-                self.last_committed_word.clear();
-                self.recent_context.clear();
-        self.editor_context.clear();
-                self.last_committed_learnable = false;
+                self.reset_prediction_context();
                 return (true, Some(to_full_width(ch).to_string()));
             }
-            // PR04: Any idle printable ASCII pass-through (digits, uppercase, half-width punct) resets prediction context!
+            // PR04 + D06: Any idle printable ASCII pass-through (digits, uppercase, half-width punct) resets prediction & evolution context!
             if self.raw_buffer.is_empty() {
-                self.last_committed_word.clear();
-                self.recent_context.clear();
-        self.editor_context.clear();
-                self.last_committed_learnable = false;
+                self.reset_prediction_context();
             }
         }
-        if keycode == 0x20 && self.raw_buffer.is_empty() && self.is_full_shape {
-            self.last_committed_word.clear();
-            self.recent_context.clear();
-        self.editor_context.clear();
-            self.last_committed_learnable = false;
-            return (true, Some("\u{3000}".to_string()));
+        if keycode == 0x20 && self.raw_buffer.is_empty() {
+            self.reset_prediction_context();
+            if self.is_full_shape {
+                return (true, Some("\u{3000}".to_string()));
+            }
         }
 
         (false, None)
@@ -6194,18 +6871,189 @@ impl BuiltinEngine {
         let (_, all, _, _) = self.build_all_candidates(settings);
         if let Some((chosen, consumed)) = all.get(index) {
             let out = chosen.text.clone();
+            let chosen_kind = chosen.kind.clone();
             let consumed = (*consumed).min(self.raw_buffer.len());
+            let top1_info = all.first().map(|(c, cons)| (c.text.clone(), (*cons).min(self.raw_buffer.len())));
+            let raw_before = self.raw_buffer.clone();
+            let is_full_consume = consumed == 0 || consumed >= raw_before.len();
+            let can_evolve = !self.ephemeral_no_learn
+                && !self.is_ja_mode
+                && chosen_kind != "raw_url"
+                && settings.input.learn_freq
+                && settings.input.learn_new_word;
+
+            // Decode exact consumed syllable sequence for self-evolution (auto-phrase synthesis & implicit correction)
+            let consumed_syls: Vec<String> = if can_evolve && !self.raw_is_t9 {
+                let slice = if consumed > 0 && consumed <= raw_before.len() {
+                    &raw_before[..consumed]
+                } else {
+                    raw_before.as_str()
+                };
+                let slice_low = slice.to_ascii_lowercase();
+                if slice_low.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'') {
+                    if settings.input.input_mode == "shuangpin" {
+                        decode_shuangpin(&settings.input.shuangpin_scheme, &slice_low, false).0
+                    } else {
+                        segment_quanpin(&slice_low)
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let out_simp = if self.is_ja_mode {
+                out.clone()
+            } else {
+                to_simplified_lookup_key(&out)
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_day = crate::evolution::today_epoch_day();
+
+            // EVO02: Implicit negative feedback (non-Top-1 pick on same full-code span) & Backspace-retype correction
+            if can_evolve && !consumed_syls.is_empty() && consumed_syls.len() == out_simp.chars().count() {
+                let py_key = consumed_syls.join(" ");
+                // 1. Check Backspace-undo + immediate retype correction
+                if let Some((ref pen_py, ref erased_word, pen_ms)) = self.pending_retype.clone() {
+                    if now_ms.saturating_sub(pen_ms) <= 20_000 && pen_py == &py_key && erased_word != &out_simp {
+                        if self.evolution.record_demotion(&py_key, erased_word, 3, now_day) {
+                            self.dirty_evolution = true;
+                            self.async_evolution_pending = true;
+                            self.async_evolution_seq = 0;
+                        }
+                        self.record_freq_delta(&out, 3, settings.input.learn_freq);
+                        if crate::evolution::is_safe_cjk_phrase(&out_simp) {
+                            if self.evolution.record_phrase(&py_key, &out_simp, 2, now_day) {
+                                self.dirty_evolution = true;
+                                self.async_evolution_pending = true;
+                                self.async_evolution_seq = 0;
+                            }
+                        }
+                    }
+                    self.pending_retype = None;
+                }
+                // 2. Non-Top-1 explicit selection over skipped Top-1 on the exact same span
+                if index > 0 {
+                    if let Some((ref top1_text, top1_cons)) = top1_info {
+                        let top1_simp = to_simplified_lookup_key(top1_text);
+                        if top1_cons == consumed
+                            && top1_simp != out_simp
+                            && crate::evolution::is_safe_cjk_word(&top1_simp)
+                            && crate::evolution::is_safe_cjk_word(&out_simp)
+                        {
+                            if self.evolution.record_demotion(&py_key, &top1_simp, 1, now_day) {
+                                self.dirty_evolution = true;
+                                self.async_evolution_pending = true;
+                                self.async_evolution_seq = 0;
+                            }
+                            if self.evolution.clear_demotion(&py_key, &out_simp) {
+                                self.dirty_evolution = true;
+                                self.async_evolution_pending = true;
+                                self.async_evolution_seq = 0;
+                            }
+                            // Extra +1 boost so non-Top-1 choice climbs decisively
+                            self.record_freq_delta(&out, 1, settings.input.learn_freq);
+                        }
+                    }
+                } else if self.evolution.clear_demotion(&py_key, &out_simp) {
+                    self.dirty_evolution = true;
+                    self.async_evolution_pending = true;
+                    self.async_evolution_seq = 0;
+                }
+            } else {
+                self.pending_retype = None;
+            }
+
             // RAW01: Never learn raw URL/email/identifier strings (which may carry auth tokens!)
             // into user_freq, user_bigrams, or next-word predictions; reset prediction chain!
-            if chosen.kind == "raw_url" {
+            if chosen_kind == "raw_url" {
                 self.last_committed_word.clear();
                 self.recent_context.clear();
-        self.editor_context.clear();
+                self.editor_context.clear();
                 self.last_committed_learnable = false;
+                self.reset_volatile_evolution_session();
             } else {
-                self.record_external_commit(&out, settings.input.learn_freq, settings.input.learn_new_word);
+                // D15: Defer async flush until AFTER EVO03 below so freq, bigrams, and evolution flush atomically together!
+                self.record_external_commit_inner(&out, settings.input.learn_freq, settings.input.learn_new_word, false);
             }
-            if consumed == 0 || consumed >= self.raw_buffer.len() {
+
+            // EVO03: Auto-Phrase Synthesis from multi-segment partial commits AND rapid sequential commits (<=10s)
+            if can_evolve
+                && !consumed_syls.is_empty()
+                && consumed_syls.len() == out_simp.chars().count()
+                && crate::evolution::is_safe_cjk_word(&out_simp)
+            {
+                if !is_full_consume {
+                    self.partial_syls.extend(consumed_syls.iter().cloned());
+                    self.partial_text.push_str(&out_simp);
+                    self.last_commit_trace = None;
+                } else if !self.partial_text.is_empty() {
+                    self.partial_syls.extend(consumed_syls.iter().cloned());
+                    self.partial_text.push_str(&out_simp);
+                    let synth_word = std::mem::take(&mut self.partial_text);
+                    let synth_syls = std::mem::take(&mut self.partial_syls);
+                    let synth_py = synth_syls.join(" ");
+                    if crate::evolution::is_safe_cjk_phrase(&synth_word) {
+                        if self.evolution.record_phrase(&synth_py, &synth_word, 2, now_day) {
+                            self.dirty_evolution = true;
+                            self.async_evolution_pending = true;
+                            self.async_evolution_seq = 0;
+                        }
+                    }
+                    self.prev_commit_syls = synth_syls;
+                    self.prev_commit_word = synth_word.clone();
+                    self.prev_commit_ms = now_ms;
+                    self.last_commit_trace = Some(LastCommitTrace {
+                        full_py: synth_py,
+                        word_simp: synth_word.clone(),
+                        char_len: synth_word.chars().count(),
+                        at_ms: now_ms,
+                        backspaces_seen: 0,
+                    });
+                } else {
+                    // Check sequential commit synthesis within 10s (e.g. `保尔` + `柯察金` -> `保尔柯察金`, `星语` + `阁` -> `星语阁`)
+                    if !self.prev_commit_word.is_empty()
+                        && now_ms.saturating_sub(self.prev_commit_ms) <= 10_000
+                    {
+                        let combined_word = format!("{}{}", self.prev_commit_word, out_simp);
+                        let combined_chars = combined_word.chars().count();
+                        if (2..=8).contains(&combined_chars)
+                            && crate::evolution::is_safe_cjk_phrase(&combined_word)
+                            && self.prev_commit_syls.len() + consumed_syls.len() == combined_chars
+                        {
+                            let mut combined_syls = self.prev_commit_syls.clone();
+                            combined_syls.extend(consumed_syls.iter().cloned());
+                            let combined_py = combined_syls.join(" ");
+                            if self.evolution.record_phrase(&combined_py, &combined_word, 1, now_day) {
+                                self.dirty_evolution = true;
+                                self.async_evolution_pending = true;
+                                self.async_evolution_seq = 0;
+                            }
+                        }
+                    }
+                    let full_py = consumed_syls.join(" ");
+                    self.prev_commit_syls = consumed_syls;
+                    self.prev_commit_word = out_simp.clone();
+                    self.prev_commit_ms = now_ms;
+                    self.last_commit_trace = Some(LastCommitTrace {
+                        full_py,
+                        word_simp: out_simp.clone(),
+                        char_len: out_simp.chars().count(),
+                        at_ms: now_ms,
+                        backspaces_seen: 0,
+                    });
+                }
+            } else if is_full_consume {
+                self.partial_syls.clear();
+                self.partial_text.clear();
+                self.prev_commit_syls.clear();
+                self.prev_commit_word.clear();
+                self.last_commit_trace = None;
+            }
+
+            if is_full_consume {
+                self.maybe_enqueue_async_flush();
                 self.clear();
             } else {
                 self.raw_buffer.drain(..consumed);
@@ -6372,6 +7220,7 @@ impl BuiltinEngine {
                     t9_syllables: Vec::new(),
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
+                    digit_appends: false,
                 },
                 sources,
                 "123456789".to_string(),
@@ -6409,6 +7258,7 @@ impl BuiltinEngine {
                     t9_syllables: Vec::new(),
                     next_word_predictions,
                     is_raw_passthrough: false,
+                    digit_appends: false,
                 },
                 Vec::new(),
                 "123456789".to_string(),
@@ -6514,6 +7364,15 @@ impl BuiltinEngine {
                 t9_syllables,
                 next_word_predictions: Vec::new(),
                 is_raw_passthrough,
+                digit_appends: is_raw_passthrough
+                    || (settings.input.url_email_completion
+                        && !self.is_ja_mode
+                        && crate::is_email_digit_local_stem(
+                            &self.raw_buffer,
+                            &self.raw_buffer.to_ascii_lowercase(),
+                            &settings.input.input_mode,
+                            &settings.input.shuangpin_scheme,
+                        )),
             },
             sources,
             "123456789".to_string(),

@@ -73,9 +73,9 @@ jobs:
           cmake -S platforms/windows -B platforms/windows/build -A x64
           cmake --build platforms/windows/build --config Release
           cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
-          cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
+          cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
           pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
-          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
+          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows release file: $f" }
           }
           New-Item -ItemType Directory -Force -Path release-win-out | Out-Null

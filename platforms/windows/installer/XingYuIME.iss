@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.9"
+  #define MyAppVersion "1.2.0"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.1.9"
+  #define MyAppNumericVersion "1.2.0"
 #endif
 
 #ifndef StagingDir
@@ -104,13 +104,15 @@ Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "快捷�
 Name: "startmenu"; Description: "{cm:TaskStartMenu}"; GroupDescription: "快捷方式 / Shortcuts:"
 
 [Files]
-; Core 64-bit Rust FFI + Direct2D Candidate Server + Studio + TSF COM DLL
+; Core 64-bit Rust FFI + Direct2D Candidate Server + Studio + Permanent TSF Shim + Versioned Hot-Swap Core
 Source: "{#StagingDir}\xingyu_ffi.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\XingYuServer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\XingYuTSF.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\XingYuTSFCore.dll"; DestDir: "{app}"; DestName: "{code:GetCoreDllName}"; Flags: ignoreversion
 Source: "{#StagingDir}\xingyu-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-; 32-bit WoW64 TSF COM DLL for 32-bit games & legacy apps (LoL, WeChat, Steam, etc.)
+; 32-bit WoW64 TSF Shim + Versioned Hot-Swap Core for 32-bit games & legacy apps (LoL, WeChat, Steam, etc.)
 Source: "{#StagingDir}\x86\XingYuTSF.dll"; DestDir: "{app}\x86"; Flags: ignoreversion
+Source: "{#StagingDir}\x86\XingYuTSFCore.dll"; DestDir: "{app}\x86"; DestName: "{code:GetCoreDllName}"; Flags: ignoreversion
 ; Fixed PowerShell setup/uninstall helper (passed via -File to eliminate quoting/injection issues)
 Source: "xingyu_setup_helper.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; Icon & Legal Notices (Apache-2.0 / Privacy / Third-Party Notices)
@@ -132,9 +134,15 @@ Name: "{autodesktop}\星语设置中心"; Filename: "{app}\{#MyAppStudioExe}"; I
 Filename: "{app}\{#MyAppStudioExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchStudio}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchPostInstall
 
 [UninstallDelete]
-; WIN07 + WIN03-G: Clean up ONLY exact product backup filenames left from live hot-swap upgrades; NEVER touch %APPDATA%\XingYuIME!
+; WIN07 + WIN03-G: Clean up ONLY exact product backup & versioned core filenames; NEVER touch %APPDATA%\XingYuIME!
 Type: files; Name: "{app}\XingYuTSF.dll.xingyu_bak.*"
 Type: files; Name: "{app}\x86\XingYuTSF.dll.xingyu_bak.*"
+Type: files; Name: "{app}\XingYuTSFCore*.dll"
+Type: files; Name: "{app}\x86\XingYuTSFCore*.dll"
+Type: files; Name: "{app}\XingYuTSFCore.active"
+Type: files; Name: "{app}\x86\XingYuTSFCore.active"
+Type: files; Name: "{app}\XingYuTSFCore.active.xingyu_bak.*"
+Type: files; Name: "{app}\x86\XingYuTSFCore.active.xingyu_bak.*"
 Type: files; Name: "{app}\xingyu_ffi.dll.xingyu_bak.*"
 Type: files; Name: "{app}\XingYuServer.exe.xingyu_bak.*"
 Type: files; Name: "{app}\xingyu-studio.exe.xingyu_bak.*"
@@ -223,12 +231,17 @@ function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
 
 var
-  TrackedTargets: array[0..10] of String;
-  TrackedBackups: array[0..10] of String;
-  TrackedHashes: array[0..10] of String;
-  TrackedExisted: array[0..10] of Boolean;
-  TrackedRestorePendingVerify: array[0..10] of Boolean;
+  TrackedTargets: array[0..15] of String;
+  TrackedBackups: array[0..15] of String;
+  TrackedHashes: array[0..15] of String;
+  TrackedExisted: array[0..15] of Boolean;
+  TrackedCopyOnly: array[0..15] of Boolean;
+  TrackedVersionedCore: array[0..15] of Boolean;
+  TrackedRestorePendingVerify: array[0..15] of Boolean;
   TrackedCount: Integer;
+  NewCoreDllName: String;
+  CoreDeploySeq: Integer;
+  RollbackAsideSeq: Integer;
   OldDll64Hash: String;
   OldDll32Hash: String;
   HadOldDll64: Boolean;
@@ -256,6 +269,92 @@ var
   UnregisteredOldX86: Boolean;
   StartedNewServer: Boolean;
   WasUpgradeInstall: Boolean;
+
+function SanitizeCoreTag(const S: String): String;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if ((Ch >= 'A') and (Ch <= 'Z')) or
+       ((Ch >= 'a') and (Ch <= 'z')) or
+       ((Ch >= '0') and (Ch <= '9')) or
+       (Ch = '.') or (Ch = '_') or (Ch = '-') then
+      Result := Result + Ch
+    else
+      Result := Result + '_';
+  end;
+  if Result = '' then
+    Result := '0';
+end;
+
+function BuildVersionedCoreDllName(const Stamp: String): String;
+begin
+  CoreDeploySeq := CoreDeploySeq + 1;
+  Result := 'XingYuTSFCore_' + SanitizeCoreTag('{#MyAppVersion}') + '_' + Stamp + '_' + IntToStr(CoreDeploySeq) + '.dll';
+end;
+
+function GetCoreDllName(Param: String): String;
+begin
+  if NewCoreDllName = '' then
+    NewCoreDllName := BuildVersionedCoreDllName(GetDateTimeString('yyyymmddhhnnss', #0, #0));
+  Result := NewCoreDllName;
+end;
+
+function WriteCoreActivePointerAtomic(const ActivePath, CoreName: String): Boolean;
+var
+  TmpPath: String;
+  Attempt: Integer;
+begin
+  Result := False;
+  if (ActivePath = '') or (CoreName = '') then
+    Exit;
+  TmpPath := ActivePath + '.tmp.' + IntToStr(GetCurrentProcessId());
+  for Attempt := 1 to 5 do
+  begin
+    if SaveStringToFile(TmpPath, CoreName + #13#10, False) then
+    begin
+      if MoveFileExW(TmpPath, ActivePath, MOVEFILE_REPLACE_EXISTING) then
+      begin
+        Result := True;
+        Exit;
+      end;
+      DeleteFile(TmpPath);
+    end;
+    Sleep(15);
+  end;
+  Log('ERROR: Failed to atomically write core pointer file: ' + ActivePath);
+end;
+
+procedure CleanupStaleCoreDllsInDir(const DirPath, ActiveCoreName: String);
+var
+  FindRec: TFindRec;
+  FullPath: String;
+begin
+  if (DirPath = '') or (not DirExists(DirPath)) then
+    Exit;
+  if FindFirst(AddBackslash(DirPath) + 'XingYuTSFCore*.dll', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        begin
+          if CompareText(FindRec.Name, ActiveCoreName) <> 0 then
+          begin
+            FullPath := AddBackslash(DirPath) + FindRec.Name;
+            if not DeleteFile(FullPath) then
+              MoveFileExW(FullPath, '', MOVEFILE_DELAY_UNTIL_REBOOT);
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
 
 function TryComputeFileSha256(const FilePath: String; var OutSha: String): Boolean;
 begin
@@ -475,20 +574,22 @@ function RollbackTrackedBackups(const Dll64, Dll32: String; const AllowRestore64
 var
   I, Remaining: Integer;
   Ok, DelOk, SkipForReg, RenamedBack: Boolean;
-  VerifySha: String;
-  RemTargets: array[0..10] of String;
-  RemBackups: array[0..10] of String;
-  RemHashes: array[0..10] of String;
-  RemExisted: array[0..10] of Boolean;
-  RemPendingVerify: array[0..10] of Boolean;
+  VerifySha, AsidePath: String;
+  RemTargets: array[0..15] of String;
+  RemBackups: array[0..15] of String;
+  RemHashes: array[0..15] of String;
+  RemExisted: array[0..15] of Boolean;
+  RemCopyOnly: array[0..15] of Boolean;
+  RemVersionedCore: array[0..15] of Boolean;
+  RemPendingVerify: array[0..15] of Boolean;
 begin
   Result := True;
   Restored64 := False;
   Restored32 := False;
   Remaining := 0;
-  // WIN03-F / WIN03-G: Roll back tracked files ONLY per-arch after new DLL unregistration succeeded,
-  // verifying readability + exact SHA-256 content integrity BEFORE and AFTER restore, and preserving
-  // pending-verify state if post-rename verification fails so retries can re-verify TargetPath directly!
+  // WIN03-F / WIN03-G / B3: Roll back tracked files ONLY per-arch after new DLL unregistration succeeded,
+  // using atomic MoveFileExW for CopyOnly (.active) files, rename-aside + delete-on-reboot for locked new DLLs,
+  // and delete-on-reboot for locked newly-deployed versioned Core DLLs so RestartRestoredServer ALWAYS runs!
   for I := TrackedCount - 1 downto 0 do
   begin
     Ok := False;
@@ -511,15 +612,44 @@ begin
               TryComputeFileSha256(TrackedBackups[I], VerifySha) and
               (TrackedHashes[I] <> '') and (CompareText(VerifySha, TrackedHashes[I]) = 0) then
       begin
-        DelOk := True;
-        if FileExists(TrackedTargets[I]) then
-          DelOk := DeleteFile(TrackedTargets[I]);
-        if DelOk and RenameFile(TrackedBackups[I], TrackedTargets[I]) and (not FileExists(TrackedBackups[I])) then
+        if TrackedCopyOnly[I] then
         begin
-          RenamedBack := True;
-          Ok := FileExists(TrackedTargets[I]) and
-                TryComputeFileSha256(TrackedTargets[I], VerifySha) and
-                (CompareText(VerifySha, TrackedHashes[I]) = 0);
+          // B3: Atomic replacement avoids any missing-.active window during rollback!
+          if MoveFileExW(TrackedBackups[I], TrackedTargets[I], MOVEFILE_REPLACE_EXISTING) then
+          if not FileExists(TrackedBackups[I]) then
+          begin
+            RenamedBack := True;
+            Ok := FileExists(TrackedTargets[I]) and
+                  TryComputeFileSha256(TrackedTargets[I], VerifySha) and
+                  (CompareText(VerifySha, TrackedHashes[I]) = 0);
+          end;
+        end
+        else
+        begin
+          DelOk := True;
+          if FileExists(TrackedTargets[I]) then
+          begin
+            DelOk := DeleteFile(TrackedTargets[I]);
+            if not DelOk then
+            begin
+              // B3: If a running app mapped the new DLL during ssPostInstall, rename it aside & schedule reboot delete
+              // so the verified pre-upgrade backup can immediately move back into place!
+              RollbackAsideSeq := RollbackAsideSeq + 1;
+              AsidePath := TrackedTargets[I] + '.xingyu_bak.rb_' + IntToStr(GetCurrentProcessId()) + '_' + IntToStr(RollbackAsideSeq);
+              if RenameFile(TrackedTargets[I], AsidePath) then
+              begin
+                MoveFileExW(AsidePath, '', MOVEFILE_DELAY_UNTIL_REBOOT);
+                DelOk := True;
+              end;
+            end;
+          end;
+          if DelOk and RenameFile(TrackedBackups[I], TrackedTargets[I]) and (not FileExists(TrackedBackups[I])) then
+          begin
+            RenamedBack := True;
+            Ok := FileExists(TrackedTargets[I]) and
+                  TryComputeFileSha256(TrackedTargets[I], VerifySha) and
+                  (CompareText(VerifySha, TrackedHashes[I]) = 0);
+          end;
         end;
       end;
       if Ok then
@@ -539,7 +669,17 @@ begin
     else
     begin
       if FileExists(TrackedTargets[I]) then
-        Ok := DeleteFile(TrackedTargets[I]) and (not FileExists(TrackedTargets[I]))
+      begin
+        Ok := DeleteFile(TrackedTargets[I]) and (not FileExists(TrackedTargets[I]));
+        if (not Ok) and TrackedVersionedCore[I] then
+        begin
+          // B3: .active was already atomically rolled back (higher index processed first); if a running app
+          // mapped the new versioned Core DLL during ssPostInstall, schedule reboot delete and allow rollback
+          // to complete so RestartRestoredServer restarts the old server and hot-swaps apps back cleanly!
+          MoveFileExW(TrackedTargets[I], '', MOVEFILE_DELAY_UNTIL_REBOOT);
+          Ok := True;
+        end;
+      end
       else
         Ok := True;
     end;
@@ -550,6 +690,8 @@ begin
       RemBackups[Remaining] := TrackedBackups[I];
       RemHashes[Remaining] := TrackedHashes[I];
       RemExisted[Remaining] := TrackedExisted[I];
+      RemCopyOnly[Remaining] := TrackedCopyOnly[I];
+      RemVersionedCore[Remaining] := TrackedVersionedCore[I];
       RemPendingVerify[Remaining] := RenamedBack;
       Remaining := Remaining + 1;
     end;
@@ -560,6 +702,8 @@ begin
     TrackedBackups[I] := RemBackups[I];
     TrackedHashes[I] := RemHashes[I];
     TrackedExisted[I] := RemExisted[I];
+    TrackedCopyOnly[I] := RemCopyOnly[I];
+    TrackedVersionedCore[I] := RemVersionedCore[I];
     TrackedRestorePendingVerify[I] := RemPendingVerify[I];
   end;
   TrackedCount := Remaining;
@@ -738,9 +882,11 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppDir, HelperTmp, Stamp, TargetPath, BackupPath, OrigSha, BakSha: String;
-  Candidates: array[0..10] of String;
+  Candidates: array[0..15] of String;
+  CopyOnlyBackup: array[0..15] of Boolean;
+  IsVersionedCore: array[0..15] of Boolean;
   I, CandCount, RcStop, RcBak: Integer;
-  Dummy64, Dummy32: Boolean;
+  BackupOk, Dummy64, Dummy32: Boolean;
 begin
   Result := '';
   InstallCommitted := False;
@@ -829,7 +975,16 @@ begin
   end;
   TrackedCount := 0;
 
-  // WIN03-G: Track ONLY files actually deployed by this installer package!
+  Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  NewCoreDllName := BuildVersionedCoreDllName(Stamp);
+
+  // WIN03-G / B3: Track ONLY files actually deployed by this installer package!
+  // Order NewCoreDllName BEFORE .active so reverse rollback restores .active atomically FIRST!
+  for I := 0 to 15 do
+  begin
+    CopyOnlyBackup[I] := False;
+    IsVersionedCore[I] := False;
+  end;
   Candidates[0] := AddBackslash(AppDir) + 'XingYuServer.exe';
   Candidates[1] := AddBackslash(AppDir) + 'XingYuTSF.dll';
   Candidates[2] := AddBackslash(AppDir) + 'x86\XingYuTSF.dll';
@@ -840,20 +995,28 @@ begin
   Candidates[7] := AddBackslash(AppDir) + 'LICENSE';
   Candidates[8] := AddBackslash(AppDir) + 'PRIVACY.md';
   Candidates[9] := AddBackslash(AppDir) + 'THIRD_PARTY_NOTICES.md';
-  CandCount := 10;
+  Candidates[10] := AddBackslash(AppDir) + NewCoreDllName;
+  IsVersionedCore[10] := True;
+  Candidates[11] := AddBackslash(AppDir) + 'x86\' + NewCoreDllName;
+  IsVersionedCore[11] := True;
+  // Keep XingYuTSFCore.active continuously readable during file copy (CopyOnlyBackup) until atomic swap in ssPostInstall!
+  Candidates[12] := AddBackslash(AppDir) + 'XingYuTSFCore.active';
+  CopyOnlyBackup[12] := True;
+  Candidates[13] := AddBackslash(AppDir) + 'x86\XingYuTSFCore.active';
+  CopyOnlyBackup[13] := True;
+  CandCount := 14;
   if '{#HasOptionalTwemoji}' = '1' then
   begin
-    Candidates[10] := AddBackslash(AppDir) + 'assets\fonts\Twemoji.Mozilla.ttf';
-    CandCount := 11;
+    Candidates[14] := AddBackslash(AppDir) + 'assets\fonts\Twemoji.Mozilla.ttf';
+    CandCount := 15;
   end;
-  Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
 
   for I := 0 to CandCount - 1 do
   begin
     TargetPath := Candidates[I];
     if FileExists(TargetPath) then
     begin
-      // WIN03-G: Verify readability & record exact SHA-256 BEFORE and AFTER backup rename!
+      // WIN03-G: Verify readability & record exact SHA-256 BEFORE and AFTER backup rename/copy!
       if not TryComputeFileSha256(TargetPath, OrigSha) then
       begin
         if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
@@ -865,7 +1028,11 @@ begin
         Exit;
       end;
       BackupPath := TargetPath + '.xingyu_bak.' + Stamp;
-      if not RenameFile(TargetPath, BackupPath) then
+      if CopyOnlyBackup[I] then
+        BackupOk := FileCopy(TargetPath, BackupPath, False)
+      else
+        BackupOk := RenameFile(TargetPath, BackupPath);
+      if not BackupOk then
       begin
         if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
         begin
@@ -886,11 +1053,13 @@ begin
           ReleaseInstallLock();
         Exit;
       end;
-      // WIN03-G: Register renamed backup IMMEDIATELY so post-rename hash check failures go through unified tracked rollback!
+      // WIN03-G: Register renamed/copied backup IMMEDIATELY so post-backup hash check failures go through unified tracked rollback!
       TrackedTargets[TrackedCount] := TargetPath;
       TrackedBackups[TrackedCount] := BackupPath;
       TrackedHashes[TrackedCount] := OrigSha;
       TrackedExisted[TrackedCount] := True;
+      TrackedCopyOnly[TrackedCount] := CopyOnlyBackup[I];
+      TrackedVersionedCore[TrackedCount] := IsVersionedCore[I];
       TrackedRestorePendingVerify[TrackedCount] := False;
       TrackedCount := TrackedCount + 1;
       if I = 1 then
@@ -924,6 +1093,8 @@ begin
       TrackedBackups[TrackedCount] := '';
       TrackedHashes[TrackedCount] := '';
       TrackedExisted[TrackedCount] := False;
+      TrackedCopyOnly[TrackedCount] := CopyOnlyBackup[I];
+      TrackedVersionedCore[TrackedCount] := IsVersionedCore[I];
       TrackedRestorePendingVerify[TrackedCount] := False;
       TrackedCount := TrackedCount + 1;
     end;
@@ -957,6 +1128,21 @@ begin
       RollbackCleanResult := RecoveryClean;
       InstallFailureCode := 5;
       MsgBox('无法写入升级锁文件（.xingyu_install.lock），已中止后续提交（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请以管理员权限重试。', mbCriticalError, MB_OK);
+      Exit;
+    end;
+
+    // Verify both versioned hot-swap Core DLLs were deployed and atomically publish XingYuTSFCore.active pointers
+    if (NewCoreDllName = '') or
+       (not FileExists(AddBackslash(AppDir) + NewCoreDllName)) or
+       (IsWin64 and (not FileExists(AddBackslash(AppDir) + 'x86\' + NewCoreDllName))) or
+       (not WriteCoreActivePointerAtomic(AddBackslash(AppDir) + 'XingYuTSFCore.active', NewCoreDllName)) or
+       (IsWin64 and (not WriteCoreActivePointerAtomic(AddBackslash(AppDir) + 'x86\XingYuTSFCore.active', NewCoreDllName))) then
+    begin
+      RecoveryClean := RollbackInstallationState(HelperPath, AppDir);
+      RollbackCleanResult := RecoveryClean;
+      if RecoveryClean then ReleaseInstallLock();
+      MsgBox('写入版本化 TSF 核心模块或激活指针（XingYuTSFCore.active）失败，已中止提交并执行回滚（完整回滚=' + IntToStr(Ord(RecoveryClean)) + '）。请检查磁盘权限后重试。', mbCriticalError, MB_OK);
+      InstallFailureCode := 8;
       Exit;
     end;
 
@@ -1155,6 +1341,9 @@ begin
     InstallFailureCode := 0;
     InstallCommitted := True;
     CleanupTrackedBackups();
+    CleanupStaleCoreDllsInDir(AppDir, NewCoreDllName);
+    if IsWin64 then
+      CleanupStaleCoreDllsInDir(AddBackslash(AppDir) + 'x86', NewCoreDllName);
   end;
 end;
 

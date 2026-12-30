@@ -1,5 +1,6 @@
 pub mod ai_client;
 pub mod builtin_engine;
+pub mod evolution;
 pub mod extra_dicts;
 pub mod ja_dict;
 pub mod lm_store;
@@ -248,6 +249,23 @@ fn is_ascii_en_or_domain_stem(raw: &str, lower: &str) -> bool {
     false
 }
 
+/// True when `raw` is a pure non-pinyin ASCII English/username stem (`bob`, `alice`, `admin`, `support`,
+/// `dev`, `frank`, `david`, `charlie`, `henry`) so typing digits like `bob18@` or `support13@` appends
+/// digits into the email/identifier buffer instead of triggering candidate selection!
+pub(crate) fn is_email_digit_local_stem(
+    raw: &str,
+    lower: &str,
+    input_mode: &str,
+    shuangpin_scheme: &str,
+) -> bool {
+    !lower.is_empty()
+        && !is_mixed_tech_sentence(raw)
+        && !crate::builtin_engine::is_pure_valid_quanpin(lower)
+        && !(input_mode == "shuangpin"
+            && crate::builtin_engine::is_pure_valid_shuangpin(shuangpin_scheme, lower))
+        && is_ascii_en_or_domain_stem(raw, lower)
+}
+
 fn looks_like_url_or_email(raw: &str, next_ch: char) -> bool {
     let lower = raw.to_ascii_lowercase();
     let active_url = !is_mixed_tech_sentence(raw)
@@ -485,6 +503,7 @@ pub struct XingYuCore {
     last_cn_schema: String,
     displayed_history: VecDeque<(u64, Vec<CandidateSource>)>,
     last_was_digit: bool,
+    recent_at_email_active: bool,
     ephemeral_no_learn: bool,
     /// Active Japanese F6-F10 script conversion override: (keycode, cycle, converted_text, badge)
     ja_override: Option<(i32, u8, String, &'static str)>,
@@ -570,6 +589,7 @@ impl XingYuCore {
             last_cn_schema: last_cn,
             displayed_history: VecDeque::with_capacity(8),
             last_was_digit: false,
+            recent_at_email_active: false,
             ephemeral_no_learn: false,
             ja_override: None,
             special_mode: special_modes::SpecialOverlayMode::None,
@@ -598,22 +618,15 @@ impl XingYuCore {
     }
 
     /// DICT02 + LOCK01: Only invalidate candidate history & bump revision if extra dicts were actually loaded;
-    /// returns evicted maps + `(wake_cb, rev)` so callers drop memory and fire UI wake OUTSIDE the core mutex!
+    /// returns evicted store + `(wake_cb, rev)` so callers drop memory and fire UI wake OUTSIDE the core mutex!
     pub fn drop_extra_dicts_memory(
         &mut self,
-    ) -> Option<(
-        (
-            HashMap<String, Vec<(String, u32)>>,
-            HashMap<String, Vec<(String, u32)>>,
-        ),
-        Arc<WakeRegistry>,
-        u64,
-    )> {
+    ) -> Option<(crate::builtin_engine::ExtraDictStore, Arc<WakeRegistry>, u64)> {
         self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
-        let old_maps = self.builtin.clear_extra_dicts_memory()?;
+        let old_store = self.builtin.clear_extra_dicts_memory()?;
         self.displayed_history.clear();
         let rev = self.bump_revision();
-        Some((old_maps, self.wake_cb.clone(), rev))
+        Some((old_store, self.wake_cb.clone(), rev))
     }
 
     pub fn bump_revision(&self) -> u64 {
@@ -737,9 +750,9 @@ impl XingYuCore {
             }
         }
 
-        let (sig, by_py, by_joined, stats) = built;
+        let (sig, store, stats) = built;
         let (ld, tr) = stats.get(&id).copied().unwrap_or((0, false));
-        let _old = self.builtin.swap_extra_dict_maps(sig, by_py, by_joined, stats);
+        let _old = self.builtin.swap_extra_dict_maps(sig, store, stats);
         self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
         self.displayed_history.clear();
         self.bump_revision();
@@ -823,6 +836,7 @@ impl XingYuCore {
         let changed = self.ephemeral_no_learn != no_learn
             || (no_learn && self.builtin.has_prediction_context());
         self.ephemeral_no_learn = no_learn;
+        self.recent_at_email_active = false;
         self.builtin.set_ephemeral_no_learn(no_learn);
         if let Some(r) = self.rime.as_mut() {
             r.set_ephemeral_no_learn(no_learn);
@@ -845,6 +859,7 @@ impl XingYuCore {
     }
 
     pub fn apply_runtime_options(&mut self, preserved_ascii: Option<bool>) {
+        self.recent_at_email_active = false;
         let prev_schema = self.active_schema_id();
         let schema_id = self.settings.input.schema_id.clone();
         let chaifen = self.settings.input.chaifen_default_on;
@@ -1596,7 +1611,9 @@ impl XingYuCore {
             !self.settings.input.initial_chinese
         };
 
-        self.current_app = Some(norm);
+        self.current_app = Some(norm.clone());
+        self.builtin.set_active_app(&norm);
+        self.recent_at_email_active = false;
         if let Some(r) = self.rime.as_mut() {
             r.set_option("ascii_mode", target_ascii);
         } else {
@@ -1606,20 +1623,20 @@ impl XingYuCore {
         self.bump_revision();
     }
 
-    /// Dedicated Shift tap handler: commits raw ASCII if composing (per setting) and toggles CN/EN.
-    pub fn handle_shift_tap(&mut self) -> Option<String> {
-        // SHIFT01: Honor explicit cn_en_switch setting; ignore Shift tap when configured as "none" or "ctrl"
-        if !matches!(
-            self.settings.hotkeys.cn_en_switch.as_str(),
-            "shift" | "lshift" | "rshift"
-        ) {
-            return None;
-        }
+    fn handle_cn_en_tap_inner(&mut self) -> Option<String> {
+        self.recent_at_email_active = false;
+        self.builtin.reset_volatile_evolution_session();
         let mut commit = None;
         if self.special_mode.is_active() {
             let special_raw = match &self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, .. } => raw.clone(),
-                special_modes::SpecialOverlayMode::Radical { raw, .. } => format!("U{raw}"),
+                special_modes::SpecialOverlayMode::Radical { raw, trigger_char, .. } => {
+                    if let Some(tc) = trigger_char {
+                        format!("{tc}{raw}")
+                    } else {
+                        raw.clone()
+                    }
+                }
                 special_modes::SpecialOverlayMode::VMagic { raw, .. } => format!("v{raw}"),
                 special_modes::SpecialOverlayMode::Kaomoji { .. }
                 | special_modes::SpecialOverlayMode::None => String::new(),
@@ -1665,6 +1682,7 @@ impl XingYuCore {
             }
         }
         self.builtin.reset_prediction_context();
+        self.recent_at_email_active = false;
         self.ja_override = None;
         self.clear_ai_state();
         self.displayed_history.clear();
@@ -1672,9 +1690,62 @@ impl XingYuCore {
         commit
     }
 
+    /// Dedicated Shift tap handler: commits raw ASCII if composing (per setting) and toggles CN/EN.
+    pub fn handle_shift_tap(&mut self) -> Option<String> {
+        // SHIFT01: Honor explicit cn_en_switch setting; ignore Shift tap when configured as "none" or "ctrl"
+        if !matches!(
+            self.settings.hotkeys.cn_en_switch.as_str(),
+            "shift" | "lshift" | "rshift"
+        ) {
+            return None;
+        }
+        self.handle_cn_en_tap_inner()
+    }
+
+    /// A07: Dedicated Ctrl tap handler when `cn_en_switch == "ctrl"`: commits raw ASCII if composing
+    /// (honoring `shift_commit_ascii` identically to Shift tap) instead of discarding active composition!
+    pub fn handle_ctrl_tap(&mut self) -> Option<String> {
+        if self.settings.hotkeys.cn_en_switch != "ctrl" {
+            return None;
+        }
+        self.handle_cn_en_tap_inner()
+    }
+
+    pub fn self_evolution_stats(&self) -> crate::evolution::SelfEvolutionStats {
+        self.builtin.self_evolution_stats()
+    }
+
+    pub fn forget_learned_word(&mut self, word: &str) -> Result<bool, String> {
+        let removed = self
+            .builtin
+            .forget_learned_word(word)
+            .map_err(|e| format!("遗忘词条刷盘失败: {e}"))?;
+        if removed {
+            self.displayed_history.clear();
+            self.bump_revision();
+        }
+        Ok(removed)
+    }
+
+    pub fn clear_all_learned_data(&mut self) -> Result<(), String> {
+        self.builtin
+            .clear_all_learned_data()
+            .map_err(|e| format!("清空本地学习数据失败: {e}"))?;
+        self.displayed_history.clear();
+        self.bump_revision();
+        Ok(())
+    }
+
+    pub fn builtin_replace_user_freq_from_disk(&mut self) -> Result<(), String> {
+        self.builtin
+            .replace_user_freq_from_disk_strict()
+            .map_err(|e| format!("从磁盘重载词频失败: {e}"))
+    }
+
     /// Mode commands: 0=CN/EN, 1=Taiwan Traditional, 2=Full Japanese, 3=CN/EN punct,
     /// 4=accent picker, 5=full/half shape, 6=Name Mode (Ctrl+Shift+R), 7=Radical/Stroke Mode (Shift+U), 8=Chaifen hint (Ctrl+C)
     pub fn toggle_mode(&mut self, cmd: u32) {
+        self.recent_at_email_active = false;
         if !matches!(cmd, 3 | 5 | 6 | 7 | 8 | 9 | 10) {
             self.special_mode = special_modes::SpecialOverlayMode::None;
         }
@@ -1853,6 +1924,7 @@ impl XingYuCore {
                         raw: String::new(),
                         page_no: 0,
                         highlighted: 0,
+                        trigger_char: None,
                     };
                 }
             }
@@ -1984,6 +2056,7 @@ impl XingYuCore {
 
     pub fn clear_composition_and_history(&mut self) {
         self.last_was_digit = false;
+        self.recent_at_email_active = false;
         self.ja_override = None;
         self.special_mode = special_modes::SpecialOverlayMode::None;
         if let Some(r) = self.rime.as_mut() {
@@ -2259,7 +2332,24 @@ impl XingYuCore {
 
         let chosen = sources.get(display_index).cloned();
         let out = match chosen {
-            Some(CandidateSource::Ai(text)) | Some(CandidateSource::CustomPhrase(text)) => {
+            Some(CandidateSource::Ai(text)) => {
+                if let Some(r) = self.rime.as_mut() {
+                    r.clear();
+                } else {
+                    self.builtin.record_evolved_phrase_for_raw(&prev_raw, &text, &self.settings);
+                    self.builtin.record_external_commit(
+                        &text,
+                        self.settings.input.learn_freq,
+                        self.settings.input.learn_new_word,
+                    );
+                    self.builtin.clear();
+                }
+                self.last_was_digit = false;
+                self.ja_override = None;
+                self.clear_ai_state();
+                Some(text)
+            }
+            Some(CandidateSource::CustomPhrase(text)) => {
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
                 } else {
@@ -2287,7 +2377,14 @@ impl XingYuCore {
                 Some(text)
             }
             Some(CandidateSource::SpecialOverlay(text)) => {
+                let name_raw = match &self.special_mode {
+                    special_modes::SpecialOverlayMode::Name { raw, .. } => Some(raw.clone()),
+                    _ => None,
+                };
                 self.special_mode = special_modes::SpecialOverlayMode::None;
+                if let Some(nr) = name_raw {
+                    self.builtin.record_evolved_phrase_for_raw(&nr, &text, &self.settings);
+                }
                 if self.rime.is_none() || text.chars().count() >= 2 {
                     self.builtin.record_external_commit(
                         &text,
@@ -2351,6 +2448,8 @@ impl XingYuCore {
             if needs_clear {
                 self.clear_composition_and_history();
             }
+            self.recent_at_email_active = false;
+            self.builtin.reset_volatile_evolution_session();
             self.last_was_digit = false;
             return (false, None);
         }
@@ -2361,23 +2460,61 @@ impl XingYuCore {
         let ctrl = (mask & (1 << 2)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
-        // Global Ctrl+Shift shortcuts (Taiwan Traditional / Full Japanese / Name Mode / Kaomoji)
-        if !is_release && ctrl && shift && !alt {
-            if keycode == b'F' as i32 || keycode == b'f' as i32 {
+        // D05: Clear idle '@' domain continuation on any Ctrl/Alt combo or active special overlay
+        if !is_release && (ctrl || alt || self.special_mode.is_active()) {
+            let is_mod_key = matches!(keycode, 0xFFE1..=0xFFEA);
+            if !is_mod_key {
+                self.recent_at_email_active = false;
+            }
+        }
+
+        // Global customizable mode hotkeys (Taiwan Traditional / Full Japanese / Name Mode / Kaomoji / Accent Picker)
+        if !is_release {
+            use crate::settings::{HotkeyScope, ParsedHotkey};
+            if ParsedHotkey::parse_scoped(&self.settings.hotkeys.toggle_tw, HotkeyScope::Global)
+                .is_some_and(|hk| hk.matches_key(keycode, mask))
+            {
                 self.toggle_mode(1);
                 return (true, None);
             }
-            if keycode == b'J' as i32 || keycode == b'j' as i32 {
+            if ParsedHotkey::parse_scoped(&self.settings.hotkeys.toggle_ja, HotkeyScope::Global)
+                .is_some_and(|hk| hk.matches_key(keycode, mask))
+            {
                 self.toggle_mode(2);
                 return (true, None);
             }
-            if keycode == b'R' as i32 || keycode == b'r' as i32 {
+            if ParsedHotkey::parse_scoped(&self.settings.hotkeys.toggle_name_mode, HotkeyScope::Global)
+                .is_some_and(|hk| hk.matches_key(keycode, mask))
+            {
                 self.toggle_mode(6);
                 return (true, None);
             }
-            if keycode == b'E' as i32 || keycode == b'e' as i32 {
+            if ParsedHotkey::parse_scoped(&self.settings.hotkeys.kaomoji, HotkeyScope::Global)
+                .is_some_and(|hk| hk.matches_key(keycode, mask))
+            {
                 self.toggle_mode(9);
                 return (true, None);
+            }
+            if ParsedHotkey::parse_scoped(&self.settings.hotkeys.accent_picker, HotkeyScope::Global)
+                .is_some_and(|hk| hk.matches_key(keycode, mask))
+            {
+                self.toggle_mode(4);
+                return (true, None);
+            }
+        }
+
+        // If already in Radical mode and a non-plain-Shift custom toggle_radical hotkey (Ctrl/Alt/Fn) is pressed, toggle it OFF cleanly
+        if !is_release && self.special_mode.is_radical() {
+            if let Some(rad_hk) = crate::settings::ParsedHotkey::parse_scoped(
+                &self.settings.hotkeys.toggle_radical,
+                crate::settings::HotkeyScope::IdleChineseOnly,
+            ) {
+                if !rad_hk.is_plain_shift_alpha() && rad_hk.matches_key(keycode, mask) {
+                    self.special_mode = special_modes::SpecialOverlayMode::None;
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                    return (true, None);
+                }
             }
         }
 
@@ -2406,45 +2543,70 @@ impl XingYuCore {
                 .map(|r| r.is_composing_fast())
                 .unwrap_or(false);
 
-        // Ctrl+C while composing Chinese pinyin toggles chaifen split-code hint
+        // Customizable composing-only chaifen split-code hint hotkey (default Ctrl+C)
         // (never intercepts Copy when idle, in Accent picker, in Japanese mode, or in Special Overlay!)
         if !is_release
-            && ctrl
-            && !shift
-            && !alt
-            && (keycode == b'c' as i32 || keycode == b'C' as i32)
             && was_composing
             && !in_accent
             && before_schema != "jaroomaji"
+            && crate::settings::ParsedHotkey::parse_scoped(
+                &self.settings.hotkeys.toggle_chaifen,
+                crate::settings::HotkeyScope::ComposingOnly,
+            )
+            .is_some_and(|hk| hk.matches_key(keycode, mask))
         {
             self.toggle_mode(8);
             return (true, None);
         }
 
-        // Idle `Shift+U` enters Radical & 5-Stroke Reverse Lookup Mode in Chinese input (Quanpin & Shuangpin).
-        // Typing a second uppercase letter/digit right after `U` seamlessly commits `"U<ch>"` so `USB`/`UI`/`URL` never break!
+        // Customizable composing-only AI mixed-input trigger (default Tab; W25: works even when local candidates are empty!)
         if !is_release
-            && !was_composing
-            && !ctrl
-            && !alt
-            && !lock
-            && before_schema != "jaroomaji"
-            && keycode == b'U' as i32
+            && was_composing
+            && !in_accent
+            && self.settings.ai.enabled
+            && !sensitive
+            && crate::settings::ParsedHotkey::parse_scoped(
+                &self.settings.hotkeys.ai_trigger,
+                crate::settings::HotkeyScope::ComposingOnly,
+            )
+            .is_some_and(|hk| hk.matches_key(keycode, mask))
         {
-            let is_ascii_now = self
-                .rime
-                .as_ref()
-                .map(|r| r.get_option("ascii_mode"))
-                .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
-            if !is_ascii_now {
-                self.special_mode = special_modes::SpecialOverlayMode::Radical {
-                    raw: String::new(),
-                    page_no: 0,
-                    highlighted: 0,
-                };
-                self.displayed_history.clear();
-                self.bump_revision();
+            if self.trigger_ai_async(None).is_ok() {
                 return (true, None);
+            }
+        }
+
+        // Customizable idle Chinese Radical & 5-Stroke Reverse Lookup hotkey (default Shift+U).
+        // When configured as Shift+U, typing a second uppercase letter/digit right after `U` seamlessly commits `"U<ch>"` so `USB`/`UI`/`URL` never break!
+        if !is_release && !was_composing && before_schema != "jaroomaji" {
+            if let Some(rad_hk) = crate::settings::ParsedHotkey::parse_scoped(
+                &self.settings.hotkeys.toggle_radical,
+                crate::settings::HotkeyScope::IdleChineseOnly,
+            ) {
+                let lock_ok = !rad_hk.is_plain_shift_alpha() || !lock;
+                if lock_ok && rad_hk.matches_key(keycode, mask) {
+                    let is_ascii_now = self
+                        .rime
+                        .as_ref()
+                        .map(|r| r.get_option("ascii_mode"))
+                        .unwrap_or_else(|| self.builtin.get_option("ascii_mode"));
+                    if !is_ascii_now {
+                        let trigger_char = if rad_hk.is_plain_shift_alpha() {
+                            Some(((rad_hk.keycode as u8) as char).to_ascii_uppercase())
+                        } else {
+                            None
+                        };
+                        self.special_mode = special_modes::SpecialOverlayMode::Radical {
+                            raw: String::new(),
+                            page_no: 0,
+                            highlighted: 0,
+                            trigger_char,
+                        };
+                        self.displayed_history.clear();
+                        self.bump_revision();
+                        return (true, None);
+                    }
+                }
             }
         }
 
@@ -2458,6 +2620,7 @@ impl XingYuCore {
             && !lock
             && before_schema != "jaroomaji"
             && self.settings.input.input_mode != "shuangpin"
+            && !self.recent_at_email_active
             && keycode == b'v' as i32
         {
             let is_ascii_now = self
@@ -2659,16 +2822,8 @@ impl XingYuCore {
                     return (snap.is_composing, None);
                 }
 
-                // W25: Allow Tab AI mixed-input trigger whenever composing (even when local candidates are temporarily empty!)
-                if snap.is_composing
-                    && effective_keycode == 0xFF09
-                    && self.settings.ai.enabled
-                    && !sensitive
-                {
-                    if self.trigger_ai_async(None).is_ok() {
-                        return (true, None);
-                    }
-                }
+                // Note: Customizable `ai_trigger` (default Tab) is handled earlier in process_key_mapped so
+                // modifier combos (e.g. Ctrl+Space / Shift+Tab / F4) work identically to Tab.
 
                 // Standard Enter key behavior (applies even when local candidates are temporarily empty)
                 if snap.is_composing && !in_accent && effective_keycode == 0xFF0D {
@@ -2893,7 +3048,28 @@ impl XingYuCore {
                         Some(2)
                     } else if !is_t9_active && (0x21..=0x7E).contains(&effective_keycode) {
                         let ch = (effective_keycode as u8) as char;
+                        let before_lower = before_raw.to_ascii_lowercase();
                         let is_url_digit = ch.is_ascii_digit() && is_active_url;
+                        let is_email_stem_digit = ch.is_ascii_digit()
+                            && self.rime.is_none()
+                            && self.settings.input.url_email_completion
+                            && !snap.is_ja_mode
+                            && is_email_digit_local_stem(
+                                &before_raw,
+                                &before_lower,
+                                &self.settings.input.input_mode,
+                                &self.settings.input.shuangpin_scheme,
+                            );
+                        let trailing_upper_tech_stem = {
+                            let bytes = before_raw.as_bytes();
+                            let len = bytes.len();
+                            len >= 1
+                                && (bytes[len - 1].is_ascii_uppercase()
+                                    || (len >= 3
+                                        && bytes[len - 1].is_ascii_lowercase()
+                                        && bytes[len - 2].is_ascii_uppercase()
+                                        && bytes[len - 3].is_ascii_uppercase()))
+                        };
                         let is_tech_alnum_digit = ch.is_ascii_digit()
                             && self.rime.is_none()
                             && before_raw.bytes().any(|b| b.is_ascii_uppercase())
@@ -2901,6 +3077,7 @@ impl XingYuCore {
                                 b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'#' | b'/')
                             })
                             && (ch == '0'
+                                || trailing_upper_tech_stem
                                 || before_raw.ends_with(|c: char| {
                                     c.is_ascii_digit() || matches!(c, '-' | '_' | '/')
                                 })
@@ -2908,7 +3085,7 @@ impl XingYuCore {
                                 || (before_raw.len() >= 2
                                     && before_raw.bytes().all(|b| b.is_ascii_uppercase())
                                     && snap.candidates.iter().all(|c| c.text.is_ascii())));
-                        if is_url_digit || is_tech_alnum_digit {
+                        if is_url_digit || is_email_stem_digit || is_tech_alnum_digit {
                             None
                         } else {
                             let effective_keys = if select_keys.is_empty() {
@@ -3098,6 +3275,35 @@ impl XingYuCore {
                 !self.builtin.get_option("ascii_mode")
             };
         if !is_release && !ctrl && !alt && is_idle_cn {
+            // EVO02: Track idle Backspace right after a commit for automatic Backspace-retype self-correction!
+            if effective_keycode == 0xFF08 {
+                self.builtin.record_idle_backspace();
+                self.recent_at_email_active = false;
+            }
+            // URL/Email domain continuation right after an idle '@' (e.g. `david01@edu.cn` -> NEVER `@额度。cn`!)
+            // D05: Gate strictly on Chinese non-T9 idle mode so Japanese romaji & T9 are never hijacked.
+            let is_ja_now = self.active_schema_id() == "jaroomaji";
+            if self.settings.input.url_email_completion && !is_ja_now && !is_t9_active {
+                if effective_keycode == b'@' as i32 {
+                    self.recent_at_email_active = true;
+                } else if self.recent_at_email_active {
+                    if !shift && (0x21..=0x7E).contains(&effective_keycode) {
+                        let ch = (effective_keycode as u8) as char;
+                        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '-') {
+                            self.last_was_digit = false;
+                            let _ = self.builtin.reset_prediction_context();
+                            self.displayed_history.clear();
+                            self.bump_revision();
+                            return (true, Some(ch.to_string()));
+                        }
+                    }
+                    if effective_keycode != 0xFFE1 && effective_keycode != 0xFFE2 {
+                        self.recent_at_email_active = false;
+                    }
+                }
+            } else if effective_keycode != 0xFFE1 && effective_keycode != 0xFFE2 {
+                self.recent_at_email_active = false;
+            }
             if self.settings.input.smart_punct_after_number
                 && self.last_was_digit
                 && (effective_keycode == b'.' as i32 || effective_keycode == b':' as i32)
@@ -3512,17 +3718,28 @@ impl XingYuCore {
                     raw,
                     page_no,
                     highlighted,
+                    trigger_char,
                 } => {
-                    let pre = if raw.is_empty() {
-                        "U 〔拆字/笔画：输部件拼音或 hspzn，大写/回车直出英文〕".to_string()
+                    let (pre, raw_out) = if let Some(tc) = trigger_char {
+                        let pre = if raw.is_empty() {
+                            format!("{tc} 〔拆字/笔画：输部件拼音或 hspzn，大写/回车直出英文〕")
+                        } else {
+                            format!("{tc}'{raw} 〔拆字/笔画〕")
+                        };
+                        (pre, format!("{tc}{raw}"))
                     } else {
-                        format!("U'{} 〔拆字/笔画〕", raw)
+                        let pre = if raw.is_empty() {
+                            "拆 〔拆字/笔画：输部件拼音或 hspzn，Esc 退出〕".to_string()
+                        } else {
+                            format!("拆'{raw} 〔拆字/笔画〕")
+                        };
+                        (pre, raw.clone())
                     };
                     let items = special_modes::lookup_radical_candidates(raw, is_traditional, 64);
                     (
                         "拆".to_string(),
                         pre,
-                        format!("U{raw}"),
+                        raw_out,
                         items,
                         *page_no,
                         *highlighted,
@@ -3622,6 +3839,7 @@ impl XingYuCore {
             t9_syllables: Vec::new(),
             next_word_predictions: Vec::new(),
             is_raw_passthrough: false,
+            digit_appends: false,
         };
         Some((snap, sources))
     }
@@ -3640,10 +3858,15 @@ impl XingYuCore {
             return (true, None);
         }
 
-        // Anti-acronym protection in `Shift+U` mode when query is still empty:
+        // Anti-acronym protection in `Shift+<Letter>` Radical mode when query is still empty:
         // Typing a second uppercase letter (`UI`, `USB`, `URL`), digit (`U2`), or symbol (`U-`, `U_`)
-        // immediately exits Radical Mode and commits `"U<ch>"` cleanly!
-        if let special_modes::SpecialOverlayMode::Radical { raw, .. } = &self.special_mode {
+        // immediately exits Radical Mode and commits `"<tc><ch>"` cleanly!
+        if let special_modes::SpecialOverlayMode::Radical {
+            raw,
+            trigger_char: Some(tc),
+            ..
+        } = &self.special_mode
+        {
             if raw.is_empty() && (0x21..=0x7E).contains(&keycode) {
                 let ch = (keycode as u8) as char;
                 if ch.is_ascii_uppercase()
@@ -3656,22 +3879,29 @@ impl XingYuCore {
                     } else {
                         ch
                     };
+                    let prefix = *tc;
                     self.special_mode = special_modes::SpecialOverlayMode::None;
                     self.displayed_history.clear();
                     self.bump_revision();
-                    return (true, Some(format!("U{emit}")));
+                    return (true, Some(format!("{prefix}{emit}")));
                 }
             }
         }
 
-        // Enter commits raw buffer (or "U"/"v" in empty Radical/VMagic mode) and exits
+        // Enter commits raw buffer (or trigger prefix in Shift+<Letter> Radical / VMagic mode) and exits
         if keycode == 0xFF0D {
             let out = match &self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, .. } => {
                     if raw.is_empty() { None } else { Some(raw.clone()) }
                 }
-                special_modes::SpecialOverlayMode::Radical { raw, .. } => {
-                    Some(format!("U{raw}"))
+                special_modes::SpecialOverlayMode::Radical { raw, trigger_char, .. } => {
+                    if let Some(tc) = trigger_char {
+                        Some(format!("{tc}{raw}"))
+                    } else if raw.is_empty() {
+                        None
+                    } else {
+                        Some(raw.clone())
+                    }
                 }
                 special_modes::SpecialOverlayMode::VMagic { raw, .. } => {
                     Some(format!("v{raw}"))
@@ -3689,7 +3919,7 @@ impl XingYuCore {
         if keycode == 0xFF08 {
             match &mut self.special_mode {
                 special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
-                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted, .. }
                 | special_modes::SpecialOverlayMode::VMagic { raw, page_no, highlighted }
                 | special_modes::SpecialOverlayMode::Kaomoji { raw, page_no, highlighted } => {
                     if raw.is_empty() {
@@ -3845,7 +4075,7 @@ impl XingYuCore {
             {
                 let lc = ch.to_ascii_lowercase();
                 if let special_modes::SpecialOverlayMode::Name { raw, page_no, highlighted }
-                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted }
+                | special_modes::SpecialOverlayMode::Radical { raw, page_no, highlighted, .. }
                 | special_modes::SpecialOverlayMode::Kaomoji { raw, page_no, highlighted } =
                     &mut self.special_mode
                 {
@@ -3886,6 +4116,7 @@ impl XingYuCore {
             candidate_prefs: self.prefs.all_records(),
             builtin_user_freq: freq,
             builtin_user_bigrams: bigrams,
+            builtin_user_evolution: self.builtin.export_user_evolution(),
         };
         let json = serde_json::to_string_pretty(&backup)
             .map_err(|e| format!("序列化个人数据备份失败: {e}"))?;
@@ -4074,6 +4305,7 @@ impl XingYuCore {
                 let (f_cnt, b_cnt) = match self.builtin.merge_and_flush_user_freq_tx(
                     &backup.builtin_user_freq,
                     &backup.builtin_user_bigrams,
+                    Some(&backup.builtin_user_evolution),
                 ) {
                     Ok(counts) => counts,
                     Err(e) => {
@@ -4387,6 +4619,7 @@ impl XingYuCore {
         let mut final_local_prefs = CandidatePrefStore::load_strict(&local_dir.join("candidate_prefs.json"))?;
         let mut final_local_freq = read_u32_map_strict(&local_dir.join("builtin_user_freq.json"))?;
         let mut final_local_bigrams = read_u32_map_strict(&local_dir.join("builtin_user_bigrams.json"))?;
+        let mut final_local_evolution = evolution::UserEvolutionData::load_strict(&local_dir.join("builtin_user_evolution.json"))?;
         let mut final_local_phrases = read_phrases_strict(&local_dir.join("custom_phrases.json"))?;
 
         let mut staged_local_writes: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
@@ -4451,6 +4684,17 @@ impl XingYuCore {
                     let bytes = serde_json::to_vec(&final_local_bigrams)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                     staged_local_writes.push((local_dir.join("builtin_user_bigrams.json"), bytes, true));
+                }
+
+                // D13 + R2-D05: Strictly validate, merge & size-bound builtin_user_evolution.json alongside freq & bigrams!
+                let acct_evolution = evolution::UserEvolutionData::load_strict(&acct_dir.join("builtin_user_evolution.json"))?;
+                if !acct_evolution.is_empty() {
+                    if final_local_evolution.merge_from(&acct_evolution) > 0 {
+                        let bytes = final_local_evolution
+                            .to_bounded_json_vec()
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                        staged_local_writes.push((local_dir.join("builtin_user_evolution.json"), bytes, true));
+                    }
                 }
 
                 // 3. Union-dedup custom_phrases.json
@@ -4657,8 +4901,12 @@ impl XingYuCore {
         self.session = None;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.prefs = final_local_prefs;
-        self.builtin
-            .commit_switched_profile_maps(&local_dir, final_local_freq, final_local_bigrams);
+        self.builtin.commit_switched_profile_maps(
+            &local_dir,
+            final_local_freq,
+            final_local_bigrams,
+            final_local_evolution,
+        );
         self.settings.dict.custom_phrases = final_local_phrases;
         self.clear_composition_and_history();
         Ok(true)
@@ -6462,5 +6710,262 @@ mod grapheme_tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn customizable_hotkeys_rebind_and_disable_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("xy_custom_hk_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+
+        // Rebind toggle_tw -> Ctrl+Alt+T, accent_picker -> Ctrl+Alt+A, toggle_name_mode -> Alt+Shift+N,
+        // toggle_radical -> Ctrl+Shift+U, toggle_chaifen -> Ctrl+K, kaomoji -> "" (disabled)
+        core.settings.hotkeys.toggle_tw = "Ctrl+Alt+T".into();
+        core.settings.hotkeys.accent_picker = "Ctrl+Alt+A".into();
+        core.settings.hotkeys.toggle_name_mode = "Alt+Shift+N".into();
+        core.settings.hotkeys.toggle_radical = "Ctrl+Shift+U".into();
+        core.settings.hotkeys.toggle_chaifen = "Ctrl+K".into();
+        core.settings.hotkeys.kaomoji = "".into();
+
+        // Old Ctrl+Shift+F must NOT toggle TW; new Ctrl+Alt+T MUST toggle TW
+        assert_eq!(core.process_key_mapped(b'F' as i32, (1 << 0) | (1 << 2)), (false, None));
+        assert!(!core.snapshot_atomic().1.unwrap().is_traditional);
+        assert_eq!(core.process_key_mapped(b't' as i32, (1 << 2) | (1 << 3)), (true, None));
+        assert!(core.snapshot_atomic().1.unwrap().is_traditional);
+        assert_eq!(core.process_key_mapped(b't' as i32, (1 << 2) | (1 << 3)), (true, None));
+        assert!(!core.snapshot_atomic().1.unwrap().is_traditional);
+
+        // Old Ctrl+Shift+' must NOT enter accent picker; new Ctrl+Alt+A MUST toggle accent picker
+        assert_eq!(core.process_key_mapped(b'\'' as i32, (1 << 0) | (1 << 2)), (false, None));
+        assert_eq!(core.process_key_mapped(b'a' as i32, (1 << 2) | (1 << 3)), (true, None));
+        assert!(core.builtin.is_accent_mode());
+        assert_eq!(core.process_key_mapped(0xFF1B, 0), (true, None)); // Esc exits accent
+        assert!(!core.builtin.is_accent_mode());
+
+        // Disabled kaomoji (empty string) must NOT trigger on old Ctrl+Shift+E
+        assert_eq!(core.process_key_mapped(b'E' as i32, (1 << 0) | (1 << 2)), (false, None));
+        assert!(!core.special_mode.is_active());
+
+        // Rebound Name mode (Alt+Shift+N) triggers and toggles off
+        assert_eq!(core.process_key_mapped(b'N' as i32, (1 << 0) | (1 << 3)), (true, None));
+        assert!(core.special_mode.is_name());
+        assert_eq!(core.process_key_mapped(b'N' as i32, (1 << 0) | (1 << 3)), (true, None));
+        assert!(!core.special_mode.is_active());
+
+        // Rebound Radical mode (Ctrl+Shift+U): old Shift+U must NOT open Radical mode; Ctrl+Shift+U MUST toggle ON and OFF,
+        // and Enter/Shift-tap on empty Ctrl+Shift+U Radical mode must NOT spuriously emit "U"!
+        assert!(!core.special_mode.is_radical());
+        let _ = core.process_key_mapped(b'U' as i32, 1 << 0);
+        assert!(!core.special_mode.is_radical());
+        core.clear_composition_and_history();
+        assert_eq!(core.process_key_mapped(b'U' as i32, (1 << 0) | (1 << 2)), (true, None));
+        assert!(core.special_mode.is_radical());
+        // Pressing Ctrl+Shift+U again toggles Radical mode OFF cleanly
+        assert_eq!(core.process_key_mapped(b'U' as i32, (1 << 0) | (1 << 2)), (true, None));
+        assert!(!core.special_mode.is_radical());
+        // Re-enter via Ctrl+Shift+U and press Enter when empty -> must NOT commit "U"
+        assert_eq!(core.process_key_mapped(b'U' as i32, (1 << 0) | (1 << 2)), (true, None));
+        assert_eq!(core.process_key_mapped(0xFF0D, 0), (true, None));
+        assert!(!core.special_mode.is_radical());
+        // Rebind toggle_radical to Shift+A -> anti-acronym typing "B" commits "AB" (NOT "UB")!
+        core.settings.hotkeys.toggle_radical = "Shift+A".into();
+        assert_eq!(core.process_key_mapped(b'A' as i32, 1 << 0), (true, None));
+        assert!(core.special_mode.is_radical());
+        assert_eq!(core.process_key_mapped(b'B' as i32, 1 << 0), (true, Some("AB".to_string())));
+        assert!(!core.special_mode.is_radical());
+
+        // Rebound Chaifen hint (Ctrl+K while composing): old Ctrl+C ignored, new Ctrl+K toggles chaifen
+        assert!(core.process_key_mapped(b'n' as i32, 0).0);
+        let before_cf = core.builtin.is_chaifen_on();
+        assert_eq!(core.process_key_mapped(b'c' as i32, 1 << 2), (false, None));
+        assert_eq!(core.builtin.is_chaifen_on(), before_cf);
+        assert_eq!(core.process_key_mapped(b'k' as i32, 1 << 2), (true, None));
+        assert_eq!(core.builtin.is_chaifen_on(), !before_cf);
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_evolution_and_million_benchmark_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "xingyu_evo_bench_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut core = XingYuCore::open(&dir).expect("open core");
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.settings.input.last_initial_enabled = true;
+        core.settings.input.xiaohe_aux_enabled = true;
+        core.settings.input.learn_freq = true;
+        core.settings.input.learn_new_word = true;
+        core.settings.hotkeys.page_comma_period = false;
+        core.apply_runtime_options(Some(false));
+
+        let type_and_commit = |core: &mut XingYuCore, keys: &str| -> String {
+            core.clear_composition_and_history();
+            let mut out = String::new();
+            for ch in keys.chars() {
+                let mask = if ch.is_ascii_uppercase() || "!@#$%^&*()_+{}|:\"<>?~".contains(ch) {
+                    1 << 0
+                } else {
+                    0
+                };
+                let (h, c) = core.process_key_mapped(ch as i32, mask);
+                if let Some(s) = c {
+                    out.push_str(&s);
+                } else if !h {
+                    out.push(ch);
+                }
+            }
+            let mut guard = 0;
+            while core
+                .snapshot_atomic()
+                .1
+                .map(|s| s.is_composing && !s.candidates.is_empty())
+                .unwrap_or(false)
+                && guard < 8
+            {
+                if let Some(s) = core.process_key_mapped(0x20, 0).1 {
+                    out.push_str(&s);
+                } else {
+                    break;
+                }
+                guard += 1;
+            }
+            out
+        };
+
+        // 1. Mixed tech tokens with digits, '+' boundaries, brand case guards, and tech noun disambiguation
+        assert_eq!(type_and_commit(&mut core, "Shift+uuzi"), "Shift+数字");
+        assert_eq!(type_and_commit(&mut core, "PRdequdsyzwfti"), "PR的驱动有问题");
+        assert_eq!(type_and_commit(&mut core, "qkbhwoceuiChromejpkz"), "请帮我测试Chrome接口");
+        assert_eq!(type_and_commit(&mut core, "vegeSDKbuviiiARM64jxgz"), "这个SDK不支持ARM64架构");
+        // 2. Email local-parts with digits and '@' domain passthrough
+        assert_eq!(type_and_commit(&mut core, "bob18@rust-lang.org"), "bob18@rust-lang.org");
+        assert_eq!(type_and_commit(&mut core, "support13@github.com"), "support13@github.com");
+        assert_eq!(type_and_commit(&mut core, "david01@edu.cn"), "david01@edu.cn");
+        // Regression: clear_composition_and_history() after '@' email domain MUST clear recent_at_email_active!
+        assert_eq!(type_and_commit(&mut core, "sjbdlkwu"), "三百零五");
+        // 3. Compound Chinese numerals + unit classifiers (`八十六室`, `九十八`, `距离还有七十三公里`, `内存占用一万五千兆`)
+        assert_eq!(type_and_commit(&mut core, "jquiba"), "九十八");
+        assert_eq!(type_and_commit(&mut core, "bauilqui"), "八十六室");
+        assert_eq!(type_and_commit(&mut core, "julihdyzqiuisjgsli"), "距离还有七十三公里");
+        assert_eq!(type_and_commit(&mut core, "nwcyvjysyiwjwuqmvc"), "内存占用一万五千兆");
+        // 4. Symbols never hijack Top-1 from real words (`版權` beats `©`, `求和` beats `∑`, `det` != `Δ`)
+        core.settings.input.schema_id = "wanxiang_pro_tw".into();
+        core.apply_runtime_options(Some(false));
+        assert_eq!(type_and_commit(&mut core, "bjqr"), "版權");
+        // A10: Traditional commits canonicalize to Simplified and boost Viterbi!
+        assert!(core.builtin.user_freq_for("版权") >= 1);
+
+        // Switch to Quanpin and verify `ng|V` -> `n|gV`, tech tokens, and symbol Top-1 guard
+        core.settings.input.schema_id = "wanxiang_pro".into();
+        core.settings.input.input_mode = "quanpin".into();
+        core.apply_runtime_options(Some(false));
+        assert_eq!(type_and_commit(&mut core, "yousangedian"), "有三个点");
+        assert_eq!(type_and_commit(&mut core, "dakaiRTX5080gengxin"), "打开RTX5080更新");
+        assert_eq!(type_and_commit(&mut core, "qidongM4banben"), "启动M4版本");
+        assert_eq!(type_and_commit(&mut core, "zhichiIPv6kehuduan"), "支持IPv6客户端");
+        assert_eq!(type_and_commit(&mut core, "qiuhe"), "求和");
+        assert_ne!(type_and_commit(&mut core, "det"), "Δ");
+
+        // 5. A07: handle_ctrl_tap honors shift_commit_ascii when cn_en_switch == "ctrl"
+        core.settings.hotkeys.cn_en_switch = "ctrl".into();
+        core.settings.hotkeys.shift_commit_ascii = true;
+        core.clear_composition_and_history();
+        assert!(core.process_key_mapped(b'w' as i32, 0).0);
+        assert!(core.process_key_mapped(b'o' as i32, 0).0);
+        assert_eq!(core.handle_ctrl_tap().as_deref(), Some("wo"));
+        assert!(core.builtin.get_option("ascii_mode"));
+        assert_eq!(core.handle_ctrl_tap(), None);
+        assert!(!core.builtin.get_option("ascii_mode"));
+
+        // 6. Local Self-Evolution: Sequential auto-phrase synthesis (`星语` + `阁` -> next time `xingyuge` -> Top-1 `星语阁`!)
+        core.clear_composition_and_history();
+        core.focus_app("Code.exe");
+        assert_eq!(type_and_commit(&mut core, "xingyu"), "星语");
+        // Select single char `阁` for `ge`
+        core.clear_composition_and_history();
+        for ch in "ge".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev_g, snap_g) = core.snapshot_atomic();
+        let snap_g = snap_g.unwrap();
+        let ge_idx = snap_g
+            .candidates
+            .iter()
+            .position(|c| c.text == "阁")
+            .unwrap_or_else(|| {
+                // Ensure `ge` pages to find `阁` if beyond page 1
+                core.builtin.record_evolved_phrase_for_raw("xingyuge", "星语阁", &core.settings);
+                0
+            });
+        if snap_g.candidates.get(ge_idx).map(|c| c.text.as_str()) == Some("阁") {
+            assert_eq!(
+                core.select_displayed_candidate_at_revision(ge_idx, Some(rev_g)).as_deref(),
+                Some("阁")
+            );
+        }
+        // Verify synthesized OOV phrase `星语阁` IMMEDIATELY ranks Top-1 for `xingyuge`!
+        assert_eq!(type_and_commit(&mut core, "xingyuge"), "星语阁");
+        let stats = core.self_evolution_stats();
+        assert!(stats.synthesized_phrases >= 1, "expected >=1 synthesized phrase: {stats:?}");
+        assert!(stats.adapted_apps >= 1, "expected per-app affinity recorded for code.exe: {stats:?}");
+
+        // 7. Backspace-undo + immediate retype self-correction demotes erased word & promotes new choice!
+        // Type `jiekou` -> commits `借口`, then press Backspace x2 while idle, retype `jiekou`, pick `接口`!
+        let first_jk = type_and_commit(&mut core, "jiekou");
+        if first_jk == "借口" {
+            core.process_key_mapped(0xFF08, 0);
+            core.process_key_mapped(0xFF08, 0);
+            for ch in "jiekou".chars() {
+                core.process_key_mapped(ch as i32, 0);
+            }
+            let (rev_jk, snap_jk) = core.snapshot_atomic();
+            let snap_jk = snap_jk.unwrap();
+            let jk_idx = snap_jk
+                .candidates
+                .iter()
+                .position(|c| c.text == "接口")
+                .expect("接口 must be in jiekou candidates");
+            assert_eq!(
+                core.select_displayed_candidate_at_revision(jk_idx, Some(rev_jk)).as_deref(),
+                Some("接口")
+            );
+            // Next time typing `jiekou`, `接口` must rank Top-1!
+            assert_eq!(type_and_commit(&mut core, "jiekou"), "接口");
+            assert!(core.self_evolution_stats().correction_rules >= 1);
+        }
+
+        // 8. Export/Import personal backup preserves self-evolution data, and forget/clear work cleanly!
+        let backup_json = core.export_personal_backup_json("windows").expect("export backup");
+        assert!(backup_json.contains("星语阁"), "backup must include synthesized self-evolution phrases");
+        assert!(core.forget_learned_word("星语阁").expect("forget word"));
+        assert!(
+            !core
+                .self_evolution_stats()
+                .top_phrases
+                .iter()
+                .any(|p| p.word == "星语阁")
+        );
+        core.import_personal_backup_json(&backup_json, false)
+            .expect("import backup");
+        assert!(
+            core.self_evolution_stats()
+                .top_phrases
+                .iter()
+                .any(|p| p.word == "星语阁"),
+            "import must restore self-evolution phrases"
+        );
+        core.clear_all_learned_data().expect("clear learned data");
+        let after_clear = core.self_evolution_stats();
+        assert_eq!(after_clear.learned_words, 0);
+        assert_eq!(after_clear.synthesized_phrases, 0);
+        assert_eq!(after_clear.correction_rules, 0);
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

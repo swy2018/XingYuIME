@@ -35,7 +35,11 @@ char* xingyu_remove_extra_dict(XingYuHandle* handle, const char* dict_id);
 uint64_t xingyu_get_state_revision(XingYuHandle* handle);
 char* xingyu_focus_app(XingYuHandle* handle, const char* process_name_utf8);
 char* xingyu_shift_tap(XingYuHandle* handle);
+char* xingyu_ctrl_tap(XingYuHandle* handle);
 char* xingyu_toggle_mode(XingYuHandle* handle, unsigned int mode_cmd);
+char* xingyu_get_self_evolution_stats_json(XingYuHandle* handle);
+char* xingyu_forget_learned_word(XingYuHandle* handle, const char* word_utf8);
+char* xingyu_clear_learned_data(XingYuHandle* handle);
 
 char* xingyu_process_key(XingYuHandle* handle, int keycode, int mask);
 char* xingyu_process_key_ex(XingYuHandle* handle, int keycode, int mask, int sensitive);

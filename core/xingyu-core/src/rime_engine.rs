@@ -132,6 +132,8 @@ pub struct CompositionSnapshot {
     /// Authoritative core gate: true when active buffer is a literal URL/email/domain/identifier passthrough.
     #[serde(default)]
     pub is_raw_passthrough: bool,
+    #[serde(default)]
+    pub digit_appends: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -926,19 +928,10 @@ impl RimeEngine {
     pub fn process_key(&mut self, keycode: i32, mask: i32) -> (bool, Option<String>) {
         let is_release = (mask & (1 << 30)) != 0;
         let ctrl = (mask & (1 << 2)) != 0;
-        let shift = (mask & (1 << 0)) != 0;
+        let _shift = (mask & (1 << 0)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
-        if !is_release && ctrl && shift && !alt && (keycode == 0x27 || keycode == 0x22) {
-            self.accent_restore_ascii = self.get_option("ascii_mode");
-            if self.accent_restore_ascii {
-                self.set_option("ascii_mode", false);
-            }
-            self.accent_mode = true;
-            self.accent_filter = None;
-            return (true, None);
-        }
-
+        // Accent picker hotkey is dispatched centrally by XingYuCore::process_key_mapped (settings.hotkeys.accent_picker)
         if self.accent_mode {
             if is_release {
                 return (true, None);
@@ -1244,6 +1237,7 @@ impl RimeEngine {
                     t9_syllables: Vec::new(),
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
+                    digit_appends: false,
                 },
                 Vec::new(),
                 "123456789".into(),
@@ -1320,6 +1314,7 @@ impl RimeEngine {
                     t9_syllables: Vec::new(),
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
+                    digit_appends: false,
                 },
                 sources,
                 "123456789".to_string(),
@@ -1496,6 +1491,7 @@ impl RimeEngine {
                 t9_syllables: Vec::new(),
                 next_word_predictions: Vec::new(),
                 is_raw_passthrough,
+                digit_appends: is_raw_passthrough,
             },
             displayed_sources,
             select_keys,

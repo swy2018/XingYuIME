@@ -31,6 +31,56 @@ inline std::wstring GetLegacySessionStateShmName() {
     return L"Local\\XingYuIME_State_v2_S" + std::to_wstring(sid);
 }
 
+// Per-session read-only TSF Core generation page (written by XingYuServer on startup/upgrade,
+// read-only <5ns by permanent XingYuTSF.dll Shim to trigger zero-restart in-process Core hot-swap)
+inline std::wstring GetSessionCoreGenShmName() {
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    return L"Local\\XingYuIME_CoreGen_v1_S" + std::to_wstring(sid);
+}
+
+inline constexpr uint32_t kCoreGenShmVersion = 1;
+
+struct SharedCoreGeneration {
+    uint32_t version;           // kCoreGenShmVersion (1)
+    volatile LONG seqlock;      // even = stable, odd = writing
+    volatile LONG core_gen;     // monotonically bumped on server startup / core swap
+    volatile LONG active_hash;  // FNV-1a 32-bit hash of active core DLL pointer files
+};
+static_assert(sizeof(SharedCoreGeneration) == 16, "SharedCoreGeneration ABI must match identically across x86 and x64");
+
+// Per-session read-only customizable hotkey table (written by XingYuServer on startup & settings reload,
+// read-only <5ns by XingYuTSFCore in ShouldEatKeyDown with zero IPC on the keystroke hot path)
+inline std::wstring GetSessionHotkeysShmName() {
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    return L"Local\\XingYuIME_Hotkeys_v1_S" + std::to_wstring(sid);
+}
+
+inline constexpr uint32_t kHotkeysShmVersion = 1;
+inline constexpr uint32_t kMaxSharedHotkeys = 12;
+
+inline constexpr uint32_t kHkVkMask = 0xFFFFu;
+inline constexpr uint32_t kHkModCtrl = 1u << 16;
+inline constexpr uint32_t kHkModShift = 1u << 17;
+inline constexpr uint32_t kHkModAlt = 1u << 18;
+inline constexpr uint32_t kHkScopeShift = 19;
+inline constexpr uint32_t kHkScopeMask = 0x7u << kHkScopeShift;
+inline constexpr uint32_t kHkScopeGlobal = 0u;
+inline constexpr uint32_t kHkScopeComposing = 1u;
+inline constexpr uint32_t kHkScopeIdleChinese = 2u;
+inline constexpr uint32_t kHkScopeComposingChinese = 3u;
+inline constexpr uint32_t kHkFlagAiTrigger = 1u << 22;
+
+struct SharedHotkeyTable {
+    uint32_t version;           // kHotkeysShmVersion (1)
+    volatile LONG seqlock;      // even = stable, odd = writing
+    volatile LONG count;        // 0..kMaxSharedHotkeys
+    volatile LONG reserved;     // 0
+    uint32_t entries[kMaxSharedHotkeys];
+};
+static_assert(sizeof(SharedHotkeyTable) == 64, "SharedHotkeyTable ABI must match identically across x86 and x64");
+
 struct SharedImeStateV2 {
     uint32_t version;
     volatile LONG seqlock;          // even = stable, odd = write in progress (IPC02 seqlock)
@@ -74,6 +124,8 @@ enum class MsgType : uint32_t {
     FlushUserFreq = 18,      // APP01-B: Synchronously flush unflushed user_freq & bigrams to disk
     GracefulShutdown = 19,   // WIN02-E: Flush user_freq & bigrams synchronously and request clean server exit
     ShowTrayMenu = 20,       // Right-click menu on Windows taskbar 中/英 LangBar icon (payload: PointPayload)
+    CtrlTap = 21,            // A07: dedicated Ctrl tap CN/EN toggle (respects shift_commit_ascii)
+    ReplaceUserFreq = 22,    // Replace in-memory user_freq/bigrams/evolution strictly from disk after Studio forget/clear
 };
 
 enum class UiPolicy : uint32_t {
@@ -106,6 +158,7 @@ inline constexpr uint32_t kRespFlagCapKeyWithCaret = 1u << 13;  // F09: Server a
 inline constexpr uint32_t kRespFlagNoInlinePreedit = 1u << 14;  // WIN01: Focused process is in app_compat.non_inline_apps -> disable host inline composition
 inline constexpr uint32_t kRespFlagSmartPunctNum = 1u << 15;    // BUG-WIN-DIG: Pass half-width '.' / ':' straight through after idle digits
 inline constexpr uint32_t kRespFlagMixedUpperStart = 1u << 16;  // BUG-MIX-01: Builtin engine accepts idle Shift+A..Z for mixed CN+EN / tech tokens
+inline constexpr uint32_t kRespFlagRadicalMode = 1u << 17;      // R2-01: Active Radical overlay mode (allows non-plain-Shift toggle_radical to toggle off)
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode

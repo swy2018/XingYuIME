@@ -1,6 +1,6 @@
 # 星语输入法隐私政策 / XingYu IME Privacy Policy
 
-*最后更新 / Last Updated: 2026-12-29*
+*最后更新 / Last Updated: 2026-12-31*
 
 ## 中文声明
 
@@ -8,7 +8,7 @@
 
 1. **零遥测与零第三方追踪**
    - 本软件不包含任何广告 SDK、统计分析 SDK、崩溃上报追踪器或用户行为埋点。
-   - 所有日常打字功能——包括全拼、8 套双拼方案、完整日语输入、台湾繁体转换、欧洲变音字母、符号/Emoji/国旗候选与本地词频记忆——均在您的设备本地 100% 离线运行。
+   - 所有日常打字功能——包括全拼、8 套双拼方案、完整日语输入、台湾繁体转换、欧洲变音字母、符号/Emoji/国旗候选、本地词频记忆与 **100% 本地离线自我进化**（自动新词合成、退格纠错降权与分应用领域亲和度，内置严格纯中文隐私清洗器，拒绝保存任何 ASCII/数字/密码/密钥/手机号/邮箱/网址，且可在各端设置中随时查看、单条遗忘或一键清空）——均在您的设备本地 100% 离线运行。
 2. **个人词库纯本地存储与 Apple 原生 iCloud 同步**
    - **Windows、macOS 与 Android 端**：您的个人学习词频、二元联想记忆、置顶/排序/删词偏好、皮肤外观与自定义短语 **100% 仅保存在本机**，无任何在线注册、登录或第三方账号同步功能；公开开源仓库中不包含任何个人词库或用户数据。
    - **iPhone 与 iPad 端（App Store 版）**：在您登录个人 Apple 账户并开启系统 iCloud 时，宿主应用默认通过 Apple 官方原生 **iCloud 键值存储（`NSUbiquitousKeyValueStore`）** 在您本人的 iPhone 与 iPad 间自动同步输入方案/外观设置（严格剔除本机 AI 开关、接口地址与密钥）、置顶/删词偏好、自定义短语（缩写与短语文本，受「同步偏好与短语」开关控制）与学习词频，**无需注册任何星语账号或密码，数据不经过任何第三方服务器**；您可随时在宿主应用内单独关闭任一同步项。未登录 iCloud 或关闭同步时完全离线运行于本机。
@@ -35,7 +35,7 @@
 
 **XingYu IME is a trilingual (Chinese / English / Japanese) cross-platform input method (free & open-source under Apache-2.0 on Windows, macOS, and Android; distributed as a one-time paid app on the Apple App Store for iPhone & iPad) built with zero telemetry, zero ads, and offline-first privacy across all platforms.**
 
-1. **Zero Telemetry & Offline-First Core**: XingYu IME contains no analytics, advertising SDKs, crash trackers, or background keystroke logging. All typing—Quanpin, 8 Shuangpin schemes, full Japanese Romaji/Kana, Taiwan Traditional conversion, accented European letters, emoji/flag candidates, and local frequency learning—runs 100% locally on-device.
+1. **Zero Telemetry & Offline-First Core**: XingYu IME contains no analytics, advertising SDKs, crash trackers, or background keystroke logging. All typing—Quanpin, 8 Shuangpin schemes, full Japanese Romaji/Kana, Taiwan Traditional conversion, accented European letters, emoji/flag candidates, local frequency learning, and the **100% local offline Self-Evolution Engine** (auto-phrase synthesis, backspace-retype correction, and bounded per-app affinity, strictly scrubbed to pure CJK with zero ASCII/digits/passwords/tokens/phones/emails persisted, and fully inspectable/forgettable/clearable in Settings on every platform)—runs 100% locally on-device.
 2. **Local-Only Personal Storage & Native Apple iCloud Sync (Apple Account Required, No XingYu Account)**:
    - **Windows, macOS, and Android**: Your learned word frequencies, bigram predictions, pinned/deleted candidate preferences, themes, and personal custom phrases are stored **100% locally on your device** with no online login, registration, or third-party sync account. Zero personal dictionaries are included in the public repository.
    - **iPhone & iPad (App Store Edition)**: When signed into your system Apple Account (iCloud) on your Apple devices, the Host App uses Apple's native **iCloud Key-Value Storage (`NSUbiquitousKeyValueStore`)** by default (individually toggleable in Settings) to sync input schemes/themes (strictly excluding local AI toggles, endpoints, and API tokens), pin/delete preferences, custom phrases (abbreviation and phrase text, governed by the "Sync Preferences & Phrases" toggle), and learned frequencies directly between your own iPhone and iPad — **no separate XingYu account or XingYu password, and no third-party server**. Works 100% offline whenever iCloud is unavailable or disabled.

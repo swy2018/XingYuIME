@@ -19,6 +19,11 @@ struct CandidateView {
     bool is_ai = false;
     bool is_pinned = false;
     bool is_radical = false;
+    bool is_native = true;
+    bool is_ja_convert = false;
+    int native_rank = 0;
+    std::string prev_word_utf8;
+    std::string next_word_utf8;
 };
 
 struct VisualTheme {
@@ -83,8 +88,9 @@ struct RenderState {
 };
 
 struct HoverActionEvent {
-    std::string action; // "pin" | "delete" | "up" | "down" | "reset"
+    std::string action; // "pin" | "clear_word" | "delete" | "up" | "down" | "reset"
     int candidate_index = 0;
+    int native_rank = 0;
     uint32_t rendered_revision = 0;
     std::string schema_id;
     std::string raw_input;
@@ -171,6 +177,7 @@ private:
     enum class PressKind { None, Candidate, Pill, SettingsBtn };
     PressKind press_kind_ = PressKind::None;
     int press_cand_idx_ = -1;
+    int press_native_rank_ = 0;
     uint32_t press_rev_ = 0;
     std::string press_action_;
     std::string press_schema_id_;

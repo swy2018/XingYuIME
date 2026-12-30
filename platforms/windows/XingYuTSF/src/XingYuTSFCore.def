@@ -1,0 +1,3 @@
+LIBRARY XingYuTSFCore
+EXPORTS
+    XingYuCore_GetApi   PRIVATE

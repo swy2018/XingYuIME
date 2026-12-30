@@ -116,7 +116,7 @@ fn reload_extra_dicts_off_lock_ex(
         if live_sig == loaded_sig {
             return ReloadExtraOutcome::Applied;
         }
-        let (built_sig, by_full_py, by_joined, stats) =
+        let (built_sig, store, stats) =
             match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                 &data_dir,
                 use_ext,
@@ -144,9 +144,7 @@ fn reload_extra_dicts_off_lock_ex(
             if current_sig != built_sig {
                 None
             } else {
-                let old = core
-                    .builtin
-                    .swap_extra_dict_maps(built_sig, by_full_py, by_joined, stats);
+                let old = core.builtin.swap_extra_dict_maps(built_sig, store, stats);
                 core.clamp_builtin_page();
                 core.clear_displayed_history();
                 core.bump_revision();
@@ -554,6 +552,92 @@ pub extern "C" fn xingyu_shift_tap(handle: *mut XingYuHandle) -> *mut c_char {
             cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
             snapshot: snap,
         })
+    })
+}
+
+/// A07: Ctrl-tap CN/EN handler honoring `shift_commit_ascii` when `cn_en_switch == "ctrl"`.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_ctrl_tap(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        let commit = core.handle_ctrl_tap();
+        let (rev, snap) = core.snapshot_atomic();
+        to_c_json(&KeyReply {
+            handled: true,
+            commit,
+            revision: rev,
+            shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+            cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+            snapshot: snap,
+        })
+    })
+}
+
+/// A21: Returns JSON summary of local self-evolution state (word count, bigrams, synthesized phrases, corrections, adapted apps).
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_get_self_evolution_stats_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        to_c_json(&core.self_evolution_stats())
+    })
+}
+
+/// A21: Forget a single learned word across user_freq, user_bigrams, and self-evolution tables.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_forget_learned_word(
+    handle: *mut XingYuHandle,
+    word_utf8: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "invalid handle" }));
+        };
+        let Ok(mut core) = arc.lock() else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "lock poisoned" }));
+        };
+        if core.closed {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "closed" }));
+        }
+        match core.forget_learned_word(cstr_arg(word_utf8)) {
+            Ok(removed) => to_c_json(&serde_json::json!({ "ok": true, "removed": removed })),
+            Err(e) => to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+        }
+    })
+}
+
+/// A21: Clear all local self-evolution, word frequency, and bigram learning data for the active profile.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_clear_learned_data(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "invalid handle" }));
+        };
+        let Ok(mut core) = arc.lock() else {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "lock poisoned" }));
+        };
+        if core.closed {
+            return to_c_json(&serde_json::json!({ "ok": false, "error": "closed" }));
+        }
+        match core.clear_all_learned_data() {
+            Ok(()) => to_c_json(&serde_json::json!({ "ok": true })),
+            Err(e) => to_c_json(&serde_json::json!({ "ok": false, "error": e })),
+        }
     })
 }
 
@@ -2521,12 +2605,9 @@ fn commit_and_load_dict_ffi(
                     match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                         data_dir, u_ext, &en_ids,
                     ) {
-                        Ok((sig, by_py, by_joined, stats)) => {
+                        Ok((sig, store, stats)) => {
                             enum RbSwap {
-                                Done(Option<(
-                                    std::collections::HashMap<String, Vec<(String, u32)>>,
-                                    std::collections::HashMap<String, Vec<(String, u32)>>,
-                                )>),
+                                Done(Option<xingyu_core::builtin_engine::ExtraDictStore>),
                                 Retry(bool, Vec<String>),
                                 Err(String),
                             }
@@ -2550,7 +2631,7 @@ fn commit_and_load_dict_ffi(
                                                     core.extra_dict_epoch =
                                                         core.extra_dict_epoch.wrapping_add(1);
                                                     let o = core.builtin.swap_extra_dict_maps(
-                                                        sig, by_py, by_joined, stats,
+                                                        sig, store, stats,
                                                     );
                                                     core.clamp_builtin_page();
                                                     core.clear_displayed_history();
@@ -2619,7 +2700,7 @@ fn commit_and_load_dict_ffi(
     let mut first_live_opts: Option<(bool, bool, bool, bool, bool)> = None;
     let mut completed = false;
     for attempt in 0..3 {
-        let (built_sig, by_full_py, by_joined, stats) =
+        let (built_sig, store, stats) =
             match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                 data_dir,
                 target_u_ext,
@@ -2636,10 +2717,7 @@ fn commit_and_load_dict_ffi(
             };
 
         enum SwapOutcome {
-            Done(Option<(
-                std::collections::HashMap<String, Vec<(String, u32)>>,
-                std::collections::HashMap<String, Vec<(String, u32)>>,
-            )>),
+            Done(Option<xingyu_core::builtin_engine::ExtraDictStore>),
             RetryDiskChanged(bool, Vec<String>, bool, Option<(bool, bool, bool, bool, bool)>),
             DiskReadErr(String, bool, Option<(bool, bool, bool, bool, bool)>),
             Closed,
@@ -2713,7 +2791,7 @@ fn commit_and_load_dict_ffi(
                                                 status.loaded_entries = if actually_enabled { ld } else { 0 };
                                                 status.truncated = if actually_enabled { tr } else { false };
                                                 let old = core.builtin.swap_extra_dict_maps(
-                                                    built_sig, by_full_py, by_joined, stats,
+                                                    built_sig, store, stats,
                                                 );
                                                 core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
                                                 core.clamp_builtin_page();
@@ -2732,7 +2810,7 @@ fn commit_and_load_dict_ffi(
                                 status.loaded_entries = if actually_enabled { ld } else { 0 };
                                 status.truncated = if actually_enabled { tr } else { false };
                                 let old = core.builtin.swap_extra_dict_maps(
-                                    built_sig, by_full_py, by_joined, stats,
+                                    built_sig, store, stats,
                                 );
                                 core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
                                 core.clamp_builtin_page();
@@ -3120,7 +3198,7 @@ pub extern "C" fn xingyu_remove_extra_dict(
             target_u_ext = disk_u;
             target_en_ids = disk_en;
 
-            let (built_sig, by_py, by_joined, stats) =
+            let (built_sig, store, stats) =
                 match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                     &data_dir,
                     target_u_ext,
@@ -3136,10 +3214,7 @@ pub extern "C" fn xingyu_remove_extra_dict(
                 };
 
             enum RmOutcome {
-                Done(Option<(
-                    HashMap<String, Vec<(String, u32)>>,
-                    HashMap<String, Vec<(String, u32)>>,
-                )>),
+                Done(Option<xingyu_core::builtin_engine::ExtraDictStore>),
                 Retry(bool, Vec<String>),
                 Err(String),
             }
@@ -3182,7 +3257,7 @@ pub extern "C" fn xingyu_remove_extra_dict(
                                                     RmOutcome::Retry(post_u, post_en)
                                                 } else {
                                                     let old = core.builtin.swap_extra_dict_maps(
-                                                        built_sig, by_py, by_joined, stats,
+                                                        built_sig, store, stats,
                                                     );
                                                     core.extra_dict_epoch =
                                                         core.extra_dict_epoch.wrapping_add(1);
@@ -3196,7 +3271,7 @@ pub extern "C" fn xingyu_remove_extra_dict(
                                     }
                                 } else {
                                     let old = core.builtin.swap_extra_dict_maps(
-                                        built_sig, by_py, by_joined, stats,
+                                        built_sig, store, stats,
                                     );
                                     core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
                                     core.clamp_builtin_page();
@@ -3234,8 +3309,7 @@ pub extern "C" fn xingyu_remove_extra_dict(
                     if !core.closed && core.extra_dict_epoch == pre_remove_epoch {
                         let old = core.builtin.swap_extra_dict_maps(
                             String::new(),
-                            HashMap::new(),
-                            HashMap::new(),
+                            xingyu_core::builtin_engine::ExtraDictStore::default(),
                             HashMap::new(),
                         );
                         core.clamp_builtin_page();

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.1.9",
+    [string]$Version = "1.2.0",
     [string]$StagingDir = "",
     [string]$OutputDir = ""
 )
@@ -23,15 +23,19 @@ function Resolve-BuildArtifact([string[]]$Candidates, [string]$Label) {
 
 $ffiDll   = Resolve-BuildArtifact @("$RepoRoot\target\release\xingyu_ffi.dll") "xingyu_ffi.dll"
 $srvExe   = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build\Release\XingYuServer.exe", "$RepoRoot\platforms\windows\build\XingYuServer.exe") "XingYuServer.exe"
-$tsf64    = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build\Release\XingYuTSF.dll", "$RepoRoot\platforms\windows\build\XingYuTSF.dll") "XingYuTSF.dll (x64)"
-$tsf86    = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build_x86\Release\XingYuTSF.dll", "$RepoRoot\platforms\windows\build_x86\XingYuTSF.dll") "XingYuTSF.dll (x86)"
+$tsf64     = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build\Release\XingYuTSF.dll", "$RepoRoot\platforms\windows\build\XingYuTSF.dll") "XingYuTSF.dll (x64)"
+$tsfCore64 = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build\Release\XingYuTSFCore.dll", "$RepoRoot\platforms\windows\build\XingYuTSFCore.dll") "XingYuTSFCore.dll (x64)"
+$tsf86     = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build_x86\Release\XingYuTSF.dll", "$RepoRoot\platforms\windows\build_x86\XingYuTSF.dll") "XingYuTSF.dll (x86)"
+$tsfCore86 = Resolve-BuildArtifact @("$RepoRoot\platforms\windows\build_x86\Release\XingYuTSFCore.dll", "$RepoRoot\platforms\windows\build_x86\XingYuTSFCore.dll") "XingYuTSFCore.dll (x86)"
 $studio   = Resolve-BuildArtifact @("$RepoRoot\apps\xingyu-studio\src-tauri\target\release\xingyu-studio.exe") "xingyu-studio.exe"
 $iconFile = Resolve-BuildArtifact @("$RepoRoot\assets\icons\xingyu.ico") "xingyu.ico"
 
 Copy-Item -Force $ffiDll   (Join-Path $StagingDir 'xingyu_ffi.dll')
 Copy-Item -Force $srvExe   (Join-Path $StagingDir 'XingYuServer.exe')
-Copy-Item -Force $tsf64    (Join-Path $StagingDir 'XingYuTSF.dll')
-Copy-Item -Force $tsf86    (Join-Path $StagingDir 'x86\XingYuTSF.dll')
+Copy-Item -Force $tsf64     (Join-Path $StagingDir 'XingYuTSF.dll')
+Copy-Item -Force $tsfCore64 (Join-Path $StagingDir 'XingYuTSFCore.dll')
+Copy-Item -Force $tsf86     (Join-Path $StagingDir 'x86\XingYuTSF.dll')
+Copy-Item -Force $tsfCore86 (Join-Path $StagingDir 'x86\XingYuTSFCore.dll')
 Copy-Item -Force $studio   (Join-Path $StagingDir 'xingyu-studio.exe')
 Copy-Item -Force $iconFile (Join-Path $StagingDir 'xingyu.ico')
 Copy-Item -Force (Join-Path $RepoRoot 'LICENSE')                (Join-Path $StagingDir 'LICENSE')

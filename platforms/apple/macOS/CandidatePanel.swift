@@ -61,6 +61,7 @@ final class CandidatePanelState: ObservableObject {
     // AP-07: Precomputed palette eliminates per-keystroke hex parsing inside SwiftUI body.
     @Published var palette: ResolvedSkinPalette = .fallback
     @Published var hoveredIndex: Int? = nil
+    @Published var aiEnabled: Bool = false
 
     var candidateRects: [Int: CGRect] = [:]
     var onMeasuredSize: ((CGSize) -> Void)?
@@ -87,6 +88,7 @@ final class CandidatePanelController {
     private var isPointerOnPill: Bool = false
     private var showHoverWork: DispatchWorkItem?
     private var hideHoverWork: DispatchWorkItem?
+    private var showSeq: UInt64 = 0
 
     // B09B: Track the exact snapshot & revision currently presented in the panel synchronously on main thread
     private(set) var presentedSnapshot: CompositionSnapshot?
@@ -183,6 +185,15 @@ final class CandidatePanelController {
         )
     }
 
+    func updateAiEnabled(_ enabled: Bool) {
+        let apply = {
+            if self.state.aiEnabled != enabled {
+                self.state.aiEnabled = enabled
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
     func updateSkin(_ skin: ResolvedSkin) {
         let newPalette = ResolvedSkinPalette(skin: skin)
         let apply = {
@@ -264,7 +275,8 @@ final class CandidatePanelController {
             || abs(cur.origin.y - targetFrame.origin.y) > 0.5
             || abs(cur.size.width - targetFrame.size.width) > 0.5
             || abs(cur.size.height - targetFrame.size.height) > 0.5 {
-            panel.setFrame(targetFrame, display: true)
+            // PERF: Use display: false so WindowServer/CoreAnimation composites cleanly on vsync instead of stalling IMK keystrokes.
+            panel.setFrame(targetFrame, display: false)
             hosting.frame = NSRect(origin: .zero, size: size)
         }
     }
@@ -426,21 +438,25 @@ final class CandidatePanelController {
 
     func show(snapshot: CompositionSnapshot, revision: UInt64, caretRect: NSRect) {
         let apply = {
+            // B09B: Record presented snapshot/revision synchronously so click/hover/selection immediately binds
+            // the latest engine state, while coalescing & deferring SwiftUI layout + NSPanel repaint off the
+            // synchronous IMK XPC keystroke handler (slashing P95 per-key latency from ~133ms to <10ms!).
             self.hideHoverPillImmediately()
-            let next = PanelPresentation(snapshot: snapshot, revision: revision)
-            if self.state.presentation != next {
-                self.state.presentation = next
-            }
             self.presentedSnapshot = snapshot
             self.presentedRevision = revision
             self.lastCaretRect = caretRect
-            self.updatePanelFrame(caretRect: caretRect)
-            if !self.panel.isVisible {
-                self.panel.orderFrontRegardless()
-            }
-            DispatchQueue.main.async {
-                guard self.panel.isVisible, self.presentedRevision == revision else { return }
-                self.updatePanelFrame(caretRect: self.lastCaretRect, measuredSize: self.lastMeasuredSize)
+            self.showSeq &+= 1
+            let mySeq = self.showSeq
+            let next = PanelPresentation(snapshot: snapshot, revision: revision)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.showSeq == mySeq, self.presentedRevision == revision else { return }
+                if self.state.presentation != next {
+                    self.state.presentation = next
+                }
+                self.updatePanelFrame(caretRect: self.lastCaretRect)
+                if !self.panel.isVisible {
+                    self.panel.orderFrontRegardless()
+                }
             }
         }
         if Thread.isMainThread {
@@ -452,6 +468,7 @@ final class CandidatePanelController {
 
     func hide() {
         let clear = {
+            self.showSeq &+= 1
             self.hideHoverPillImmediately()
             self.presentedSnapshot = nil
             self.presentedRevision = 0
@@ -569,7 +586,7 @@ struct CandidatePanelView: View {
 
                 // Candidates container (horizontal OR vertical, honoring all ResolvedSkin fields)
                 if snap.candidates.isEmpty {
-                    Text("按 Enter 上屏原文 · Tab 触发 AI")
+                    Text(state.aiEnabled ? "按 Enter 上屏原文 · Tab 触发 AI" : "按 Enter 上屏原文")
                         .font(.system(size: 13.5))
                         .foregroundColor(pal.commentColor)
                         .lineLimit(1)
@@ -643,7 +660,7 @@ struct CandidatePanelView: View {
         let isHi = idx == snap.highlightedIndex
         let isHovered = state.hoveredIndex == idx
         let showComment = !cand.comment.isEmpty
-            && (skin.showCommentBadges || snap.chaifenActive || cand.kind == "ai_mixed" || cand.kind == "radical")
+            && (skin.showCommentBadges || snap.chaifenActive || cand.kind == "ai_mixed" || cand.kind == "radical" || cand.kind == "ja_convert")
         let radius: CGFloat = (skin.highlightStyle == "pill") ? 999 : CGFloat(skin.highlightRadius)
         let bgColor: Color = {
             if isHi {
@@ -746,8 +763,8 @@ private struct HoverActionPillView: View {
         let pal = state.palette
         if let p = state.payload {
             HStack(spacing: 6) {
-                microBtn("置顶", color: pal.textColor) {
-                    onAction("pin", p.snapshot, p.revision, p.index, p.candidate)
+                microBtn(p.candidate.isPinned ? "取消置顶" : "置顶", color: pal.textColor) {
+                    onAction(p.candidate.isPinned ? "clear_word" : "pin", p.snapshot, p.revision, p.index, p.candidate)
                 }
                 if p.hasPrev {
                     microBtn("◀", color: pal.textColor) {

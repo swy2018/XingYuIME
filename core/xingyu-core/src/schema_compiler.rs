@@ -194,8 +194,6 @@ pub fn render_wanxiang_custom_yaml(settings: &XingYuSettings) -> String {
         yaml.push_str("    - { when: has_menu, accept: semicolon, send: 2 }\n");
         yaml.push_str("    - { when: has_menu, accept: apostrophe, send: 3 }\n");
     }
-    yaml.push_str("    - { when: always, accept: \"Control+Shift+E\", send_sequence: \"/ywz\" }\n");
-    yaml.push_str("    - { when: always, accept: \"Control+Shift+e\", send_sequence: \"/ywz\" }\n");
     yaml.push_str("  punctuator/symbols/+:\n");
     yaml.push_str("    '/ywz':\n");
     for k in [

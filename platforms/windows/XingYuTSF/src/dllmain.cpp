@@ -1,4 +1,4 @@
-#include "tsf_service.h"
+#include "shim_service.h"
 #include <olectl.h>
 #include <strsafe.h>
 #include <new>
@@ -26,7 +26,7 @@ public:
     STDMETHODIMP_(ULONG) Release() override { return --xingyu::tsf::g_dll_ref_count; }
     STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        auto* svc = new (std::nothrow) xingyu::tsf::XingYuTextService();
+        auto* svc = new (std::nothrow) xingyu::tsf::XingYuShimTextService();
         if (!svc) return E_OUTOFMEMORY;
         HRESULT hr = svc->QueryInterface(riid, ppv);
         svc->Release();
@@ -53,7 +53,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
 }
 
 STDAPI DllCanUnloadNow() {
-    return xingyu::tsf::g_dll_ref_count.load() == 0 ? S_OK : S_FALSE;
+    // R2: Each loaded/reaping CoreModuleEntry pins g_dll_ref_count until FreeLibrary returns.
+    xingyu::tsf::ReapRetiredCoreModules();
+    return xingyu::tsf::g_dll_ref_count.load(std::memory_order_acquire) == 0 ? S_OK : S_FALSE;
 }
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {

@@ -68,6 +68,9 @@ object XingYuNative {
     @JvmStatic external fun importCustomDict(handle: Long, displayName: String, filePath: String): String
     @JvmStatic external fun exportPersonalBackupJson(handle: Long): String
     @JvmStatic external fun importPersonalBackupJson(handle: Long, json: String, replaceSettings: Boolean): String
+    @JvmStatic external fun getSelfEvolutionStatsJson(handle: Long): String
+    @JvmStatic external fun forgetLearnedWord(handle: Long, word: String): String
+    @JvmStatic external fun clearLearnedData(handle: Long): String
 }
 
 data class CandidateItem(

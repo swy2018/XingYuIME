@@ -16,7 +16,9 @@ const CUSTOM_TITLE_HEADER: &str = "# xingyu-title: ";
 const DICT_REV_HEADER: &str = "# xingyu-rev: ";
 #[cfg(target_os = "ios")]
 const MAX_TOTAL_EXTRA_ENTRIES: usize = 25_000;
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "android")]
+const MAX_TOTAL_EXTRA_ENTRIES: usize = 400_000;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const MAX_TOTAL_EXTRA_ENTRIES: usize = 1_200_000;
 
 const WANXIANG_RAW_BASE: &str =
@@ -2363,7 +2365,7 @@ columns:
         }
         let tx1 = commit_dict_tx_on_disk(&tx_dir, "web_slang", payload_65.as_bytes(), true, &s0).unwrap();
         // D04b: BuiltinEngine exact union count must be 64 (NOT 65!) and truncated == true!
-        let (_, _, _, stats65) = crate::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+        let (_, _, stats65) = crate::builtin_engine::BuiltinEngine::build_extra_dict_maps(
             &tx_dir,
             true,
             &["web_slang".to_string()],

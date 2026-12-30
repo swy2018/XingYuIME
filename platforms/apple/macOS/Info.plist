@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>zh-Hans</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -28,10 +28,8 @@
     <string>$(PRODUCT_BUNDLE_IDENTIFIER)_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>XingYuInputController</string>
-    <key>InputMethodServerDelegateClass</key>
-    <string>AppDelegate</string>
     <key>TICapsLockLanguageSwitchCapable</key>
-    <true/>
+    <false/>
     <key>TISIconIsTemplate</key>
     <true/>
     <key>TISIconLabels</key>
@@ -41,6 +39,80 @@
     </dict>
     <key>tsInputMethodIconFileKey</key>
     <string>XingYuIcon.tiff</string>
+    <key>ComponentInputModeDict</key>
+    <dict>
+        <key>tsInputModeListKey</key>
+        <dict>
+            <key>com.xingyuime.inputmethod.XingYu.zh</key>
+            <dict>
+                <key>TISInputSourceID</key>
+                <string>com.xingyuime.inputmethod.XingYu.zh</string>
+                <key>TISIntendedLanguage</key>
+                <string>zh-Hans</string>
+                <key>TISIconIsTemplate</key>
+                <true/>
+                <key>TISIconLabels</key>
+                <dict>
+                    <key>Primary</key>
+                    <string>星</string>
+                </dict>
+                <key>tsInputModeIsVisibleKey</key>
+                <true/>
+                <key>tsInputModePrimaryInScriptKey</key>
+                <true/>
+                <key>tsInputModeScriptKey</key>
+                <string>smSimpChinese</string>
+                <key>tsInputModeCharacterRepertoireKey</key>
+                <array>
+                    <string>Hans</string>
+                    <string>Hant</string>
+                    <string>Jpan</string>
+                    <string>Latn</string>
+                </array>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>XingYuIcon.tiff</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key>
+                <string>XingYuIcon.tiff</string>
+                <key>tsInputModePaletteIconFileKey</key>
+                <string>XingYuIcon.tiff</string>
+            </dict>
+            <key>com.xingyuime.inputmethod.XingYu.en</key>
+            <dict>
+                <key>TISInputSourceID</key>
+                <string>com.xingyuime.inputmethod.XingYu.en</string>
+                <key>TISIntendedLanguage</key>
+                <string>en</string>
+                <key>TISIconIsTemplate</key>
+                <true/>
+                <key>TISIconLabels</key>
+                <dict>
+                    <key>Primary</key>
+                    <string>英</string>
+                </dict>
+                <key>tsInputModeIsVisibleKey</key>
+                <true/>
+                <key>tsInputModePrimaryInScriptKey</key>
+                <false/>
+                <key>tsInputModeScriptKey</key>
+                <string>smRoman</string>
+                <key>tsInputModeCharacterRepertoireKey</key>
+                <array>
+                    <string>Latn</string>
+                </array>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>XingYuIconEn.tiff</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key>
+                <string>XingYuIconEn.tiff</string>
+                <key>tsInputModePaletteIconFileKey</key>
+                <string>XingYuIconEn.tiff</string>
+            </dict>
+        </dict>
+        <key>tsVisibleInputModeOrderedArrayKey</key>
+        <array>
+            <string>com.xingyuime.inputmethod.XingYu.zh</string>
+            <string>com.xingyuime.inputmethod.XingYu.en</string>
+        </array>
+    </dict>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>

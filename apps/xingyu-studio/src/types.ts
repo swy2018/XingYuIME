@@ -173,6 +173,8 @@ export interface HotkeySettings {
   kaomoji: string;
   toggle_chaifen: string;
   ai_trigger: string;
+  toggle_name_mode: string;
+  toggle_radical: string;
 }
 
 export interface CustomPhraseEntry {
@@ -241,6 +243,23 @@ export interface XingYuSettings {
   app_compat: AppCompatSettings;
   advanced: AdvancedSettings;
   sync: SyncSettings;
+}
+
+export interface EvolutionPhraseView {
+  pinyin: string;
+  word: string;
+  count: number;
+  last_day: number;
+}
+
+export interface SelfEvolutionStats {
+  learned_words: number;
+  learned_bigrams: number;
+  synthesized_phrases: number;
+  correction_rules: number;
+  adapted_apps: number;
+  top_phrases: EvolutionPhraseView[];
+  top_words: [string, number][];
 }
 
 export type PrefOp =

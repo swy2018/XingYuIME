@@ -345,7 +345,15 @@ fn real_world_shuangpin_and_quanpin_candidate_quality() {
     core.toggle_mode(5);
     let after_rad = core.snapshot().expect("snapshot after toggle 3/5 in Radical Mode");
     assert_eq!(after_rad.mode_badge, "拆", "toggle_mode(3/5) must preserve Radical Mode");
-    assert_eq!(after_rad.raw_input, "Umu", "toggle_mode(3/5) must preserve Radical Mode input");
+    assert_eq!(after_rad.raw_input, "mu", "toggle_mode(3/5) must preserve Radical Mode input (no spurious U prefix on menu toggle_mode(7))");
+    core.toggle_mode(7);
+    let _ = core.process_key_mapped(b'U' as i32, 1 << 0);
+    for ch in "mu".chars() {
+        let _ = core.process_key_mapped(ch as i32, 0);
+    }
+    let after_shift_u = core.snapshot().expect("snapshot after Shift+U Radical Mode");
+    assert_eq!(after_shift_u.mode_badge, "拆");
+    assert_eq!(after_shift_u.raw_input, "Umu", "Shift+U entry preserves U prefix");
 
     // Contextual post-input predictions allow BOTH natural phrases/words AND single chars using FULL preceding context
     // (while zero-input empty editor stays empty so mobile clients display strictly single-char starters!)

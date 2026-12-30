@@ -17,6 +17,15 @@ public final class XingYuSharedStorage {
         public let aiRequiresToken: Bool
         public let syncUserdb: Bool
         public let profileKey: String
+        public let userdbResetGen: Int64
+
+        public init(known: Bool, aiRequiresToken: Bool, syncUserdb: Bool, profileKey: String, userdbResetGen: Int64 = 0) {
+            self.known = known
+            self.aiRequiresToken = aiRequiresToken
+            self.syncUserdb = syncUserdb
+            self.profileKey = profileKey
+            self.userdbResetGen = userdbResetGen
+        }
     }
 
     public enum HostSyncOutcome {
@@ -138,9 +147,12 @@ public final class XingYuSharedStorage {
     private static let maxUserFreqBytes: Int = 512 * 1024
     private static let maxUserFreqEntries: Int = 4000
     private static let maxUserFreqKeyBytes: Int = 64
+    private static let maxUserBigramsEntries: Int = 3000
+    private static let maxUserBigramKeyBytes: Int = 96
     private static let maxExtraDictBytes: Int = 80 * 1024 * 1024
-    // AP-01: Cap extra dict size synced into iOS Keyboard Extension to stay safely below Jetsam (~48-64 MB).
+    // AP-01 + A03: Cap BOTH per-dict and aggregate extra dicts synced into iOS Keyboard Extension to stay safely below Jetsam (~48-64 MB).
     private static let maxExtensionExtraDictBytes: Int = 4 * 1024 * 1024
+    private static let maxExtensionTotalExtraDictBytes: Int = 4 * 1024 * 1024
     private static let officialExtraDictIds: Set<String> = [
         "huaxue", "yixue", "yaopin", "wuzhong", "shici", "fangyan", "taifeng",
         "zhwiki", "zhwiktionary", "web_slang",
@@ -259,7 +271,7 @@ public final class XingYuSharedStorage {
             try? fm.removeItem(at: groupDir.appendingPathComponent(name))
         }
     }
-    private static var lastSyncTimestamp: TimeInterval = 0
+    private static var lastSyncGroupFpByDir: [String: (envMtime: TimeInterval, extraMod: TimeInterval, profMod: TimeInterval, profileKey: String)] = [:]
     // B16A: Tracks privateDirs whose cached `host_snapshot.json` was invalidated by a failed sync,
     // guaranteeing `readHostMeta` returns `known: false` even if OS deletion of `dstEnv` fails!
     private static var invalidatedEnvDirs: Set<String> = []
@@ -301,6 +313,12 @@ public final class XingYuSharedStorage {
         public let freqOrigBytes: Data?
         public let freqMergedBytes: Data?
         public let freqChanged: Bool
+        public let bigramsOrigBytes: Data?
+        public let bigramsMergedBytes: Data?
+        public let bigramsChanged: Bool
+        public let evolutionOrigBytes: Data?
+        public let evolutionMergedBytes: Data?
+        public let evolutionChanged: Bool
     }
 
     private static func compositeProfileKey(appleKey: String, legacyKey: String) -> String {
@@ -524,9 +542,21 @@ public final class XingYuSharedStorage {
     }
 
     private static func maxBytesForPersonalFile(_ fname: String) -> Int {
-        return (fname == "builtin_user_freq.json" || fname == "builtin_user_bigrams.json")
+        if fname == "applied_userdb_reset_gen.txt" { return 64 }
+        return (fname == "builtin_user_freq.json"
+            || fname == "builtin_user_bigrams.json"
+            || fname == "builtin_user_evolution.json")
             ? maxUserFreqBytes
             : maxSnapshotBytes
+    }
+
+    private static func readResetGenFile(at url: URL) -> Int64? {
+        guard case .ok(let data) = readBoundedFile(at: url, maxBytes: 64),
+              let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let v = Int64(s), v >= 0 else {
+            return nil
+        }
+        return v
     }
 
     /// IC08: Single authoritative resolver for Host App's active personal directory (`nil` if `auth_session.json` is corrupt).
@@ -862,6 +892,243 @@ public final class XingYuSharedStorage {
         return out
     }
 
+    private static func parseUserBigrams(_ res: BoundedReadResult) -> [String: UInt32]? {
+        switch res {
+        case .missing:
+            return [:]
+        case .failed:
+            return nil
+        case .ok(let data):
+            guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            var map: [String: UInt32] = [:]
+            for (k, v) in raw {
+                guard !k.isEmpty, k.utf8.count <= maxUserBigramKeyBytes,
+                      let intVal = exactInt64(v),
+                      intVal > 0, intVal <= Int64(UInt32.max) else {
+                    return nil
+                }
+                map[k] = UInt32(intVal)
+            }
+            return map
+        }
+    }
+
+    private static func mergeUserBigramsData(base: BoundedReadResult, incoming: BoundedReadResult) -> Data? {
+        guard let baseMap = parseUserBigrams(base),
+              let incomingMap = parseUserBigrams(incoming) else {
+            return nil
+        }
+        if baseMap.isEmpty && incomingMap.isEmpty {
+            return Data("{}".utf8)
+        }
+        var merged = baseMap
+        for (k, v) in incomingMap {
+            if let cur = merged[k] {
+                if v > cur { merged[k] = v }
+            } else {
+                merged[k] = v
+            }
+        }
+        if merged.count > maxUserBigramsEntries {
+            let top = merged.sorted {
+                $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key
+            }.prefix(maxUserBigramsEntries)
+            merged = Dictionary(uniqueKeysWithValues: top.map { ($0.key, $0.value) })
+        }
+        var jsonObj: [String: NSNumber] = [:]
+        for (k, v) in merged {
+            jsonObj[k] = NSNumber(value: v)
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: jsonObj, options: [.sortedKeys]),
+              out.count <= maxUserFreqBytes else {
+            return nil
+        }
+        return out
+    }
+
+    /// A01: Bounded deterministic max-merge for `builtin_user_evolution.json` matching Rust `UserEvolutionData`.
+    private static func mergeUserEvolutionData(base: BoundedReadResult, incoming: BoundedReadResult) -> Data? {
+        func parseEvo(_ res: BoundedReadResult) -> [String: Any]? {
+            switch res {
+            case .missing:
+                return [:]
+            case .failed:
+                return nil
+            case .ok(let data):
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return nil
+                }
+                return obj
+            }
+        }
+        guard let baseObj = parseEvo(base), let incObj = parseEvo(incoming) else {
+            return nil
+        }
+        var phrases: [String: [String: (count: UInt32, lastDay: UInt32)]] = [:]
+        var demotions: [String: [String: (penalty: UInt32, lastDay: UInt32)]] = [:]
+        var wordDays: [String: UInt32] = [:]
+        var appWords: [String: [String: UInt32]] = [:]
+
+        for obj in [baseObj, incObj] {
+            if let pMap = obj["phrases"] as? [String: Any] {
+                for (pyKey, rawList) in pMap {
+                    guard !pyKey.isEmpty, pyKey.utf8.count <= 96,
+                          let arr = rawList as? [[String: Any]] else { return nil }
+                    for item in arr {
+                        guard let word = item["word"] as? String, !word.isEmpty, word.utf8.count <= 32,
+                              let c64 = exactInt64(item["count"]), c64 > 0, c64 <= Int64(UInt32.max),
+                              let d64 = exactInt64(item["last_day"]), d64 >= 0, d64 <= Int64(UInt32.max) else {
+                            return nil
+                        }
+                        let c = UInt32(min(c64, 50_000))
+                        let d = UInt32(d64)
+                        var bucket = phrases[pyKey] ?? [:]
+                        if let cur = bucket[word] {
+                            bucket[word] = (max(cur.count, c), max(cur.lastDay, d))
+                        } else {
+                            bucket[word] = (c, d)
+                        }
+                        phrases[pyKey] = bucket
+                    }
+                }
+            }
+            if let dMap = obj["demotions"] as? [String: Any] {
+                for (pyKey, rawList) in dMap {
+                    guard !pyKey.isEmpty, pyKey.utf8.count <= 96,
+                          let arr = rawList as? [[String: Any]] else { return nil }
+                    for item in arr {
+                        guard let word = item["word"] as? String, !word.isEmpty, word.utf8.count <= 32,
+                              let p64 = exactInt64(item["penalty"]), p64 > 0, p64 <= Int64(UInt32.max),
+                              let d64 = exactInt64(item["last_day"]), d64 >= 0, d64 <= Int64(UInt32.max) else {
+                            return nil
+                        }
+                        let p = UInt32(min(p64, 5000))
+                        let d = UInt32(d64)
+                        var bucket = demotions[pyKey] ?? [:]
+                        if let cur = bucket[word] {
+                            bucket[word] = (max(cur.penalty, p), max(cur.lastDay, d))
+                        } else {
+                            bucket[word] = (p, d)
+                        }
+                        demotions[pyKey] = bucket
+                    }
+                }
+            }
+            if let wdMap = obj["word_days"] as? [String: Any] {
+                for (w, v) in wdMap {
+                    guard !w.isEmpty, w.utf8.count <= 64,
+                          let d64 = exactInt64(v), d64 >= 0, d64 <= Int64(UInt32.max) else { return nil }
+                    let d = UInt32(d64)
+                    wordDays[w] = max(wordDays[w] ?? 0, d)
+                }
+            }
+            if let awMap = obj["app_words"] as? [String: Any] {
+                for (app, rawWords) in awMap {
+                    guard !app.isEmpty, app.utf8.count <= 64,
+                          let wMap = rawWords as? [String: Any] else { return nil }
+                    var curApp = appWords[app] ?? [:]
+                    for (w, v) in wMap {
+                        guard !w.isEmpty, w.utf8.count <= 32,
+                              let c64 = exactInt64(v), c64 > 0, c64 <= Int64(UInt32.max) else { return nil }
+                        curApp[w] = max(curApp[w] ?? 0, UInt32(min(c64, 10_000)))
+                    }
+                    if !curApp.isEmpty { appWords[app] = curApp }
+                }
+            }
+        }
+
+        // Deterministically cap to Rust bounds (2500 phrases x 4, 1200 demotions x 4, 4096 word_days, 16 apps x 128)
+        // R3-D02: Also mirror Rust `to_bounded_json_vec()` progressive 25%-per-round byte-budget trimming so
+        // merging two valid <=512 KiB files NEVER fails with nil!
+        var phraseLimit = 2500
+        var demLimit = 1200
+        var wordDayLimit = 4096
+        var appWordLimit = 128
+
+        let sortedPhraseKeysAll = phrases.keys.sorted { a, b in
+            let maxA = phrases[a]?.values.map { $0.count }.max() ?? 0
+            let maxB = phrases[b]?.values.map { $0.count }.max() ?? 0
+            return maxA != maxB ? maxA > maxB : a < b
+        }
+        let sortedDemKeysAll = demotions.keys.sorted { a, b in
+            let maxA = demotions[a]?.values.map { $0.penalty }.max() ?? 0
+            let maxB = demotions[b]?.values.map { $0.penalty }.max() ?? 0
+            return maxA != maxB ? maxA > maxB : a < b
+        }
+        let sortedWordDaysAll = wordDays.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        let sortedAppsAll = appWords.keys.sorted { a, b in
+            let sA = appWords[a]?.values.reduce(0, +) ?? 0
+            let sB = appWords[b]?.values.reduce(0, +) ?? 0
+            return sA != sB ? sA > sB : a < b
+        }
+
+        for _ in 0..<14 {
+            var phrasesOut: [String: [[String: Any]]] = [:]
+            for k in sortedPhraseKeysAll.prefix(phraseLimit) {
+                guard let bucket = phrases[k] else { continue }
+                let entries = bucket.sorted { a, b in
+                    if a.value.count != b.value.count { return a.value.count > b.value.count }
+                    if a.value.lastDay != b.value.lastDay { return a.value.lastDay > b.value.lastDay }
+                    return a.key < b.key
+                }.prefix(4)
+                phrasesOut[k] = entries.map { [
+                    "word": $0.key,
+                    "count": NSNumber(value: $0.value.count),
+                    "last_day": NSNumber(value: $0.value.lastDay),
+                ] }
+            }
+
+            var demotionsOut: [String: [[String: Any]]] = [:]
+            for k in sortedDemKeysAll.prefix(demLimit) {
+                guard let bucket = demotions[k] else { continue }
+                let entries = bucket.sorted { a, b in
+                    if a.value.penalty != b.value.penalty { return a.value.penalty > b.value.penalty }
+                    if a.value.lastDay != b.value.lastDay { return a.value.lastDay > b.value.lastDay }
+                    return a.key < b.key
+                }.prefix(4)
+                demotionsOut[k] = entries.map { [
+                    "word": $0.key,
+                    "penalty": NSNumber(value: $0.value.penalty),
+                    "last_day": NSNumber(value: $0.value.lastDay),
+                ] }
+            }
+
+            var wordDaysOut: [String: NSNumber] = [:]
+            for (w, d) in sortedWordDaysAll.prefix(wordDayLimit) {
+                wordDaysOut[w] = NSNumber(value: d)
+            }
+
+            var appWordsOut: [String: [String: NSNumber]] = [:]
+            for app in sortedAppsAll.prefix(16) {
+                guard let wm = appWords[app] else { continue }
+                var sub: [String: NSNumber] = [:]
+                for (w, c) in wm.sorted(by: { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }).prefix(appWordLimit) {
+                    sub[w] = NSNumber(value: c)
+                }
+                if !sub.isEmpty { appWordsOut[app] = sub }
+            }
+
+            let outDict: [String: Any] = [
+                "version": NSNumber(value: 1),
+                "phrases": phrasesOut,
+                "demotions": demotionsOut,
+                "word_days": wordDaysOut,
+                "app_words": appWordsOut,
+            ]
+            if let out = try? JSONSerialization.data(withJSONObject: outDict, options: [.sortedKeys]),
+               out.count <= maxUserFreqBytes {
+                return out
+            }
+            phraseLimit = max(32, (phraseLimit * 3) / 4)
+            demLimit = max(32, (demLimit * 3) / 4)
+            wordDayLimit = max(64, (wordDayLimit * 3) / 4)
+            appWordLimit = max(8, (appWordLimit * 3) / 4)
+        }
+        return nil
+    }
+
     private static func dataOf(_ res: BoundedReadResult) -> Data? {
         if case .ok(let d) = res { return d }
         return nil
@@ -885,7 +1152,8 @@ public final class XingYuSharedStorage {
                 }
             }
         }
-        return (settings, qts, HostMeta(known: true, aiRequiresToken: aiReq, syncUserdb: syncUdb, profileKey: pkey))
+        let resetGen = max(0, exactInt64(env["userdb_reset_gen"]) ?? 0)
+        return (settings, qts, HostMeta(known: true, aiRequiresToken: aiReq, syncUserdb: syncUdb, profileKey: pkey, userdbResetGen: resetGen))
     }
 
     private static func updateCachedHostMeta(_ meta: HostMeta, forDirKey dirKey: String) {
@@ -940,12 +1208,14 @@ public final class XingYuSharedStorage {
         privateDir: URL,
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
+        replaceGroupUserdb: Bool = false,
         isStillAuthorized: () -> Bool = { true }
     ) -> Bool {
         return publishSanitizedSnapshotFromHostDetailed(
             privateDir: privateDir,
             engine: engine,
             isRemoteApply: isRemoteApply,
+            replaceGroupUserdb: replaceGroupUserdb,
             isStillAuthorized: isStillAuthorized
         ) == .ok
     }
@@ -954,12 +1224,14 @@ public final class XingYuSharedStorage {
         privateDir: URL,
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
+        replaceGroupUserdb: Bool = false,
         isStillAuthorized: () -> Bool = { true }
     ) -> PublishSnapshotResult {
         return publishSanitizedSnapshotFromHostWithRollback(
             privateDir: privateDir,
             engine: engine,
             isRemoteApply: isRemoteApply,
+            replaceGroupUserdb: replaceGroupUserdb,
             isStillAuthorized: isStillAuthorized
         ).result
     }
@@ -972,6 +1244,7 @@ public final class XingYuSharedStorage {
         privateDir: URL,
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
+        replaceGroupUserdb: Bool = false,
         isStillAuthorized: () -> Bool = { true }
     ) -> (result: PublishSnapshotResult, rollbackHandle: PublishRollbackHandle?) {
         #if os(macOS)
@@ -1067,6 +1340,24 @@ public final class XingYuSharedStorage {
         }()
         let syncUserdbForEnv = explicitSyncUserdb ?? false
 
+        let resetGenUrl = privateDir.appendingPathComponent("host_userdb_reset_gen.txt")
+        var curResetGen: Int64 = 0
+        var origResetGenBytes: Data? = nil
+        switch readBoundedFile(at: resetGenUrl, maxBytes: 64) {
+        case .missing:
+            curResetGen = 0
+        case .failed:
+            return (.failed(rolledBack: true), nil)
+        case .ok(let gData):
+            origResetGenBytes = gData
+            if let s = String(data: gData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsedGen = Int64(s), parsedGen >= 0 {
+                curResetGen = parsedGen
+            }
+        }
+        let nextResetGen: Int64 = replaceGroupUserdb ? (curResetGen &+ 1) : curResetGen
+        let nextResetGenBytes: Data? = replaceGroupUserdb ? Data("\(nextResetGen)".utf8) : nil
+
         // Build final envelope bytes BEFORE touching any shared file
         let envelope: [String: Any] = [
             "version": 1,
@@ -1075,6 +1366,7 @@ public final class XingYuSharedStorage {
             "ai_requires_token": hostHasToken,
             "sync_userdb": syncUserdbForEnv,
             "profile_key": profileKey,
+            "userdb_reset_gen": NSNumber(value: nextResetGen),
         ]
         guard let envData = try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys]),
               envData.count <= maxSnapshotBytes else {
@@ -1243,43 +1535,72 @@ public final class XingYuSharedStorage {
                 }
             }
 
-            // 3. builtin_user_freq.json (read-only toward Host; updates or removes groupFreq)
-            let hostFreq = hostDataDir.appendingPathComponent("builtin_user_freq.json")
-            let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-            if explicitSyncUserdb == true {
-                let hostFreqRes = readBoundedFile(at: hostFreq, maxBytes: maxUserFreqBytes)
-                let groupFreqRes = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
-                if case .failed = hostFreqRes { abortInTx(revoked: false); return }
-                if case .failed = groupFreqRes { abortInTx(revoked: false); return }
-                let prevFreqBytes = dataOf(groupFreqRes)
-                if !(hostFreqRes.isMissing && groupFreqRes.isMissing) {
-                    guard let mergedFreq = mergeUserFreqData(base: groupFreqRes, incoming: hostFreqRes) else {
-                        abortInTx(revoked: false)
-                        return
+            // 3. builtin_user_freq.json, builtin_user_bigrams.json & builtin_user_evolution.json (A01)
+            let userdbSpecs: [(String, (BoundedReadResult, BoundedReadResult) -> Data?)] = [
+                ("builtin_user_freq.json", mergeUserFreqData),
+                ("builtin_user_bigrams.json", mergeUserBigramsData),
+                ("builtin_user_evolution.json", mergeUserEvolutionData),
+            ]
+            for (fname, mergeFn) in userdbSpecs {
+                let hostFile = hostDataDir.appendingPathComponent(fname)
+                let groupFile = groupProfDir.appendingPathComponent(fname)
+                if explicitSyncUserdb == true {
+                    let hostRes = readBoundedFile(at: hostFile, maxBytes: maxUserFreqBytes)
+                    let groupRes = readBoundedFile(at: groupFile, maxBytes: maxUserFreqBytes)
+                    if case .failed = hostRes { abortInTx(revoked: false); return }
+                    if case .failed = groupRes { abortInTx(revoked: false); return }
+                    let prevBytes = dataOf(groupRes)
+                    if replaceGroupUserdb {
+                        if let hostBytes = dataOf(hostRes) {
+                            if hostBytes != prevBytes {
+                                guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                                do {
+                                    try hostBytes.write(to: groupFile, options: .atomic)
+                                    publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
+                                } catch {
+                                    abortInTx(revoked: false)
+                                    return
+                                }
+                            }
+                        } else if fm.fileExists(atPath: groupFile.path) {
+                            guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                            do {
+                                try fm.removeItem(at: groupFile)
+                                publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
+                            } catch {
+                                abortInTx(revoked: false)
+                                return
+                            }
+                        }
+                    } else if !(hostRes.isMissing && groupRes.isMissing) {
+                        guard let mergedBytes = mergeFn(groupRes, hostRes) else {
+                            abortInTx(revoked: false)
+                            return
+                        }
+                        if mergedBytes != prevBytes {
+                            guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                            do {
+                                try mergedBytes.write(to: groupFile, options: .atomic)
+                                publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
+                            } catch {
+                                abortInTx(revoked: false)
+                                return
+                            }
+                        }
                     }
-                    if mergedFreq != prevFreqBytes {
+                } else if explicitSyncUserdb == false {
+                    if fm.fileExists(atPath: groupFile.path) {
+                        let existingFile = readBoundedFile(at: groupFile, maxBytes: maxUserFreqBytes)
+                        if case .failed = existingFile { abortInTx(revoked: false); return }
+                        let prevBytes = dataOf(existingFile)
                         guard isStillAuthorized() else { abortInTx(revoked: true); return }
                         do {
-                            try mergedFreq.write(to: groupFreq, options: .atomic)
-                            publishBackups.append(PublishBackup(url: groupFreq, original: prevFreqBytes.map { .bytes($0) } ?? .absent))
+                            try fm.removeItem(at: groupFile)
+                            publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
                         } catch {
                             abortInTx(revoked: false)
                             return
                         }
-                    }
-                }
-            } else if explicitSyncUserdb == false {
-                if fm.fileExists(atPath: groupFreq.path) {
-                    let existingFreq = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
-                    if case .failed = existingFreq { abortInTx(revoked: false); return }
-                    let prevFreqBytes = dataOf(existingFreq)
-                    guard isStillAuthorized() else { abortInTx(revoked: true); return }
-                    do {
-                        try fm.removeItem(at: groupFreq)
-                        publishBackups.append(PublishBackup(url: groupFreq, original: prevFreqBytes.map { .bytes($0) } ?? .absent))
-                    } catch {
-                        abortInTx(revoked: false)
-                        return
                     }
                 }
             }
@@ -1389,12 +1710,22 @@ public final class XingYuSharedStorage {
                 }
             }
 
-            // 5. host_quick_field_ts.json (if changed) right before atomic commit barrier
+            // 5. host_quick_field_ts.json & host_userdb_reset_gen.txt (if changed) right before atomic commit barrier
             if let qOut = nextQtsBytes {
                 guard isStillAuthorized() else { abortInTx(revoked: true); return }
                 do {
                     try qOut.write(to: qtsUrl, options: .atomic)
                     publishBackups.append(PublishBackup(url: qtsUrl, original: origQtsBytes.map { .bytes($0) } ?? .absent))
+                } catch {
+                    abortInTx(revoked: false)
+                    return
+                }
+            }
+            if let gOut = nextResetGenBytes {
+                guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                do {
+                    try gOut.write(to: resetGenUrl, options: .atomic)
+                    publishBackups.append(PublishBackup(url: resetGenUrl, original: origResetGenBytes.map { .bytes($0) } ?? .absent))
                 } catch {
                     abortInTx(revoked: false)
                     return
@@ -1537,7 +1868,13 @@ public final class XingYuSharedStorage {
             prefsChanged: false,
             freqOrigBytes: nil,
             freqMergedBytes: nil,
-            freqChanged: false
+            freqChanged: false,
+            bigramsOrigBytes: nil,
+            bigramsMergedBytes: nil,
+            bigramsChanged: false,
+            evolutionOrigBytes: nil,
+            evolutionMergedBytes: nil,
+            evolutionChanged: false
         ))
         #else
         publishLock.lock()
@@ -1558,6 +1895,12 @@ public final class XingYuSharedStorage {
         var freqOrig: Data? = nil
         var freqMerged: Data? = nil
         var freqChanged = false
+        var bigramsOrig: Data? = nil
+        var bigramsMerged: Data? = nil
+        var bigramsChanged = false
+        var evolutionOrig: Data? = nil
+        var evolutionMerged: Data? = nil
+        var evolutionChanged = false
         var stepErr: String? = nil
 
         let hostPrefsRes: BoundedReadResult
@@ -1573,6 +1916,8 @@ public final class XingYuSharedStorage {
         }
 
         let hostFreqRes: BoundedReadResult
+        let hostBigramsRes: BoundedReadResult
+        let hostEvolutionRes: BoundedReadResult
         if includeUserFreq {
             hostFreqRes = readBoundedFile(at: hostDataDir.appendingPathComponent("builtin_user_freq.json"), maxBytes: maxUserFreqBytes)
             if case .failed = hostFreqRes {
@@ -1580,8 +1925,24 @@ public final class XingYuSharedStorage {
             }
             freqOrig = dataOf(hostFreqRes)
             freqMerged = freqOrig
+
+            hostBigramsRes = readBoundedFile(at: hostDataDir.appendingPathComponent("builtin_user_bigrams.json"), maxBytes: maxUserFreqBytes)
+            if case .failed = hostBigramsRes {
+                return .failure("读取本机二元联想词频文件失败")
+            }
+            bigramsOrig = dataOf(hostBigramsRes)
+            bigramsMerged = bigramsOrig
+
+            hostEvolutionRes = readBoundedFile(at: hostDataDir.appendingPathComponent("builtin_user_evolution.json"), maxBytes: maxUserFreqBytes)
+            if case .failed = hostEvolutionRes {
+                return .failure("读取本机自进化词库文件失败")
+            }
+            evolutionOrig = dataOf(hostEvolutionRes)
+            evolutionMerged = evolutionOrig
         } else {
             hostFreqRes = .missing
+            hostBigramsRes = .missing
+            hostEvolutionRes = .missing
         }
 
         var txErr: NSError?
@@ -1621,6 +1982,40 @@ public final class XingYuSharedStorage {
                     freqMerged = merged
                     freqChanged = (merged != freqOrig)
                 }
+
+                let groupBigrams = groupProfDir.appendingPathComponent("builtin_user_bigrams.json")
+                let groupBigramsRes = readBoundedFile(at: groupBigrams, maxBytes: maxUserFreqBytes)
+                switch groupBigramsRes {
+                case .failed:
+                    stepErr = "读取键盘扩展二元联想失败"
+                    return
+                case .missing:
+                    break
+                case .ok:
+                    guard let merged = mergeUserBigramsData(base: hostBigramsRes, incoming: groupBigramsRes) else {
+                        stepErr = "合并键盘扩展二元联想校验失败"
+                        return
+                    }
+                    bigramsMerged = merged
+                    bigramsChanged = (merged != bigramsOrig)
+                }
+
+                let groupEvo = groupProfDir.appendingPathComponent("builtin_user_evolution.json")
+                let groupEvoRes = readBoundedFile(at: groupEvo, maxBytes: maxUserFreqBytes)
+                switch groupEvoRes {
+                case .failed:
+                    stepErr = "读取键盘扩展自进化词库失败"
+                    return
+                case .missing:
+                    break
+                case .ok:
+                    guard let merged = mergeUserEvolutionData(base: hostEvolutionRes, incoming: groupEvoRes) else {
+                        stepErr = "合并键盘扩展自进化词库校验失败"
+                        return
+                    }
+                    evolutionMerged = merged
+                    evolutionChanged = (merged != evolutionOrig)
+                }
             }
         }
         if txErr != nil { return .failure("协调读取键盘扩展共享容器失败") }
@@ -1635,7 +2030,13 @@ public final class XingYuSharedStorage {
             prefsChanged: prefsChanged,
             freqOrigBytes: freqOrig,
             freqMergedBytes: freqMerged,
-            freqChanged: freqChanged
+            freqChanged: freqChanged,
+            bigramsOrigBytes: bigramsOrig,
+            bigramsMergedBytes: bigramsMerged,
+            bigramsChanged: bigramsChanged,
+            evolutionOrigBytes: evolutionOrig,
+            evolutionMergedBytes: evolutionMerged,
+            evolutionChanged: evolutionChanged
         ))
         #endif
     }
@@ -1665,24 +2066,27 @@ public final class XingYuSharedStorage {
             } catch {
                 return false
             }
-            let hostPrefs = staged.personalDir.appendingPathComponent("candidate_prefs.json")
-            let hostFreq = staged.personalDir.appendingPathComponent("builtin_user_freq.json")
-            var wrotePrefs = false
+            let targets: [(url: URL, changed: Bool, merged: Data?, orig: Data?)] = [
+                (staged.personalDir.appendingPathComponent("candidate_prefs.json"), staged.prefsChanged, staged.prefsMergedBytes, staged.prefsOrigBytes),
+                (staged.personalDir.appendingPathComponent("builtin_user_freq.json"), staged.freqChanged, staged.freqMergedBytes, staged.freqOrigBytes),
+                (staged.personalDir.appendingPathComponent("builtin_user_bigrams.json"), staged.bigramsChanged, staged.bigramsMergedBytes, staged.bigramsOrigBytes),
+                (staged.personalDir.appendingPathComponent("builtin_user_evolution.json"), staged.evolutionChanged, staged.evolutionMergedBytes, staged.evolutionOrigBytes),
+            ]
+            var written: [(url: URL, orig: Data?)] = []
             do {
-                if staged.prefsChanged, let pBytes = staged.prefsMergedBytes {
-                    try pBytes.write(to: hostPrefs, options: .atomic)
-                    wrotePrefs = true
-                }
-                if staged.freqChanged, let fBytes = staged.freqMergedBytes {
-                    try fBytes.write(to: hostFreq, options: .atomic)
+                for t in targets {
+                    if t.changed, let bytes = t.merged {
+                        try bytes.write(to: t.url, options: .atomic)
+                        written.append((t.url, t.orig))
+                    }
                 }
                 return true
             } catch {
-                if wrotePrefs {
-                    if let orig = staged.prefsOrigBytes {
-                        try? orig.write(to: hostPrefs, options: .atomic)
+                for w in written.reversed() {
+                    if let orig = w.orig {
+                        try? orig.write(to: w.url, options: .atomic)
                     } else {
-                        try? fm.removeItem(at: hostPrefs)
+                        try? fm.removeItem(at: w.url)
                     }
                 }
                 return false
@@ -1719,6 +2123,25 @@ public final class XingYuSharedStorage {
     ) -> HostSyncOutcome {
         extensionStorageLock.lock()
         defer { extensionStorageLock.unlock() }
+        // A03: Drain temporary Foundation buffers immediately to keep iOS Keyboard Extension well below Jetsam!
+        return autoreleasepool {
+            syncReadOnlySnapshotFromHostDetailedLocked(
+                into: privateDir,
+                force: force,
+                isStillAllowed: isStillAllowed,
+                reloadEngine: reloadEngine,
+                replaceEngineFreq: replaceEngineFreq
+            )
+        }
+    }
+
+    private static func syncReadOnlySnapshotFromHostDetailedLocked(
+        into privateDir: URL,
+        force: Bool = false,
+        isStillAllowed: () -> Bool = { true },
+        reloadEngine: (() -> Bool)? = nil,
+        replaceEngineFreq: (() -> Bool)? = nil
+    ) -> HostSyncOutcome {
 
         let dirKey = privateDir.standardizedFileURL.path
         let dstEnv = privateDir.appendingPathComponent("host_snapshot.json")
@@ -1737,7 +2160,7 @@ public final class XingYuSharedStorage {
                     try? Data().write(to: dstEnv, options: .atomic)
                 }
             }
-            lastSyncTimestamp = 0
+            lastSyncGroupFpByDir.removeValue(forKey: dirKey)
             return outcome
         }
 
@@ -1748,7 +2171,7 @@ public final class XingYuSharedStorage {
         let journal = privateDir.appendingPathComponent("profile_switch.journal")
         let cacheRoot = privateDir.appendingPathComponent("profile_cache", isDirectory: true)
         let extExtraDir = privateDir.appendingPathComponent("extra_dicts", isDirectory: true)
-        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "custom_phrases.json"]
+        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "builtin_user_evolution.json", "applied_userdb_reset_gen.txt", "custom_phrases.json"]
         let allRollbackFiles = ["settings.json", "mobile_quick_overrides.json"] + personalFiles
 
         var prevKey: String
@@ -1830,6 +2253,7 @@ public final class XingYuSharedStorage {
                 guard let recoverExtraIds = discoverExtraDictIds(in: [fromExtraCache, extExtraDir], fm: fm) else {
                     return failSync()
                 }
+                var recoveredTotalExtraBytes = 0
                 for id in recoverExtraIds {
                     let fname = "\(id).dict.yaml"
                     let src = fromExtraCache.appendingPathComponent(fname)
@@ -1841,8 +2265,9 @@ public final class XingYuSharedStorage {
                         guard let metaSrc = fileSizeAndMtime(at: src) else {
                             return failSync()
                         }
-                        // APL03: Strictly enforce Extension 4 MiB Jetsam ceiling even during snapshot recovery!
-                        if metaSrc.size > maxExtensionExtraDictBytes {
+                        // APL03 + D03: Strictly enforce BOTH per-file and aggregate 4 MiB Jetsam ceiling during recovery!
+                        if metaSrc.size > maxExtensionExtraDictBytes
+                            || (recoveredTotalExtraBytes + metaSrc.size) > maxExtensionTotalExtraDictBytes {
                             switch probeFilePresence(at: dst) {
                             case .error: return failSync()
                             case .present: do { try fm.removeItem(at: dst) } catch { return failSync() }
@@ -1850,6 +2275,7 @@ public final class XingYuSharedStorage {
                             }
                             continue
                         }
+                        recoveredTotalExtraBytes += metaSrc.size
                         guard atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else {
                             return failSync()
                         }
@@ -1898,14 +2324,29 @@ public final class XingYuSharedStorage {
             return failSync()
         }
 
-        let now = Date().timeIntervalSince1970
-        if !force && lastSyncTimestamp > 0 && (now - lastSyncTimestamp) < 3.0 {
-            return .synced
-        }
-
         guard let groupDir = appGroupDataDirectory(),
               let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
             return failSync()
+        }
+        // R2-D02: Zero wall-clock reliance! Compare exact (envMtime, extraMod, profMod) captured INSIDE Stage 0 txLockUrl
+        // plus exact `host_snapshot.json` bytes; ANY change to snapshot, extra_dicts, OR profile dir (prefs/phrases/freq) syncs immediately!
+        if !force && !invalidatedEnvDirs.contains(dirKey),
+           let saved = lastSyncGroupFpByDir[dirKey] {
+            let groupEnvUrl = groupDir.appendingPathComponent("host_snapshot.json")
+            let groupExtraDir = groupDir.appendingPathComponent("extra_dicts", isDirectory: true)
+            let groupProfDirFast = groupDir.appendingPathComponent("profiles", isDirectory: true)
+                .appendingPathComponent(saved.profileKey, isDirectory: true)
+            if case .ok(let gBytes) = readBoundedFile(at: groupEnvUrl),
+               case .ok(let lBytes) = readBoundedFile(at: dstEnv),
+               gBytes == lBytes,
+               let gMeta = fileSizeAndMtime(at: groupEnvUrl),
+               gMeta.mtime == saved.envMtime {
+                let extraMod = (try? fm.attributesOfItem(atPath: groupExtraDir.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let profMod = (try? fm.attributesOfItem(atPath: groupProfDirFast.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                if extraMod == saved.extraMod && profMod == saved.profMod {
+                    return .synced
+                }
+            }
         }
         let coordinator = NSFileCoordinator(filePresenter: nil)
 
@@ -1930,7 +2371,12 @@ public final class XingYuSharedStorage {
         var stagedPhrasesRes: BoundedReadResult = .missing
         var stagedPrefsRes: BoundedReadResult = .missing
         var stagedFreqRes: BoundedReadResult = .missing
+        var stagedBigramsRes: BoundedReadResult = .missing
+        var stagedEvolutionRes: BoundedReadResult = .missing
         var stagedExtraActions: [String: StagedExtraAction] = [:]
+        var stagedGroupEnvMtime: TimeInterval = -1
+        var stagedGroupExtraMod: TimeInterval = 0
+        var stagedGroupProfMod: TimeInterval = 0
         var readStageOk = false
 
         var txErr: NSError?
@@ -1943,13 +2389,16 @@ public final class XingYuSharedStorage {
                 return
             }
             guard case .ok(let data) = envRead,
-                  let parsed = parseEnvelope(at: srcEnv) else { return }
+                  let parsed = parseEnvelope(at: srcEnv),
+                  let envMeta = fileSizeAndMtime(at: srcEnv) else { return }
             envBytes = data
             hostMeta = parsed.meta
             parsedSettings = parsed.settings
             parsedQuickTs = parsed.quickFieldTs
+            stagedGroupEnvMtime = envMeta.mtime
 
             let groupProfDir = groupProfileDir(in: groupDir, profileKey: parsed.meta.profileKey)
+            stagedGroupProfMod = (try? fm.attributesOfItem(atPath: groupProfDir.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             stagedPhrasesRes = readBoundedFile(at: groupProfDir.appendingPathComponent("custom_phrases.json"), maxBytes: maxSnapshotBytes)
             if case .failed = stagedPhrasesRes { return }
             stagedPrefsRes = readBoundedFile(at: groupProfDir.appendingPathComponent("candidate_prefs.json"))
@@ -1957,13 +2406,27 @@ public final class XingYuSharedStorage {
             if parsed.meta.syncUserdb {
                 stagedFreqRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_freq.json"), maxBytes: maxUserFreqBytes)
                 if case .failed = stagedFreqRes { return }
+                stagedBigramsRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_bigrams.json"), maxBytes: maxUserFreqBytes)
+                if case .failed = stagedBigramsRes { return }
+                stagedEvolutionRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_evolution.json"), maxBytes: maxUserFreqBytes)
+                if case .failed = stagedEvolutionRes { return }
             }
 
             let srcExtraDir = groupDir.appendingPathComponent("extra_dicts", isDirectory: true)
-            guard let syncExtraIds = discoverExtraDictIds(in: [srcExtraDir, extExtraDir], fm: fm) else {
+            stagedGroupExtraMod = (try? fm.attributesOfItem(atPath: srcExtraDir.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            guard let rawSyncExtraIds = discoverExtraDictIds(in: [srcExtraDir, extExtraDir], fm: fm) else {
                 return
             }
+            // A03: Prioritize enabled extra dicts and enforce an aggregate 4 MiB Jetsam ceiling across ALL synced dicts!
+            let enabledOrder = ((parsed.settings["dict"] as? [String: Any])?["enabled_extra_dicts"] as? [String]) ?? []
+            let enabledRank: [String: Int] = Dictionary(enabledOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+            let syncExtraIds = rawSyncExtraIds.sorted { a, b in
+                let ra = enabledRank[a] ?? Int.max
+                let rb = enabledRank[b] ?? Int.max
+                return ra != rb ? ra < rb : a < b
+            }
             var createdStage = false
+            var totalExtExtraBytes = 0
             for id in syncExtraIds {
                 guard isStillAllowed() else { return }
                 let fname = "\(id).dict.yaml"
@@ -1982,11 +2445,12 @@ public final class XingYuSharedStorage {
                       srcFp.size > 0, srcFp.size <= maxExtraDictBytes else {
                     return
                 }
-                // AP-01: Skip oversized dicts (>4 MB) in Keyboard Extension without failing sync!
-                if srcFp.size > maxExtensionExtraDictBytes {
+                // AP-01 + A03: Skip dicts exceeding single-file OR aggregate 4 MiB budget in Keyboard Extension!
+                if srcFp.size > maxExtensionExtraDictBytes || (totalExtExtraBytes + srcFp.size) > maxExtensionTotalExtraDictBytes {
                     stagedExtraActions[id] = .delete
                     continue
                 }
+                totalExtExtraBytes += srcFp.size
                 switch probeFilePresence(at: curDstFile) {
                 case .error:
                     return
@@ -2356,16 +2820,51 @@ public final class XingYuSharedStorage {
             }
         }
 
-        if meta.syncUserdb, case .ok = stagedFreqRes {
-            let dstFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
-            let localRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
-            guard !localRes.isFailed,
-                  let merged = mergeUserFreqData(base: localRes, incoming: stagedFreqRes) else {
-                rollbackTransaction()
-                return failSync()
+        // R2-D01 + R3-D01: Read per-profile `applied_userdb_reset_gen.txt` (survives failSync & swaps cleanly per profile_cache/<key>!).
+        // Only inherit fallback dstEnv.meta.userdbResetGen when that snapshot actually had `syncUserdb == true`!
+        let appliedResetUrl = privateDir.appendingPathComponent("applied_userdb_reset_gen.txt")
+        let prevResetGen = readResetGenFile(at: appliedResetUrl)
+            ?? (switchingProfile ? 0 : (parseEnvelope(at: dstEnv).map { $0.meta.syncUserdb ? $0.meta.userdbResetGen : 0 } ?? 0))
+        let forceReplaceUserdb = (meta.userdbResetGen > prevResetGen)
+        let extUserdbSpecs: [(String, BoundedReadResult, (BoundedReadResult, BoundedReadResult) -> Data?)] = [
+            ("builtin_user_freq.json", stagedFreqRes, mergeUserFreqData),
+            ("builtin_user_bigrams.json", stagedBigramsRes, mergeUserBigramsData),
+            ("builtin_user_evolution.json", stagedEvolutionRes, mergeUserEvolutionData),
+        ]
+        if meta.syncUserdb {
+            for (fname, stagedRes, mergeFn) in extUserdbSpecs {
+                let dstFile = privateDir.appendingPathComponent(fname)
+                if forceReplaceUserdb {
+                    if let sBytes = dataOf(stagedRes) {
+                        do { try sBytes.write(to: dstFile, options: .atomic) } catch {
+                            rollbackTransaction()
+                            return failSync()
+                        }
+                    } else if fm.fileExists(atPath: dstFile.path) {
+                        do { try fm.removeItem(at: dstFile) } catch {
+                            rollbackTransaction()
+                            return failSync()
+                        }
+                    }
+                } else if case .ok = stagedRes {
+                    let localRes = readBoundedFile(at: dstFile, maxBytes: maxUserFreqBytes)
+                    guard !localRes.isFailed,
+                          let merged = mergeFn(localRes, stagedRes) else {
+                        rollbackTransaction()
+                        return failSync()
+                    }
+                    if merged != dataOf(localRes) {
+                        do { try merged.write(to: dstFile, options: .atomic) } catch {
+                            rollbackTransaction()
+                            return failSync()
+                        }
+                    }
+                }
             }
-            if merged != dataOf(localRes) {
-                do { try merged.write(to: dstFreq, options: .atomic) } catch {
+            if meta.userdbResetGen != prevResetGen || !fm.fileExists(atPath: appliedResetUrl.path) {
+                do {
+                    try Data("\(meta.userdbResetGen)".utf8).write(to: appliedResetUrl, options: .atomic)
+                } catch {
                     rollbackTransaction()
                     return failSync()
                 }
@@ -2478,7 +2977,7 @@ public final class XingYuSharedStorage {
         }
 
         invalidatedEnvDirs.remove(dirKey)
-        lastSyncTimestamp = Date().timeIntervalSince1970
+        lastSyncGroupFpByDir[dirKey] = (stagedGroupEnvMtime, stagedGroupExtraMod, stagedGroupProfMod, meta.profileKey)
         return .synced
     }
 
@@ -2496,10 +2995,16 @@ public final class XingYuSharedStorage {
               let txLockUrl = ensureAppGroupTxLock(in: groupDir) else { return }
         guard let localProfileKey = currentExtensionProfileKey(in: privateDir) else { return }
 
+        let localResetGen = readResetGenFile(at: privateDir.appendingPathComponent("applied_userdb_reset_gen.txt"))
+            ?? (parseEnvelope(at: privateDir.appendingPathComponent("host_snapshot.json")).map { $0.meta.syncUserdb ? $0.meta.userdbResetGen : 0 } ?? 0)
         let srcPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
         let localPrefsRes = readBoundedFile(at: srcPrefs)
         let srcFreq = privateDir.appendingPathComponent("builtin_user_freq.json")
         let localFreqRes = readBoundedFile(at: srcFreq, maxBytes: maxUserFreqBytes)
+        let srcBigrams = privateDir.appendingPathComponent("builtin_user_bigrams.json")
+        let localBigramsRes = readBoundedFile(at: srcBigrams, maxBytes: maxUserFreqBytes)
+        let srcEvolution = privateDir.appendingPathComponent("builtin_user_evolution.json")
+        let localEvolutionRes = readBoundedFile(at: srcEvolution, maxBytes: maxUserFreqBytes)
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var txErr: NSError?
@@ -2520,13 +3025,34 @@ public final class XingYuSharedStorage {
                 }
             }
 
-            if meta.syncUserdb && isStillAllowed(), case .ok = localFreqRes {
+            // D01: NEVER max-merge stale pre-reset Extension freq/bigrams/evolution back into App Group
+            // after Host has forgotten/cleared learned data (`meta.userdbResetGen > localResetGen`)!
+            let canMirrorUserdb = meta.syncUserdb && (meta.userdbResetGen <= localResetGen) && isStillAllowed()
+            if canMirrorUserdb, case .ok = localFreqRes {
                 let dstFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
                 let existingRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
                 if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes),
                    merged != dataOf(existingRes) {
                     guard isStillAllowed() else { return }
                     try? merged.write(to: dstFreq, options: .atomic)
+                }
+            }
+            if canMirrorUserdb, case .ok = localBigramsRes {
+                let dstBigrams = groupProfDir.appendingPathComponent("builtin_user_bigrams.json")
+                let existingRes = readBoundedFile(at: dstBigrams, maxBytes: maxUserFreqBytes)
+                if let merged = mergeUserBigramsData(base: existingRes, incoming: localBigramsRes),
+                   merged != dataOf(existingRes) {
+                    guard isStillAllowed() else { return }
+                    try? merged.write(to: dstBigrams, options: .atomic)
+                }
+            }
+            if canMirrorUserdb, case .ok = localEvolutionRes {
+                let dstEvo = groupProfDir.appendingPathComponent("builtin_user_evolution.json")
+                let existingRes = readBoundedFile(at: dstEvo, maxBytes: maxUserFreqBytes)
+                if let merged = mergeUserEvolutionData(base: existingRes, incoming: localEvolutionRes),
+                   merged != dataOf(existingRes) {
+                    guard isStillAllowed() else { return }
+                    try? merged.write(to: dstEvo, options: .atomic)
                 }
             }
         }

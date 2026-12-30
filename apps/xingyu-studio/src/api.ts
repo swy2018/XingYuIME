@@ -7,6 +7,7 @@ import type {
   MigrationOutcome,
   PrefRecord,
   SaveOutcome,
+  SelfEvolutionStats,
   XingYuSettings,
 } from "./types";
 
@@ -57,4 +58,9 @@ export const api = {
   checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
   downloadAndLaunchUpdate: (expectedVersion: string) =>
     invoke<string>("download_and_launch_update", { expectedVersion }),
+  getSelfEvolutionStats: () => invoke<SelfEvolutionStats>("get_self_evolution_stats"),
+  forgetLearnedWord: (word: string) =>
+    invoke<SaveOutcome<SelfEvolutionStats>>("forget_learned_word", { word }),
+  clearLearnedData: () =>
+    invoke<SaveOutcome<SelfEvolutionStats>>("clear_learned_data"),
 };

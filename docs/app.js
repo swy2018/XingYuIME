@@ -35,9 +35,9 @@ const SCENARIOS = {
       { text: '我明', comment: '' },
     ],
     hint: [
-      'v1.1.9 零拷贝 30 万+ 词库与 53 万+ N-gram 模型：全拼/双拼尾声母整句、中英混输与中文数词亚毫秒直出；桌面端保留双输入框同步，移动端为系统级单行原生体验。',
-      'v1.1.9 zero-copy 300k+ lexicon & 530k+ N-grams: sub-ms trailing-initial sentences, mixed CN+EN, and Chinese numerals — dual-box preedit on desktop, system-grade single-row native bar on mobile.',
-      'v1.1.9 ゼロコピー30万語辞書＆53万 N-gram：末尾子音文変換・中英混在・漢数字を1ms未満で処理。デスクトップ同時表示、モバイルはシステム級単行バー。',
+      'v1.2.0 零拷贝 44 万+ 词库、107 万+ N-gram 与 100% 本地离线自我进化引擎：亚毫秒整句、中英混输与数词直出；桌面端热更新免重启，移动端系统级原生单行体验。',
+      'v1.2.0 zero-copy 440k+ lexicon, 1.07M+ N-grams & 100% local offline Self-Evolution: sub-ms sentences, mixed CN+EN, and numerals — hot-swap desktop core & system-grade single-row mobile bar.',
+      'v1.2.0 ゼロコピー44万語辞書・107万 N-gram＆ローカル自己進化：1ms未満の文変換・中英混在・漢数字。デスクトップはホットスワップ対応、モバイルはシステム級単行バー。',
     ],
   },
   quanpin: {
@@ -183,14 +183,14 @@ const WORKFLOWS = {
   },
   dict: {
     img: 'studio-dict',
-    chrome: ['星语设置中心 · 专业词库与短语', 'XingYu Studio — Dictionaries & Phrases', 'XingYu Studio — 専門辞書'],
-    title: ['18 套开源专业词库与本地自定义导入', '18 open-source dicts & local custom import', '18種の専門辞書とローカル辞書インポート'],
+    chrome: ['星语设置中心 · 专业词库、短语与自我进化', 'XingYu Studio — Dictionaries & Local Self-Evolution', 'XingYu Studio — 専門辞書とローカル自己進化'],
+    title: ['18 套开源专业词库 & 100% 本地自我进化管理', '18 open-source dicts & 100% local self-evolution control', '18種の専門辞書とローカル自己進化管理'],
     desc: [
-      '内置动态日期宏短语与本机置顶/删词记忆；提供 18 套合规商用开源扩展词库（万象 7 套 + 维基百科/维基词典/网络流行语 3 套 + 清华 THUOCL 8 套）按需一键下载安装与随时卸载，并支持五端自由导入本地 .dict.yaml / .txt / .tsv 词库文件（绝不后台自动拉取）。',
-      'Dynamic phrases ($year/$month/$day), local pin/delete memory, 18 commercial-safe open-source specialty dictionaries (7 Wanxiang + 3 Wikipedia/Wiktionary/Web Slang + 8 THUOCL) with on-demand one-click install/uninstall, plus 5-platform local .dict.yaml / .txt / .tsv custom dictionary import.',
-      '動的日付マクロ定型文、ローカル固定管理に加え、18種の商用利用可能なオープンソース専門辞書（万象7種・Wikipedia/Wiktionary/ネット用語3種・清華THUOCL8種）のオンデマンド導入と、全5プラットフォームでのローカル .dict.yaml / .txt / .tsv 辞書インポートに対応します。',
+      '内置 100% 本地离线自我进化统计面板（实时查看自动合成新词与退格纠错规则，支持单条遗忘或一键清空）；提供 18 套合规商用开源扩展词库按需一键下载（紧凑 Arena 索引内存直降 65%）及五端本地 .dict.yaml / .txt / .tsv 导入。',
+      'Built-in 100% local offline Self-Evolution manager (inspect learned phrases & backspace corrections, forget any single entry, or clear all), 18 commercial-safe open-source specialty dictionaries with compact Arena storage (-65% RAM), and 5-platform local .dict.yaml / .txt / .tsv custom import.',
+      '100%ローカル自己進化の可視化パネル（学習語彙・誤変換補正の確認、個別忘却、一括リセット）、18種の商用利用可能な専門辞書（省メモリ Arena 索引）、全5端末でのローカル辞書インポートに対応します。',
     ],
-    spec1: ['18 套合规开源词库（CC-BY-4.0 / Unlicense / MIT）按需下载，离线毫秒出词', '18 commercial-safe open-source dicts (CC-BY-4.0 / Unlicense / MIT), instant offline lookup', '18種のオープンソース専門辞書をオンデマンド導入、オフライン即時変換'],
+    spec1: ['本地自我进化透明可控：严格纯中文隐私清洗，绝不记录密码、邮箱与网址', 'Transparent local self-evolution: pure-CJK PII scrubbing never stores passwords, emails, or URLs', 'ローカル自己進化は完全可視化・純CJKフィルタで機密情報を一切記録しません'],
     spec2: ['全五端支持导入雾凇、白霜等本地 .dict.yaml / .txt / .tsv 自定义词库，自动标注拼音', 'Import local Rime .dict.yaml / .txt / .tsv custom dicts on all 5 platforms with auto Pinyin annotation', '全プラットフォームでローカル .dict.yaml / .txt / .tsv 辞書を取込可能（拼音自動付与）'],
     spec3: ['个人词库、词频与导入词库 100% 留存本机（iOS/iPadOS 可选 Apple 原生 iCloud 同步）', 'Personal freqs & imported dicts stay local (optional native Apple iCloud KVS on iOS/iPadOS)', '個人辞書・学習頻度・取込辞書はローカル完結（iOS/iPadOS は純正 iCloud 同期対応）'],
   },
@@ -217,7 +217,7 @@ let activeScenario = 'trailing';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.1.9';
+let hydratedTag = 'v1.2.0';
 let hydratedSizes = { win: '', android: '', mac: '' };
 // 'unknown' before API check / on API failure; 'official' when exact official signed APK matched; 'missing' when release lacks official APK
 let androidReleaseState = 'unknown';
@@ -611,7 +611,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.1.9';
+      : 'v1.2.0';
     hydratedTag = tag;
     renderReleaseLine();
     const ver = tag.replace(/^v/, '');

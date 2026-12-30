@@ -49,6 +49,7 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let t9Syllables: [String]
     public let nextWordPredictions: [String]
     public let isRawPassthrough: Bool
+    public let digitAppends: Bool
     public let aiLoading: Bool
     public let aiStatus: String
 
@@ -76,6 +77,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         case t9Syllables = "t9_syllables"
         case nextWordPredictions = "next_word_predictions"
         case isRawPassthrough = "is_raw_passthrough"
+        case digitAppends = "digit_appends"
         case aiLoading = "ai_loading"
         case aiStatus = "ai_status"
     }
@@ -105,6 +107,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.t9Syllables = (try? c.decode([String].self, forKey: .t9Syllables)) ?? []
         self.nextWordPredictions = (try? c.decode([String].self, forKey: .nextWordPredictions)) ?? []
         self.isRawPassthrough = (try? c.decode(Bool.self, forKey: .isRawPassthrough)) ?? false
+        self.digitAppends = (try? c.decode(Bool.self, forKey: .digitAppends)) ?? false
         self.aiLoading = (try? c.decode(Bool.self, forKey: .aiLoading)) ?? false
         self.aiStatus = (try? c.decode(String.self, forKey: .aiStatus)) ?? ""
     }
@@ -700,6 +703,31 @@ public final class XingYuEngine {
     public func shiftTap() -> KeyResult {
         guard let h = handle else { return KeyResult() }
         return decodeKeyResult(xingyu_shift_tap(h))
+    }
+
+    public func ctrlTap() -> KeyResult {
+        guard let h = handle else { return KeyResult() }
+        return decodeKeyResult(xingyu_ctrl_tap(h))
+    }
+
+    public func selfEvolutionStatsDict() -> [String: Any] {
+        guard let h = handle else { return [:] }
+        return decodeJsonDict(xingyu_get_self_evolution_stats_json(h))
+    }
+
+    @discardableResult
+    public func forgetLearnedWord(_ word: String) -> Bool {
+        guard let h = handle else { return false }
+        let ptr = word.withCString { cstr in
+            xingyu_forget_learned_word(h, cstr)
+        }
+        return (decodeJsonDict(ptr)["ok"] as? Bool) == true
+    }
+
+    @discardableResult
+    public func clearLearnedData() -> Bool {
+        guard let h = handle else { return false }
+        return (decodeJsonDict(xingyu_clear_learned_data(h))["ok"] as? Bool) == true
     }
 
     public func toggleMode(_ cmd: UInt32) -> KeyResult {

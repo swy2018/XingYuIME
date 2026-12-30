@@ -56,10 +56,10 @@ jobs:
           cmake -S platforms/windows -B platforms/windows/build -A x64
           cmake --build platforms/windows/build --config Release
 
-      - name: Build Windows C++ x86 (32-bit XingYuTSF for WoW64 games/apps)
+      - name: Build Windows C++ x86 (32-bit XingYuTSF Shim + Core for WoW64 games/apps)
         run: |
           cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
-          cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF
+          cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 
       - name: Build XingYu Studio frontend & Tauri binary
         working-directory: apps/xingyu-studio
@@ -71,7 +71,7 @@ jobs:
         run: |
           $ver = (Get-Content apps/xingyu-studio/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
-          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","x86\XingYuTSF.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
+          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows runtime file: $f" }
           }
           $parentServer = Join-Path (Split-Path (Resolve-Path "dist-win\x86\XingYuTSF.dll") -Parent) "..\XingYuServer.exe"

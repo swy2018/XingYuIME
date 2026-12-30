@@ -27,14 +27,13 @@ target_include_directories(XingYuServer PRIVATE
     "${CMAKE_SOURCE_DIR}/XingYuServer/src"
 )
 target_link_libraries(XingYuServer PRIVATE
-    d2d1 dwrite d3d11 dxgi dcomp dwmapi shell32 shlwapi user32 gdi32 ole32
+    d2d1 dwrite d3d11 dxgi dcomp dwmapi shell32 shlwapi user32 gdi32 ole32 oleaut32 advapi32 userenv
 )
 
-# 2. XingYuTSF.dll — Clean-room COM TSF Client (Pure TestKey/KeyDown split + UI-Less for DX games + Win11 LangBar)
+# 2. XingYuTSF.dll — Permanent Thin COM TSF Shim Proxy (registered once via regsvr32; hot-swaps XingYuTSFCore*.dll live!)
 add_library(XingYuTSF SHARED
     XingYuTSF/src/dllmain.cpp
-    XingYuTSF/src/tsf_service.cpp
-    XingYuTSF/src/ui_elements.cpp
+    XingYuTSF/src/shim_service.cpp
     XingYuTSF/src/XingYuTSF.def
 )
 target_include_directories(XingYuTSF PRIVATE
@@ -42,5 +41,20 @@ target_include_directories(XingYuTSF PRIVATE
     "${CMAKE_SOURCE_DIR}/XingYuTSF/src"
 )
 target_link_libraries(XingYuTSF PRIVATE
+    ole32 oleaut32 uuid advapi32 user32
+)
+
+# 3. XingYuTSFCore.dll — Hot-Swappable TSF Client Engine (Pure TestKey/KeyDown split + UI-Less for DX games + Win11 LangBar)
+add_library(XingYuTSFCore SHARED
+    XingYuTSF/src/core_dllmain.cpp
+    XingYuTSF/src/tsf_service.cpp
+    XingYuTSF/src/ui_elements.cpp
+    XingYuTSF/src/XingYuTSFCore.def
+)
+target_include_directories(XingYuTSFCore PRIVATE
+    "${XINGYU_COMMON_INCLUDE}"
+    "${CMAKE_SOURCE_DIR}/XingYuTSF/src"
+)
+target_link_libraries(XingYuTSFCore PRIVATE
     ole32 oleaut32 uuid advapi32 user32 gdi32
 )

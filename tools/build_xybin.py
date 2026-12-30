@@ -177,14 +177,14 @@ def build_cn_lexicon():
             zi_added += 1
     print(f"  zi.pro added: {zi_added} single-char readings")
 
-    # 3. jichu.pro (1.57M words -> keep top 233,000 highest-frequency 2..7 char words!)
+    # 3. jichu.pro (1.57M words -> keep top 360,000 highest-frequency 2..7 char words!)
     # jichu.pro is the authoritative modern Chinese frequency backbone.
     jc_path = os.path.join(WANXIANG_DIR, "dicts", "jichu.pro.dict.yaml")
     jc_by_len = defaultdict(list)
     for w, py, _, f in parse_wanxiang_dict(jc_path, max_len=7):
         if len(w) >= 2:
             jc_by_len[len(w)].append((f, w, py))
-    quotas = {2: 95000, 3: 65000, 4: 55000, 5: 10000, 6: 5000, 7: 3000}
+    quotas = {2: 145000, 3: 105000, 4: 80000, 5: 16000, 6: 9000, 7: 5000}
     len_floors = {2: 150, 3: 1500, 4: 4500, 5: 12000, 6: 15000, 7: 18000}
     jc_added = 0
     for L, q in quotas.items():
@@ -200,6 +200,30 @@ def build_cn_lexicon():
                 if scaled > merged[(w, py)]:
                     merged[(w, py)] = scaled
     print(f"  jichu.pro merged/added: {jc_added} words")
+
+    # 3b. duoyin.pro (CC-BY-4.0 polyphone readings) & yiren.pro (modern pop culture / creators / actors)
+    dy_path = os.path.join(WANXIANG_DIR, "dicts", "duoyin.pro.dict.yaml")
+    if os.path.exists(dy_path):
+        dy_added = 0
+        for w, py, _, f in parse_wanxiang_dict(dy_path, max_len=6):
+            if len(w) >= 2:
+                scaled = max(600, int(f * 3.0))
+                if (w, py) not in merged or scaled > merged[(w, py)]:
+                    upsert(w, py, scaled)
+                    dy_added += 1
+        print(f"  duoyin.pro added/upgraded: {dy_added} polyphone words")
+
+    yr_path = os.path.join(WANXIANG_DIR, "dicts", "yiren.pro.dict.yaml")
+    if os.path.exists(yr_path):
+        yr_list = sorted(parse_wanxiang_dict(yr_path, max_len=6), key=lambda x: -x[3])[:12000]
+        yr_added = 0
+        for w, py, _, f in yr_list:
+            if len(w) >= 2:
+                scaled = max(1800 if len(w) >= 3 else 300, int(f * 2.0))
+                if (w, py) not in merged or scaled > merged[(w, py)]:
+                    upsert(w, py, scaled)
+                    yr_added += 1
+        print(f"  yiren.pro added/upgraded: {yr_added} pop-culture names")
 
     # 4. diming.pro (Chinese places): top 24,000 by freq (captures ALL 2/3-char famous places like 张家界/景德镇/九寨沟)
     # PLUS top 12,000 4..7-char places (captures 乌鲁木齐/呼和浩特/齐齐哈尔/克拉玛依)!
@@ -303,6 +327,32 @@ def build_cn_lexicon():
         ("零五", "ling wu", 150000), ("零六", "ling liu", 140000),
         ("零七", "ling qi", 140000), ("零八", "ling ba", 150000),
         ("零九", "ling jiu", 140000),
+        # Modern 2026 everyday / tech / AI / workflow / gaming vocabulary calibration
+        ("耗时", "hao shi", 180000), ("确认", "que ren", 260000), ("正式", "zheng shi", 240000),
+        ("不再", "bu zai", 220000), ("历史", "li shi", 260000), ("接口", "jie kou", 210000),
+        ("想去", "xiang qu", 260000), ("我想去", "wo xiang qu", 260000), ("候选", "hou xuan", 210000), ("沙盒", "sha he", 150000),
+        ("挂载", "gua zai", 150000), ("收尾", "shou wei", 150000), ("提示", "ti shi", 240000),
+        ("撤回", "che hui", 180000), ("报错", "bao cuo", 210000), ("重装", "chong zhuang", 160000),
+        ("对标", "dui biao", 160000), ("卡顿", "ka dun", 190000), ("算力", "suan li", 190000),
+        ("大模型", "da mo xing", 220000), ("智能体", "zhi neng ti", 190000), ("显存", "xian cun", 180000),
+        ("自进化", "zi jin hua", 150000), ("热更新", "re geng xin", 180000), ("剪贴板", "jian tie ban", 190000),
+        ("快捷键", "kuai jie jian", 210000), ("工作区", "gong zuo qu", 160000), ("环境变量", "huan jing bian liang", 180000),
+        ("上下文", "shang xia wen", 210000), ("输入预测", "shu ru yu ce", 150000), ("辅助码", "fu zhu ma", 160000),
+        ("长按", "chang an", 170000), ("收口", "shou kou", 130000), ("排查", "pai cha", 190000),
+        ("断网", "duan wang", 170000), ("同步", "tong bu", 240000), ("本地化", "ben di hua", 170000),
+        ("隐私", "yin si", 210000), ("买断", "mai duan", 150000), ("邀请码", "yao qing ma", 170000),
+        ("单字", "dan zi", 180000), ("不吞键", "bu tun jian", 120000), ("组件", "zu jian", 210000),
+        ("子项", "zi xiang", 140000), ("最优", "zui you", 190000), ("合规", "he gui", 170000),
+        ("光追", "guang zhui", 150000), ("高刷", "gao shua", 150000), ("降噪", "jiang zao", 180000),
+        ("软路由", "ruan lu you", 150000), ("旁路由", "pang lu you", 140000), ("虚拟机", "xu ni ji", 180000),
+        ("无畏契约", "wu wei qi yue", 160000), ("赛博朋克", "sai bo peng ke", 170000),
+        ("艾尔登法环", "ai er deng fa huan", 160000), ("鸣潮", "ming chao", 160000),
+        ("原神", "yuan shen", 210000), ("王者荣耀", "wang zhe rong yao", 220000),
+        ("和平精英", "he ping jing ying", 190000), ("英雄联盟", "ying xiong lian meng", 220000),
+        ("拼多多", "pin duo duo", 210000), ("支付宝", "zhi fu bao", 260000),
+        ("美团", "mei tuan", 240000), ("微信", "wei xin", 320000), ("抖音", "dou yin", 280000),
+        ("提示词", "ti shi ci", 190000), ("微调", "wei tiao", 170000), ("量化", "liang hua", 180000),
+        ("帧率", "zhen lv", 170000), ("编码段", "bian ma duan", 140000), ("流水线", "liu shui xian", 190000),
     ]
     for w, py, f in essentials:
         upsert(w, py, f)
@@ -360,14 +410,19 @@ def build_en_lexicon():
         "FFmpeg", "Whisper", "ComfyUI", "PyTorch", "TensorFlow", "ONNX", "HuggingFace", "Colab",
         "Offer", "KPI", "OKR", "PRD", "PM", "HR", "CEO", "CTO", "MVP", "SaaS", "KFC", "NBA", "CBA", "MV", "PS", "Link",
         "localhost", "Control", "Shift", "Alt", "Cmd", "Tab", "Enter", "Esc",
+        "Antigravity", "LMStudio", "MLX", "vLLM", "Cursor", "Windsurf", "iStoreOS", "fnOS",
+        "WireGuard", "Tailscale", "Cloudflare", "Vercel", "Supabase", "Svelte", "Tailwind",
+        "WebAssembly", "WebGPU", "DirectX", "Vulkan", "DLSS", "FSR", "OLED", "MiniLED",
+        "Thunderbolt", "TypeC", "NVMe", "DDR5", "PCIe", "WiFi7", "IPv6", "IPv4", "ARM64",
+        "RTX5090", "RTX4090", "M4", "M5", "visionOS", "watchOS", "tvOS", "TSF", "IME", "VRAM",
     ]
     for b in brands:
         words[b.lower()] = (b, 500000, True)
 
-    # Keep top 28,000 English words by freq, then sort lexicographically by lowercase for binary prefix search!
+    # Keep top 42,000 English words by freq, then sort lexicographically by lowercase for binary prefix search!
     items = list(words.items())
     items.sort(key=lambda kv: -kv[1][1])
-    items = items[:28000]
+    items = items[:42000]
     items.sort(key=lambda kv: kv[0])
     print(f"  Selected {len(items)} English/brand entries")
     return [v for _, v in items]
@@ -523,33 +578,50 @@ static void dfs(size_t pos, uint32_t u, int chars) {
                         }
                     }
 
-                    // Feed contextual prediction candidates for high-utility 2/3/4 char collocations
+                    // Feed contextual prediction candidates using true score-based top-K replacement
+                    // (NEVER cap by insertion order, because DFS visits CJK in Unicode U+4E00..U+9FFF order!)
+                    auto pushPred = [](const std::string& ctx, uint32_t sc, const std::string& nxt, size_t cap) {
+                        auto& v = g_preds[ctx];
+                        for (auto& it : v) {
+                            if (it.next == nxt) {
+                                if (sc > it.score) it.score = sc;
+                                return;
+                            }
+                        }
+                        if (v.size() < cap) {
+                            v.push_back({sc, nxt});
+                        } else {
+                            size_t min_i = 0;
+                            for (size_t k = 1; k < v.size(); ++k) {
+                                if (v[k].score < v[min_i].score) min_i = k;
+                            }
+                            if (sc > v[min_i].score) {
+                                v[min_i] = {sc, nxt};
+                            }
+                        }
+                    };
                     if (val >= 135000 && min_wt >= 300) {
                         if (chars == 2) {
                             std::string c1; appendUtf8(c1, g_cps[0]);
                             std::string n1; appendUtf8(n1, g_cps[1]);
-                            auto& v = g_preds[c1];
-                            if (v.size() < 48) v.push_back({val + min_wt * 20, n1});
+                            pushPred(c1, val + min_wt * 20, n1, 24);
                         } else if (chars == 3) {
                             // 1-char ctx -> 2-char word, AND 2-char ctx -> 1-char next
                             std::string c1; appendUtf8(c1, g_cps[0]);
                             std::string n2; appendUtf8(n2, g_cps[1]); appendUtf8(n2, g_cps[2]);
                             if (g_valid_words.count(n2)) {
-                                auto& v = g_preds[c1];
-                                if (v.size() < 64) v.push_back({val + min_wt * 25, n2});
+                                pushPred(c1, val + min_wt * 25, n2, 24);
                             }
                             std::string c2; appendUtf8(c2, g_cps[0]); appendUtf8(c2, g_cps[1]);
                             std::string n1; appendUtf8(n1, g_cps[2]);
                             if (g_valid_words.count(c2)) {
-                                auto& v = g_preds[c2];
-                                if (v.size() < 32) v.push_back({val + min_wt * 15, n1});
+                                pushPred(c2, val + min_wt * 15, n1, 16);
                             }
                         } else if (chars == 4 && val >= 152000 && min_wt >= 400) {
                             std::string c2; appendUtf8(c2, g_cps[0]); appendUtf8(c2, g_cps[1]);
                             std::string n2; appendUtf8(n2, g_cps[2]); appendUtf8(n2, g_cps[3]);
                             if (g_valid_words.count(c2) && g_valid_words.count(n2)) {
-                                auto& v = g_preds[c2];
-                                if (v.size() < 48) v.push_back({val + min_wt * 30, n2});
+                                pushPred(c2, val + min_wt * 30, n2, 16);
                             }
                         }
                     }
@@ -642,9 +714,9 @@ int main(int argc, char** argv) {
             v.resize(k);
         }
     };
-    keepTop(g_c2, 90000);
-    keepTop(g_c3, 220000);
-    keepTop(g_c4, 240000);
+    keepTop(g_c2, 150000);
+    keepTop(g_c3, 450000);
+    keepTop(g_c4, 550000);
 
     FILE* out1 = fopen(argv[4], "wb");
     for (auto* vec : {&g_c2, &g_c3, &g_c4}) {
@@ -653,7 +725,7 @@ int main(int argc, char** argv) {
     fclose(out1);
     printf("Wrote %zu utility N-grams\n", g_c2.size() + g_c3.size() + g_c4.size());
 
-    // Keep top 15,000 most informative context triggers with up to 8 deduplicated continuations each
+    // Keep top 40,000 most informative context triggers with up to 8 deduplicated continuations each
     std::vector<std::pair<uint64_t, std::string>> ranked_ctx;
     ranked_ctx.reserve(g_preds.size());
     for (auto& kv : g_preds) {
@@ -662,10 +734,10 @@ int main(int argc, char** argv) {
         uint64_t best = v.empty() ? 0 : (uint64_t)v[0].score + (uint64_t)v.size() * 1000;
         ranked_ctx.push_back({best, kv.first});
     }
-    if (ranked_ctx.size() > 22000) {
-        std::nth_element(ranked_ctx.begin(), ranked_ctx.begin() + 22000, ranked_ctx.end(),
+    if (ranked_ctx.size() > 40000) {
+        std::nth_element(ranked_ctx.begin(), ranked_ctx.begin() + 40000, ranked_ctx.end(),
                          [](const auto& a, const auto& b){ return a.first > b.first; });
-        ranked_ctx.resize(22000);
+        ranked_ctx.resize(40000);
     }
     FILE* out2 = fopen(argv[5], "wb");
     for (const auto& kv : ranked_ctx) {
@@ -779,10 +851,10 @@ def pack_xybin(cn_merged, en_list, emoji_hints, ngrams, preds):
             init_index_cand.append((raw_f, init_h, fq, idx))
             tail_index_cand.append((raw_f, tail_h, fq, idx))
 
-    # Keep top 45,000 high-frequency words for init_index & tail_index (blazing fast & compact!)
+    # Keep top 85,000 high-frequency words for init_index & 100,000 for tail_index!
     init_index_cand.sort(key=lambda x: -x[0])
-    init_index = [(h, fq, idx) for _, h, fq, idx in init_index_cand[:45000]]
-    tail_index = [(h, fq, idx) for _, h, fq, idx in tail_index_cand[:55000]]
+    init_index = [(h, fq, idx) for _, h, fq, idx in init_index_cand[:85000]]
+    tail_index = [(h, fq, idx) for _, h, fq, idx in tail_index_cand[:100000]]
 
     py_index.sort(key=lambda x: (x[0], -x[1], x[2]))
     init_index.sort(key=lambda x: (x[0], -x[1], x[2]))

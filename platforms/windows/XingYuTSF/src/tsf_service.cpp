@@ -18,9 +18,19 @@ constexpr uint32_t kMaxIpcStringBytes = xingyu::ipc::kMaxIpcPayloadBytes;
 constexpr UINT_PTR kAiPollTimerId = 301;
 constexpr UINT_PTR kOpenSettingsRetryTimerId = 302;
 constexpr UINT_PTR kCommitRetryTimerId = 303;
-constexpr ULONGLONG kMaxShiftTapMs = 300;
+constexpr ULONGLONG kMaxShiftTapMs = 450;
 constexpr int64_t kSensHandoffWindowUs = 250000; // 250ms intra-keystroke QPC window prevents double TF_ES_SYNC under frame lag
-constexpr const wchar_t* kPollWndClass = L"XingYuTsfAiPollV2";
+
+// Unique per-module WNDCLASS name prevents WndProc/class collisions if two Core DLLs briefly coexist during hot-swap
+const wchar_t* GetPollWndClassName() {
+    struct ClassNameBuf { wchar_t buf[64]{}; };
+    static const ClassNameBuf s_cls = []() {
+        ClassNameBuf b{};
+        wsprintfW(b.buf, L"XingYuTsfAiPollV2_%p", static_cast<void*>(g_hinst));
+        return b;
+    }();
+    return s_cls.buf;
+}
 
 // Clean inline preedit for the host App input box (keeps Candidate Window showing full preedit):
 // - Skips virtual /ac accent picker & empty Name Mode prompts
@@ -216,6 +226,7 @@ DWORD WINAPI LaunchServerThreadProc(LPVOID param) {
         }
         task.reset();
     }
+    --g_dll_ref_count;
     if (mod) {
         FreeLibraryAndExitThread(mod, 0);
     }
@@ -414,8 +425,25 @@ int32_t VkToX11Keycode(UINT vk, LPARAM lParam, const BYTE key_state[256], int32_
     HKL hkl = GetKeyboardLayout(0);
     // Flag 0x4 preserves host thread dead-key keyboard buffer state
     int rc = ToUnicodeEx(vk, scan, clean_state, buf, 4, 0x4, hkl);
-    if (rc == 1) {
+    bool has_ctrl_or_alt = (out_mask & ((1 << 2) | (1 << 3))) != 0;
+    // R2-07: On non-Latin layouts (Russian/Greek/Hebrew), fall through to physical VK ASCII fallback for Ctrl/Alt hotkeys
+    if (rc == 1 && (!has_ctrl_or_alt || (buf[0] >= 0x20 && buf[0] <= 0x7E))) {
         return static_cast<int32_t>(buf[0]);
+    }
+    // Fallback for Ctrl/Alt shortcuts on dead-key or non-Latin layouts so custom hotkeys still resolve reliably
+    if (has_ctrl_or_alt) {
+        if (vk >= 'A' && vk <= 'Z') {
+            bool sh = (out_mask & (1 << 0)) != 0;
+            return static_cast<int32_t>(sh ? vk : (vk - 'A' + 'a'));
+        }
+        if (vk >= '0' && vk <= '9') return static_cast<int32_t>(vk);
+        switch (vk) {
+        case VK_OEM_1: return ';'; case VK_OEM_2: return '/'; case VK_OEM_3: return '`';
+        case VK_OEM_4: return '['; case VK_OEM_5: return '\\'; case VK_OEM_6: return ']';
+        case VK_OEM_7: return '\''; case VK_OEM_COMMA: return ','; case VK_OEM_PERIOD: return '.';
+        case VK_OEM_MINUS: return '-'; case VK_OEM_PLUS: return '=';
+        default: break;
+        }
     }
     return 0;
 }
@@ -446,7 +474,6 @@ public:
     }
     ~CheckInputScopeEditSession() {
         if (ctx_) ctx_->Release();
-        --g_dll_ref_count;
     }
     ScopeQueryResult Result() const { return res_; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -462,7 +489,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
     STDMETHODIMP_(ULONG) Release() override {
         ULONG r = --ref_;
-        if (r == 0) delete this;
+        if (r == 0) {
+            delete this;
+            --g_dll_ref_count;
+        }
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
@@ -557,7 +587,6 @@ public:
         if (target_comp_) target_comp_->Release();
         if (ctx_) ctx_->Release();
         if (svc_) svc_->Release();
-        --g_dll_ref_count;
     }
     void MarkCancelled() { completed_ = true; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -573,7 +602,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
     STDMETHODIMP_(ULONG) Release() override {
         ULONG r = --ref_;
-        if (r == 0) delete this;
+        if (r == 0) {
+            delete this;
+            --g_dll_ref_count;
+        }
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
@@ -704,7 +736,6 @@ public:
         }
         if (ctx_) ctx_->Release();
         if (svc_) svc_->Release();
-        --g_dll_ref_count;
     }
     void MarkCancelled() { completed_ = true; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -720,7 +751,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
     STDMETHODIMP_(ULONG) Release() override {
         ULONG r = --ref_;
-        if (r == 0) delete this;
+        if (r == 0) {
+            delete this;
+            --g_dll_ref_count;
+        }
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
@@ -836,7 +870,6 @@ public:
     ~UpdateCompositionEditSession() {
         if (ctx_) ctx_->Release();
         if (svc_) svc_->Release();
-        --g_dll_ref_count;
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_INVALIDARG;
@@ -851,7 +884,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
     STDMETHODIMP_(ULONG) Release() override {
         ULONG r = --ref_;
-        if (r == 0) delete this;
+        if (r == 0) {
+            delete this;
+            --g_dll_ref_count;
+        }
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
@@ -915,7 +951,6 @@ public:
     ~CaretRectEditSession() {
         if (comp_) comp_->Release();
         if (ctx_) ctx_->Release();
-        --g_dll_ref_count;
     }
     RECT Rect() const { return rc_; }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -931,7 +966,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
     STDMETHODIMP_(ULONG) Release() override {
         ULONG r = --ref_;
-        if (r == 0) delete this;
+        if (r == 0) {
+            delete this;
+            --g_dll_ref_count;
+        }
         return r;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
@@ -979,16 +1017,78 @@ private:
 
 } // namespace
 
-XingYuTextService::XingYuTextService() {
+XingYuTextService::XingYuTextService(bool hosted_by_shim, uint32_t session_seq_override)
+    : hosted_by_shim_(hosted_by_shim) {
     ++g_dll_ref_count;
     // W04B: 18-bit per-process monotonic sequence (262,144 unique instances without wrap) mixed with
     // 14-bit PID hash for SHM cross-process separation (server also kernel-verifies client_pid via pipe).
-    uint32_t seq = g_session_seed.fetch_add(1);
+    uint32_t seq = (session_seq_override != 0) ? session_seq_override : g_session_seed.fetch_add(1);
     uint32_t pid_mix = (GetCurrentProcessId() * 2654435761u) & 0xFFFC0000u;
     session_id_ = pid_mix | (seq & 0x0003FFFFu);
     if (session_id_ == 0) session_id_ = 1;
     io_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     proc_basename_utf8_ = DetectCurrentProcessBasenameUtf8();
+    // Seed default hotkey table so ShouldEatKeyDown works even before XingYuServer opens Hotkeys SHM
+    auto pack = [](UINT vk, bool c, bool s, bool a, uint32_t scope) -> uint32_t {
+        return (vk & xingyu::ipc::kHkVkMask) |
+            (c ? xingyu::ipc::kHkModCtrl : 0u) |
+            (s ? xingyu::ipc::kHkModShift : 0u) |
+            (a ? xingyu::ipc::kHkModAlt : 0u) |
+            ((scope << xingyu::ipc::kHkScopeShift) & xingyu::ipc::kHkScopeMask);
+    };
+    cached_hotkeys_[0] = pack('F', true, true, false, xingyu::ipc::kHkScopeGlobal);
+    cached_hotkeys_[1] = pack('J', true, true, false, xingyu::ipc::kHkScopeGlobal);
+    cached_hotkeys_[2] = pack(VK_OEM_7, true, true, false, xingyu::ipc::kHkScopeGlobal);
+    cached_hotkeys_[3] = pack('R', true, true, false, xingyu::ipc::kHkScopeGlobal);
+    cached_hotkeys_[4] = pack('E', true, true, false, xingyu::ipc::kHkScopeGlobal);
+    cached_hotkeys_[5] = pack('U', false, true, false, xingyu::ipc::kHkScopeIdleChinese);
+    cached_hotkeys_[6] = pack('C', true, false, false, xingyu::ipc::kHkScopeComposingChinese);
+    cached_hotkeys_[7] = pack(VK_TAB, false, false, false, xingyu::ipc::kHkScopeComposing) | xingyu::ipc::kHkFlagAiTrigger;
+    cached_hotkey_count_ = 8;
+}
+
+bool XingYuTextService::IsIdleForHotSwap() const {
+    int64_t now_us = NowMicros();
+    bool active_sens_handoff = false;
+    if (sens_handoff_valid_) {
+        int64_t age_us = now_us - sens_handoff_us_;
+        active_sens_handoff = (age_us >= 0 && age_us <= kSensHandoffWindowUs);
+    }
+    bool pending_eaten_keydown = false;
+    if (last_eaten_test_keydown_us_ != 0) {
+        int64_t age_us = now_us - last_eaten_test_keydown_us_;
+        pending_eaten_keydown = (age_us >= 0 && age_us <= kSensHandoffWindowUs);
+    }
+    return !cached_composing_ &&
+           composition_ == nullptr &&
+           pending_end_comp_ == nullptr &&
+           !pending_end_async_inflight_ &&
+           pending_commits_.empty() &&
+           deferred_post_drain_commits_.empty() &&
+           !HasInflightReplay() &&
+           !pumping_commits_ &&
+           !replaying_keys_ &&
+           !commit_async_inflight_ &&
+           !pending_mouse_drain_ &&
+           !draining_mouse_commits_ &&
+           !in_host_show_ &&
+           cand_elem_id_ == TF_INVALID_UIELEMENTID &&
+           reading_elem_id_ == TF_INVALID_UIELEMENTID &&
+           !ai_poll_running_ &&
+           open_settings_retries_ == 0 &&
+           !commit_retry_armed_ &&
+           key_trace_depth_ == 0 &&
+           shift_tap_vk_ == 0 &&
+           ctrl_tap_vk_ == 0 &&
+           !active_sens_handoff &&
+           !pending_eaten_keydown &&
+           g_tls_mouse_hook == nullptr;
+}
+
+ITfLangBarItemButton* XingYuTextService::GetLangBarButtonAddRef() {
+    if (!langbar_btn_) return nullptr;
+    langbar_btn_->AddRef();
+    return langbar_btn_;
 }
 
 XingYuTextService::~XingYuTextService() {
@@ -1022,7 +1122,6 @@ XingYuTextService::~XingYuTextService() {
     if (reading_elem_) { reading_elem_->Release(); reading_elem_ = nullptr; }
     if (langbar_btn_) { langbar_btn_->Release(); langbar_btn_ = nullptr; }
     if (io_event_) { CloseHandle(io_event_); io_event_ = nullptr; }
-    --g_dll_ref_count;
 }
 
 void XingYuTextService::SetActiveComposition(ITfComposition* comp, ITfContext* ctx) {
@@ -1520,6 +1619,8 @@ STDMETHODIMP XingYuTextService::QueryInterface(REFIID riid, void** ppvObj) {
         *ppvObj = static_cast<ITfTextInputProcessorEx*>(this);
     } else if (IsEqualIID(riid, IID_ITfKeyEventSink)) {
         *ppvObj = static_cast<ITfKeyEventSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfKeyTraceEventSink)) {
+        *ppvObj = static_cast<ITfKeyTraceEventSink*>(this);
     } else if (IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
         *ppvObj = static_cast<ITfThreadMgrEventSink*>(this);
     } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
@@ -1535,7 +1636,10 @@ STDMETHODIMP_(ULONG) XingYuTextService::AddRef() { return ++ref_count_; }
 
 STDMETHODIMP_(ULONG) XingYuTextService::Release() {
     ULONG r = --ref_count_;
-    if (r == 0) delete this;
+    if (r == 0) {
+        delete this;
+        --g_dll_ref_count;
+    }
     return r;
 }
 
@@ -1552,23 +1656,25 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
     client_id_ = tid;
 
     HRESULT hr = S_OK;
-    ITfKeystrokeMgr* km = nullptr;
-    if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&km))) && km) {
-        hr = km->AdviseKeyEventSink(client_id_, static_cast<ITfKeyEventSink*>(this), TRUE);
-        km->Release();
-    } else {
-        hr = E_FAIL;
-    }
-    if (FAILED(hr)) { Deactivate(); return hr; }
+    if (!hosted_by_shim_) {
+        ITfKeystrokeMgr* km = nullptr;
+        if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&km))) && km) {
+            hr = km->AdviseKeyEventSink(client_id_, static_cast<ITfKeyEventSink*>(this), TRUE);
+            km->Release();
+        } else {
+            hr = E_FAIL;
+        }
+        if (FAILED(hr)) { Deactivate(); return hr; }
 
-    ITfSource* src = nullptr;
-    if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
-        hr = src->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &thread_mgr_sink_cookie_);
-        src->Release();
-    } else {
-        hr = E_FAIL;
+        ITfSource* src = nullptr;
+        if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
+            hr = src->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &thread_mgr_sink_cookie_);
+            src->Release();
+        } else {
+            hr = E_FAIL;
+        }
+        if (FAILED(hr)) { Deactivate(); return hr; }
     }
-    if (FAILED(hr)) { Deactivate(); return hr; }
 
     thread_mgr_->QueryInterface(IID_ITfUIElementMgr, reinterpret_cast<void**>(&ui_elem_mgr_));
 
@@ -1656,7 +1762,15 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
     }
     reading_elem_ = new (std::nothrow) XingYuReadingUIElement();
 
-    if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&langbar_mgr_))) && langbar_mgr_) {
+    if (hosted_by_shim_) {
+        langbar_btn_ = new (std::nothrow) XingYuLangBarButton(CLSID_XingYuTextService);
+        if (langbar_btn_) {
+            langbar_btn_->on_click = [this]() { ToggleModeFromLangBar(0); };
+            langbar_btn_->on_right_click = [this](POINT pt) { ShowTrayMenuFromLangBar(pt); };
+            langbar_btn_->on_toggle_mode = [this](uint32_t cmd) { ToggleModeFromLangBar(cmd); };
+            langbar_btn_->on_open_settings = [this]() { OpenSettingsFromLangBar(); };
+        }
+    } else if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&langbar_mgr_))) && langbar_mgr_) {
         langbar_btn_ = new (std::nothrow) XingYuLangBarButton(CLSID_XingYuTextService);
         if (langbar_btn_) {
             langbar_btn_->on_click = [this]() { ToggleModeFromLangBar(0); };
@@ -1669,6 +1783,7 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
 
     EnsureSharedState();
     SyncSharedState();
+    InitKeyTraceSink();
 
     // FG03: Always bind local focus DocumentMgr/Context in ActivateEx so cand_elem_->GetDocumentMgr()
     // never returns E_FAIL when foreground ownership is later acquired via KeyDown auto-takeover!
@@ -1716,6 +1831,7 @@ STDMETHODIMP XingYuTextService::Deactivate() {
     pending_mouse_drain_ = false;
     SendFocusOut();
     InvalidateSensCache();
+    last_eaten_test_keydown_us_ = 0;
     CloseSharedState();
     ClosePipe();
 
@@ -1731,18 +1847,21 @@ STDMETHODIMP XingYuTextService::Deactivate() {
     if (active_doc_mgr_) { active_doc_mgr_->Release(); active_doc_mgr_ = nullptr; }
 
     if (thread_mgr_) {
-        ITfKeystrokeMgr* km = nullptr;
-        if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&km))) && km) {
-            km->UnadviseKeyEventSink(client_id_);
-            km->Release();
-        }
-        if (thread_mgr_sink_cookie_ != TF_INVALID_COOKIE) {
-            ITfSource* src = nullptr;
-            if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
-                src->UnadviseSink(thread_mgr_sink_cookie_);
-                src->Release();
+        UninitKeyTraceSink();
+        if (!hosted_by_shim_) {
+            ITfKeystrokeMgr* km = nullptr;
+            if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&km))) && km) {
+                km->UnadviseKeyEventSink(client_id_);
+                km->Release();
             }
-            thread_mgr_sink_cookie_ = TF_INVALID_COOKIE;
+            if (thread_mgr_sink_cookie_ != TF_INVALID_COOKIE) {
+                ITfSource* src = nullptr;
+                if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
+                    src->UnadviseSink(thread_mgr_sink_cookie_);
+                    src->Release();
+                }
+                thread_mgr_sink_cookie_ = TF_INVALID_COOKIE;
+            }
         }
         thread_mgr_->Release();
         thread_mgr_ = nullptr;
@@ -1755,8 +1874,10 @@ void XingYuTextService::ArmMouseTapGuard() {
     g_tls_mouse_activity = false;
     mod_tap_ui_seq_ = ReadServerUiInteractSeq();
     mod_tap_fg_hwnd_ = GetForegroundWindow();
-    // TSF03: Reset async key-press LSB for all mouse buttons so cross-thread quick clicks are detected on KeyUp
-    for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+    // TSF03: Reset async key-press LSB for mouse buttons AND other modifiers so cross-thread quick clicks
+    // and OS-swallowed modifier combos (Shift+Alt, Win+Shift+Arrow, RegisterHotKey) are detected on KeyUp!
+    for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                     VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LWIN, VK_RWIN }) {
         (void)GetAsyncKeyState(mvk);
     }
     if (!g_tls_mouse_hook) {
@@ -1781,21 +1902,65 @@ void XingYuTextService::DisarmMouseTapGuard() {
 void XingYuTextService::CancelPendingModifierTaps() {
     shift_tap_vk_ = 0;
     shift_cancelled_ = false;
+    shift_rollover_vk_ = 0;
+    shift_rollover_up_lp_ = 0;
+    shift_rollover_up_tick_ = 0;
     ctrl_tap_vk_ = 0;
     ctrl_cancelled_ = false;
+    ctrl_rollover_vk_ = 0;
+    ctrl_rollover_up_lp_ = 0;
+    ctrl_rollover_up_tick_ = 0;
     DisarmMouseTapGuard();
 }
 
+void XingYuTextService::InitKeyTraceSink() {
+    if (!thread_mgr_ || key_trace_sink_cookie_ != TF_INVALID_COOKIE) return;
+    ITfSource* src = nullptr;
+    if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
+        DWORD cookie = TF_INVALID_COOKIE;
+        if (SUCCEEDED(src->AdviseSink(IID_ITfKeyTraceEventSink, static_cast<ITfKeyTraceEventSink*>(this), &cookie))) {
+            key_trace_sink_cookie_ = cookie;
+        }
+        src->Release();
+    }
+}
+
+void XingYuTextService::UninitKeyTraceSink() {
+    if (key_trace_sink_cookie_ == TF_INVALID_COOKIE) return;
+    DWORD cookie = key_trace_sink_cookie_;
+    key_trace_sink_cookie_ = TF_INVALID_COOKIE;
+    if (!thread_mgr_) return;
+    ITfSource* src = nullptr;
+    if (SUCCEEDED(thread_mgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&src))) && src) {
+        src->UnadviseSink(cookie);
+        src->Release();
+    }
+}
+
 void XingYuTextService::EnsureSharedState() {
-    if (shm_view_) return;
-    std::wstring name = xingyu::ipc::GetSessionStateShmName();
-    shm_handle_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
-    if (!shm_handle_) return;
-    shm_view_ = static_cast<const xingyu::ipc::SharedImeState*>(
-        MapViewOfFile(shm_handle_, FILE_MAP_READ, 0, 0, sizeof(xingyu::ipc::SharedImeState)));
     if (!shm_view_) {
-        CloseHandle(shm_handle_);
-        shm_handle_ = nullptr;
+        std::wstring name = xingyu::ipc::GetSessionStateShmName();
+        shm_handle_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
+        if (shm_handle_) {
+            shm_view_ = static_cast<const xingyu::ipc::SharedImeState*>(
+                MapViewOfFile(shm_handle_, FILE_MAP_READ, 0, 0, sizeof(xingyu::ipc::SharedImeState)));
+            if (!shm_view_) {
+                CloseHandle(shm_handle_);
+                shm_handle_ = nullptr;
+            }
+        }
+    }
+    if (!hk_shm_view_) {
+        std::wstring hk_name = xingyu::ipc::GetSessionHotkeysShmName();
+        hk_shm_handle_ = OpenFileMappingW(FILE_MAP_READ, FALSE, hk_name.c_str());
+        if (hk_shm_handle_) {
+            hk_shm_view_ = static_cast<const xingyu::ipc::SharedHotkeyTable*>(
+                MapViewOfFile(hk_shm_handle_, FILE_MAP_READ, 0, 0, sizeof(xingyu::ipc::SharedHotkeyTable)));
+            if (!hk_shm_view_) {
+                CloseHandle(hk_shm_handle_);
+                hk_shm_handle_ = nullptr;
+            }
+        }
     }
 }
 
@@ -1803,9 +1968,71 @@ void XingYuTextService::CloseSharedState() {
     if (shm_view_) { UnmapViewOfFile(shm_view_); shm_view_ = nullptr; }
     if (shm_handle_) { CloseHandle(shm_handle_); shm_handle_ = nullptr; }
     last_shm_seq_ = 0;
+    if (hk_shm_view_) { UnmapViewOfFile(hk_shm_view_); hk_shm_view_ = nullptr; }
+    if (hk_shm_handle_) { CloseHandle(hk_shm_handle_); hk_shm_handle_ = nullptr; }
+    last_hk_shm_seq_ = 0;
+}
+
+void XingYuTextService::SyncHotkeyTable() {
+    if (!hk_shm_view_) EnsureSharedState();
+    if (!hk_shm_view_ || hk_shm_view_->version != xingyu::ipc::kHotkeysShmVersion) return;
+    for (int tries = 0; tries < 4; ++tries) {
+        LONG s1 = ReadAcquire(&hk_shm_view_->seqlock);
+        if ((s1 & 1) != 0) {
+            YieldProcessor();
+            continue;
+        }
+        if (s1 == last_hk_shm_seq_) return;
+        LONG cnt = ReadNoFence(&hk_shm_view_->count);
+        if (cnt < 0) cnt = 0;
+        if (cnt > static_cast<LONG>(xingyu::ipc::kMaxSharedHotkeys)) {
+            cnt = static_cast<LONG>(xingyu::ipc::kMaxSharedHotkeys);
+        }
+        uint32_t tmp[xingyu::ipc::kMaxSharedHotkeys]{};
+        for (LONG i = 0; i < cnt; ++i) {
+            tmp[i] = hk_shm_view_->entries[i];
+        }
+        MemoryBarrier();
+        LONG s2 = ReadAcquire(&hk_shm_view_->seqlock);
+        if (s1 == s2) {
+            last_hk_shm_seq_ = s1;
+            cached_hotkey_count_ = static_cast<uint32_t>(cnt);
+            for (uint32_t i = 0; i < cached_hotkey_count_; ++i) {
+                cached_hotkeys_[i] = tmp[i];
+            }
+            return;
+        }
+    }
+}
+
+bool XingYuTextService::MatchesConfiguredHotkey(UINT vk, bool ctrl, bool shift, bool alt, bool caps_on) const {
+    bool composing = cached_composing_ || HasInflightReplay();
+    for (uint32_t i = 0; i < cached_hotkey_count_ && i < xingyu::ipc::kMaxSharedHotkeys; ++i) {
+        uint32_t e = cached_hotkeys_[i];
+        if ((e & xingyu::ipc::kHkVkMask) != vk) continue;
+        bool need_c = (e & xingyu::ipc::kHkModCtrl) != 0;
+        bool need_s = (e & xingyu::ipc::kHkModShift) != 0;
+        bool need_a = (e & xingyu::ipc::kHkModAlt) != 0;
+        if (ctrl != need_c || shift != need_s || alt != need_a) continue;
+        uint32_t scope = (e & xingyu::ipc::kHkScopeMask) >> xingyu::ipc::kHkScopeShift;
+        if (scope == xingyu::ipc::kHkScopeGlobal) return true;
+        if (scope == xingyu::ipc::kHkScopeComposing && composing) return true;
+        if (scope == xingyu::ipc::kHkScopeComposingChinese && composing && !cached_ja_mode_) return true;
+        if (scope == xingyu::ipc::kHkScopeIdleChinese) {
+            bool plain_shift_alpha = (!need_c && !need_a && need_s && vk >= 'A' && vk <= 'Z');
+            if (!composing && !cached_ascii_mode_ && !cached_ja_mode_) {
+                if (!plain_shift_alpha || !caps_on) return true;
+            } else if (composing && cached_radical_mode_ && !plain_shift_alpha) {
+                // R2-01/R2-01b: Allow custom Ctrl/Alt/Fn toggle_radical hotkeys to toggle Radical mode OFF cleanly
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void XingYuTextService::SyncSharedState() {
+    SyncHotkeyTable();
     if (!shm_view_) EnsureSharedState();
     if (!shm_view_ || shm_view_->version != xingyu::ipc::kProtocolVersion) return;
     // IPC02: Strictly READ-ONLY seqlock snapshot (NEVER use Interlocked* on FILE_MAP_READ!)
@@ -1891,8 +2118,10 @@ void XingYuTextService::TryLaunchServerThrottled() {
         FreeLibrary(pinned);
         return;
     }
+    ++g_dll_ref_count;
     HANDLE th = CreateThread(nullptr, 0, LaunchServerThreadProc, task, 0, nullptr);
     if (!th) {
+        --g_dll_ref_count;
         delete task;
         FreeLibrary(pinned);
         return;
@@ -2278,14 +2507,15 @@ bool XingYuTextService::ShouldEatKeyDown(
         }
     }
     if ((ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80) || vk == VK_LWIN || vk == VK_RWIN) return false;
-    if ((ks[VK_MENU] & 0x80) || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) return false;
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return false;
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return false;
+    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) return false;
+    if (vk == VK_CAPITAL) return false;
 
     bool ctrl = (ks[VK_CONTROL] & 0x80) != 0;
     bool shift = (ks[VK_SHIFT] & 0x80) != 0;
-
-    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return false;
-    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return false;
-    if (vk == VK_CAPITAL) return false;
+    bool alt = (ks[VK_MENU] & 0x80) != 0;
+    bool caps_on = (ks[VK_CAPITAL] & 0x01) != 0;
 
     auto finish = [&](bool eat) -> bool {
         if (is_test_phase && eat && sens != ContextSensitivity::Unverified) {
@@ -2300,16 +2530,17 @@ bool XingYuTextService::ShouldEatKeyDown(
         return eat;
     };
 
-    // Global XingYu mode hotkeys (Ctrl+Shift+F / J / ' / E / R)
-    if (ctrl && shift) {
-        if (vk == 'F' || vk == 'J' || vk == VK_OEM_7 || vk == 'E' || vk == 'R') return finish(true);
-        return false;
+    // User-customizable hotkeys (synced <5ns read-only from SharedHotkeyTable; supports Ctrl/Alt/Shift/F1-F12/Tab!)
+    if (MatchesConfiguredHotkey(vk, ctrl, shift, alt, caps_on)) {
+        return finish(true);
     }
+
+    if (alt) return false;
 
     // R05b + R05b1-B: While queued replay keys or an in-flight self-injected nav/control key are active,
     // treat composition as potentially active so incoming keys stay ordered behind the replay queue!
     if (cached_composing_ || HasInflightReplay()) {
-        if (ctrl) return finish(vk == 'C' && !cached_ja_mode_);
+        if (ctrl) return false;
         if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return finish(true);
         switch (vk) {
         case VK_SPACE: case VK_RETURN: case VK_BACK: case VK_ESCAPE: case VK_TAB:
@@ -2331,16 +2562,16 @@ bool XingYuTextService::ShouldEatKeyDown(
 
     if (ctrl) return false;
     // Caps Lock ON -> instant uppercase English pass-through when idle!
-    if ((ks[VK_CAPITAL] & 0x01) != 0) return false;
+    if (caps_on) return false;
     // FG02: If FocusIn has not yet synced ownership for this window, let the first lowercase letter
     // enter OnKeyDown so server auto-takeover runs focus_app(this_app) instead of inheriting another app's ASCII mode!
     if (cached_ascii_mode_) {
         return finish(!focus_synced_ && !shift && vk >= 'A' && vk <= 'Z');
     }
     if (!shift && vk >= 'A' && vk <= 'Z') return finish(true);
-    // Idle Shift+U -> Radical & 5-Stroke Lookup Mode (core auto-commits "U<ch>" on acronyms like USB/UI);
-    // BUG-MIX-01: When builtin engine is active, idle Shift+A..Z also starts mixed CN+EN / tech token composition.
-    if (shift && !cached_ja_mode_ && (vk == 'U' || (cached_mixed_upper_start_ && vk >= 'A' && vk <= 'Z'))) return finish(true);
+    // BUG-MIX-01: When builtin engine is active, idle Shift+A..Z starts mixed CN+EN / tech token composition
+    // (customizable toggle_radical hotkey was already matched above via MatchesConfiguredHotkey!).
+    if (shift && !cached_ja_mode_ && cached_mixed_upper_start_ && vk >= 'A' && vk <= 'Z') return finish(true);
     // BUG-WIN-DIG: After typing an idle literal digit (0-9), let '.' or ':' pass through as half-width ASCII when smart_punct_after_number is on.
     if (last_idle_digit_ && cached_smart_punct_num_ && !cached_ja_mode_ && !cached_full_shape_ &&
         ((vk == VK_OEM_PERIOD && !shift) || (vk == VK_OEM_1 && shift))) {
@@ -2367,6 +2598,7 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
     cached_ascii_punct_ = (flags & xingyu::ipc::kRespFlagAsciiPunct) != 0;
     cached_full_shape_ = (flags & xingyu::ipc::kRespFlagFullShape) != 0;
     cached_ja_mode_ = (flags & xingyu::ipc::kRespFlagModeJa) != 0;
+    cached_radical_mode_ = composing && ((flags & xingyu::ipc::kRespFlagRadicalMode) != 0);
     cached_shift_switch_ = (flags & xingyu::ipc::kRespFlagShiftSwitch) != 0;
     bool has_side_bits = (flags & (xingyu::ipc::kRespFlagShiftLeft | xingyu::ipc::kRespFlagShiftRight)) != 0;
     cached_lshift_switch_ = has_side_bits
@@ -2521,6 +2753,7 @@ void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
 
 void XingYuTextService::SendFocusOut() {
     InvalidateSensCache();
+    last_eaten_test_keydown_us_ = 0;
     bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
     EndUiElements();
     ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
@@ -2533,6 +2766,7 @@ void XingYuTextService::SendFocusOut() {
     DropPendingCommitsForOtherContext();
     last_ui_revision_ = 0;
     cached_composing_ = false;
+    cached_radical_mode_ = false;
     cached_ai_loading_ = false;
     focus_synced_ = false;
     last_idle_digit_ = false;
@@ -2961,23 +3195,24 @@ int g_poll_wnd_live_count = 0;
 
 void XingYuTextService::EnsurePollWindow() {
     if (poll_hwnd_) return;
+    const wchar_t* cls_name = GetPollWndClassName();
     // R2-09: Hold g_poll_class_lock ONLY to register class & reserve live count; release BEFORE CreateWindowExW!
     AcquireSRWLockExclusive(&g_poll_class_lock);
     if (g_poll_wnd_live_count == 0) {
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc = PollWndProc;
         wc.hInstance = g_hinst;
-        wc.lpszClassName = kPollWndClass;
+        wc.lpszClassName = cls_name;
         RegisterClassExW(&wc);
     }
     ++g_poll_wnd_live_count;
     ReleaseSRWLockExclusive(&g_poll_class_lock);
 
-    HWND created = CreateWindowExW(0, kPollWndClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, this);
+    HWND created = CreateWindowExW(0, cls_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, this);
     if (!created) {
         AcquireSRWLockExclusive(&g_poll_class_lock);
         if (g_poll_wnd_live_count > 0 && --g_poll_wnd_live_count == 0) {
-            UnregisterClassW(kPollWndClass, g_hinst);
+            UnregisterClassW(cls_name, g_hinst);
         }
         ReleaseSRWLockExclusive(&g_poll_class_lock);
         return;
@@ -3083,7 +3318,7 @@ void XingYuTextService::DestroyPollWindow() {
         // WIN12: Synchronously unregister window class outside DllMain once the last poll window is destroyed!
         AcquireSRWLockExclusive(&g_poll_class_lock);
         if (g_poll_wnd_live_count > 0 && --g_poll_wnd_live_count == 0) {
-            UnregisterClassW(kPollWndClass, g_hinst);
+            UnregisterClassW(GetPollWndClassName(), g_hinst);
         }
         ReleaseSRWLockExclusive(&g_poll_class_lock);
     }
@@ -3238,6 +3473,9 @@ STDMETHODIMP XingYuTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumen
             if (IsCurrentThreadForeground(false)) {
                 SendFocusIn(pdimFocus);
             }
+        } else {
+            // W4: Clear stale active_ctx_/active_doc_mgr_ when focus moves to a null-focus / ES_PASSWORD control
+            BindLocalFocusDoc(nullptr);
         }
     }
     return S_OK;
@@ -3344,6 +3582,7 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
     ClearCompositionRef(composition_);
     EndUiElements();
     cached_composing_ = false;
+    cached_radical_mode_ = false;
     cached_ai_loading_ = false;
     focus_synced_ = false;
     last_idle_digit_ = false;
@@ -3362,20 +3601,181 @@ STDMETHODIMP XingYuTextService::OnCompositionTerminated(TfEditCookie, ITfComposi
 // ---------- ITfKeyEventSink (Pure Passive Modifier Tap Observation + Single-Execution KeyDown) ----------
 
 namespace {
-bool AnyNonModKeyHeld(const BYTE ks[256]) {
-    for (UINT k = 0x08; k <= 0xFE; ++k) {
-        if (k == VK_SHIFT || k == VK_LSHIFT || k == VK_RSHIFT ||
-            k == VK_CONTROL || k == VK_LCONTROL || k == VK_RCONTROL ||
-            k == VK_MENU || k == VK_LMENU || k == VK_RMENU ||
-            k == VK_LWIN || k == VK_RWIN ||
-            k == VK_CAPITAL || k == VK_NUMLOCK || k == VK_SCROLL) {
-            continue;
+bool IsKeyHeldAsync(int vk) {
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+bool AnyNonModKeyHeld(UINT ignore_vk = 0) {
+    // Check live physical hardware state across real typing/nav/function/OEM keys only
+    // (avoids stale GetKeyboardState() queue latches in Electron/Chromium and pseudo VKs like VK_PROCESSKEY/IME).
+    auto check_key = [ignore_vk](UINT k) -> bool {
+        return (ignore_vk == 0 || k != ignore_vk) && IsKeyHeldAsync(static_cast<int>(k));
+    };
+    auto check_range = [&](UINT lo, UINT hi) -> bool {
+        for (UINT k = lo; k <= hi; ++k) {
+            if (check_key(k)) return true;
         }
-        if ((ks[k] & 0x80) != 0) return true;
-    }
-    return false;
+        return false;
+    };
+    return check_key(VK_BACK) || check_key(VK_TAB) ||
+           check_key(VK_RETURN) || check_key(VK_ESCAPE) ||
+           check_range(VK_SPACE, VK_HELP) ||
+           check_range('0', '9') ||
+           check_range('A', 'Z') ||
+           check_range(VK_NUMPAD0, VK_F24) ||
+           check_range(VK_OEM_1, VK_OEM_3) ||
+           check_range(VK_OEM_4, VK_OEM_8) ||
+           check_key(VK_OEM_102);
 }
 } // namespace
+
+namespace {
+struct KeyTraceGuard {
+    XingYuTextService* svc;
+    int& depth;
+    KeyTraceGuard(XingYuTextService* s, int& d) : svc(s), depth(d) {
+        svc->AddRef();
+        ++depth;
+    }
+    ~KeyTraceGuard() {
+        --depth;
+        svc->Release();
+    }
+};
+} // namespace
+
+ITfContext* XingYuTextService::ResolveLiveTapContext(ITfContext* pic) {
+    if (pic) {
+        pic->AddRef();
+        return pic;
+    }
+    if (thread_mgr_) {
+        ITfDocumentMgr* dm = nullptr;
+        if (SUCCEEDED(thread_mgr_->GetFocus(&dm)) && dm) {
+            ITfContext* top = nullptr;
+            dm->GetTop(&top); // already AddRef'd
+            dm->Release();
+            if (top) return top;
+        }
+    }
+    if (cached_composing_ && composition_ctx_) {
+        composition_ctx_->AddRef();
+        return composition_ctx_;
+    }
+    return nullptr;
+}
+
+void XingYuTextService::TryArmShiftTap(ITfContext* pic, UINT sh, LPARAM lParam, bool from_key_trace) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (!thread_mgr_) return;
+    if (ctrl_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+    } else {
+        ctrl_cancelled_ = true;
+    }
+    ULONGLONG now = GetTickCount64();
+    SyncSharedState();
+    if (!thread_mgr_) return;
+    bool is_repeat = (lParam & (1LL << 30)) != 0;
+    bool other_mod = IsKeyHeldAsync(VK_CONTROL) || IsKeyHeldAsync(VK_MENU) ||
+                     IsKeyHeldAsync(VK_LWIN) || IsKeyHeldAsync(VK_RWIN);
+    bool other_shift = (sh == VK_LSHIFT && IsKeyHeldAsync(VK_RSHIFT)) ||
+                       (sh == VK_RSHIFT && IsKeyHeldAsync(VK_LSHIFT));
+    bool mouse_down = IsAnyMouseButtonDown();
+    // Allow single just-typed composing key rollover (pressing Shift within 250ms while finger lifts off last letter)
+    UINT rollover_vk = (cached_composing_ && last_nonmod_down_vk_ != 0 &&
+                        (now - last_nonmod_down_tick_) <= 250) ? last_nonmod_down_vk_ : 0;
+    bool non_mod_held = AnyNonModKeyHeld(rollover_vk);
+    bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
+    if (!shift_side_allowed || is_repeat || other_mod || other_shift || mouse_down || non_mod_held) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+        return;
+    }
+    // TSF03: Preserve active non-stale arming on duplicate OnTestKeyDown/OnKeyTraceDown or synthetic repeats lacking bit 30
+    // (avoids wiping mouse/modifier LSBs or resetting deadline), while cleanly re-arming if prior KeyUp was dropped!
+    if (shift_tap_vk_ == sh && !shift_cancelled_ &&
+        mod_tap_fg_hwnd_ == GetForegroundWindow() &&
+        (now - shift_press_tick_) <= kMaxShiftTapMs) {
+        return;
+    }
+    uint32_t ep = doc_epoch_;
+    ITfContext* ctx = ResolveLiveTapContext(pic);
+    if ((from_key_trace && !ctx) ||
+        QueryContextSensitivity(ctx) == ContextSensitivity::PasswordOrDisabled ||
+        !thread_mgr_ || doc_epoch_ != ep) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+        if (ctx) ctx->Release();
+        return;
+    }
+    ArmMouseTapGuard();
+    shift_tap_vk_ = sh;
+    shift_press_tick_ = now;
+    shift_cancelled_ = false;
+    shift_rollover_vk_ = rollover_vk;
+    shift_rollover_up_lp_ = 0;
+    shift_rollover_up_tick_ = 0;
+    if (ctx) ctx->Release();
+}
+
+void XingYuTextService::TryArmCtrlTap(ITfContext* pic, UINT ct, LPARAM lParam, bool from_key_trace) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (!thread_mgr_) return;
+    if (shift_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+    } else {
+        shift_cancelled_ = true;
+    }
+    SyncSharedState();
+    if (!thread_mgr_) return;
+    if (!cached_ctrl_switch_) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    bool is_repeat = (lParam & (1LL << 30)) != 0;
+    bool other_mod = IsKeyHeldAsync(VK_SHIFT) || IsKeyHeldAsync(VK_MENU) ||
+                     IsKeyHeldAsync(VK_LWIN) || IsKeyHeldAsync(VK_RWIN);
+    bool other_ctrl = (ct == VK_LCONTROL && IsKeyHeldAsync(VK_RCONTROL)) ||
+                      (ct == VK_RCONTROL && IsKeyHeldAsync(VK_LCONTROL));
+    bool mouse_down = IsAnyMouseButtonDown();
+    // A07: Mirror Shift tap 250ms composing rollover grace so rapid letter->Ctrl tap never misfires!
+    UINT rollover_vk = (cached_composing_ && last_nonmod_down_vk_ != 0 &&
+                        (now - last_nonmod_down_tick_) <= 250) ? last_nonmod_down_vk_ : 0;
+    bool non_mod_held = AnyNonModKeyHeld(rollover_vk);
+    if (is_repeat || other_mod || other_ctrl || mouse_down || non_mod_held) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+        return;
+    }
+    if (ctrl_tap_vk_ == ct && !ctrl_cancelled_ &&
+        mod_tap_fg_hwnd_ == GetForegroundWindow() &&
+        (now - ctrl_press_tick_) <= kMaxShiftTapMs) {
+        return;
+    }
+    uint32_t ep = doc_epoch_;
+    ITfContext* ctx = ResolveLiveTapContext(pic);
+    if ((from_key_trace && !ctx) ||
+        QueryContextSensitivity(ctx) == ContextSensitivity::PasswordOrDisabled ||
+        !thread_mgr_ || doc_epoch_ != ep) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+        if (ctx) ctx->Release();
+        return;
+    }
+    ArmMouseTapGuard();
+    ctrl_tap_vk_ = ct;
+    ctrl_press_tick_ = now;
+    ctrl_cancelled_ = false;
+    ctrl_rollover_vk_ = rollover_vk;
+    ctrl_rollover_up_lp_ = 0;
+    ctrl_rollover_up_tick_ = 0;
+    if (ctx) ctx->Release();
+}
 
 STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
@@ -3387,102 +3787,32 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
     // KEY02 / SHIFT-FIX: NEVER return *pfEaten = TRUE for Shift or Ctrl in OnTestKeyDown!
     // Returning TRUE in OnTestKeyDown causes Windows CtfImmProcessKey to rewrite WM_KEYDOWN(VK_SHIFT/VK_CONTROL)
     // into VK_PROCESSKEY (0xE5) BEFORE the host app sees it — breaking Shift+Delete on Desktop, Shift+Click,
-    // accelerators, and games even if OnKeyDown returns FALSE! Observe passively and always pass through.
+    // accelerators, and games even if OnKeyDown returns FALSE! Observe passively and receive KeyDown/KeyUp
+    // reliably via ITfKeyTraceEventSink (OnKeyTraceDown/OnKeyTraceUp) + OnTestKeyUp across BOTH Native TSF
+    // (RichEdit/Chromium/Edge/Electron/Win11 Notepad/UWP) and IMM32 apps.
     UINT sh = NormalizeShiftVk(vk, lParam);
     if (sh != 0) {
         *pfEaten = FALSE;
-        if (ctrl_tap_vk_ != 0) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-        } else {
-            ctrl_cancelled_ = true;
-        }
-        bool is_repeat = (lParam & (1LL << 30)) != 0;
-        bool other_mod = (ks[VK_CONTROL] & 0x80) || (ks[VK_MENU] & 0x80) ||
-                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool other_shift = (sh == VK_LSHIFT && (ks[VK_RSHIFT] & 0x80)) ||
-                           (sh == VK_RSHIFT && (ks[VK_LSHIFT] & 0x80));
-        bool mouse_down = IsAnyMouseButtonDown();
-        bool non_mod_held = AnyNonModKeyHeld(ks);
-        SyncSharedState();
-        bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
-        if (!shift_side_allowed || is_repeat || other_mod || other_shift || mouse_down || non_mod_held) {
-            CancelPendingModifierTaps();
-            shift_cancelled_ = true;
-            return S_OK;
-        }
-        // TSF03: Arm mouse/foreground baseline BEFORE synchronous QueryContextSensitivity so quick clicks
-        // arriving during the edit-session query are NEVER wiped by GetAsyncKeyState LSB resets!
-        if (shift_tap_vk_ == 0) {
-            ArmMouseTapGuard();
-        }
-        if (QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
-            CancelPendingModifierTaps();
-            shift_cancelled_ = true;
-            return S_OK;
-        }
-        if (shift_tap_vk_ == 0) {
-            shift_tap_vk_ = sh;
-            shift_press_tick_ = GetTickCount64();
-            shift_cancelled_ = false;
-        } else if (shift_tap_vk_ != sh) {
-            CancelPendingModifierTaps();
-            shift_cancelled_ = true;
-        }
+        TryArmShiftTap(pic, sh, lParam, false);
         return S_OK;
     }
 
     UINT ct = NormalizeCtrlVk(vk, lParam);
     if (ct != 0) {
         *pfEaten = FALSE;
-        if (shift_tap_vk_ != 0) {
-            CancelPendingModifierTaps();
-            shift_cancelled_ = true;
-        } else {
-            shift_cancelled_ = true;
-        }
-        SyncSharedState();
-        if (!cached_ctrl_switch_) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-            return S_OK;
-        }
-        bool is_repeat = (lParam & (1LL << 30)) != 0;
-        bool other_mod = (ks[VK_SHIFT] & 0x80) || (ks[VK_MENU] & 0x80) ||
-                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool other_ctrl = (ct == VK_LCONTROL && (ks[VK_RCONTROL] & 0x80)) ||
-                          (ct == VK_RCONTROL && (ks[VK_LCONTROL] & 0x80));
-        bool mouse_down = IsAnyMouseButtonDown();
-        bool non_mod_held = AnyNonModKeyHeld(ks);
-        if (is_repeat || other_mod || other_ctrl || mouse_down || non_mod_held) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-            return S_OK;
-        }
-        // TSF03: Establish mouse/foreground baseline BEFORE synchronous QueryContextSensitivity
-        if (ctrl_tap_vk_ == 0) {
-            ArmMouseTapGuard();
-        }
-        if (QueryContextSensitivity(pic) == ContextSensitivity::PasswordOrDisabled) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-            return S_OK;
-        }
-        if (ctrl_tap_vk_ == 0) {
-            ctrl_tap_vk_ = ct;
-            ctrl_press_tick_ = GetTickCount64();
-            ctrl_cancelled_ = false;
-        } else if (ctrl_tap_vk_ != ct) {
-            CancelPendingModifierTaps();
-            ctrl_cancelled_ = true;
-        }
+        TryArmCtrlTap(pic, ct, lParam, false);
         return S_OK;
     }
 
-    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0 || (ks[VK_SHIFT] & 0x80) != 0 || (ks[VK_CONTROL] & 0x80) != 0) {
+    bool shift_down_now = (ks[VK_SHIFT] & 0x80) != 0 || IsKeyHeldAsync(VK_SHIFT);
+    bool ctrl_down_now = (ks[VK_CONTROL] & 0x80) != 0 || IsKeyHeldAsync(VK_CONTROL);
+    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0 || shift_down_now || ctrl_down_now) {
         CancelPendingModifierTaps();
-        if ((ks[VK_SHIFT] & 0x80) != 0) shift_cancelled_ = true;
-        if ((ks[VK_CONTROL] & 0x80) != 0) ctrl_cancelled_ = true;
+        if (shift_down_now) shift_cancelled_ = true;
+        if (ctrl_down_now) ctrl_cancelled_ = true;
+    } else if (vk != VK_MENU && vk != VK_LMENU && vk != VK_RMENU && vk != VK_LWIN && vk != VK_RWIN) {
+        last_nonmod_down_vk_ = vk;
+        last_nonmod_down_tick_ = GetTickCount64();
     }
     bool eat = ShouldEatKeyDown(pic, wParam, lParam, ks, true);
     bool ctrl_held = (ks[VK_CONTROL] & 0x80) != 0;
@@ -3496,6 +3826,7 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
     } else {
         last_idle_digit_ = false;
     }
+    last_eaten_test_keydown_us_ = eat ? NowMicros() : 0;
     *pfEaten = eat ? TRUE : FALSE;
     return S_OK;
 }
@@ -3695,6 +4026,7 @@ void XingYuTextService::DrainPendingReplayKeys() {
 
 STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
+    last_eaten_test_keydown_us_ = 0;
     UINT vk = static_cast<UINT>(wParam);
     BYTE ks[256]{};
     GetKeyboardState(ks);
@@ -3708,8 +4040,8 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
 
     // Any other key pressed cancels Shift & Ctrl taps and disarms mouse hook
     CancelPendingModifierTaps();
-    if ((ks[VK_SHIFT] & 0x80) != 0) shift_cancelled_ = true;
-    if ((ks[VK_CONTROL] & 0x80) != 0) ctrl_cancelled_ = true;
+    if ((ks[VK_SHIFT] & 0x80) != 0 || IsKeyHeldAsync(VK_SHIFT)) shift_cancelled_ = true;
+    if ((ks[VK_CONTROL] & 0x80) != 0 || IsKeyHeldAsync(VK_CONTROL)) ctrl_cancelled_ = true;
 
     ContextSensitivity sens = ContextSensitivity::Normal;
     if (!ShouldEatKeyDown(pic, wParam, lParam, ks, false, &sens)) {
@@ -3761,85 +4093,231 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
     return S_OK;
 }
 
+void XingYuTextService::TryCompleteShiftTap(ITfContext* pic, UINT released_vk, bool from_key_trace) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (ctrl_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+        shift_cancelled_ = false;
+        return;
+    }
+    if (shift_tap_vk_ == 0) {
+        shift_cancelled_ = false;
+        shift_rollover_vk_ = 0;
+        shift_rollover_up_lp_ = 0;
+        shift_rollover_up_tick_ = 0;
+        return;
+    }
+    UINT armed = shift_tap_vk_;
+    if (released_vk == 0 && IsKeyHeldAsync(static_cast<int>(armed))) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+        return;
+    }
+    UINT sh = (released_vk != 0) ? released_vk : armed;
+    bool cancelled = shift_cancelled_;
+    bool async_mouse_clicked = false;
+    for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+        if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
+            async_mouse_clicked = true;
+        }
+    }
+    bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
+    bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
+                      (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
+    ULONGLONG elapsed = GetTickCount64() - shift_press_tick_;
+    shift_tap_vk_ = 0;
+    shift_cancelled_ = false;
+    shift_rollover_vk_ = 0;
+    shift_rollover_up_lp_ = 0;
+    shift_rollover_up_tick_ = 0;
+    mod_tap_fg_hwnd_ = nullptr;
+    DisarmMouseTapGuard();
+
+    int opp_shift = (sh == VK_LSHIFT) ? VK_RSHIFT : VK_LSHIFT;
+    bool other_mod = false;
+    for (int om : { opp_shift, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LWIN, VK_RWIN }) {
+        if ((GetAsyncKeyState(om) & 0x8001) != 0) {
+            other_mod = true;
+        }
+    }
+    bool mouse_down = mouse_used || IsAnyMouseButtonDown();
+    if (!thread_mgr_) return;
+    uint32_t ep = doc_epoch_;
+    SyncSharedState();
+    if (!thread_mgr_ || doc_epoch_ != ep) return;
+    bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
+    ITfContext* ctx = ResolveLiveTapContext(pic);
+    if (sh == armed && !cancelled && !other_mod && !mouse_down &&
+        elapsed <= kMaxShiftTapMs && shift_side_allowed &&
+        (!from_key_trace || ctx != nullptr) &&
+        doc_epoch_ == ep && thread_mgr_ != nullptr &&
+        QueryContextSensitivity(ctx) != ContextSensitivity::PasswordOrDisabled &&
+        doc_epoch_ == ep && thread_mgr_ != nullptr) {
+        if (ctx && (ctx != active_ctx_ || !active_doc_mgr_)) {
+            BindLocalContext(ctx);
+            if (!thread_mgr_ || active_ctx_ != ctx) {
+                ctx->Release();
+                return;
+            }
+            // W3: Refresh ep after BindLocalContext(ctx) advances doc_epoch_ so HandleServerReply is not skipped!
+            ep = doc_epoch_;
+        }
+        if (thread_mgr_ != nullptr) {
+            uint32_t sh_flags = xingyu::ipc::kReqFlagFgAware |
+                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+            auto reply = RoundTrip(xingyu::ipc::MsgType::ShiftTap, nullptr, 0, sh_flags);
+            if (thread_mgr_ != nullptr && doc_epoch_ == ep) {
+                HandleServerReply(ctx, reply);
+                if (thread_mgr_ != nullptr && doc_epoch_ == ep) {
+                    SyncSharedState();
+                }
+            }
+        }
+    }
+    if (ctx) ctx->Release();
+}
+
+void XingYuTextService::TryCompleteCtrlTap(ITfContext* pic, UINT released_vk, bool from_key_trace) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (shift_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        shift_cancelled_ = true;
+        ctrl_cancelled_ = false;
+        return;
+    }
+    if (ctrl_tap_vk_ == 0) {
+        ctrl_cancelled_ = false;
+        ctrl_rollover_vk_ = 0;
+        ctrl_rollover_up_lp_ = 0;
+        ctrl_rollover_up_tick_ = 0;
+        return;
+    }
+    UINT armed = ctrl_tap_vk_;
+    if (released_vk == 0 && IsKeyHeldAsync(static_cast<int>(armed))) {
+        CancelPendingModifierTaps();
+        ctrl_cancelled_ = true;
+        return;
+    }
+    UINT ct = (released_vk != 0) ? released_vk : armed;
+    bool cancelled = ctrl_cancelled_;
+    bool async_mouse_clicked = false;
+    for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
+        if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
+            async_mouse_clicked = true;
+        }
+    }
+    bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
+    bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
+                      (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
+    ULONGLONG elapsed = GetTickCount64() - ctrl_press_tick_;
+    ctrl_tap_vk_ = 0;
+    ctrl_cancelled_ = false;
+    ctrl_rollover_vk_ = 0;
+    ctrl_rollover_up_lp_ = 0;
+    ctrl_rollover_up_tick_ = 0;
+    mod_tap_fg_hwnd_ = nullptr;
+    DisarmMouseTapGuard();
+
+    int opp_ctrl = (ct == VK_LCONTROL) ? VK_RCONTROL : VK_LCONTROL;
+    bool other_mod = false;
+    for (int om : { opp_ctrl, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_LWIN, VK_RWIN }) {
+        if ((GetAsyncKeyState(om) & 0x8001) != 0) {
+            other_mod = true;
+        }
+    }
+    bool mouse_down = mouse_used || IsAnyMouseButtonDown();
+    if (!thread_mgr_) return;
+    uint32_t ep = doc_epoch_;
+    SyncSharedState();
+    if (!thread_mgr_ || doc_epoch_ != ep) return;
+    ITfContext* ctx = ResolveLiveTapContext(pic);
+    if (ct == armed && !cancelled && !other_mod && !mouse_down &&
+        elapsed <= kMaxShiftTapMs && cached_ctrl_switch_ &&
+        (!from_key_trace || ctx != nullptr) &&
+        doc_epoch_ == ep && thread_mgr_ != nullptr &&
+        QueryContextSensitivity(ctx) != ContextSensitivity::PasswordOrDisabled &&
+        doc_epoch_ == ep && thread_mgr_ != nullptr) {
+        if (ctx && (ctx != active_ctx_ || !active_doc_mgr_)) {
+            BindLocalContext(ctx);
+            if (!thread_mgr_ || active_ctx_ != ctx) {
+                ctx->Release();
+                return;
+            }
+            ep = doc_epoch_;
+        }
+        if (thread_mgr_ != nullptr) {
+            uint32_t ct_flags = xingyu::ipc::kReqFlagFgAware |
+                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+            // A07: Route Ctrl tap through MsgType::CtrlTap so shift_commit_ascii commits active composing text!
+            auto reply = RoundTrip(xingyu::ipc::MsgType::CtrlTap, nullptr, 0, ct_flags);
+            if (thread_mgr_ != nullptr && doc_epoch_ == ep) {
+                HandleServerReply(ctx, reply);
+                if (thread_mgr_ != nullptr && doc_epoch_ == ep) {
+                    SyncSharedState();
+                }
+            }
+        }
+    }
+    if (ctx) ctx->Release();
+}
+
 STDMETHODIMP XingYuTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     InvalidateSensCache();
+    last_eaten_test_keydown_us_ = 0;
     // KEY02 / SHIFT-FIX: ALWAYS pass Shift/Ctrl KeyUp through untouched (*pfEaten = FALSE) so apps, Explorer,
     // and games ALWAYS see balanced Shift/Ctrl keyups with zero VK_PROCESSKEY conversion!
     *pfEaten = FALSE;
 
-    UINT sh = NormalizeShiftVk(static_cast<UINT>(wParam), lParam);
+    UINT vk = static_cast<UINT>(wParam);
+    UINT sh = NormalizeShiftVk(vk, lParam);
     if (sh != 0) {
-        UINT armed = shift_tap_vk_;
-        bool cancelled = shift_cancelled_;
-        bool async_mouse_clicked = false;
-        for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
-            if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
-                async_mouse_clicked = true;
-            }
-        }
-        bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
-        bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
-                          (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
-        ULONGLONG elapsed = GetTickCount64() - shift_press_tick_;
-        shift_tap_vk_ = 0;
-        shift_cancelled_ = false;
-        mod_tap_fg_hwnd_ = nullptr;
-        DisarmMouseTapGuard();
-
-        BYTE ks[256]{};
-        GetKeyboardState(ks);
-        bool other_mod = (ks[VK_CONTROL] & 0x80) || (ks[VK_MENU] & 0x80) ||
-                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool mouse_down = mouse_used || IsAnyMouseButtonDown();
-        SyncSharedState();
-        bool shift_side_allowed = (sh == VK_LSHIFT) ? cached_lshift_switch_ : (sh == VK_RSHIFT && cached_rshift_switch_);
-        if (sh == armed && !cancelled && !other_mod && !mouse_down &&
-            elapsed <= kMaxShiftTapMs && shift_side_allowed &&
-            QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
-            uint32_t sh_flags = xingyu::ipc::kReqFlagFgAware |
-                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
-            auto reply = RoundTrip(xingyu::ipc::MsgType::ShiftTap, nullptr, 0, sh_flags);
-            HandleServerReply(pic, reply);
-        }
+        TryCompleteShiftTap(pic, sh, false);
         return S_OK;
     }
 
-    UINT ct = NormalizeCtrlVk(static_cast<UINT>(wParam), lParam);
+    UINT ct = NormalizeCtrlVk(vk, lParam);
     if (ct != 0) {
-        UINT armed = ctrl_tap_vk_;
-        bool cancelled = ctrl_cancelled_;
-        bool async_mouse_clicked = false;
-        for (int mvk : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 }) {
-            if ((GetAsyncKeyState(mvk) & 0x8001) != 0) {
-                async_mouse_clicked = true;
-            }
-        }
-        bool fg_changed = (mod_tap_fg_hwnd_ != nullptr && GetForegroundWindow() != mod_tap_fg_hwnd_);
-        bool mouse_used = g_tls_mouse_activity || async_mouse_clicked || fg_changed ||
-                          (ReadServerUiInteractSeq() != mod_tap_ui_seq_);
-        ULONGLONG elapsed = GetTickCount64() - ctrl_press_tick_;
-        ctrl_tap_vk_ = 0;
-        ctrl_cancelled_ = false;
-        mod_tap_fg_hwnd_ = nullptr;
-        DisarmMouseTapGuard();
-
-        BYTE ks[256]{};
-        GetKeyboardState(ks);
-        bool other_mod = (ks[VK_SHIFT] & 0x80) || (ks[VK_MENU] & 0x80) ||
-                         (ks[VK_LWIN] & 0x80) || (ks[VK_RWIN] & 0x80);
-        bool mouse_down = mouse_used || IsAnyMouseButtonDown();
-        SyncSharedState();
-        if (ct == armed && !cancelled && !other_mod && !mouse_down &&
-            elapsed <= kMaxShiftTapMs && cached_ctrl_switch_ &&
-            QueryContextSensitivity(pic) != ContextSensitivity::PasswordOrDisabled) {
-            uint32_t mode_cmd = 0;
-            uint32_t ct_flags = xingyu::ipc::kReqFlagFgAware |
-                (IsCurrentThreadForeground(true) ? xingyu::ipc::kReqFlagForegroundThread : 0u);
-            auto reply = RoundTrip(xingyu::ipc::MsgType::ToggleMode, &mode_cmd, sizeof(mode_cmd), ct_flags);
-            HandleServerReply(pic, reply);
-        }
+        TryCompleteCtrlTap(pic, ct, false);
         return S_OK;
+    }
+
+    // W2 + A07: Allow twin (OnKeyTraceUp, OnTestKeyUp) delivery of exact pre-Shift/Ctrl composing rollover key release
+    if (shift_tap_vk_ != 0 && shift_rollover_vk_ != 0 && vk == shift_rollover_vk_) {
+        ULONGLONG now = GetTickCount64();
+        if (shift_rollover_up_tick_ == 0) {
+            shift_rollover_up_lp_ = lParam;
+            shift_rollover_up_tick_ = now;
+            return S_OK;
+        }
+        if (lParam == shift_rollover_up_lp_ && (now - shift_rollover_up_tick_) <= 50) {
+            shift_rollover_vk_ = 0;
+            shift_rollover_up_lp_ = 0;
+            shift_rollover_up_tick_ = 0;
+            return S_OK;
+        }
+    }
+    if (ctrl_tap_vk_ != 0 && ctrl_rollover_vk_ != 0 && vk == ctrl_rollover_vk_) {
+        ULONGLONG now = GetTickCount64();
+        if (ctrl_rollover_up_tick_ == 0) {
+            ctrl_rollover_up_lp_ = lParam;
+            ctrl_rollover_up_tick_ = now;
+            return S_OK;
+        }
+        if (lParam == ctrl_rollover_up_lp_ && (now - ctrl_rollover_up_tick_) <= 50) {
+            ctrl_rollover_vk_ = 0;
+            ctrl_rollover_up_lp_ = 0;
+            ctrl_rollover_up_tick_ = 0;
+            return S_OK;
+        }
+    }
+
+    // Cancel armed Shift/Ctrl taps if a non-modifier KeyUp arrives while armed (e.g. RegisterHotKey swallowed KeyDown!)
+    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0) {
+        CancelPendingModifierTaps();
+        if (IsKeyHeldAsync(VK_SHIFT)) shift_cancelled_ = true;
+        if (IsKeyHeldAsync(VK_CONTROL)) ctrl_cancelled_ = true;
     }
     return S_OK;
 }
@@ -3847,13 +4325,93 @@ STDMETHODIMP XingYuTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPAR
 STDMETHODIMP XingYuTextService::OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     InvalidateSensCache();
+    last_eaten_test_keydown_us_ = 0;
     *pfEaten = FALSE;
     return S_OK;
 }
 
 STDMETHODIMP XingYuTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten) {
-    InvalidateSensCache();
     if (pfEaten) *pfEaten = FALSE;
+    return S_OK;
+}
+
+STDMETHODIMP XingYuTextService::OnKeyTraceDown(WPARAM wParam, LPARAM lParam) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (!thread_mgr_) return S_OK;
+    UINT vk = static_cast<UINT>(wParam);
+    UINT sh = NormalizeShiftVk(vk, lParam);
+    if (sh != 0) {
+        TryArmShiftTap(nullptr, sh, lParam, true);
+        return S_OK;
+    }
+    UINT ct = NormalizeCtrlVk(vk, lParam);
+    if (ct != 0) {
+        TryArmCtrlTap(nullptr, ct, lParam, true);
+        return S_OK;
+    }
+    // Any non-Shift/non-Ctrl key pressed while Shift/Ctrl is armed or held cancels solo tap
+    bool shift_down_now = IsKeyHeldAsync(VK_SHIFT);
+    bool ctrl_down_now = IsKeyHeldAsync(VK_CONTROL);
+    if (shift_tap_vk_ != 0 || ctrl_tap_vk_ != 0 || shift_down_now || ctrl_down_now) {
+        CancelPendingModifierTaps();
+        if (shift_down_now) shift_cancelled_ = true;
+        if (ctrl_down_now) ctrl_cancelled_ = true;
+    } else if (vk != VK_MENU && vk != VK_LMENU && vk != VK_RMENU && vk != VK_LWIN && vk != VK_RWIN) {
+        last_nonmod_down_vk_ = vk;
+        last_nonmod_down_tick_ = GetTickCount64();
+    }
+    return S_OK;
+}
+
+STDMETHODIMP XingYuTextService::OnKeyTraceUp(WPARAM wParam, LPARAM lParam) {
+    KeyTraceGuard ktg(this, key_trace_depth_);
+    if (!thread_mgr_) return S_OK;
+    UINT vk = static_cast<UINT>(wParam);
+    UINT sh = NormalizeShiftVk(vk, lParam);
+    if (sh != 0) {
+        InvalidateSensCache();
+        TryCompleteShiftTap(nullptr, sh, true);
+        return S_OK;
+    }
+    UINT ct = NormalizeCtrlVk(vk, lParam);
+    if (ct != 0) {
+        InvalidateSensCache();
+        TryCompleteCtrlTap(nullptr, ct, true);
+        return S_OK;
+    }
+    if (shift_tap_vk_ == 0 && ctrl_tap_vk_ == 0) return S_OK;
+    // W2 + A07: Allow twin (OnKeyTraceUp, OnTestKeyUp) delivery of exact pre-Shift/Ctrl composing rollover key release
+    if (shift_tap_vk_ != 0 && shift_rollover_vk_ != 0 && vk == shift_rollover_vk_) {
+        ULONGLONG now = GetTickCount64();
+        if (shift_rollover_up_tick_ == 0) {
+            shift_rollover_up_lp_ = lParam;
+            shift_rollover_up_tick_ = now;
+            return S_OK;
+        }
+        if (lParam == shift_rollover_up_lp_ && (now - shift_rollover_up_tick_) <= 50) {
+            shift_rollover_vk_ = 0;
+            shift_rollover_up_lp_ = 0;
+            shift_rollover_up_tick_ = 0;
+            return S_OK;
+        }
+    }
+    if (ctrl_tap_vk_ != 0 && ctrl_rollover_vk_ != 0 && vk == ctrl_rollover_vk_) {
+        ULONGLONG now = GetTickCount64();
+        if (ctrl_rollover_up_tick_ == 0) {
+            ctrl_rollover_up_lp_ = lParam;
+            ctrl_rollover_up_tick_ = now;
+            return S_OK;
+        }
+        if (lParam == ctrl_rollover_up_lp_ && (now - ctrl_rollover_up_tick_) <= 50) {
+            ctrl_rollover_vk_ = 0;
+            ctrl_rollover_up_lp_ = 0;
+            ctrl_rollover_up_tick_ = 0;
+            return S_OK;
+        }
+    }
+    CancelPendingModifierTaps();
+    if (IsKeyHeldAsync(VK_SHIFT)) shift_cancelled_ = true;
+    if (IsKeyHeldAsync(VK_CONTROL)) ctrl_cancelled_ = true;
     return S_OK;
 }
 
