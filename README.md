@@ -1,6 +1,6 @@
 # 星语输入法 · XingYu IME
 
-**一套纯 Rust 离线核心贯通五端的跨平台原生输入法 — 11.17 MB 纯 Rust INT8 双向神经重排、零账号五端 E2EE 双向同步、100% 本地自我进化、桌面商业级精度 × 移动系统级手感，零广告零遥测**  
+**一套纯 Rust 离线核心贯通四端的跨平台原生输入法 — 11.17 MB 纯 Rust INT8 双向神经重排、零账号四端 E2EE 双向同步、100% 本地自我进化、桌面商业级精度 × 移动系统级手感，零广告零遥测**  
 *Native Cross-Platform Trilingual (CN / EN / JP) IME powered by one unified pure-Rust offline engine — free & open source (Apache-2.0) on Windows, macOS, and Android, and one-time purchase on Apple App Store for iPhone & iPad. Created by Wanyan Su.*
 
 [![Website](https://img.shields.io/badge/Website-swy2018.github.io%2FXingYuIME-1C4ED8.svg)](https://swy2018.github.io/XingYuIME/)
@@ -49,10 +49,10 @@
 
 | 工程支柱 | 核心实现与能力边界 |
 |---|---|
-| **01 · 纯 Rust INT8 双向神经重排与本地自我进化** | 零拷贝内存映射开源语言包（**44 万+ 中文词条 · 107 万+ N-gram · 4.2 万英文与品牌词**）之上叠加 **11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（`XYNR v1`，`11.35M` 参数，自归一化直算无需 Softmax，覆盖完整候选长度，零 Python/外部 SDK 依赖）**。本地自我进化自动学习新短语与退格纠错，内置严格隐私过滤，五端支持单条精准遗忘与一键清空。 |
-| **02 · 零账号五端 E2EE 双向同步与隐私隔离** | 无需注册任何官方账号，默认完全关闭，开启后手动触发 **Argon2id + AES-256-GCM** 端侧加密双向同步：支持**本地同步文件夹**（OneDrive / iCloud Drive / Syncthing）、**WebDAV**（坚果云 / Nextcloud，含凭据强制 HTTPS）与**局域网节点**（HMAC 质询）；iPhone / iPad 同时支持 **Apple 原生 iCloud KVS**。三类数据独立开关、CRDT 无冲突合并与删词墓碑不复活；AI 密钥、同步口令与密码框永不离机。 |
+| **01 · 纯 Rust INT8 双向神经重排与本地自我进化** | 零拷贝内存映射开源语言包（**44 万+ 中文词条 · 107 万+ N-gram · 4.2 万英文与品牌词**）之上叠加 **11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（`XYNR v1`，`11.35M` 参数，自归一化直算无需 Softmax，覆盖完整候选长度，零 Python/外部 SDK 依赖）**。本地自我进化自动学习新短语与退格纠错，内置严格隐私过滤，四端支持单条精准遗忘与一键清空。 |
+| **02 · 零账号四端 E2EE 双向同步与隐私隔离** | 无需注册任何官方账号，默认完全关闭，开启后手动触发 **Argon2id + AES-256-GCM** 端侧加密双向同步：支持**本地同步文件夹**（OneDrive / iCloud Drive / Syncthing）、**WebDAV**（坚果云 / Nextcloud，含凭据强制 HTTPS）与**局域网节点**（HMAC 质询）；iPhone / iPad 同时支持 **Apple 原生 iCloud KVS**。三类数据独立开关、CRDT 无冲突合并与删词墓碑不复活；AI 密钥、同步口令与密码框永不离机。 |
 | **03 · 双端分规范原生工程与动态 26 键热区** | **桌面端（Windows & macOS）**保留双输入框预览、`[ / ]` 以词定字、自定义快捷键、Windows 永久 Shim 热更新（旧窗口免重启升级）、macOS Universal2 双态模板菜单栏图标与 Shift 切中英。**移动端（Android 16KB & iOS/iPadOS）**严格遵循系统级单行交互、上下文多词预测、无框单行发丝线无限展开、九宫格 T9 / 26 键秒切、极简矢量 `AI` 键及 **`< 0.05 ms` 动态 26 键隐形触控热区自适应**。 |
-| **专业三语、23 套开源词库与按需私有 AI** | 一键切换**台湾正体**（`Ctrl+Shift+F`）、**专业日语**（`Ctrl+Shift+J`，支持复合罗马音与 `F6–F10`）、**人名模式**（`Ctrl+Shift+R`）、**偏旁拆字**（`Shift+U`）与**欧洲变音字母**。内置 **23 套开源专业/百科/实体词库**（CC-BY-4.0 / Unlicense / MIT）与五端 `.dict.yaml`/`.txt`/`.tsv` 导入。私有 AI 混输默认关闭，按 `Tab` 或移动端 `AI` 键触发，离机前自动 PII 脱敏。 |
+| **专业三语、23 套开源词库与按需私有 AI** | 一键切换**台湾正体**（`Ctrl+Shift+F`）、**专业日语**（`Ctrl+Shift+J`，支持复合罗马音与 `F6–F10`）、**人名模式**（`Ctrl+Shift+R`）、**偏旁拆字**（`Shift+U`）与**欧洲变音字母**。内置 **23 套开源专业/百科/实体词库**（CC-BY-4.0 / Unlicense / MIT）与四端 `.dict.yaml`/`.txt`/`.tsv` 导入。私有 AI 混输默认关闭，按 `Tab` 或移动端 `AI` 键触发，离机前自动 PII 脱敏。 |
 
 ### 星语设置中心 · XingYu Studio 实机界面
 
@@ -62,14 +62,14 @@
 
 ---
 
-## 五端架构与分发矩阵
+## 四端架构与分发矩阵
 
 | 平台 | 代码位置 | 核心技术栈 | 官方分发渠道 |
 |---|---|---|---|
 | **Windows (x64 + x86)** | [`platforms/windows/`](platforms/windows/) + [`apps/xingyu-studio/`](apps/xingyu-studio/) | 原生 C++ TSF（热更新 Shim + Core 双架构）+ Direct2D/DirectComposition + Rust Core + Tauri 2 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费（`.exe` / `.zip` + SHA-256） |
 | **macOS Universal2 (13+)** | [`platforms/apple/macOS/`](platforms/apple/macOS/) | Swift 原生 `IMKInputController` + 异步合并渲染 `NSPanel` + SwiftUI 设置中心（`arm64` + `x86_64`） | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费（Apple 公证 `.dmg` / `.zip`） |
 | **Android (API 26–36)** | [`platforms/android/`](platforms/android/) | Rust `arm64-v8a` JNI（Android 15/16 16KB 页对齐）+ 原生 Kotlin `InputMethodService` + Material 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费（官方持久签名 `.apk` + SHA-256） |
-| **iPhone & iPad (16+)** | App Store 独立买断版（闭源维护） | SwiftUI 宿主 App + `UIInputViewController`（系统级单行交互 + 动态热区 + Apple 原生 iCloud 与五端 E2EE） | [Apple App Store](https://apps.apple.com/app/id6853008420)（\$0.99 一次性买断） |
+| **iPhone & iPad (16+)** | App Store 独立买断版（闭源维护） | SwiftUI 宿主 App + `UIInputViewController`（系统级单行交互 + 动态热区 + Apple 原生 iCloud 与四端 E2EE） | [Apple App Store](https://apps.apple.com/app/id6853008420)（\$0.99 一次性买断） |
 | **自托管同步参考实现** | [`server/xingyu-sync-server/`](server/xingyu-sync-server/) | Rust Axum + SQLite WAL + Argon2id + CRDT 无冲突合并（桌面与 Android 默认纯本地不启用） | 免费开源（源码参考） |
 
 ---

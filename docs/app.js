@@ -275,13 +275,13 @@ const WORKFLOWS = {
     chrome: ['星语设置中心 · 词库、自进化与 E2EE 同步', 'XingYu Studio — Dicts, Evolution & E2EE', 'XingYu Studio — 辞書・自己進化・E2EE'],
     title: ['23 套开源专业词库、本地自进化与 E2EE 同步', '23 open-source dicts, self-evolution & E2EE sync', '23 種の専門辞書・自己進化・E2EE 同期'],
     desc: [
-      '按需装卸 23 套商业合规开源专业词库，支持五端本地导入自定义词表；随时查看本地自我进化词条、单条精准遗忘或手动触发零账号五端 E2EE 同步。',
-      'Install 23 commercial-safe open-source specialty dicts on demand or import local wordlists across all 5 platforms. Inspect self-evolution stats, forget single entries, or trigger zero-account E2EE sync.',
-      '23 種の専門辞書を任意導入でき、全 5 端末でローカル辞書取込に対応。自己進化の個別忘却や登録不要 E2EE 同期も一画面で完結。',
+      '按需装卸 23 套商业合规开源专业词库，支持四端本地导入自定义词表；随时查看本地自我进化词条、单条精准遗忘或手动触发零账号四端 E2EE 同步。',
+      'Install 23 commercial-safe open-source specialty dicts on demand or import local wordlists across all 4 platforms. Inspect self-evolution stats, forget single entries, or trigger zero-account E2EE sync.',
+      '23 種の専門辞書を任意導入でき、全 4 端末でローカル辞書取込に対応。自己進化の個別忘却や登録不要 E2EE 同期も一画面で完結。',
     ],
     spec1: ['23 套开源词库（CC-BY-4.0 / Unlicense / MIT）+ .dict.yaml / .txt / .tsv 导入', '23 open-source dicts + local .dict.yaml / .txt / .tsv import', '23 種の専門辞書＋ローカル辞書インポート'],
     spec2: ['本地自我进化纯中文脱敏清洗，随时单条遗忘或一键清空', 'On-device self-evolution with pure-CJK PII filter, forgettable & clearable', 'ローカル自己進化は機密除外済・個別忘却＆全消去対応'],
-    spec3: ['零账号五端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 5 端末 E2EE 同期（初期オフ・手動実行）'],
+    spec3: ['零账号四端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 4 端末 E2EE 同期（初期オフ・手動実行）'],
   },
   ai: {
     img: 'studio-ai',
@@ -556,7 +556,7 @@ const WORKFLOW_PANELS = {
       { t: ['纯 Rust INT8 双向神经重排', 'Pure-Rust INT8 Neural Reranker', '純 Rust INT8 神経再順位'], s: ['11.17 MB 内置权重 · 44 万+ 词库 · 4.91 MB 基础内存', '11.17 MB built-in weights · 440k+ lexicon · 4.91 MB RSS', '11.17 MB 内蔵・44万語辞書・常駐 4.91 MB'], on: true },
       { t: ['本地自我进化管理', 'On-Device Self-Evolution', 'ローカル自己進化管理'], s: ['纯中文隐私清洗 · 支持单条精准遗忘与一键清空', 'Pure-CJK scrubbing · Forget single words or clear all', '純 CJK フィルタ・個別忘却＆全消去'], chip: ['单条遗忘 / 清空', 'Forget / Clear', '個別忘却 / 初期化'] },
       { t: ['23 套开源专业词库 + 本地导入', '23 Open-Source Dicts + Import', '23 種専門辞書＋ローカル取込'], s: ['支持 .dict.yaml / .txt / .tsv，纯词表自动注音', 'Install on demand or import .dict.yaml / .txt / .tsv', '任意追加＆標準形式インポート対応'], chip: ['23 套可选', '23 Available', '23 種対応'] },
-      { t: ['零账号五端 E2EE 双向同步', 'Zero-Account 5-Platform E2EE', '登録不要 5 端末 E2EE 同期'], s: ['Argon2id + AES-256-GCM · 文件夹 / WebDAV / 局域网', 'Argon2id + AES-256-GCM · Folder / WebDAV / LAN', 'Argon2id + AES-256-GCM・手動実行'], on: false },
+      { t: ['零账号四端 E2EE 双向同步', 'Zero-Account 4-Platform E2EE', '登録不要 4 端末 E2EE 同期'], s: ['Argon2id + AES-256-GCM · 文件夹 / WebDAV / 局域网', 'Argon2id + AES-256-GCM · Folder / WebDAV / LAN', 'Argon2id + AES-256-GCM・手動実行'], on: false },
     ],
   },
   ai: {
