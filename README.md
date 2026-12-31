@@ -11,19 +11,11 @@
 > **官方网站**：[https://swy2018.github.io/XingYuIME/](https://swy2018.github.io/XingYuIME/)（中 / EN / 日本語三语官网、交互式实况试打、13 套原生皮肤实时切换、全场景零泄漏实测表与官方下载）  
 > **分发说明**：Windows / macOS / Android 客户端与纯 Rust 核心引擎永久**免费开源（Apache-2.0）**；**iPhone / iPad 版请前往 [Apple App Store](https://apps.apple.com/app/id6853008420) 下载**（\$0.99 一次性买断，无广告、无订阅、无遥测；iOS 客户端源码不随本公开仓库托管）。
 
-<p align="center">
-  <img src="docs/assets/banner-hero-v121.webp" alt="星语输入法五端产品全景：桌面端双输入框实时预览与移动端系统级单行交互及动态 26 键触控热区" width="100%">
-</p>
-
 ---
 
 ## 零泄漏实测对比（100% 纯离线 · 无云端联想）
 
 端侧神经重排模型在训练阶段**严格过滤评估集全部 3-gram 重叠**（拦截 `5,962,140` 条评估重叠与 `5,728` 条增强碰撞，SHA-256 锁定评估集清单，句子级与窗口级双重互斥划分）。以下全部结果均来自相同输入串的逐条配对实测，星语全程 100% 离线运行：
-
-<p align="center">
-  <img src="docs/assets/chart-benchmarks-v121.webp" alt="星语输入法零泄漏同源实测对比图：VS 某市占率最高输入法与 VS 系统原生输入法各场景准确率及本地自我进化指标" width="100%">
-</p>
 
 ### 1. 综合指标总览
 
@@ -54,10 +46,6 @@
 ---
 
 ## 三大核心工程支柱
-
-<p align="center">
-  <img src="docs/assets/arch-three-pillars-v121.webp" alt="星语输入法三大核心支柱架构：纯 Rust INT8 双向神经重排、零账号五端 E2EE 双向同步、双端分规范原生工程与动态 26 键触控热区" width="100%">
-</p>
 
 | 工程支柱 | 核心实现与能力边界 |
 |---|---|
