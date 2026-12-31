@@ -71,6 +71,17 @@ object XingYuNative {
     @JvmStatic external fun getSelfEvolutionStatsJson(handle: Long): String
     @JvmStatic external fun forgetLearnedWord(handle: Long, word: String): String
     @JvmStatic external fun clearLearnedData(handle: Long): String
+    @JvmStatic external fun getNextKeyWeights(handle: Long): FloatArray
+    @JvmStatic external fun e2eeSyncNow(handle: Long): String
+    @JvmStatic external fun e2eeSyncPrepare(handle: Long): String
+    @JvmStatic external fun e2eeSyncPrepareChecked(handle: Long, expectedManualRev: Long): String
+    @JvmStatic external fun e2eeSyncExecute(token: Long): String
+    @JvmStatic external fun e2eeSyncCommit(handle: Long, token: Long): String
+    @JvmStatic external fun e2eeSyncAbort(token: Long)
+    @JvmStatic external fun testE2eeWebdav(handle: Long): String
+    @JvmStatic external fun testE2eeWebdavChecked(handle: Long, expectedManualRev: Long): String
+    @JvmStatic external fun bumpE2eeAuthRev(): Long
+    @JvmStatic external fun currentE2eeAuthRev(): Long
 }
 
 data class CandidateItem(
@@ -154,6 +165,59 @@ object XingYuCoreHolder {
     // AND05/AND06/AND07: Process-wide serial core I/O queue that outlives Activity destruction so
     // queued settings writes, notifications, and sync/auth mutations always run in strict FIFO order.
     val coreIo: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newSingleThreadExecutor()
+    // R7-10: Hoist process-wide coreIo commit sequence & E2EE in-flight/result state so screen rotation
+    // during an active E2EE sync or WebDAV check keeps controls locked and delivers the committed snapshot!
+    val coreIoCommitSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    val e2eeBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    var e2eeLiveStatusText: String? = null
+
+    data class E2eeCompletionEvent(
+        val seq: Long,
+        val isSync: Boolean,
+        val ok: Boolean,
+        val committed: Boolean,
+        val message: String,
+        val accountKey: String?,
+        val refreshedSettings: JSONObject?,
+    )
+
+    private val e2eeStateLock = Any()
+    @Volatile
+    var latestE2eeEvent: E2eeCompletionEvent? = null
+    @Volatile
+    private var activeE2eeListener: ((Boolean, String?, E2eeCompletionEvent?) -> Unit)? = null
+
+    fun setE2eeListener(listener: (Boolean, String?, E2eeCompletionEvent?) -> Unit) {
+        synchronized(e2eeStateLock) {
+            activeE2eeListener = listener
+        }
+    }
+
+    fun clearE2eeListener(listener: ((Boolean, String?, E2eeCompletionEvent?) -> Unit)?) {
+        if (listener == null) return
+        synchronized(e2eeStateLock) {
+            if (activeE2eeListener === listener) {
+                activeE2eeListener = null
+            }
+        }
+    }
+
+    fun updateE2eeProgress(busy: Boolean, status: String?, event: E2eeCompletionEvent? = null) {
+        val cb = synchronized(e2eeStateLock) {
+            e2eeBusy.set(busy)
+            if (status != null) {
+                e2eeLiveStatusText = status
+            } else if (event != null && event.ok && event.isSync) {
+                e2eeLiveStatusText = null
+            }
+            if (event != null) {
+                latestE2eeEvent = event
+            }
+            activeE2eeListener
+        }
+        cb?.invoke(busy, e2eeLiveStatusText, event)
+    }
     // AND17 + AND20: Track failed consent persistence per-field so an unrelated save never clears another failed consent toggle!
     val failedConsentFields: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
     // AND32 + AND13b: Immediately block IME AI triggers & queued health probes when user toggles ai.enabled OFF;

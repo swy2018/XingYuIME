@@ -88,6 +88,21 @@ struct MacSettingsView: View {
     @State private var newPrefCode: String = ""
     @State private var newPrefWord: String = ""
     @State private var backupStatus: String = ""
+    @State private var e2eeMode: String = "off"
+    @State private var e2eePassphrase: String = ""
+    @State private var e2eeFolderPath: String = ""
+    @State private var e2eeWebdavUrl: String = ""
+    @State private var e2eeWebdavUser: String = ""
+    @State private var e2eeWebdavPass: String = ""
+    @State private var savedWebdavOrigin: String = ""
+    @State private var e2eeLanPeerUrl: String = ""
+    @State private var e2eeAllowLanHttp: Bool = false
+    @State private var e2eeAllowWebdavLanHttp: Bool = false
+    @State private var syncSettings: Bool = true
+    @State private var syncPrefs: Bool = true
+    @State private var syncUserdb: Bool = true
+    @State private var e2eeBusy: Bool = false
+    @State private var e2eeStatus: String = ""
     @State private var evoStats: [String: Any] = [:]
     @State private var forgetWordInput: String = ""
     @State private var evoStatus: String = ""
@@ -116,10 +131,24 @@ struct MacSettingsView: View {
     @State private var isLoading: Bool = false
     @State private var backupBusy: Bool = false
     @State private var resetStatus: String = ""
+    // R5-06 + R6-07: Track the immediately preceding enqueued UI snapshot so rapid A->B->A toggles
+    // diff against adjacent enqueued snapshots (and recalibrate from disk on save failure)!
+    @State private var loadedSettingsBaseline: [String: Any] = [:]
+    @State private var saveEnqueueGen: UInt64 = 0
+    @State private var loadViewGen: UInt64 = 0
     @StateObject private var updater = MacUpdater()
 
     // MAC01: Dedicated background serial queue serializing ALL settings.json mutations without blocking UI.
+    // R7-03 + R7-09: Queue-owned committed settings baseline (mutated ONLY on `settingsTxQueue`
+    // immediately after every authoritative disk write or load!) so rapid toggles, failed revocations
+    // with queued follow-ups, and URL A->B->A fail-then-retest NEVER diverge from actual disk state!
+    private final class TxBaselineBox {
+        var committed: [String: Any] = [:]
+    }
+    private static let txBaseline = TxBaselineBox()
     private static let settingsTxQueue = DispatchQueue(label: "com.xingyuime.macos.settings.tx", qos: .userInitiated)
+    // R4-03: Separate network queue for slow E2EE network I/O so revoking consent on `settingsTxQueue` is never blocked!
+    private static let e2eeNetQueue = DispatchQueue(label: "com.xingyuime.macos.e2ee.net", qos: .userInitiated)
 
     private let skins: [SkinPresetItem] = XingYuEngine.builtinSkins()
     private let shuangpinOptions: [(String, String)] = [
@@ -214,7 +243,7 @@ struct MacSettingsView: View {
                 default: privacyTab
                 }
             }
-            .disabled(backupBusy)
+            .disabled(isLoading || backupBusy)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { loadFromEngine() }
@@ -691,6 +720,89 @@ struct MacSettingsView: View {
         let thuoclItems = extraDicts.filter { ($0["source"] as? String) == "thuocl" }
 
         return Form {
+            Section("跨端零账号端到端加密同步（E2EE · 手动双向同步 · 文件夹 / WebDAV / 局域网）") {
+                Picker("同步方式", selection: $e2eeMode) {
+                    Text("关闭").tag("off")
+                    Text("同步文件夹 (iCloud / OneDrive)").tag("folder")
+                    Text("WebDAV (坚果云 / NAS)").tag("webdav")
+                    Text("局域网直连").tag("lan")
+                }
+                .pickerStyle(.segmented)
+                .disabled(e2eeBusy || backupBusy || isLoading)
+                .onChange(of: e2eeMode) { _ in persistSettings() }
+
+                if e2eeMode != "off" {
+                    SecureField("端到端加密口令（各设备填写相同口令，仅存本机）", text: $e2eePassphrase)
+                    if e2eeMode == "folder" {
+                        HStack(spacing: 8) {
+                            TextField("iCloud Drive / OneDrive 本地同步文件夹路径", text: $e2eeFolderPath)
+                            Button("选择文件夹") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = true
+                                panel.canChooseFiles = false
+                                panel.canCreateDirectories = true
+                                if panel.runModal() == .OK, let u = panel.url {
+                                    e2eeFolderPath = u.path
+                                    persistSettings()
+                                }
+                            }
+                        }
+                    } else if e2eeMode == "webdav" {
+                        TextField("WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/XingYu）", text: $e2eeWebdavUrl)
+                            .onChange(of: e2eeWebdavUrl) { newVal in
+                                guard !isLoading else { return }
+                                XingYuEngine.bumpE2eeAuthRev()
+                                let nextOrigin = Self.endpointOrigin(newVal)
+                                // R3-01: Clear credentials when URL becomes empty/invalid OR origin changes!
+                                if (nextOrigin.isEmpty || (!savedWebdavOrigin.isEmpty && nextOrigin != savedWebdavOrigin))
+                                    && (!e2eeWebdavPass.isEmpty || !e2eeWebdavUser.isEmpty) {
+                                    e2eeWebdavPass = ""
+                                    e2eeWebdavUser = ""
+                                    e2eeStatus = nextOrigin.isEmpty
+                                        ? "⚠️ WebDAV 地址已清空，已自动清除旧账号密码以防误绑定新站点"
+                                        : "⚠️ WebDAV 站点已变更，已自动清空旧密码以防凭证泄露，请重新输入新站点凭据"
+                                }
+                                savedWebdavOrigin = nextOrigin
+                            }
+                        HStack(spacing: 8) {
+                            TextField("WebDAV 用户名", text: $e2eeWebdavUser)
+                            SecureField("应用专用密码（含凭据时强制 HTTPS）", text: $e2eeWebdavPass)
+                        }
+                        Toggle("允许私网匿名 HTTP WebDAV（带账号密码时仍强制 HTTPS）", isOn: $e2eeAllowWebdavLanHttp)
+                            .onChange(of: e2eeAllowWebdavLanHttp) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
+                    } else if e2eeMode == "lan" {
+                        TextField("局域网对端中继地址（如 http://192.168.1.10:37890）", text: $e2eeLanPeerUrl)
+                        Toggle("允许局域网 HTTP 密文传输", isOn: $e2eeAllowLanHttp)
+                            .onChange(of: e2eeAllowLanHttp) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
+                    }
+                    Toggle("同步输入方案与外观设置（自动剔除 AI 密钥）", isOn: $syncSettings)
+                        .onChange(of: syncSettings) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
+                    Toggle("同步置顶 / 删词偏好与自定义短语", isOn: $syncPrefs)
+                        .onChange(of: syncPrefs) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
+                    Toggle("同步学习词频、二元记忆与自进化词库", isOn: $syncUserdb)
+                        .onChange(of: syncUserdb) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
+                    HStack(spacing: 10) {
+                        Button(e2eeBusy ? "加密同步中…" : "保存并立即 E2EE 手动同步") {
+                            runMacE2eeSync()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(e2eeBusy || backupBusy || isLoading)
+                        if e2eeMode == "webdav" {
+                            Button("检测连通性") {
+                                testMacE2eeWebdav()
+                            }
+                            .disabled(e2eeBusy || backupBusy || isLoading)
+                        }
+                    }
+                    if !e2eeStatus.isEmpty {
+                        Text(e2eeStatus).font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                Text("默认关闭；首次开启时三类默认勾选且均可独立开关。点击按钮手动触发 Argon2id + AES-256-GCM 本地加密双向同步，无需注册账号，AI 密钥与同步凭据绝不离开本机。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             Section("跨设备个人数据手动备份与导入（PC / Mac / Android / iOS 通用）") {
                 HStack(spacing: 10) {
                     Button("导出个人备份 (.json)") { exportPersonalBackup() }
@@ -859,13 +971,13 @@ struct MacSettingsView: View {
                 ForEach(Array(customItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
 
-            Section("万象官方专业词库（7 套 · CC-BY-4.0）") {
+            Section("开源专业词库（\(wanxiangItems.count) 套 · CC-BY-4.0）") {
                 ForEach(Array(wanxiangItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
             Section("维基百科与维基词典（3 套 · Unlicense）") {
                 ForEach(Array(zhwikiItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
-            Section("清华开放中文词库 THUOCL（8 套 · MIT）") {
+            Section("清华开放中文词库 THUOCL（\(thuoclItems.count) 套 · MIT）") {
                 ForEach(Array(thuoclItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
         }
@@ -1025,6 +1137,20 @@ struct MacSettingsView: View {
 
     // MARK: - Tab 6: Updates, Reset & About
 
+    private var studioCreditLabel: String {
+        let lang = (Locale.preferredLanguages.first ?? "zh-Hans").lowercased()
+        if lang.hasPrefix("zh-hant") || lang.hasPrefix("zh-tw") || lang.hasPrefix("zh-hk") || lang.hasPrefix("zh-mo") {
+            return "蘇晚顏軟體工作室出品"
+        }
+        if lang.hasPrefix("ja") {
+            return "Su Wanyan Software Studio 制作"
+        }
+        if lang.hasPrefix("zh") {
+            return "苏晚颜软件工作室出品"
+        }
+        return "Created by Su Wanyan Software Studio"
+    }
+
     private var privacyTab: some View {
         Form {
             Section("版本与应用内安全自更新") {
@@ -1032,7 +1158,7 @@ struct MacSettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("星语输入法 · macOS Universal2 (Apple Silicon & Intel)")
                             .font(.headline)
-                        Text("当前版本：v\(updater.currentVersion) · 更新前强制校验 SHA-256 与 Apple Developer ID 签名")
+                        Text("\(studioCreditLabel) · 当前版本：v\(updater.currentVersion) · 更新前强制校验 SHA-256 与 Apple Developer ID 签名")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -1090,7 +1216,7 @@ struct MacSettingsView: View {
             }
 
             Section("隐私保护与开源许可") {
-                Text("• 零遥测、零广告、完全离线优先：全拼、8 套双拼、离线 Viterbi 整句、人名模式、Shift+U 拆字/笔画、完整日语、台湾正体、欧洲变音字母和本地词频记忆 100% 本机完成。\n• 个人数据纯本地存储：支持一键导出/导入 `.json` 备份与 Windows / Android / iOS 互通。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• Apache-2.0 永久开源（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
+                Text("• 出品与版权：\(studioCreditLabel) · Copyright © 2026 Wanyan Su。\n• 零遥测、零广告、完全离线优先：全拼、8 套双拼、离线 Viterbi 整句、人名模式、Shift+U 拆字/笔画、完整日语、台湾正体、欧洲变音字母和本地词频记忆 100% 本机完成。\n• 个人数据纯本地存储：支持一键导出/导入 `.json` 备份与 Windows / Android / iOS 互通。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• Apache-2.0 永久开源（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
                     .font(.body)
                     .foregroundColor(.secondary)
             }
@@ -1102,7 +1228,22 @@ struct MacSettingsView: View {
 
     private func loadFromEngine(clearBackupBusy: Bool = false) {
         isLoading = true
-        let s = engine.settingsDict()
+        loadViewGen &+= 1
+        let myLoadGen = loadViewGen
+        let eng = engine
+        // R8-08: Read authoritative settings & calibrate `txBaseline.committed` strictly INSIDE `settingsTxQueue`
+        // so reopening Settings can NEVER place an older pre-write snapshot after a newer queued write!
+        Self.settingsTxQueue.async {
+            let s = eng.settingsDict()
+            Self.txBaseline.committed = s
+            DispatchQueue.main.async {
+                guard myLoadGen == loadViewGen else { return }
+                applyLoadedSettingsDict(s, clearBackupBusy: clearBackupBusy)
+            }
+        }
+    }
+
+    private func applyLoadedSettingsDict(_ s: [String: Any], clearBackupBusy: Bool) {
         if let inp = s["input"] as? [String: Any] {
             schemaId = (inp["schema_id"] as? String) ?? "wanxiang_pro"
             inputMode = (inp["input_mode"] as? String) ?? "quanpin"
@@ -1190,10 +1331,29 @@ struct MacSettingsView: View {
             savedAiOrigin = Self.endpointOrigin(url)
             draftTokenBoundOrigin = Self.bindableOrigin(url)
         }
+        if let sy = s["sync"] as? [String: Any] {
+            // R3-04: Read independent E2EE consent fields (`e2ee_sync_*`).
+            syncSettings = (sy["e2ee_sync_settings"] as? Bool) ?? true
+            syncPrefs = (sy["e2ee_sync_prefs"] as? Bool) ?? true
+            syncUserdb = (sy["e2ee_sync_userdb"] as? Bool) ?? true
+            e2eeMode = (sy["e2ee_mode"] as? String) ?? "off"
+            e2eePassphrase = (sy["e2ee_passphrase"] as? String) ?? ""
+            e2eeFolderPath = (sy["e2ee_folder_path"] as? String) ?? ""
+            e2eeWebdavUrl = (sy["e2ee_webdav_url"] as? String) ?? ""
+            savedWebdavOrigin = Self.endpointOrigin(e2eeWebdavUrl)
+            e2eeWebdavUser = (sy["e2ee_webdav_username"] as? String) ?? ""
+            e2eeWebdavPass = (sy["e2ee_webdav_password"] as? String) ?? ""
+            e2eeLanPeerUrl = (sy["e2ee_lan_peer_url"] as? String) ?? ""
+            e2eeAllowLanHttp = (sy["allow_lan_http"] as? Bool) ?? false
+            e2eeAllowWebdavLanHttp = (sy["allow_webdav_lan_http"] as? Bool) ?? false
+            let st = (sy["e2ee_last_status"] as? String) ?? ""
+            if !st.isEmpty && e2eeStatus.isEmpty { e2eeStatus = st }
+        }
         if let compat = s["app_compat"] as? [String: Any] {
             perAppStateMemory = (compat["per_app_state_memory"] as? Bool) ?? true
             englishDefaultApps = (compat["english_default_apps"] as? [String]) ?? []
         }
+        loadedSettingsBaseline = s
         DispatchQueue.main.async {
             isLoading = false
             if clearBackupBusy { backupBusy = false }
@@ -1232,6 +1392,158 @@ struct MacSettingsView: View {
         newPrefCode = ""
         newPrefWord = ""
         refreshActivePrefs()
+    }
+
+    private func runMacE2eeSync() {
+        guard !e2eeBusy, !isLoading, !backupBusy else { return }
+        e2eeBusy = true
+        e2eeStatus = "正在执行端到端加密双向同步…"
+        // R5-06: Strict 3-phase E2EE split: save delta-only `sync` fields + Phase 1 prepare on `settingsTxQueue`,
+        // run slow Argon2id + network I/O on `e2eeNetQueue`, and re-enter `settingsTxQueue` for Phase 3 commit!
+        let snapE2eeMode = e2eeMode
+        let snapE2eePass = e2eePassphrase
+        let snapE2eeFolder = e2eeFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavUrl = e2eeWebdavUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavUser = e2eeWebdavUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavPass = e2eeWebdavPass
+        let snapE2eeLanUrl = e2eeLanPeerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeLanHttp = e2eeAllowLanHttp
+        let snapE2eeDavLanHttp = e2eeAllowWebdavLanHttp
+        let snapSyncSettings = syncSettings
+        let snapSyncPrefs = syncPrefs
+        let snapSyncUserdb = syncUserdb
+        let enqueueAuthRev = XingYuEngine.currentE2eeAuthRev()
+        let eng = engine
+
+        Self.settingsTxQueue.async {
+            // R6-02: Abort BEFORE saving snapped sync fields if auth/consent changed while queued!
+            guard XingYuEngine.currentE2eeAuthRev() == enqueueAuthRev else {
+                DispatchQueue.main.async {
+                    e2eeBusy = false
+                    e2eeStatus = "❌ 同步授权已变更，已中止旧同步请求"
+                }
+                return
+            }
+            var s = eng.settingsDict()
+            var sy = (s["sync"] as? [String: Any]) ?? [:]
+            sy["e2ee_sync_settings"] = snapSyncSettings
+            sy["e2ee_sync_prefs"] = snapSyncPrefs
+            sy["e2ee_sync_userdb"] = snapSyncUserdb
+            sy["e2ee_mode"] = snapE2eeMode
+            sy["e2ee_passphrase"] = snapE2eePass
+            sy["e2ee_folder_path"] = snapE2eeFolder
+            sy["e2ee_webdav_url"] = snapE2eeDavUrl
+            sy["e2ee_webdav_username"] = snapE2eeDavUser
+            sy["e2ee_webdav_password"] = snapE2eeDavPass
+            sy["e2ee_lan_peer_url"] = snapE2eeLanUrl
+            sy["allow_lan_http"] = snapE2eeLanHttp
+            sy["allow_webdav_lan_http"] = snapE2eeDavLanHttp
+            s["sync"] = sy
+            guard eng.updateSettingsDict(s) else {
+                let authSnap = eng.settingsDict()
+                Self.txBaseline.committed = authSnap
+                DispatchQueue.main.async {
+                    loadedSettingsBaseline = authSnap
+                    e2eeBusy = false
+                    e2eeStatus = "❌ 保存同步配置失败，已取消同步"
+                }
+                return
+            }
+            // R7-03: Immediately recalibrate queue-owned committed baseline after EVERY successful disk write
+            // (even if e2eeSyncPrepare fails next!) so a subsequent A->B->A edit never skips writing URL A!
+            let postSaveSnap = eng.settingsDict()
+            Self.txBaseline.committed = postSaveSnap
+            DispatchQueue.main.async {
+                loadedSettingsBaseline = postSaveSnap
+            }
+            let prep = eng.e2eeSyncPrepare(platform: "macos", expectedManualRev: enqueueAuthRev)
+            guard (prep["ok"] as? Bool) == true, let tokNum = prep["token"] as? NSNumber else {
+                let err = (prep["error"] as? String) ?? "准备 E2EE 同步失败"
+                DispatchQueue.main.async {
+                    e2eeBusy = false
+                    e2eeStatus = "❌ \(err)"
+                }
+                return
+            }
+            let stageToken = tokNum.uint64Value
+            Self.e2eeNetQueue.async {
+                let execRes = eng.e2eeSyncExecute(token: stageToken)
+                guard (execRes["ok"] as? Bool) == true else {
+                    eng.e2eeSyncAbort(token: stageToken)
+                    let err = (execRes["error"] as? String) ?? "同步传输失败"
+                    DispatchQueue.main.async {
+                        e2eeBusy = false
+                        e2eeStatus = "❌ \(err)"
+                    }
+                    return
+                }
+                Self.settingsTxQueue.async {
+                    let res = eng.e2eeSyncCommit(token: stageToken)
+                    let ok = (res["ok"] as? Bool) == true
+                    let committed = (res["committed"] as? Bool) ?? ok
+                    let msg = (res["message"] as? String) ?? (res["error"] as? String) ?? (ok ? "同步完成" : "同步失败")
+                    let errDetail = (res["error"] as? String) ?? msg
+                    DispatchQueue.main.async {
+                        e2eeBusy = false
+                        e2eeStatus = ok ? "✅ \(msg)" : (committed ? "⚠️ \(errDetail)" : "❌ \(errDetail)")
+                        if committed {
+                            loadFromEngine()
+                            refreshActivePrefs()
+                            refreshExtraDicts()
+                            NotificationCenter.default.post(
+                                name: .xingYuSettingsDidChange,
+                                object: nil,
+                                userInfo: ["needsDiskReload": false]
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func testMacE2eeWebdav() {
+        guard !e2eeBusy, !isLoading, !backupBusy else { return }
+        e2eeBusy = true
+        e2eeStatus = "正在检测 WebDAV 连通性…"
+        let expectedUrl = e2eeWebdavUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enqueueAuthRev = XingYuEngine.currentE2eeAuthRev()
+        let eng = engine
+        // R7-03: Force atomic write of complete sync tuple (URL + credentials + HTTP consent) and verify
+        // live disk URL matches `expectedUrl` before dispatching OPTIONS so creds NEVER leak to a stale URL!
+        persistSettingsAsync(forceWriteSync: true, completion: { saved, _ in
+            guard saved else {
+                DispatchQueue.main.async {
+                    e2eeBusy = false
+                    e2eeStatus = "❌ 保存 WebDAV 配置失败，已取消检测"
+                }
+                return
+            }
+            Self.settingsTxQueue.async {
+                let liveSync = (eng.settingsDict()["sync"] as? [String: Any]) ?? [:]
+                let liveUrl = ((liveSync["e2ee_webdav_url"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let liveMode = ((liveSync["e2ee_mode"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                guard liveMode == "webdav", liveUrl == expectedUrl else {
+                    DispatchQueue.main.async {
+                        e2eeBusy = false
+                        e2eeStatus = "❌ 检测目标地址已变更，已取消 WebDAV 连通性测试"
+                    }
+                    return
+                }
+                Self.e2eeNetQueue.async {
+                    let res = eng.testE2eeWebdav(expectedManualRev: enqueueAuthRev)
+                    let ok = (res["ok"] as? Bool) == true
+                    let msg = (res["message"] as? String) ?? (res["error"] as? String) ?? ""
+                    DispatchQueue.main.async {
+                        e2eeBusy = false
+                        e2eeStatus = ok ? "✅ \(msg)" : "❌ \(msg)"
+                    }
+                }
+            }
+        })
     }
 
     private func exportPersonalBackup() {
@@ -1558,10 +1870,12 @@ struct MacSettingsView: View {
         overrideAi: (url: String, token: String, boundOrigin: String, reqSeq: UInt64, editGen: UInt64)? = nil,
         writeExtraDicts: Bool = false,
         writeCustomPhrases: Bool = false,
+        forceWriteSync: Bool = false,
         completion: ((Bool, Bool) -> Void)?
     ) {
         if isLoading || backupBusy {
-            completion?(overrideAi == nil, false)
+            // R3-04: Never report saved=true to explicit completion callers when persistence was skipped!
+            completion?(false, false)
             return
         }
         let snapSchemaId = schemaId
@@ -1620,66 +1934,95 @@ struct MacSettingsView: View {
         let snapAiSendContext = aiSendContext
         let snapPerApp = perAppStateMemory
         let snapEnApps = englishDefaultApps
+        let snapE2eeMode = e2eeMode
+        let snapE2eePass = e2eePassphrase
+        let snapE2eeFolder = e2eeFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavUrl = e2eeWebdavUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavUser = e2eeWebdavUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeDavPass = e2eeWebdavPass
+        let snapE2eeLanUrl = e2eeLanPeerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapE2eeLanHttp = e2eeAllowLanHttp
+        let snapE2eeDavLanHttp = e2eeAllowWebdavLanHttp
+        let snapSyncSettings = syncSettings
+        let snapSyncPrefs = syncPrefs
+        let snapSyncUserdb = syncUserdb
+        let fallbackBaseSnap = loadedSettingsBaseline
+        saveEnqueueGen &+= 1
+        let thisGen = saveEnqueueGen
         let eng = engine
+
+        // R5-06 + R7-03 + R7-09: Diff on `settingsTxQueue` against `Self.txBaseline.committed` (updated ONLY
+        // when disk writes actually complete!) so a failed earlier save NEVER causes a queued follow-up save
+        // to skip revoked fields, and an E2EE URL save followed by prepare failure NEVER leaves stale baseline!
+        func putIfChanged<T: Equatable>(_ dict: inout [String: Any], _ key: String, _ val: T, baseDict: [String: Any]?) {
+            if let old = baseDict?[key] as? T, old == val { return }
+            dict[key] = val
+        }
 
         Self.settingsTxQueue.async {
             var s = eng.settingsDict()
+            let baseSnap = Self.txBaseline.committed.isEmpty ? (fallbackBaseSnap.isEmpty ? s : fallbackBaseSnap) : Self.txBaseline.committed
+            let baseInp = baseSnap["input"] as? [String: Any]
             var inp = (s["input"] as? [String: Any]) ?? [:]
-            inp["schema_id"] = snapSchemaId
-            inp["input_mode"] = snapInputMode
-            inp["shuangpin_scheme"] = snapShuangpin
-            inp["initial_chinese"] = snapInitCn
-            inp["ascii_punct_default"] = snapAsciiPunct
-            inp["full_shape_default"] = snapFullShape
-            inp["page_size"] = snapPageSize
-            inp["xiaohe_aux_enabled"] = snapXiaoheAux
-            inp["chaifen_default_on"] = snapChaifen
-            inp["full_pinyin_preedit"] = snapFullPreedit
-            inp["super_jianpin"] = snapSuperJianpin
-            inp["last_initial_enabled"] = snapLastInitial
-            inp["emoji_enabled"] = snapEmoji
-            inp["learn_freq"] = snapLearnFreq
-            inp["learn_new_word"] = snapLearnNew
-            inp["brand_case_autocorrect"] = snapBrandCase
-            inp["smart_punct_after_number"] = snapSmartPunct
-            inp["symbol_pair_completion"] = snapPairCompletion
-            inp["url_email_completion"] = snapUrlComp
-            inp["partial_commit_brackets"] = snapPartialBrackets
+            putIfChanged(&inp, "schema_id", snapSchemaId, baseDict: baseInp)
+            putIfChanged(&inp, "input_mode", snapInputMode, baseDict: baseInp)
+            putIfChanged(&inp, "shuangpin_scheme", snapShuangpin, baseDict: baseInp)
+            putIfChanged(&inp, "initial_chinese", snapInitCn, baseDict: baseInp)
+            putIfChanged(&inp, "ascii_punct_default", snapAsciiPunct, baseDict: baseInp)
+            putIfChanged(&inp, "full_shape_default", snapFullShape, baseDict: baseInp)
+            putIfChanged(&inp, "page_size", snapPageSize, baseDict: baseInp)
+            putIfChanged(&inp, "xiaohe_aux_enabled", snapXiaoheAux, baseDict: baseInp)
+            putIfChanged(&inp, "chaifen_default_on", snapChaifen, baseDict: baseInp)
+            putIfChanged(&inp, "full_pinyin_preedit", snapFullPreedit, baseDict: baseInp)
+            putIfChanged(&inp, "super_jianpin", snapSuperJianpin, baseDict: baseInp)
+            putIfChanged(&inp, "last_initial_enabled", snapLastInitial, baseDict: baseInp)
+            putIfChanged(&inp, "emoji_enabled", snapEmoji, baseDict: baseInp)
+            putIfChanged(&inp, "learn_freq", snapLearnFreq, baseDict: baseInp)
+            putIfChanged(&inp, "learn_new_word", snapLearnNew, baseDict: baseInp)
+            putIfChanged(&inp, "brand_case_autocorrect", snapBrandCase, baseDict: baseInp)
+            putIfChanged(&inp, "smart_punct_after_number", snapSmartPunct, baseDict: baseInp)
+            putIfChanged(&inp, "symbol_pair_completion", snapPairCompletion, baseDict: baseInp)
+            putIfChanged(&inp, "url_email_completion", snapUrlComp, baseDict: baseInp)
+            putIfChanged(&inp, "partial_commit_brackets", snapPartialBrackets, baseDict: baseInp)
+            let baseFz = baseInp?["fuzzy"] as? [String: Any]
             var fz = (inp["fuzzy"] as? [String: Any]) ?? [:]
-            fz["enabled"] = snapFuzzy
-            for (k, v) in snapFuzzyGroups { fz[k] = v }
+            putIfChanged(&fz, "enabled", snapFuzzy, baseDict: baseFz)
+            for (k, v) in snapFuzzyGroups { putIfChanged(&fz, k, v, baseDict: baseFz) }
             inp["fuzzy"] = fz
             s["input"] = inp
 
+            let baseHk = baseSnap["hotkeys"] as? [String: Any]
             var hk = (s["hotkeys"] as? [String: Any]) ?? [:]
-            hk["cn_en_switch"] = snapCnEn
-            hk["shift_commit_ascii"] = snapShiftCommit
-            hk["enter_key_behavior"] = snapEnter
-            hk["second_third_cand_key"] = snapSecondThird
-            hk["page_comma_period"] = snapPageCP
-            hk["page_minus_equal"] = snapPageME
-            hk["page_brackets"] = snapPageBr
-            hk["page_mouse_wheel"] = snapPageWheel
+            putIfChanged(&hk, "cn_en_switch", snapCnEn, baseDict: baseHk)
+            putIfChanged(&hk, "shift_commit_ascii", snapShiftCommit, baseDict: baseHk)
+            putIfChanged(&hk, "enter_key_behavior", snapEnter, baseDict: baseHk)
+            putIfChanged(&hk, "second_third_cand_key", snapSecondThird, baseDict: baseHk)
+            putIfChanged(&hk, "page_comma_period", snapPageCP, baseDict: baseHk)
+            putIfChanged(&hk, "page_minus_equal", snapPageME, baseDict: baseHk)
+            putIfChanged(&hk, "page_brackets", snapPageBr, baseDict: baseHk)
+            putIfChanged(&hk, "page_mouse_wheel", snapPageWheel, baseDict: baseHk)
             for (k, v) in snapCustomHotkeys {
-                hk[k] = v
+                putIfChanged(&hk, k, v, baseDict: baseHk)
             }
             s["hotkeys"] = hk
 
+            let baseAp = baseSnap["appearance"] as? [String: Any]
             var ap = (s["appearance"] as? [String: Any]) ?? [:]
-            ap["theme"] = snapThemeId
-            ap["dark_theme"] = snapDarkThemeId
-            ap["follow_system_theme"] = snapFollowSys
-            ap["orientation"] = snapOrientation
-            ap["font_size"] = snapFontSize
-            ap["candidate_spacing"] = snapCandSpacing
-            ap["corner_radius"] = snapCornerRadius
-            ap["hover_toolbar_enabled"] = snapHoverEnabled
-            ap["hover_delay_ms"] = snapHoverDelay
-            ap["show_comment_badges"] = snapShowBadges
+            putIfChanged(&ap, "theme", snapThemeId, baseDict: baseAp)
+            putIfChanged(&ap, "dark_theme", snapDarkThemeId, baseDict: baseAp)
+            putIfChanged(&ap, "follow_system_theme", snapFollowSys, baseDict: baseAp)
+            putIfChanged(&ap, "orientation", snapOrientation, baseDict: baseAp)
+            putIfChanged(&ap, "font_size", snapFontSize, baseDict: baseAp)
+            putIfChanged(&ap, "candidate_spacing", snapCandSpacing, baseDict: baseAp)
+            putIfChanged(&ap, "corner_radius", snapCornerRadius, baseDict: baseAp)
+            putIfChanged(&ap, "hover_toolbar_enabled", snapHoverEnabled, baseDict: baseAp)
+            putIfChanged(&ap, "hover_delay_ms", snapHoverDelay, baseDict: baseAp)
+            putIfChanged(&ap, "show_comment_badges", snapShowBadges, baseDict: baseAp)
             s["appearance"] = ap
 
+            let baseDictObj = baseSnap["dict"] as? [String: Any]
             var dictObj = (s["dict"] as? [String: Any]) ?? [:]
-            dictObj["use_extended_dicts"] = snapUseExt
+            putIfChanged(&dictObj, "use_extended_dicts", snapUseExt, baseDict: baseDictObj)
             // Codex B06: Only write enabled_extra_dicts / custom_phrases when explicitly modified so
             // unrelated setting toggles never overwrite a concurrent dict install or backup import!
             if writeExtraDicts {
@@ -1690,16 +2033,18 @@ struct MacSettingsView: View {
             }
             s["dict"] = dictObj
 
+            let baseCompat = baseSnap["app_compat"] as? [String: Any]
             var compat = (s["app_compat"] as? [String: Any]) ?? [:]
-            compat["per_app_state_memory"] = snapPerApp
-            compat["english_default_apps"] = snapEnApps
+            putIfChanged(&compat, "per_app_state_memory", snapPerApp, baseDict: baseCompat)
+            putIfChanged(&compat, "english_default_apps", snapEnApps, baseDict: baseCompat)
             s["app_compat"] = compat
 
+            let baseAi = baseSnap["ai"] as? [String: Any]
             var ai = (s["ai"] as? [String: Any]) ?? [:]
-            ai["enabled"] = snapAiEnabled
-            ai["timeout_ms"] = snapAiTimeout
-            ai["model_name"] = snapAiModelName
-            ai["send_context"] = snapAiSendContext
+            putIfChanged(&ai, "enabled", snapAiEnabled, baseDict: baseAi)
+            putIfChanged(&ai, "timeout_ms", snapAiTimeout, baseDict: baseAi)
+            putIfChanged(&ai, "model_name", snapAiModelName, baseDict: baseAi)
+            putIfChanged(&ai, "send_context", snapAiSendContext, baseDict: baseAi)
             var clearedTok = false
             var committedOut: (url: String, token: String, origin: String, reqSeq: UInt64, editGen: UInt64)? = nil
             if let ov = overrideAi {
@@ -1733,9 +2078,47 @@ struct MacSettingsView: View {
             }
             s["ai"] = ai
 
+            let baseSy = baseSnap["sync"] as? [String: Any]
+            var sy = (s["sync"] as? [String: Any]) ?? [:]
+            if forceWriteSync {
+                sy["e2ee_sync_settings"] = snapSyncSettings
+                sy["e2ee_sync_prefs"] = snapSyncPrefs
+                sy["e2ee_sync_userdb"] = snapSyncUserdb
+                sy["e2ee_mode"] = snapE2eeMode
+                sy["e2ee_passphrase"] = snapE2eePass
+                sy["e2ee_folder_path"] = snapE2eeFolder
+                sy["e2ee_webdav_url"] = snapE2eeDavUrl
+                sy["e2ee_webdav_username"] = snapE2eeDavUser
+                sy["e2ee_webdav_password"] = snapE2eeDavPass
+                sy["e2ee_lan_peer_url"] = snapE2eeLanUrl
+                sy["allow_lan_http"] = snapE2eeLanHttp
+                sy["allow_webdav_lan_http"] = snapE2eeDavLanHttp
+            } else {
+                putIfChanged(&sy, "e2ee_sync_settings", snapSyncSettings, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_sync_prefs", snapSyncPrefs, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_sync_userdb", snapSyncUserdb, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_mode", snapE2eeMode, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_passphrase", snapE2eePass, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_folder_path", snapE2eeFolder, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_webdav_url", snapE2eeDavUrl, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_webdav_username", snapE2eeDavUser, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_webdav_password", snapE2eeDavPass, baseDict: baseSy)
+                putIfChanged(&sy, "e2ee_lan_peer_url", snapE2eeLanUrl, baseDict: baseSy)
+                putIfChanged(&sy, "allow_lan_http", snapE2eeLanHttp, baseDict: baseSy)
+                putIfChanged(&sy, "allow_webdav_lan_http", snapE2eeDavLanHttp, baseDict: baseSy)
+            }
+            s["sync"] = sy
+
             let saved = eng.updateSettingsDict(s)
+            let authoritativeSnap = eng.settingsDict()
+            // R7-03 + R7-09: ALWAYS synchronize queue-owned baseline with authoritative disk state immediately
+            // on `settingsTxQueue` (on BOTH success AND failure!) so queued follow-ups compute exact diffs!
+            Self.txBaseline.committed = authoritativeSnap
             DispatchQueue.main.async {
                 if saved {
+                    if thisGen == saveEnqueueGen {
+                        loadedSettingsBaseline = authoritativeSnap
+                    }
                     if let co = committedOut, co.reqSeq == aiSaveSeq {
                         committedAiUrl = co.url
                         committedAiToken = co.token
@@ -1753,6 +2136,10 @@ struct MacSettingsView: View {
                         object: nil,
                         userInfo: ["needsDiskReload": false]
                     )
+                } else if thisGen == saveEnqueueGen {
+                    // R7-09: Reload UI from authoritative disk state so UI never claims a failed revocation succeeded!
+                    loadedSettingsBaseline = authoritativeSnap
+                    loadFromEngine()
                 }
                 completion?(saved, clearedTok)
             }

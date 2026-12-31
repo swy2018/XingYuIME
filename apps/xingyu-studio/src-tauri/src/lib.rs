@@ -15,6 +15,9 @@ pub struct AppState {
     pub ai: Arc<AiClient>,
     pub data_dir: PathBuf,
     pub cached_update: Mutex<Option<AppUpdateInfo>>,
+    pub lan_relay: Arc<Mutex<Option<xingyu_core::e2ee_sync::LanE2eeRelayHandle>>>,
+    /// R3-09: Serialize E2EE sync transactions within Studio so two concurrent syncs can never overwrite `.xy_e2ee_commit.json`!
+    pub e2ee_sync_mu: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,7 @@ pub struct BootstrapState {
     pub prefs: Vec<PrefRecord>,
     pub session: Option<SessionView>,
     pub sync_rev: i64,
+    pub e2ee_auth_rev: u64,
     pub platform: String,
     pub hostname: String,
     pub device_id: String,
@@ -56,11 +60,14 @@ pub struct MigrationOutcome {
     pub reload_warning: Option<String>,
 }
 
-/// APP01-E: Structured save outcome distinguishing clean reload vs server not running vs reload failure!
+/// APP01-E + R9-02: Structured save outcome distinguishing clean reload vs server not running vs reload failure,
+/// and optionally returning the post-commit durable disk `e2ee_auth_rev`!
 #[derive(Debug, Clone, Serialize)]
 pub struct SaveOutcome<T> {
     pub data: T,
     pub reload_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee_auth_rev: Option<u64>,
 }
 
 fn notify_server_reload_status() -> &'static str {
@@ -166,6 +173,11 @@ enum PipeSendStatus {
 
 #[cfg(target_os = "windows")]
 fn send_pipe_command_detailed(msg_type: u32, timeout_ms: u32) -> PipeSendStatus {
+    send_pipe_command_with_payload(msg_type, &[], timeout_ms).0
+}
+
+#[cfg(target_os = "windows")]
+fn send_pipe_command_with_payload(msg_type: u32, payload: &[u8], timeout_ms: u32) -> (PipeSendStatus, u32) {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -236,16 +248,19 @@ fn send_pipe_command_detailed(msg_type: u32, timeout_ms: u32) -> PipeSendStatus 
     };
     if h == -1 {
         let err = unsafe { GetLastError() };
-        return if err == ERROR_FILE_NOT_FOUND {
-            PipeSendStatus::NotRunning
-        } else {
-            PipeSendStatus::CommFailed
-        };
+        return (
+            if err == ERROR_FILE_NOT_FOUND {
+                PipeSendStatus::NotRunning
+            } else {
+                PipeSendStatus::CommFailed
+            },
+            0,
+        );
     }
     let ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if ev.is_null() {
         unsafe { CloseHandle(h) };
-        return PipeSendStatus::CommFailed;
+        return (PipeSendStatus::CommFailed, 0);
     }
 
     let io_exact = |is_write: bool, buf: *mut u8, len: u32| -> bool {
@@ -294,28 +309,41 @@ fn send_pipe_command_detailed(msg_type: u32, timeout_ms: u32) -> PipeSendStatus 
     let mut req = [0u8; 32];
     req[0..4].copy_from_slice(&2u32.to_le_bytes());
     req[4..8].copy_from_slice(&msg_type.to_le_bytes());
+    req[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     let mut resp = [0u8; 32];
 
-    let ok = io_exact(true, req.as_mut_ptr(), 32) && io_exact(false, resp.as_mut_ptr(), 32);
+    let mut ok = io_exact(true, req.as_mut_ptr(), 32);
+    if ok && !payload.is_empty() {
+        ok = io_exact(true, payload.as_ptr() as *mut u8, payload.len() as u32);
+    }
+    if ok {
+        ok = io_exact(false, resp.as_mut_ptr(), 32);
+    }
     unsafe {
         CloseHandle(ev as isize);
         CloseHandle(h);
     }
     if !ok {
-        return PipeSendStatus::CommFailed;
+        return (PipeSendStatus::CommFailed, 0);
     }
     let ver = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
     let handled = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+    let state_flags = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]);
     if ver == 2 && handled == 1 {
-        PipeSendStatus::Ok
+        (PipeSendStatus::Ok, state_flags)
     } else {
-        PipeSendStatus::CommFailed
+        (PipeSendStatus::CommFailed, state_flags)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn send_pipe_command_detailed(_msg_type: u32, _timeout_ms: u32) -> PipeSendStatus {
     PipeSendStatus::NotRunning
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_pipe_command_with_payload(_msg_type: u32, _payload: &[u8], _timeout_ms: u32) -> (PipeSendStatus, u32) {
+    (PipeSendStatus::NotRunning, 0)
 }
 
 fn send_pipe_command(msg_type: u32) -> bool {
@@ -353,19 +381,24 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
     let core_arc = state.core.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (settings, prefs, session, sync_rev, device_id) = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            // BAR03-B: Propagate disk reload/parse errors so corrupt disk settings are never silently masked!
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("读取本地配置文件失败: {e}"))?;
-            (
-                core.settings.clone(),
-                core.prefs.active_records(),
-                core.session.as_ref().map(SessionView::from),
-                core.sync_rev,
-                core.device_id.clone(),
-            )
-        };
+        // R8-05 + R9-02: Canonical lock order (`with_settings_lock` outer -> `core_arc.lock` inner) everywhere
+        // AND snapshot durable disk `e2ee_auth_rev` atomically alongside `settings`!
+        let (settings, prefs, session, sync_rev, e2ee_auth_rev, device_id) =
+            xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                // BAR03-B: Propagate disk reload/parse errors so corrupt disk settings are never silently masked!
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取本地配置文件失败: {e}"))?;
+                let auth_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                Ok((
+                    core.settings.clone(),
+                    core.prefs.active_records(),
+                    core.session.as_ref().map(SessionView::from),
+                    core.sync_rev,
+                    auth_rev,
+                    core.device_id.clone(),
+                ))
+            })?;
         // Release core mutex BEFORE probing pipe IPC
         let server_running = send_pipe_command(8);
         Ok(BootstrapState {
@@ -373,6 +406,7 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
             prefs,
             session,
             sync_rev,
+            e2ee_auth_rev,
             platform: current_platform_tag().to_string(),
             hostname: detect_hostname(),
             device_id,
@@ -393,28 +427,85 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapState, Str
 #[tauri::command]
 async fn patch_settings(
     state: State<'_, AppState>,
-    patch: serde_json::Value,
+    mut patch: serde_json::Value,
 ) -> Result<SaveOutcome<XingYuSettings>, String> {
     let core_arc = state.core.clone();
+    let relay_arc = state.lan_relay.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let saved = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<XingYuSettings, String> {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("保存前读取本地配置失败（已中止以防覆盖）: {e}"))?;
-            let mut merged_val = serde_json::to_value(&core.settings)
-                .map_err(|e| format!("序列化当前设置失败: {e}"))?;
-            deep_merge_json(&mut merged_val, patch);
-            let merged: XingYuSettings = serde_json::from_value(merged_val)
-                .map_err(|e| format!("合并设置字段失败: {e}"))?;
-            core.settings = merged;
-            core.save_settings().map_err(|e| format!("保存设置失败: {e}"))?;
-            Ok(core.settings.clone())
-        })?;
+        // R3-16: Extract optional frontend custom-phrases edit baseline so concurrent disk additions
+        // from another process are NEVER misclassified as caller deletions!
+        let caller_phrases_baseline: Option<Vec<xingyu_core::settings::CustomPhraseEntry>> = patch
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__custom_phrases_baseline"))
+            .and_then(|v| serde_json::from_value(v).ok());
+        // R8-02: Extract optional WebDAV credential origin/username guard so another window's A->B URL
+        // switch can NEVER bind window 1's old password onto site B!
+        #[derive(serde::Deserialize)]
+        struct WebdavCredGuard {
+            expected_url: String,
+            expected_username: String,
+            sets_url: bool,
+            sets_username: bool,
+        }
+        let webdav_cred_guard: Option<WebdavCredGuard> = patch
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__webdav_cred_guard"))
+            .and_then(|v| serde_json::from_value(v).ok());
+
+        let (saved, disk_auth_rev) =
+            xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("保存前读取本地配置失败（已中止以防覆盖）: {e}"))?;
+                if let Some(ref g) = webdav_cred_guard {
+                    if !g.sets_url
+                        && core.settings.sync.e2ee_webdav_url.trim() != g.expected_url.trim()
+                    {
+                        return Err(
+                            "检测到其他窗口已修改 WebDAV 地址，已拒绝将旧站点凭据绑定至新站点，请刷新后重新输入"
+                                .into(),
+                        );
+                    }
+                    if !g.sets_username
+                        && core.settings.sync.e2ee_webdav_username.trim()
+                            != g.expected_username.trim()
+                    {
+                        return Err(
+                            "检测到其他窗口已修改 WebDAV 用户名，已拒绝写入不匹配的密码，请刷新后重新输入"
+                                .into(),
+                        );
+                    }
+                }
+                let mut prev_settings = core.settings.clone();
+                let mut merged_val = serde_json::to_value(&prev_settings)
+                    .map_err(|e| format!("序列化当前设置失败: {e}"))?;
+                deep_merge_json(&mut merged_val, patch);
+                // R22-15: Validate merged settings through canonical strict parser (rejecting page_size=0/13,
+                // tuple-array sections, >2000 phrases, non-finite floats, and out-of-range timestamps!).
+                let merged_raw = serde_json::to_string(&merged_val)
+                    .map_err(|e| format!("序列化合并后设置失败: {e}"))?;
+                let merged = xingyu_core::settings::parse_settings_json_strict_preserve_consent(
+                    &merged_raw,
+                )
+                .map_err(|e| format!("合并设置字段校验失败: {e}"))?;
+                if let Some(base_phrases) = caller_phrases_baseline {
+                    prev_settings.dict.custom_phrases = base_phrases;
+                }
+                core.settings = merged;
+                core.save_settings_from_prev_in_lock(&prev_settings)
+                    .map_err(|e| format!("保存设置失败: {e}"))?;
+                let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                Ok((core.settings.clone(), disk_rev))
+            })?;
+        // R2-38 + R28-12 + R29-13: Unconditionally reap ANY exited or older-generation LAN relay
+        // handle whenever E2EE auth revision advanced (leaving newer or unaffected listeners intact!).
+        stop_stale_lan_relay(&relay_arc, disk_auth_rev);
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: saved,
             reload_status,
+            e2ee_auth_rev: Some(disk_auth_rev),
         })
     })
     .await
@@ -430,6 +521,7 @@ async fn migrate_legacy_session(
     merge: bool,
 ) -> Result<MigrationOutcome, String> {
     let core_arc = state.core.clone();
+    let relay_arc = state.lan_relay.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         // APP01-B: Probe Ping with retries on CommFailed; only ERROR_FILE_NOT_FOUND means server is genuinely stopped!
@@ -465,22 +557,32 @@ async fn migrate_legacy_session(
                 return Err("运行中的星语候选服务刷盘词频失败，已中止迁移以防丢失最新词频与二元记忆".into());
             }
         }
-        let (settings, prefs, session, sync_rev, device_id) = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            let migrated = core
-                .migrate_legacy_session_to_local(merge)
-                .map_err(|e| format!("迁移旧账号会话失败: {e}"))?;
-            if !migrated {
-                return Err("当前不存在待迁移的旧账号会话".into());
-            }
-            (
-                core.settings.clone(),
-                core.prefs.active_records(),
-                core.session.as_ref().map(SessionView::from),
-                core.sync_rev,
-                core.device_id.clone(),
-            )
-        };
+        // R10-01 + R18-20: Acquire locks strictly in canonical global order
+        // (`with_migrate_lock` -> `with_settings_lock` -> `core_arc.lock()`) to eliminate ABBA deadlock!
+        let (settings, prefs, session, sync_rev, e2ee_auth_rev, device_id) =
+            xingyu_core::settings::with_migrate_lock(&data_dir, || -> Result<_, String> {
+                xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                    let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                    let migrated = core
+                        .migrate_legacy_session_to_local_in_locks(merge)
+                        .map_err(|e| format!("迁移旧账号会话失败: {e}"))?;
+                    if !migrated {
+                        return Err("当前不存在待迁移的旧账号会话".into());
+                    }
+                    core.reload_from_disk_in_lock(false)
+                        .map_err(|e| format!("迁移后读取最新磁盘配置失败: {e}"))?;
+                    let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                    Ok((
+                        core.settings.clone(),
+                        core.prefs.active_records(),
+                        core.session.as_ref().map(SessionView::from),
+                        core.sync_rev,
+                        disk_rev,
+                        core.device_id.clone(),
+                    ))
+                })
+            })?;
+        stop_stale_lan_relay(&relay_arc, e2ee_auth_rev);
         // APP01-C: Migration already committed cleanly on disk — surface reload failure as warning while returning fresh BootstrapState!
         let post_ping = send_pipe_command_detailed(8, 800);
         let mut reload_warning = None;
@@ -494,6 +596,7 @@ async fn migrate_legacy_session(
             prefs,
             session,
             sync_rev,
+            e2ee_auth_rev,
             platform: current_platform_tag().to_string(),
             hostname: detect_hostname(),
             device_id,
@@ -521,15 +624,18 @@ fn mutate_prefs_locked<R, F>(
     op: F,
 ) -> Result<(R, Vec<PrefRecord>), String>
 where
-    F: FnOnce(&mut CandidatePrefStore, &str) -> R,
+    F: FnOnce(&mut CandidatePrefStore, &str) -> Result<R, String>,
 {
     xingyu_core::settings::with_settings_lock(data_dir, || -> Result<(R, Vec<PrefRecord>), String> {
         let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+        // R27-09: Verify live disk profile & session identity inside settings lock BEFORE locating
+        // `candidate_prefs.json` so a stale Studio instance never writes into a migrated-away account!
+        core.verify_live_profile_for_userdb_mutation_in_lock()?;
         let prefs_path = core.profile_dir().join("candidate_prefs.json");
         let mut fresh = CandidatePrefStore::load_strict(&prefs_path)
             .map_err(|e| format!("读取最新候选偏好失败（已中止以防覆盖）: {e}"))?;
         let dev = core.device_id.clone();
-        let ret = op(&mut fresh, &dev);
+        let ret = op(&mut fresh, &dev)?;
         fresh
             .save_atomic(&prefs_path)
             .map_err(|e| format!("保存偏好失败: {e}"))?;
@@ -561,12 +667,13 @@ async fn pin_word(
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
-            prefs.pin_top(&schema_id, &code, &word, 1, dev);
+            prefs.try_pin_top(&schema_id, &code, &word, 1, dev)
         })?;
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: list,
             reload_status,
+            e2ee_auth_rev: None,
         })
     })
     .await
@@ -584,12 +691,13 @@ async fn delete_word(
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
-            prefs.delete_word(&schema_id, &code, &word, dev);
+            prefs.try_delete_word(&schema_id, &code, &word, dev)
         })?;
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: list,
             reload_status,
+            e2ee_auth_rev: None,
         })
     })
     .await
@@ -607,12 +715,13 @@ async fn clear_pref(
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (_, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
-            prefs.clear_word(&schema_id, &code, &word, dev);
+            prefs.try_clear_word(&schema_id, &code, &word, dev)
         })?;
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: list,
             reload_status,
+            e2ee_auth_rev: None,
         })
     })
     .await
@@ -629,12 +738,13 @@ async fn import_legacy_rime_prefs(
         let rime_dir = detect_legacy_rime_dir()
             .ok_or_else(|| "未在本机找到旧版 Rime 用户目录".to_string())?;
         let (imported, list) = mutate_prefs_locked(&core_arc, &data_dir, |prefs, dev| {
-            prefs.import_legacy_rime_files(&rime_dir, dev)
+            prefs.import_legacy_rime_files_strict(&rime_dir, dev)
         })?;
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: (imported, list),
             reload_status,
+            e2ee_auth_rev: None,
         })
     })
     .await
@@ -827,16 +937,19 @@ fn open_windows_backup_dialog(_is_save: bool) -> Result<Option<PathBuf>, String>
 #[tauri::command]
 async fn export_personal_backup_file(state: State<'_, AppState>) -> Result<Option<String>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
         let Some(dst) = open_windows_backup_dialog(true)? else {
             return Ok(None);
         };
-        let json = {
+        // R8-05 + R9-05: Canonical lock order (`with_settings_lock` outer -> `core_arc.lock` inner)
+        // AND call in-lock export so `flush_user_freq_in_lock` never re-enters `settings.lock`!
+        let json = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
             let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
+            core.reload_from_disk_in_lock(false)
                 .map_err(|e| format!("读取最新磁盘配置失败: {e}"))?;
-            core.export_personal_backup_json("windows")?
-        };
+            core.export_personal_backup_json_in_lock("windows")
+        })?;
         xingyu_core::settings::atomic_write_bytes(&dst, json.as_bytes())
             .map_err(|e| format!("写入备份文件失败: {e}"))?;
         Ok(Some(dst.to_string_lossy().into_owned()))
@@ -851,6 +964,7 @@ async fn import_personal_backup_file(
     replace_settings: bool,
 ) -> Result<Option<SaveOutcome<(xingyu_core::special_modes::PersonalBackupImportReport, XingYuSettings, Vec<PrefRecord>)>>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let Some(src) = open_windows_backup_dialog(false)? else {
             return Ok(None);
@@ -861,17 +975,21 @@ async fn import_personal_backup_file(
         }
         let raw = std::fs::read_to_string(&src)
             .map_err(|e| format!("读取备份文件失败: {e}"))?;
-        let (rep, settings, prefs) = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("读取最新磁盘配置失败: {e}"))?;
-            let rep = core.import_personal_backup_json(&raw, replace_settings)?;
-            (rep, core.settings.clone(), core.prefs.active_records())
-        };
+        // R2-30: Strict global lock order (`with_settings_lock` outer -> `core_arc.lock` inner)!
+        let (rep, settings, prefs, disk_auth_rev) =
+            xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取最新磁盘配置失败: {e}"))?;
+                let rep = core.import_personal_backup_json_in_lock(&raw, replace_settings)?;
+                let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                Ok((rep, core.settings.clone(), core.prefs.active_records(), disk_rev))
+            })?;
         let reload_status = notify_server_reload_status();
         Ok(Some(SaveOutcome {
             data: (rep, settings, prefs),
             reload_status,
+            e2ee_auth_rev: Some(disk_auth_rev),
         }))
     })
     .await
@@ -881,14 +999,16 @@ async fn import_personal_backup_file(
 #[tauri::command]
 async fn reset_default_settings(state: State<'_, AppState>) -> Result<SaveOutcome<XingYuSettings>, String> {
     let core_arc = state.core.clone();
+    let relay_arc = state.lan_relay.clone();
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // BAR03-D: Acquire cross-process settings lock, reload fresh disk state strictly, and preserve
-        // personal custom_phrases + device AI/sync endpoint fields when restoring defaults!
-        let saved = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<XingYuSettings, String> {
+        // BAR03-D + R2-38: Acquire cross-process settings lock, reload fresh disk state strictly,
+        // stop any running LAN relay since E2EE mode resets to "off", and preserve personal phrases/endpoints!
+        let (saved, disk_auth_rev) = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
             let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
+            core.reload_from_disk_in_lock(false)
                 .map_err(|e| format!("恢复默认前读取本地配置失败: {e}"))?;
+            let prev_settings = core.settings.clone();
             let preserved_phrases = core.settings.dict.custom_phrases.clone();
             let preserved_extra_dicts = core.settings.dict.enabled_extra_dicts.clone();
             let sync_url = core.settings.sync.server_url.clone();
@@ -900,13 +1020,17 @@ async fn reset_default_settings(state: State<'_, AppState>) -> Result<SaveOutcom
             core.settings.sync.server_url = sync_url;
             core.settings.ai.endpoint_url = ai_url;
             core.settings.ai.api_token = ai_token;
-            core.save_settings().map_err(|e| format!("恢复默认失败: {e}"))?;
-            Ok(core.settings.clone())
+            core.save_settings_from_prev_in_lock(&prev_settings)
+                .map_err(|e| format!("恢复默认失败: {e}"))?;
+            let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+            Ok((core.settings.clone(), disk_rev))
         })?;
+        stop_stale_lan_relay(&relay_arc, disk_auth_rev);
         let reload_status = notify_server_reload_status();
         Ok(SaveOutcome {
             data: saved,
             reload_status,
+            e2ee_auth_rev: Some(disk_auth_rev),
         })
     })
     .await
@@ -948,38 +1072,52 @@ fn studio_safe_fallback_settings(
     Ok(s)
 }
 
-/// D12b + N01: Reloads fresh disk settings (propagating errors!), verifies on-disk dict signature & settings
-/// match before swapping `BuiltinEngine` maps, and rebuilds off-lock if a concurrent writer changed state!
+/// D12b + N01 + R36-08: Reloads fresh disk settings (propagating errors!), verifies on-disk dict signature &
+/// settings match before swapping `BuiltinEngine` maps, rebuilds off-lock if a concurrent writer changed state,
+/// and when `verify_tx` is provided checks `tx.matches_live_bytes_in_lock()` inside the SAME final lock!
 fn sync_studio_extra_dicts_from_disk(
     core_arc: &std::sync::Arc<std::sync::Mutex<xingyu_core::XingYuCore>>,
     data_dir: &Path,
     mut prebuilt: Option<(bool, Vec<String>, BuiltExtraMaps)>,
-) -> Result<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings), String> {
+    verify_tx: Option<&xingyu_core::extra_dicts::CommittedDictTx>,
+) -> Result<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings, bool), String> {
     for _ in 0..3 {
-        let next_build_target = {
-            let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
-            core.reload_from_disk_ex(false)
-                .map_err(|e| format!("读取最新配置失败: {e}"))?;
-            let u_ext = core.settings.dict.use_extended_dicts;
-            let en_ids = core.settings.dict.enabled_extra_dicts.clone();
-            let live_sig = xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
-                data_dir, u_ext, &en_ids,
-            );
-            if live_sig == core.builtin.loaded_extra_sig() {
-                return Ok((core.list_extra_dicts(), core.settings.clone()));
-            }
-            if let Some((bu, ben, maps)) = prebuilt.take() {
-                if bu == u_ext && ben == en_ids && maps.0 == live_sig {
-                    let old = core
-                        .builtin
-                        .swap_extra_dict_maps(maps.0, maps.1, maps.2);
-                    let res = (core.list_extra_dicts(), core.settings.clone());
-                    drop(core);
-                    drop(old);
-                    return Ok(res);
+        // R8-05: Canonical lock order (`with_settings_lock` outer -> `core_arc.lock` inner)!
+        let next_build_target =
+            xingyu_core::settings::with_settings_lock(data_dir, || -> Result<_, String> {
+                let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取最新配置失败: {e}"))?;
+                let u_ext = core.settings.dict.use_extended_dicts;
+                let en_ids = core.settings.dict.enabled_extra_dicts.clone();
+                let live_sig = xingyu_core::builtin_engine::BuiltinEngine::compute_extra_dicts_sig(
+                    data_dir, u_ext, &en_ids,
+                );
+                if live_sig == core.builtin.loaded_extra_sig() {
+                    let tx_live = match verify_tx {
+                        Some(tx) => tx.matches_live_bytes_in_lock()?,
+                        None => true,
+                    };
+                    return Ok(Err((core.list_extra_dicts(), core.settings.clone(), tx_live)));
                 }
-            }
-            (u_ext, en_ids)
+                if let Some((bu, ben, maps)) = prebuilt.take() {
+                    if bu == u_ext && ben == en_ids && maps.0 == live_sig {
+                        let tx_live = match verify_tx {
+                            Some(tx) => tx.matches_live_bytes_in_lock()?,
+                            None => true,
+                        };
+                        let old = core.builtin.swap_extra_dict_maps(maps.0, maps.1, maps.2);
+                        let res = (core.list_extra_dicts(), core.settings.clone(), tx_live);
+                        drop(core);
+                        drop(old);
+                        return Ok(Err(res));
+                    }
+                }
+                Ok(Ok((u_ext, en_ids)))
+            })?;
+        let next_build_target = match next_build_target {
+            Err(done) => return Ok(done),
+            Ok(target) => target,
         };
         let built = xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
             data_dir,
@@ -999,11 +1137,27 @@ async fn install_extra_dict(
 ) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
+    let (identity, start_gen) = {
+        let core = core_arc.lock().map_err(|e| e.to_string())?;
+        (
+            xingyu_core::extra_dicts::DictTxIdentity {
+                profile_marker: core.active_profile_marker().to_string(),
+                session: core.session.clone(),
+            },
+            core.session_gen,
+        )
+    };
     let (_spec, _url, bytes, _entries) = xingyu_core::extra_dicts::download_extra_dict_bytes(&dict_id).await?;
     let (list, settings) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        {
+            let core = core_arc.lock().map_err(|e| e.to_string())?;
+            if core.session_gen != start_gen || core.active_profile_marker() != identity.profile_marker {
+                return Err("下载扩展词库期间账号配置已切换，已取消安装".into());
+            }
+        }
         let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
-        let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk(
-            &data_dir, &dict_id, &bytes, false, &fallback,
+        let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk_for_identity(
+            &data_dir, &dict_id, &bytes, false, &fallback, &identity,
         )?;
         // D12 + D12b: Fallible off-lock build BEFORE swap; roll back cleanly on error, and re-verify
         // authoritative post-reload disk settings & file signature before swapping!
@@ -1014,8 +1168,8 @@ async fn install_extra_dict(
         ) {
             Ok(v) => v,
             Err(e) => {
-                let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
-                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None) {
+                let rb_note = match tx.rollback_conditional_on_disk() {
+                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None) {
                         Ok(_) => String::new(),
                         Err(se) => format!("（回滚同步异常: {se}）"),
                     },
@@ -1032,12 +1186,19 @@ async fn install_extra_dict(
                 tx.updated_enabled_ids.clone(),
                 built,
             )),
+            Some(&tx),
         ) {
-            Ok(v) => Ok(v),
+            Ok((list, settings, tx_live)) => {
+                if !tx_live {
+                    let _ = notify_server_reload_status();
+                    return Err("扩展词库在提交后已被其他操作并发删除或替换，已同步最新磁盘状态，请刷新词库列表".into());
+                }
+                Ok((list, settings))
+            }
             Err(e) => {
                 // D12b: If post-build sync/reload fails, execute conditional rollback & re-sync cleanly!
-                let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
-                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None) {
+                let rb_note = match tx.rollback_conditional_on_disk() {
+                    Ok(_) => match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None) {
                         Ok(_) => String::new(),
                         Err(se) => format!("（回滚同步异常: {se}）"),
                     },
@@ -1055,6 +1216,7 @@ async fn install_extra_dict(
     Ok(SaveOutcome {
         data: (list, settings),
         reload_status,
+        e2ee_auth_rev: None,
     })
 }
 
@@ -1171,6 +1333,20 @@ async fn pick_and_import_custom_dict(
     }
     #[cfg(target_os = "windows")]
     {
+        // R34-09: Capture `(identity, start_gen)` BEFORE opening the modal file picker dialog so a
+        // session switch while the dialog is open can NEVER commit the old import into the new profile!
+        let data_dir = state.data_dir.clone();
+        let core_arc = state.core.clone();
+        let (identity, start_gen) = {
+            let core = core_arc.lock().map_err(|e| e.to_string())?;
+            (
+                xingyu_core::extra_dicts::DictTxIdentity {
+                    profile_marker: core.active_profile_marker().to_string(),
+                    session: core.session.clone(),
+                },
+                core.session_gen,
+            )
+        };
         let Some(picked_path) = tauri::async_runtime::spawn_blocking(pick_custom_dict_file_dialog)
             .await
             .map_err(|e| e.to_string())??
@@ -1188,14 +1364,20 @@ async fn pick_and_import_custom_dict(
         .await
         .map_err(|e| e.to_string())??;
 
-        let data_dir = state.data_dir.clone();
-        let core_arc = state.core.clone();
         let (status, list, settings) =
             tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+                {
+                    let core = core_arc.lock().map_err(|e| e.to_string())?;
+                    if core.session_gen != start_gen
+                        || core.active_profile_marker() != identity.profile_marker
+                    {
+                        return Err("选择或解析自定义词库期间账号配置已切换，已取消导入".into());
+                    }
+                }
                 let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
-                // D09 + D10 + D11 + D12b: Pure-disk atomic commit + fallible index build + conditional rollback!
-                let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk(
-                    &data_dir, &dict_id, &bytes, true, &fallback,
+                // D09 + D10 + D11 + D12b + R33-09 + R34-09: Pure-disk atomic commit with full profile identity + conditional rollback!
+                let tx = xingyu_core::extra_dicts::commit_dict_tx_on_disk_for_identity(
+                    &data_dir, &dict_id, &bytes, true, &fallback, &identity,
                 )?;
                 let built = match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                     &data_dir,
@@ -1204,9 +1386,9 @@ async fn pick_and_import_custom_dict(
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                        let rb_note = match tx.rollback_conditional_on_disk() {
                             Ok(_) => {
-                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
+                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None)
                                 {
                                     Ok(_) => String::new(),
                                     Err(se) => format!("（回滚同步异常: {se}）"),
@@ -1217,7 +1399,7 @@ async fn pick_and_import_custom_dict(
                         return Err(format!("构建自定义词库索引失败: {e}{rb_note}"));
                     }
                 };
-                let (list, settings) = match sync_studio_extra_dicts_from_disk(
+                let (list, settings, tx_live) = match sync_studio_extra_dicts_from_disk(
                     &core_arc,
                     &data_dir,
                     Some((
@@ -1225,13 +1407,14 @@ async fn pick_and_import_custom_dict(
                         tx.updated_enabled_ids.clone(),
                         built,
                     )),
+                    Some(&tx),
                 ) {
                     Ok(v) => v,
                     Err(e) => {
                         // D12b: Roll back committed custom dict & forced master switch if post-build sync fails!
-                        let rb_note = match tx.rollback_conditional_on_disk(&data_dir) {
+                        let rb_note = match tx.rollback_conditional_on_disk() {
                             Ok(_) => {
-                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
+                                match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None)
                                 {
                                     Ok(_) => String::new(),
                                     Err(se) => format!("（回滚同步异常: {se}）"),
@@ -1242,36 +1425,17 @@ async fn pick_and_import_custom_dict(
                         return Err(format!("{e}{rb_note}"));
                     }
                 };
-                let size_bytes = bytes.len() as u64;
+                if !tx_live {
+                    let _ = notify_server_reload_status();
+                    return Err("自定义词库在提交后已被其他操作并发删除或替换，已同步最新磁盘状态，请刷新词库列表".into());
+                }
+                let size_bytes = tx.committed_dict_len();
                 let status = list
                     .iter()
-                    .find(|d| d.id == dict_id)
+                    .find(|d| d.id == dict_id && d.installed)
                     .cloned()
-                    .unwrap_or_else(|| xingyu_core::extra_dicts::ExtraDictStatus {
-                        id: dict_id.clone(),
-                        name: title.clone(),
-                        name_en: title,
-                        description: "本机导入的自定义词库（100% 离线本地保存，支持 Rime .dict.yaml 与中文词表）"
-                            .to_string(),
-                        approx_size: if size_bytes >= 1024 * 1024 {
-                            format!("{:.1} MB", (size_bytes as f64) / (1024.0 * 1024.0))
-                        } else if size_bytes >= 1024 {
-                            format!("{} KB", (size_bytes + 512) / 1024)
-                        } else {
-                            format!("{size_bytes} B")
-                        },
-                        download_url: String::new(),
-                        installed: true,
-                        enabled: settings.dict.use_extended_dicts
-                            && settings.dict.enabled_extra_dicts.iter().any(|x| x == &dict_id),
-                        size_bytes,
-                        entry_count: entries,
-                        loaded_entries: 0,
-                        truncated: false,
-                        source: "custom".to_string(),
-                        license: "本地导入".to_string(),
-                        is_custom: true,
-                    });
+                    .ok_or_else(|| "自定义词库在提交后已不在磁盘列表中，请刷新确认".to_string())?;
+                let _ = (title, entries, size_bytes);
                 Ok((status, list, settings))
             })
             .await
@@ -1283,6 +1447,7 @@ async fn pick_and_import_custom_dict(
         Ok(Some(SaveOutcome {
             data: (status, list, settings),
             reload_status,
+            e2ee_auth_rev: None,
         }))
     }
 }
@@ -1294,12 +1459,41 @@ async fn remove_extra_dict(
 ) -> Result<SaveOutcome<(Vec<xingyu_core::extra_dicts::ExtraDictStatus>, XingYuSettings)>, String> {
     let data_dir = state.data_dir.clone();
     let core_arc = state.core.clone();
+    // R34-10: Capture `(identity, start_gen)` BEFORE queuing `spawn_blocking` and re-verify before commit!
+    let (identity, start_gen) = {
+        let core = core_arc.lock().map_err(|e| e.to_string())?;
+        (
+            xingyu_core::extra_dicts::DictTxIdentity {
+                profile_marker: core.active_profile_marker().to_string(),
+                session: core.session.clone(),
+            },
+            core.session_gen,
+        )
+    };
     let (list, settings) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        // N01 + D11: Pure-disk removal via `remove_dict_tx_on_disk` (ZERO `core_arc.lock()` inside `with_settings_lock`),
-        // then fallible off-lock rebuild & verified swap!
+        {
+            let core = core_arc.lock().map_err(|e| e.to_string())?;
+            if core.session_gen != start_gen
+                || core.active_profile_marker() != identity.profile_marker
+            {
+                return Err("排队删除扩展词库期间账号配置已切换，已取消删除".into());
+            }
+        }
+        // N01 + D11 + R33-09 + R34-10 + R35-09: Pure-disk removal via `remove_dict_tx_on_disk_for_identity`,
+        // then fallible off-lock rebuild & verified swap; if rebuild fails AFTER disk removal already committed,
+        // purge Studio's stale in-memory extra dicts AND still notify XingYuServer to invalidate its cache!
         let fallback = studio_safe_fallback_settings(&core_arc, &data_dir)?;
-        let _ = xingyu_core::extra_dicts::remove_dict_tx_on_disk(&data_dir, &dict_id, &fallback)?;
-        sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None)
+        let _ = xingyu_core::extra_dicts::remove_dict_tx_on_disk_for_identity(&data_dir, &dict_id, &fallback, &identity)?;
+        match sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None) {
+            Ok((list, settings, _)) => Ok((list, settings)),
+            Err(e) => {
+                if let Ok(mut core) = core_arc.lock() {
+                    let _ = core.builtin.clear_extra_dicts_memory();
+                }
+                let _ = notify_server_reload_status();
+                Err(format!("词库文件已删除，但重载剩余扩展词库失败: {e}"))
+            }
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1309,6 +1503,7 @@ async fn remove_extra_dict(
     Ok(SaveOutcome {
         data: (list, settings),
         reload_status,
+        e2ee_auth_rev: None,
     })
 }
 
@@ -1476,15 +1671,31 @@ async fn get_self_evolution_stats(
     state: State<'_, AppState>,
 ) -> Result<xingyu_core::evolution::SelfEvolutionStats, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Flush any live XingYuServer in-memory learning first, then reload strictly from disk so Studio shows live stats!
+        // R35-03: Flush live XingYuServer first, then acquire canonical lock order
+        // (`with_settings_lock` outer -> `core_arc.lock()` inner) and propagate reload errors!
         let _ = send_pipe_command_detailed(18, 5_000);
-        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
-        let _ = core.builtin_replace_user_freq_from_disk();
-        Ok(core.self_evolution_stats())
+        xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+            core.reload_from_disk_in_lock(false)
+                .map_err(|e| format!("读取最新账号配置失败: {e}"))?;
+            core.builtin_replace_user_freq_from_disk_in_lock()
+                .map_err(|e| format!("重载本地学习统计失败: {e}"))?;
+            Ok(core.self_evolution_stats())
+        })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn bump_e2ee_auth_rev(state: State<'_, AppState>) -> Result<u64, String> {
+    // R5-03 + R6-01: Persist cross-process durable `.e2ee_auth_rev` FIRST (serialized & read-back verified),
+    // and ONLY bump in-process rev after disk succeeds so memory never diverges ahead of disk!
+    let disk_rev = xingyu_core::e2ee_sync::bump_e2ee_auth_rev_for_dir(&state.data_dir)?;
+    let _ = xingyu_core::e2ee_sync::bump_e2ee_auth_rev();
+    Ok(disk_rev)
 }
 
 #[tauri::command]
@@ -1493,24 +1704,58 @@ async fn forget_learned_word(
     word: String,
 ) -> Result<SaveOutcome<xingyu_core::evolution::SelfEvolutionStats>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if send_pipe_command_detailed(18, 5_000) == PipeSendStatus::CommFailed {
-            return Err("无法与正在运行的星语服务同步词频，请稍后重试".to_string());
-        }
-        let stats = {
-            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
-            core.builtin_replace_user_freq_from_disk()?;
-            core.forget_learned_word(&word)?;
-            core.self_evolution_stats()
-        };
-        let reload_status = match send_pipe_command_detailed(22, 10_000) {
-            PipeSendStatus::Ok => "ok",
-            PipeSendStatus::NotRunning => "not_running",
-            PipeSendStatus::CommFailed => "failed",
-        };
-        Ok(SaveOutcome {
-            data: stats,
-            reload_status,
+        // R4-11 + R5-07 + R6-08: Serialize with E2EE sync lock; execute forget atomically inside XingYuServer's
+        // single `tx_mu` (IPC 24) when server is running, and when stopped preserve strict canonical lock order
+        // (`with_settings_lock` outer -> `core_arc.lock()` inner)!
+        xingyu_core::settings::with_e2ee_sync_lock(&data_dir, || {
+            let trimmed = word.trim();
+            if trimmed.is_empty() {
+                let core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                return Ok(SaveOutcome {
+                    data: core.self_evolution_stats(),
+                    reload_status: "ok",
+                    e2ee_auth_rev: None,
+                });
+            }
+            let (pipe_status, _) = send_pipe_command_with_payload(24, trimmed.as_bytes(), 10_000);
+            match pipe_status {
+                PipeSendStatus::Ok => {
+                    let stats = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("遗忘词条后重载最新账号配置失败: {e}"))?;
+                        core.builtin_replace_user_freq_from_disk_in_lock()?;
+                        Ok(core.self_evolution_stats())
+                    })?;
+                    Ok(SaveOutcome {
+                        data: stats,
+                        reload_status: "ok",
+                        e2ee_auth_rev: None,
+                    })
+                }
+                PipeSendStatus::NotRunning => {
+                    let stats = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                        // R21-07 + R35-02: Strictly reload live on-disk account/profile BEFORE mutating userdb
+                        // using `_in_lock` so we never re-enter `with_settings_lock`!
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("遗忘词条前重载最新账号配置失败: {e}"))?;
+                        core.builtin_replace_user_freq_from_disk_in_lock()?;
+                        core.forget_learned_word_in_lock(trimmed)?;
+                        Ok(core.self_evolution_stats())
+                    })?;
+                    Ok(SaveOutcome {
+                        data: stats,
+                        reload_status: "not_running",
+                        e2ee_auth_rev: None,
+                    })
+                }
+                PipeSendStatus::CommFailed => {
+                    Err("无法通知运行中的星语服务执行原子遗忘词条，请稍后重试".to_string())
+                }
+            }
         })
     })
     .await
@@ -1522,24 +1767,601 @@ async fn clear_learned_data(
     state: State<'_, AppState>,
 ) -> Result<SaveOutcome<xingyu_core::evolution::SelfEvolutionStats>, String> {
     let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if send_pipe_command_detailed(18, 5_000) == PipeSendStatus::CommFailed {
-            return Err("无法与正在运行的星语服务同步词频，请稍后重试".to_string());
-        }
-        let stats = {
-            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
-            core.clear_all_learned_data()?;
-            core.self_evolution_stats()
-        };
-        let reload_status = match send_pipe_command_detailed(22, 10_000) {
-            PipeSendStatus::Ok => "ok",
-            PipeSendStatus::NotRunning => "not_running",
-            PipeSendStatus::CommFailed => "failed",
-        };
-        Ok(SaveOutcome {
-            data: stats,
-            reload_status,
+        // R4-11 + R5-07 + R6-08: Execute clear-all atomically inside XingYuServer's single `tx_mu` (IPC 24),
+        // and when stopped preserve strict canonical lock order (`with_settings_lock` outer -> `core_arc.lock()` inner)!
+        xingyu_core::settings::with_e2ee_sync_lock(&data_dir, || {
+            let (pipe_status, _) = send_pipe_command_with_payload(24, &[], 10_000);
+            match pipe_status {
+                PipeSendStatus::Ok => {
+                    let stats = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("清空学习数据后重载最新账号配置失败: {e}"))?;
+                        core.builtin_replace_user_freq_from_disk_in_lock()?;
+                        Ok(core.self_evolution_stats())
+                    })?;
+                    Ok(SaveOutcome {
+                        data: stats,
+                        reload_status: "ok",
+                        e2ee_auth_rev: None,
+                    })
+                }
+                PipeSendStatus::NotRunning => {
+                    let stats = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                        // R21-07 + R35-02: Strictly reload live on-disk account/profile BEFORE clearing userdb
+                        // using `_in_lock` so we never re-enter `with_settings_lock`!
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("清空学习数据前重载最新账号配置失败: {e}"))?;
+                        core.builtin_replace_user_freq_from_disk_in_lock()?;
+                        core.clear_all_learned_data_in_lock()?;
+                        Ok(core.self_evolution_stats())
+                    })?;
+                    Ok(SaveOutcome {
+                        data: stats,
+                        reload_status: "not_running",
+                        e2ee_auth_rev: None,
+                    })
+                }
+                PipeSendStatus::CommFailed => {
+                    Err("无法通知运行中的星语服务执行原子清空学习数据，请稍后重试".to_string())
+                }
+            }
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(serde::Deserialize)]
+struct ExpectedE2eeSyncBind {
+    mode: String,
+    target: String,
+    webdav_username: String,
+    allow_http: bool,
+    sync_settings: bool,
+    sync_prefs: bool,
+    sync_userdb: bool,
+    updated_at_ms: i64,
+    auth_rev: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct ExpectedWebdavTestBind {
+    url: String,
+    username: String,
+    allow_webdav_lan_http: bool,
+    updated_at_ms: i64,
+    auth_rev: u64,
+}
+
+#[tauri::command]
+async fn e2ee_sync_now(
+    state: State<'_, AppState>,
+    expected: Option<ExpectedE2eeSyncBind>,
+) -> Result<SaveOutcome<(xingyu_core::e2ee_sync::E2eeSyncReport, XingYuSettings, Vec<PrefRecord>)>, String> {
+    let core_arc = state.core.clone();
+    let sync_mu = state.e2ee_sync_mu.clone();
+    let data_dir = state.data_dir.clone();
+    let plat = current_platform_tag().to_string();
+    // R6-02 + R7-05 + R8-03: Capture enqueue-time manual + durable disk auth_rev, profile, active profile key,
+    // mode, target, FULL credentials (incl. WebDAV password hash!), HTTP consent, and sync scopes AT ENTRY!
+    let enqueue_manual_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev();
+    let enqueue_auth_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir_with_manual(
+        &data_dir,
+        Some(enqueue_manual_rev),
+    )?;
+    let (
+        enqueue_profile_dir,
+        enqueue_active_profile_key,
+        enqueue_mode,
+        enqueue_target_hash,
+        enqueue_pass_hash,
+        enqueue_user_hash,
+        enqueue_dav_pass_hash,
+        enqueue_allow_http,
+        enqueue_scopes,
+    ) = {
+        let core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+        let sc = &core.settings.sync;
+        let mode = sc.e2ee_mode.trim().to_ascii_lowercase();
+        let target = match mode.as_str() {
+            "folder" => sc.e2ee_folder_path.trim(),
+            "webdav" => sc.e2ee_webdav_url.trim(),
+            "lan" => sc.e2ee_lan_peer_url.trim(),
+            _ => "",
+        };
+        let allow_http = match mode.as_str() {
+            "webdav" => sc.allow_webdav_lan_http,
+            "lan" => sc.allow_lan_http,
+            _ => false,
+        };
+        let active_key = xingyu_core::read_active_profile_marker(&data_dir)?;
+        (
+            core.profile_dir(),
+            active_key,
+            mode,
+            xingyu_core::e2ee_sync::sha256_hex(target.as_bytes()),
+            xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_passphrase.as_bytes()),
+            xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_webdav_username.trim().as_bytes()),
+            xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_webdav_password.as_bytes()),
+            allow_http,
+            (sc.e2ee_sync_settings, sc.e2ee_sync_prefs, sc.e2ee_sync_userdb),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        // R3-09: Serialize E2EE syncs strictly BOTH in-process AND cross-process per `data_dir`!
+        let _sync_guard = sync_mu
+            .try_lock()
+            .map_err(|_| "已有 E2EE 同步正在执行，请等待本次完成后再重试".to_string())?;
+        xingyu_core::settings::with_e2ee_sync_lock(&data_dir, || {
+        // D13: Fail closed if live IME server fails to flush recent typing before E2EE merge!
+        if matches!(send_pipe_command_detailed(18, 5_000), PipeSendStatus::CommFailed) {
+            return Err("无法通知输入法服务刷新最新词频，请重试同步以防遗漏近期新词".into());
+        }
+        // D07 + PERF04 + R6-02 + R7-05 + R7-17 + R8-03: Strict global lock order (`with_settings_lock` outer ->
+        // `core_arc.lock` inner), verifying BOTH enqueue snapshot (incl. WebDAV password hash!) AND frontend-confirmed
+        // UI binding against fresh disk state!
+        let mut prepared = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+            xingyu_core::e2ee_sync::verify_e2ee_auth_rev(&data_dir, enqueue_auth_rev)?;
+            let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+            core.reload_from_disk_in_lock(false)
+                .map_err(|e| format!("同步前重载磁盘配置失败: {e}"))?;
+            let live_active_key = xingyu_core::read_active_profile_marker(&data_dir)?;
+            let sc = &core.settings.sync;
+            let live_mode = sc.e2ee_mode.trim().to_ascii_lowercase();
+            let live_target = match live_mode.as_str() {
+                "folder" => sc.e2ee_folder_path.trim(),
+                "webdav" => sc.e2ee_webdav_url.trim(),
+                "lan" => sc.e2ee_lan_peer_url.trim(),
+                _ => "",
+            };
+            let live_allow_http = match live_mode.as_str() {
+                "webdav" => sc.allow_webdav_lan_http,
+                "lan" => sc.allow_lan_http,
+                _ => false,
+            };
+            if let Some(ref exp) = expected {
+                if enqueue_auth_rev.disk_rev != exp.auth_rev
+                    || live_mode != exp.mode.trim().to_ascii_lowercase()
+                    || live_target != exp.target.trim()
+                    || sc.e2ee_webdav_username.trim() != exp.webdav_username.trim()
+                    || live_allow_http != exp.allow_http
+                    || (sc.e2ee_sync_settings, sc.e2ee_sync_prefs, sc.e2ee_sync_userdb)
+                        != (exp.sync_settings, exp.sync_prefs, exp.sync_userdb)
+                    || core.settings.updated_at_ms != exp.updated_at_ms
+                {
+                    return Err("检测到其他窗口已修改 E2EE 同步配置或凭据，请刷新页面确认最新目标后再重试".into());
+                }
+            }
+            if core.profile_dir() != enqueue_profile_dir
+                || live_active_key != enqueue_active_profile_key
+                || live_mode != enqueue_mode
+                || xingyu_core::e2ee_sync::sha256_hex(live_target.as_bytes()) != enqueue_target_hash
+                || xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_passphrase.as_bytes()) != enqueue_pass_hash
+                || xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_webdav_username.trim().as_bytes()) != enqueue_user_hash
+                || xingyu_core::e2ee_sync::sha256_hex(sc.e2ee_webdav_password.as_bytes()) != enqueue_dav_pass_hash
+                || live_allow_http != enqueue_allow_http
+                || (sc.e2ee_sync_settings, sc.e2ee_sync_prefs, sc.e2ee_sync_userdb) != enqueue_scopes
+            {
+                return Err("等待同步期间 E2EE 配置、凭据、目标或账号已由其他窗口修改，已中止旧同步请求".into());
+            }
+            core.builtin_replace_user_freq_from_disk_in_lock()
+                .map_err(|e| format!("同步前重载本地词频失败: {e}"))?;
+            core.prepare_e2ee_sync_snapshot_in_lock_checked(&plat, Some(enqueue_manual_rev))
+        })?;
+        let rep = XingYuCore::execute_e2ee_sync_io(&mut prepared)?;
+
+        // R2-06 + R2-07 + R3-05 + R3-09 + R4-05 + R6-09 + R7-12: Write ONLY secret-free `E2eeCommitMeta` + `E2eeCommitReportSummary`
+        // with unique `tx_id` AND pass `tx_id` in IPC 23 payload so delayed IPCs can never commit a newer stage!
+        let tx_id = format!("tx-{}-{}", std::process::id(), rep.synced_at_ms);
+        let stage_path = prepared.profile_dir.join(".xy_e2ee_commit.json");
+        let meta = xingyu_core::E2eeCommitMeta::from_prepared(&prepared, tx_id.clone());
+        let stage = xingyu_core::E2eeFullCommitStage {
+            meta,
+            payload: prepared.payload.clone(),
+            report: xingyu_core::E2eeCommitReportSummary::from(&rep),
+        };
+        let stage_bytes = serde_json::to_vec(&stage)
+            .map_err(|e| format!("序列化 E2EE 提交暂存失败: {e}"))?;
+        std::fs::create_dir_all(&prepared.profile_dir)
+            .map_err(|e| format!("创建配置目录失败: {e}"))?;
+        xingyu_core::settings::atomic_write_bytes(&stage_path, &stage_bytes)
+            .map_err(|e| format!("写入 E2EE 提交暂存失败: {e}"))?;
+        let (server_commit, commit_flags) = send_pipe_command_with_payload(23, tx_id.as_bytes(), 30_000);
+        const FLAG_EXTRA_DICT_RELOAD_FAILED: u32 = 1u32 << 18;
+
+        // R10-01: Capture `post_auth_rev` atomically INSIDE each commit branch's `with_settings_lock` block
+        // alongside `core.settings.clone()` so a concurrent password rotation after lock release can NEVER bind
+        // the new `auth_rev` to the stale pre-rotation settings snapshot!
+        let (next_settings, next_prefs, reload_status, post_auth_rev) = match server_commit {
+            PipeSendStatus::Ok => {
+                // Server already committed ALL 7 files + its live memory atomically!
+                let (s, p, rev) = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                    let _ = std::fs::remove_file(&stage_path);
+                    let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                    core.reload_from_disk_in_lock(false)
+                        .map_err(|e| format!("同步后重载磁盘配置失败: {e}"))?;
+                    core.builtin_replace_user_freq_from_disk_in_lock()
+                        .map_err(|e| format!("同步后重载本地词频失败: {e}"))?;
+                    let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                    Ok((core.settings.clone(), core.prefs.active_records(), disk_rev))
+                })?;
+                // R5-08: Distinguish committed + extra_dict_reload_failed from aborted commit!
+                let r_st = if (commit_flags & FLAG_EXTRA_DICT_RELOAD_FAILED) != 0 {
+                    let _ = notify_server_reload_status();
+                    "dict_reload_failed"
+                } else {
+                    notify_server_reload_status()
+                };
+                (s, p, r_st, rev)
+            }
+            PipeSendStatus::NotRunning => {
+                let (s, p, dict_reload_failed, rev) = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                    let _ = std::fs::remove_file(&stage_path);
+                    let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                    // R7-13: Strictly reload fresh disk settings & userdb triplet inside lock BEFORE fallback commit
+                    // so words flushed by XingYuServer right before exit are merged rather than clobbered!
+                    core.reload_from_disk_in_lock(false)
+                        .map_err(|e| format!("回退提交前重载磁盘配置失败: {e}"))?;
+                    core.builtin_replace_user_freq_from_disk_in_lock()
+                        .map_err(|e| format!("回退提交前重载最新词库三件套失败: {e}"))?;
+                    let extras_changed = core.commit_e2ee_sync_result_in_lock(&prepared, &rep)?;
+                    let mut dict_err = false;
+                    if extras_changed {
+                        let c = &mut *core;
+                        c.extra_dict_epoch = c.extra_dict_epoch.wrapping_add(1);
+                        match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
+                            &c.data_dir,
+                            c.settings.dict.use_extended_dicts,
+                            &c.settings.dict.enabled_extra_dicts,
+                        ) {
+                            Ok((sig, store, stats)) => {
+                                let _old = c.builtin.swap_extra_dict_maps(sig, store, stats);
+                            }
+                            Err(_) => {
+                                dict_err = true;
+                            }
+                        }
+                    }
+                    let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                    Ok((core.settings.clone(), core.prefs.active_records(), dict_err, disk_rev))
+                })?;
+                // R5-08: Commit succeeded on disk -> ALWAYS return refreshed state + explicit reload warning!
+                (s, p, if dict_reload_failed { "dict_reload_failed" } else { "not_running" }, rev)
+            }
+            PipeSendStatus::CommFailed => {
+                // R6-09 + R7-11 + R7-12: Linearize against XingYuServer's commit under `with_settings_lock`!
+                // 1) Replay any committed journal first so `.xy_e2ee_last_tx` is guaranteed up to date;
+                // 2) If committed -> reload & return committed result;
+                // 3) If NOT committed -> persist `tx_id` in `.xy_e2ee_cancelled_txs.json` AND verify stage removal
+                //    BEFORE reporting aborted (if either fails, report uncertain status instead of false abort!).
+                let reconciled = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                    xingyu_core::recover_e2ee_tx_journal_in_lock(&data_dir)?;
+                    let committed_on_disk =
+                        xingyu_core::last_committed_e2ee_tx_id(&data_dir)?.as_deref() == Some(tx_id.as_str());
+                    if committed_on_disk {
+                        let _ = std::fs::remove_file(&stage_path);
+                        let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("同步超时后重载磁盘配置失败: {e}"))?;
+                        core.builtin_replace_user_freq_from_disk_in_lock()
+                            .map_err(|e| format!("同步超时后重载本地词频失败: {e}"))?;
+                        let disk_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?.disk_rev;
+                        return Ok(Some((core.settings.clone(), core.prefs.active_records(), disk_rev)));
+                    }
+                    xingyu_core::mark_e2ee_tx_cancelled_in_lock(&data_dir, &tx_id)
+                        .map_err(|e| format!("同步通信超时且无法持久化取消标记（提交状态未知，请刷新确认）: {e}"))?;
+                    match std::fs::remove_file(&stage_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "同步通信超时且无法删除暂存文件（已写入取消标记，请稍后刷新确认）: {e}"
+                            ));
+                        }
+                    }
+                    Ok(None)
+                })?;
+                if let Some((s, p, rev)) = reconciled {
+                    let r_st = match notify_server_reload_status() {
+                        "ok" => "ok",
+                        _ => "dict_reload_failed",
+                    };
+                    (s, p, r_st, rev)
+                } else {
+                    return Err(
+                        "无法通知运行中的输入法服务完成原子提交，已确认取消写回以防覆盖同步期间新词"
+                            .into(),
+                    );
+                }
+            }
+        };
+
+        Ok(SaveOutcome {
+            data: (rep, next_settings, next_prefs),
+            reload_status,
+            e2ee_auth_rev: Some(post_auth_rev),
+        })
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_e2ee_webdav(
+    state: State<'_, AppState>,
+    expected: Option<ExpectedWebdavTestBind>,
+) -> Result<String, String> {
+    let data_dir = state.data_dir.clone();
+    let enqueue_manual_rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev();
+    // R7-06 + R8-04 + R9-02: Use guarded WebDAV endpoint test verifying frontend-confirmed target/config/auth_rev
+    // (including password-only cross-window rotations!) AND re-verifying auth_rev, profile, active_profile_key,
+    // mode=="webdav", URL, credentials & HTTP consent right before OPTIONS!
+    let (
+        expected_auth_rev,
+        expected_profile_dir,
+        expected_active_profile_key,
+        url,
+        user,
+        pass,
+        origin,
+        allow_dav_lan,
+    ) = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+        let rev = xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir_with_manual(
+            &data_dir,
+            Some(enqueue_manual_rev),
+        )?;
+        let mut core = state.core.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+        core.reload_from_disk_in_lock(false)
+            .map_err(|e| format!("检测前重载磁盘配置失败: {e}"))?;
+        let active_key = xingyu_core::read_active_profile_marker(&data_dir)?;
+        let sc = &core.settings.sync;
+        if sc.e2ee_mode.trim().to_ascii_lowercase() != "webdav" {
+            return Err("当前未处于 WebDAV 同步模式，已取消检测".into());
+        }
+        if let Some(ref exp) = expected {
+            if rev.disk_rev != exp.auth_rev
+                || sc.e2ee_webdav_url.trim() != exp.url.trim()
+                || sc.e2ee_webdav_username.trim() != exp.username.trim()
+                || sc.allow_webdav_lan_http != exp.allow_webdav_lan_http
+                || core.settings.updated_at_ms != exp.updated_at_ms
+            {
+                return Err("检测到其他窗口已修改 WebDAV 配置或凭据，请刷新页面确认最新配置后再检测".into());
+            }
+        }
+        xingyu_core::e2ee_sync::validate_webdav_credential_pair(sc)?;
+        Ok((
+            rev,
+            core.profile_dir(),
+            active_key,
+            sc.e2ee_webdav_url.clone(),
+            sc.e2ee_webdav_username.clone(),
+            sc.e2ee_webdav_password.clone(),
+            sc.e2ee_webdav_cred_origin.clone(),
+            sc.allow_webdav_lan_http,
+        ))
+    })?;
+    let expected_url_hash = xingyu_core::e2ee_sync::sha256_hex(url.trim().as_bytes());
+    let expected_user_hash = xingyu_core::e2ee_sync::sha256_hex(user.trim().as_bytes());
+    let expected_pass_hash = xingyu_core::e2ee_sync::sha256_hex(pass.as_bytes());
+    let guard_dir = data_dir.clone();
+    let pre_send_guard = move || -> Result<(), String> {
+        xingyu_core::e2ee_sync::verify_e2ee_auth_rev(&guard_dir, expected_auth_rev)?;
+        if xingyu_core::read_active_profile_marker(&guard_dir)? != expected_active_profile_key {
+            return Err("检测期间账号标记已切换，已取消 WebDAV 检测".into());
+        }
+        let auth_path = guard_dir.join("auth_session.json");
+        let disk_session: Option<xingyu_core::sync_client::AuthSession> =
+            match std::fs::read_to_string(&auth_path) {
+                Ok(raw) => Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| format!("解析账号会话失败: {e}"))?,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("读取账号会话失败: {e}")),
+            };
+        if xingyu_core::profile_dir_for(&guard_dir, disk_session.as_ref()) != expected_profile_dir {
+            return Err("检测期间账号已切换，已取消 WebDAV 检测".into());
+        }
+        let raw_s = std::fs::read_to_string(guard_dir.join("settings.json"))
+            .map_err(|e| format!("读取最新设置失败: {e}"))?;
+        let live_s: XingYuSettings =
+            xingyu_core::settings::parse_settings_json_strict_preserve_consent(&raw_s)
+                .map_err(|e| format!("解析最新设置失败: {e}"))?;
+        let lsc = &live_s.sync;
+        if lsc.e2ee_mode.trim().to_ascii_lowercase() != "webdav" {
+            return Err("检测期间已关闭或切换 WebDAV 模式，已取消请求".into());
+        }
+        if xingyu_core::e2ee_sync::sha256_hex(lsc.e2ee_webdav_url.trim().as_bytes()) != expected_url_hash
+            || xingyu_core::e2ee_sync::sha256_hex(lsc.e2ee_webdav_username.trim().as_bytes()) != expected_user_hash
+            || xingyu_core::e2ee_sync::sha256_hex(lsc.e2ee_webdav_password.as_bytes()) != expected_pass_hash
+            || (allow_dav_lan && !lsc.allow_webdav_lan_http)
+        {
+            return Err("检测期间 WebDAV 目标、凭据或局域网 HTTP 授权已变更，已取消请求".into());
+        }
+        Ok(())
+    };
+    xingyu_core::e2ee_sync::test_webdav_endpoint_with_guard(
+        &url,
+        &user,
+        &pass,
+        &origin,
+        allow_dav_lan,
+        Some(&pre_send_guard),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pick_e2ee_sync_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<Option<String>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择星语端到端加密同步文件夹（如 OneDrive / iCloud / NAS 目录）'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }";
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("打开文件夹选择器失败: {e}"))?;
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(if p.is_empty() { None } else { Some(p) });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// R28-11 + R28-12: Stop and reap ONLY already-exited LAN relay handles OR handles started before
+/// `min_disk_rev`, so a concurrent `start_lan_e2ee_relay` that read the newer credentials is NEVER killed!
+fn stop_stale_lan_relay(
+    relay_arc: &Arc<Mutex<Option<xingyu_core::e2ee_sync::LanE2eeRelayHandle>>>,
+    min_disk_rev: u64,
+) {
+    if let Ok(mut guard) = relay_arc.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|h| !h.is_running() || h.start_disk_rev() < min_disk_rev)
+        {
+            if let Some(mut h) = guard.take() {
+                h.stop();
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_lan_e2ee_relay_status(state: State<'_, AppState>) -> Result<bool, String> {
+    let mut guard = state
+        .lan_relay
+        .lock()
+        .map_err(|_| "中继锁异常".to_string())?;
+    if guard.as_ref().is_some_and(|h| !h.is_running()) {
+        if let Some(mut exited) = guard.take() {
+            exited.stop();
+        }
+    }
+    Ok(guard.is_some())
+}
+
+#[tauri::command]
+async fn start_lan_e2ee_relay(state: State<'_, AppState>) -> Result<String, String> {
+    let core_arc = state.core.clone();
+    let relay_arc = state.lan_relay.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // R2-38: Hold `relay_arc` while re-verifying live mode/passphrase inside `with_settings_lock` so
+        // concurrent mode switch / reset / passphrase edit can NEVER leave a stale listener behind!
+        let mut guard = relay_arc.lock().map_err(|_| "中继锁异常".to_string())?;
+        let (port, pass, vault_file, expected_profile_dir, expected_active_profile_key, start_auth_rev) =
+            xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut core = core_arc.lock().map_err(|_| "核心引擎锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("启动中继前重载配置失败: {e}"))?;
+                let sc = &core.settings.sync;
+                if sc.e2ee_mode.trim().to_ascii_lowercase() != "lan" {
+                    return Err("当前未处于「局域网直连」模式，已拒绝启动局域网中继".into());
+                }
+                let port = if sc.e2ee_lan_listen_port == 0 {
+                    37890
+                } else {
+                    sc.e2ee_lan_listen_port
+                };
+                let pass = sc.e2ee_passphrase.clone();
+                let vf = data_dir.join(xingyu_core::e2ee_sync::E2EE_VAULT_FILENAME);
+                let active_key = xingyu_core::read_active_profile_marker(&data_dir)?;
+                let start_auth_rev =
+                    xingyu_core::e2ee_sync::current_e2ee_auth_rev_for_dir(&data_dir)?;
+                Ok((port, pass, vf, core.profile_dir(), active_key, start_auth_rev))
+            })?;
+        if let Some(mut prev) = guard.take() {
+            prev.stop();
+        }
+        // R7-07 + R27-07: Bind LAN relay to the exact durable `start_auth_rev` generation so ANY
+        // cross-process disable/rotation permanently revokes AND shuts down this listener (even if
+        // another process later re-enables LAN with the same port & passphrase)!
+        let guard_dir = data_dir.clone();
+        let expected_pass_hash = xingyu_core::e2ee_sync::sha256_hex(pass.as_bytes());
+        let expected_port = port;
+        let lan_auth_guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(move || {
+            xingyu_core::e2ee_sync::verify_e2ee_auth_rev(&guard_dir, start_auth_rev)?;
+            if xingyu_core::read_active_profile_marker(&guard_dir)? != expected_active_profile_key {
+                return Err("账号标记已切换".into());
+            }
+            let auth_path = guard_dir.join("auth_session.json");
+            let disk_session: Option<xingyu_core::sync_client::AuthSession> =
+                match std::fs::read_to_string(&auth_path) {
+                    Ok(raw) => Some(
+                        serde_json::from_str(&raw)
+                            .map_err(|e| format!("解析账号会话失败: {e}"))?,
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("读取账号会话失败: {e}")),
+                };
+            if xingyu_core::profile_dir_for(&guard_dir, disk_session.as_ref()) != expected_profile_dir {
+                return Err("账号配置目录已切换".into());
+            }
+            let raw_s = std::fs::read_to_string(guard_dir.join("settings.json"))
+                .map_err(|e| format!("读取 settings.json 失败: {e}"))?;
+            let live_s: XingYuSettings =
+                xingyu_core::settings::parse_settings_json_strict_preserve_consent(&raw_s)
+                    .map_err(|e| format!("解析 settings.json 失败: {e}"))?;
+            let lsc = &live_s.sync;
+            if lsc.e2ee_mode.trim().to_ascii_lowercase() != "lan" {
+                return Err("局域网同步模式已关闭".into());
+            }
+            let live_port = if lsc.e2ee_lan_listen_port == 0 {
+                37890
+            } else {
+                lsc.e2ee_lan_listen_port
+            };
+            if live_port != expected_port {
+                return Err("局域网监听端口已变更".into());
+            }
+            if xingyu_core::e2ee_sync::sha256_hex(lsc.e2ee_passphrase.as_bytes()) != expected_pass_hash {
+                return Err("局域网加密口令已变更".into());
+            }
+            Ok(())
+        });
+        let handle = xingyu_core::e2ee_sync::LanE2eeRelayHandle::start_background_with_guard_and_rev(
+            format!("0.0.0.0:{port}"),
+            vault_file,
+            &pass,
+            Some(lan_auth_guard),
+            Some(data_dir.clone()),
+            start_auth_rev.disk_rev,
+        )?;
+        *guard = Some(handle);
+        Ok(format!(
+            "局域网 E2EE 中继节点已启动（端口 :{port}，仅传输 AES-256-GCM 密文）"
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stop_lan_e2ee_relay(state: State<'_, AppState>) -> Result<String, String> {
+    let relay_arc = state.lan_relay.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = relay_arc
+            .lock()
+            .map_err(|_| "中继锁异常".to_string())?;
+        if let Some(mut h) = guard.take() {
+            h.stop();
+            Ok("局域网 E2EE 中继节点已停止".into())
+        } else {
+            Ok("局域网 E2EE 中继节点未运行".into())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1558,11 +2380,13 @@ pub fn run() {
                 ai,
                 data_dir,
                 cached_update: Mutex::new(None),
+                lan_relay: Arc::new(Mutex::new(None)),
+                e2ee_sync_mu: Arc::new(Mutex::new(())),
             });
             Ok(())
         })
         // DOC01-B: Desktop Studio is strictly local-only (zero online account login/sync command registrations;
-        // keeps ONLY local legacy session migration + opt-in AI health check).
+        // keeps ONLY local legacy session migration + opt-in AI health check + user-owned E2EE sync).
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             patch_settings,
@@ -1588,6 +2412,13 @@ pub fn run() {
             get_self_evolution_stats,
             forget_learned_word,
             clear_learned_data,
+            bump_e2ee_auth_rev,
+            e2ee_sync_now,
+            test_e2ee_webdav,
+            pick_e2ee_sync_folder,
+            get_lan_e2ee_relay_status,
+            start_lan_e2ee_relay,
+            stop_lan_e2ee_relay,
         ])
         .run(tauri::generate_context!())
         .expect("error while running XingYu Studio");

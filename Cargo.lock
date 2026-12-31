@@ -2017,13 +2017,15 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xingyu-core"
-version = "1.2.0"
+version = "1.2.5"
 dependencies = [
+ "argon2",
  "base64 0.22.1",
  "chrono",
  "libc",
  "libloading",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -2031,11 +2033,12 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "xingyu-ffi"
-version = "1.2.0"
+version = "1.2.5"
 dependencies = [
  "jni",
  "serde",
@@ -2046,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-sync-server"
-version = "1.2.0"
+version = "1.2.5"
 dependencies = [
  "argon2",
  "axum",

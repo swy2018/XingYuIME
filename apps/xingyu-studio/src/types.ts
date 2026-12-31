@@ -36,6 +36,7 @@ export interface InputSettings {
   smart_punct_after_number: boolean;
   url_email_completion: boolean;
   brand_case_autocorrect: boolean;
+  adaptive_touch_hitbox?: boolean;
   fuzzy: FuzzyPinyinSettings;
 }
 
@@ -229,7 +230,37 @@ export interface SyncSettings {
   sync_settings: boolean;
   sync_prefs: boolean;
   sync_userdb: boolean;
+  e2ee_sync_settings?: boolean;
+  e2ee_sync_prefs?: boolean;
+  e2ee_sync_userdb?: boolean;
   allow_lan_http: boolean;
+  allow_webdav_lan_http?: boolean;
+  e2ee_mode?: string;
+  e2ee_folder_path?: string;
+  e2ee_webdav_url?: string;
+  e2ee_webdav_cred_origin?: string;
+  e2ee_webdav_username?: string;
+  e2ee_webdav_password?: string;
+  e2ee_passphrase?: string;
+  e2ee_lan_peer_url?: string;
+  e2ee_lan_listen_port?: number;
+  e2ee_last_sync_ms?: number;
+  e2ee_last_status?: string;
+}
+
+export interface E2eeSyncReport {
+  ok: boolean;
+  transport: string;
+  target: string;
+  remote_found: boolean;
+  settings_updated: boolean;
+  prefs_merged: number;
+  phrases_total: number;
+  freq_entries: number;
+  bigram_entries: number;
+  conflicts_merged: number;
+  synced_at_ms: number;
+  message: string;
 }
 
 export interface XingYuSettings {
@@ -346,6 +377,7 @@ export interface BootstrapState {
   prefs: PrefRecord[];
   session: SessionView | null;
   sync_rev: number;
+  e2ee_auth_rev: number;
   platform: string;
   hostname: string;
   device_id: string;
@@ -356,11 +388,12 @@ export interface BootstrapState {
   builtin_skins: SkinPreset[];
 }
 
-export type ReloadStatus = "ok" | "not_running" | "failed";
+export type ReloadStatus = "ok" | "not_running" | "failed" | "dict_reload_failed";
 
 export interface SaveOutcome<T> {
   data: T;
   reload_status: ReloadStatus;
+  e2ee_auth_rev?: number;
 }
 
 export interface MigrationOutcome {

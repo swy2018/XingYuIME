@@ -670,19 +670,19 @@ pub fn is_compound_surname_pair(s0: &str, s1: &str) -> bool {
         .any(|&(p0, p1, _)| p0 == s0 && p1 == s1)
 }
 
-/// Helper: Merge custom phrase lists deduplicating by `(abbr, text)` while preserving order.
+/// Helper: Merge custom phrase lists deduplicating by canonical trimmed phrase key while preserving order.
 pub fn merge_custom_phrases(
     existing: &mut Vec<CustomPhraseEntry>,
     incoming: &[CustomPhraseEntry],
 ) {
-    let mut seen: HashSet<(String, String)> = existing
+    let mut seen: HashSet<String> = existing
         .iter()
-        .map(|p| (p.abbr.clone(), p.text.clone()))
+        .map(crate::e2ee_sync::phrase_tombstone_key)
         .collect();
     for p in incoming {
         if !p.abbr.trim().is_empty()
             && !p.text.trim().is_empty()
-            && seen.insert((p.abbr.clone(), p.text.clone()))
+            && seen.insert(crate::e2ee_sync::phrase_tombstone_key(p))
         {
             existing.push(p.clone());
         }

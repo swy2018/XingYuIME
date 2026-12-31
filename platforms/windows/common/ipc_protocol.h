@@ -126,6 +126,8 @@ enum class MsgType : uint32_t {
     ShowTrayMenu = 20,       // Right-click menu on Windows taskbar 中/英 LangBar icon (payload: PointPayload)
     CtrlTap = 21,            // A07: dedicated Ctrl tap CN/EN toggle (respects shift_commit_ascii)
     ReplaceUserFreq = 22,    // Replace in-memory user_freq/bigrams/evolution strictly from disk after Studio forget/clear
+    MergeE2eeUserdb = 23,    // SYNC06: Atomically merge Studio E2EE stage file with live in-memory userdb under tx_mu
+    ForgetOrClearLearned = 24, // R5-07: Single-tx forget(word payload) or clear(empty payload) inside XingYuServer tx_mu
 };
 
 enum class UiPolicy : uint32_t {
@@ -159,6 +161,7 @@ inline constexpr uint32_t kRespFlagNoInlinePreedit = 1u << 14;  // WIN01: Focuse
 inline constexpr uint32_t kRespFlagSmartPunctNum = 1u << 15;    // BUG-WIN-DIG: Pass half-width '.' / ':' straight through after idle digits
 inline constexpr uint32_t kRespFlagMixedUpperStart = 1u << 16;  // BUG-MIX-01: Builtin engine accepts idle Shift+A..Z for mixed CN+EN / tech tokens
 inline constexpr uint32_t kRespFlagRadicalMode = 1u << 17;      // R2-01: Active Radical overlay mode (allows non-plain-Shift toggle_radical to toggle off)
+inline constexpr uint32_t kRespFlagExtraDictReloadFailed = 1u << 18; // R5-08: E2EE commit succeeded on disk, but extra-dict hot reload failed
 
 struct KeyPayload {
     int32_t keycode; // X11/IBus keycode

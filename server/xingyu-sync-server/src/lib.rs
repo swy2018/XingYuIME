@@ -653,18 +653,26 @@ async fn sync_exchange(
             .map(|s| s.dict.custom_phrases)
             .unwrap_or_default();
 
+        // R31-16: Single authoritative server-side sanitizer stripping ALL per-device secrets & compat lists
+        // (including E2EE passphrase, WebDAV username/password, LAN relay config, and AI API tokens) on BOTH
+        // ingest and outbound response!
+        let sanitize_cloud_settings = |s: &mut XingYuSettings| {
+            s.ai = xingyu_core::settings::AiSettings::default();
+            s.sync = xingyu_core::settings::SyncSettings::default();
+            s.app_compat = xingyu_core::settings::AppCompatSettings::default();
+        };
+
         if req.include_settings {
             if let Some(mut client_settings) = req.settings {
+                // R31-17: Validate settings invariants BEFORE accepting into cloud storage so malformed
+                // settings (e.g., page_size=0) can NEVER poison other devices' strict settings readers!
+                if let Err(err) = xingyu_core::settings::validate_settings_invariants(&client_settings) {
+                    return Err((StatusCode::BAD_REQUEST, format!("同步设置参数无效: {err}")));
+                }
                 let clamped_ts = clamp_ts(client_settings.updated_at_ms, now_ms);
                 if clamped_ts > srv_settings_ts {
                     client_settings.updated_at_ms = clamped_ts;
-                    // Defense in depth: strip per-device secrets & compat lists server-side
-                    client_settings.ai.enabled = false;
-                    client_settings.ai.endpoint_url.clear();
-                    client_settings.ai.api_token.clear();
-                    client_settings.sync.server_url.clear();
-                    client_settings.sync.allow_lan_http = false;
-                    client_settings.app_compat = xingyu_core::settings::AppCompatSettings::default();
+                    sanitize_cloud_settings(&mut client_settings);
                     // SYNC01/NEW-PRIV04: ALWAYS preserve existing cloud custom_phrases during settings LWW write
                     // (step 1b below independently merges req.custom_phrases when include_prefs == true!)
                     client_settings.dict.custom_phrases = srv_custom_phrases.clone();
@@ -677,9 +685,15 @@ async fn sync_exchange(
             }
         }
 
-        // 1b. SYNC03B / NEW-PRIV04: Merge custom_phrases ONLY when include_prefs == true
+        // 1b. SYNC03B / NEW-PRIV04 / R31-18: Validate EVERY submitted custom phrase entry strictly
+        // BEFORE dedup or count limits so out-of-range timestamps never enter cloud storage!
         if req.include_prefs {
             if let Some(ref client_phrases) = req.custom_phrases {
+                for cp in client_phrases {
+                    if let Err(err) = xingyu_core::settings::validate_custom_phrase_entry(cp) {
+                        return Err((StatusCode::BAD_REQUEST, format!("同步自定义短语无效: {err}")));
+                    }
+                }
                 let mut merged_phrases = srv_custom_phrases.clone();
                 let mut changed = false;
                 for cp in client_phrases {
@@ -720,6 +734,16 @@ async fn sync_exchange(
         // 2. CRDT LWW merge candidate_prefs (SYNC03: ONLY when include_prefs == true!)
         if req.include_prefs {
             for rec in &req.pref_deltas {
+                // R29-20 + R30-14: Validate EVERY submitted record's timestamp range BEFORE any `continue`
+                // so invalid slot/key records can NEVER bypass timestamp rejection!
+                if !(0..=xingyu_core::evolution::MAX_VALID_EPOCH_MS).contains(&rec.updated_at_ms)
+                    || rec.updated_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS)
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "候选偏好时间戳超出合法或允许的时钟偏移范围".to_string(),
+                    ));
+                }
                 if let PrefOp::Pin(slot) = rec.op {
                     if slot == 0 || slot > MAX_PIN_SLOT {
                         continue;
@@ -739,15 +763,15 @@ async fn sync_exchange(
                 {
                     continue;
                 }
-                let rec_ts = clamp_ts(rec.updated_at_ms, now_ms);
+                let rec_ts = rec.updated_at_ms;
                 let op_json = serde_json::to_string(&rec.op)
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
-                let existing: Option<(i64, String)> = tx
+                let existing: Option<(i64, String, String)> = tx
                     .query_row(
-                        "SELECT updated_at_ms, device_id FROM candidate_prefs WHERE user_id=?1 AND schema_id=?2 AND code=?3 AND word=?4",
+                        "SELECT updated_at_ms, device_id, op_json FROM candidate_prefs WHERE user_id=?1 AND schema_id=?2 AND code=?3 AND word=?4",
                         params![&user_id, &sc, &cd, &wd],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(|e| internal_err("select pref", e))?;
@@ -760,8 +784,17 @@ async fn sync_exchange(
                     ));
                 }
                 let should_write = match existing {
-                    Some((ts, existing_dev)) => {
-                        rec_ts > ts || (rec_ts == ts && dev > existing_dev)
+                    Some((ts, existing_dev, existing_op_json)) => {
+                        let existing_op_key = serde_json::from_str::<xingyu_core::prefs::PrefOp>(&existing_op_json)
+                            .map(|op| xingyu_core::prefs::pref_op_lww_key(&op))
+                            .unwrap_or((0, 0));
+                        let cand_k = (
+                            rec_ts,
+                            dev.as_bytes(),
+                            xingyu_core::prefs::pref_op_lww_key(&rec.op),
+                        );
+                        let ex_k = (ts, existing_dev.as_bytes(), existing_op_key);
+                        cand_k > ex_k
                     }
                     None => true,
                 };
@@ -786,58 +819,77 @@ async fn sync_exchange(
         //    ONLY when include_userdb == true; rejects invalid non-JSON payloads, caps at 4000 entries & <=512 KiB,
         //    and bumps server timestamp/version ONLY when merged content actually changed!
         const MAX_UDB_ENTRIES: usize = 4_000;
-        const MAX_UDB_KEY_BYTES: usize = 64;
+        const MAX_UDB_COUNT: u32 = 50_000;
         const MAX_UDB_JSON_BYTES: usize = 512 * 1024;
+        let clamped_udb_ts = clamp_ts(req.userdb_updated_at_ms, now_ms);
         let mut client_udb_needs_merged = false;
+        let mut server_userdb_scrubbed = false;
         if req.include_userdb {
-            if let Some(ref client_udb) = req.userdb_snapshot_b64 {
-                use base64::Engine as _;
-                let clamped_udb_ts = clamp_ts(req.userdb_updated_at_ms, now_ms);
-                let decode_map = |b64: &str| -> Result<std::collections::BTreeMap<String, u32>, String> {
-                    let raw = base64::engine::general_purpose::STANDARD
-                        .decode(b64.trim())
-                        .map_err(|e| format!("invalid base64 userdb snapshot: {e}"))?;
-                    if raw.len() > MAX_UDB_JSON_BYTES {
-                        return Err("userdb snapshot exceeds 512 KiB limit".into());
+            use base64::Engine as _;
+            let decode_map = |b64: &str| -> Result<std::collections::BTreeMap<String, u32>, String> {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| format!("invalid base64 userdb snapshot: {e}"))?;
+                if raw.len() > MAX_UDB_JSON_BYTES {
+                    return Err("userdb snapshot exceeds 512 KiB limit".into());
+                }
+                // R35-13: Enforce strict UTF-8 & zero duplicate JSON keys (matching client `builtin_engine.rs`)
+                // so duplicate-key stored snapshots fail closed (500, preserving raw bytes) and bad uploads return 400!
+                let raw_str = std::str::from_utf8(&raw)
+                    .map_err(|e| format!("invalid UTF-8 userdb snapshot: {e}"))?;
+                xingyu_core::evolution::validate_json_root_object_no_dup_keys(raw_str)
+                    .map_err(|e| format!("invalid userdb JSON structure or duplicate keys: {e}"))?;
+                let parsed = serde_json::from_str::<std::collections::BTreeMap<String, u32>>(raw_str)
+                    .map_err(|e| format!("invalid JSON userdb snapshot: {e}"))?;
+                let mut clean = std::collections::BTreeMap::new();
+                // R32-15: Reuse exact Rust client `is_safe_user_freq_key` predicate (blocking emails,
+                // URLs, credentials, control chars, oversized keys) AND clamp counts to `1..=50_000`
+                // BEFORE ranking & truncating to 4,000 entries!
+                for (k, v) in parsed {
+                    if xingyu_core::evolution::is_safe_user_freq_key(&k) && v > 0 {
+                        clean.insert(k, v.min(MAX_UDB_COUNT));
                     }
-                    let parsed = serde_json::from_slice::<std::collections::BTreeMap<String, u32>>(&raw)
-                        .map_err(|e| format!("invalid JSON userdb snapshot: {e}"))?;
-                    let mut clean = std::collections::BTreeMap::new();
-                    for (k, v) in parsed {
-                        if !k.is_empty() && k.len() <= MAX_UDB_KEY_BYTES && v > 0 {
-                            clean.insert(k, v);
-                        }
-                    }
-                    Ok(clean)
-                };
-                let trim_and_encode = |map: &std::collections::BTreeMap<String, u32>| -> Result<String, (StatusCode, String)> {
-                    let mut pairs: Vec<(&String, u32)> = map.iter().map(|(k, &v)| (k, v)).collect();
-                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                    pairs.truncate(MAX_UDB_ENTRIES);
-                    let mut bounded: std::collections::BTreeMap<String, u32> =
-                        pairs.iter().map(|(k, v)| ((*k).clone(), *v)).collect();
-                    let mut json_bytes = serde_json::to_vec(&bounded)
+                }
+                Ok(clean)
+            };
+            let trim_and_encode = |map: &std::collections::BTreeMap<String, u32>| -> Result<String, (StatusCode, String)> {
+                let mut pairs: Vec<(&String, u32)> = map
+                    .iter()
+                    .filter(|(k, v)| xingyu_core::evolution::is_safe_user_freq_key(k) && **v > 0)
+                    .map(|(k, &v)| (k, v.min(MAX_UDB_COUNT)))
+                    .collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                pairs.truncate(MAX_UDB_ENTRIES);
+                let mut bounded: std::collections::BTreeMap<String, u32> =
+                    pairs.iter().map(|(k, v)| ((*k).clone(), *v)).collect();
+                let mut json_bytes = serde_json::to_vec(&bounded)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                // Enforce byte ceiling deterministically (drop lowest-freq tail entries if needed)
+                while json_bytes.len() > MAX_UDB_JSON_BYTES && !pairs.is_empty() {
+                    let new_len = (pairs.len() * 9) / 10;
+                    pairs.truncate(new_len.max(1));
+                    bounded = pairs.iter().map(|(k, v)| ((*k).clone(), *v)).collect();
+                    json_bytes = serde_json::to_vec(&bounded)
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                    // Enforce byte ceiling deterministically (drop lowest-freq tail entries if needed)
-                    while json_bytes.len() > MAX_UDB_JSON_BYTES && !pairs.is_empty() {
-                        let new_len = (pairs.len() * 9) / 10;
-                        pairs.truncate(new_len.max(1));
-                        bounded = pairs.iter().map(|(k, v)| ((*k).clone(), *v)).collect();
-                        json_bytes = serde_json::to_vec(&bounded)
-                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                    }
-                    Ok(base64::engine::general_purpose::STANDARD.encode(json_bytes))
-                };
+                }
+                Ok(base64::engine::general_purpose::STANDARD.encode(json_bytes))
+            };
 
+            // R34-15: Distinguish missing `srv_userdb` (`None`) from corrupt/unparseable stored snapshot;
+            // NEVER treat a decode failure as empty and overwrite original server data!
+            let existing_srv_map = match srv_userdb.as_deref() {
+                None => std::collections::BTreeMap::new(),
+                Some(s) => decode_map(s).map_err(|e| internal_err("decode existing server userdb", e))?,
+            };
+
+            // R33-15 + R34-16: ALWAYS sanitize any legacy pre-existing stored `srv_userdb` whenever `include_userdb`
+            // is requested (even on `null` or empty client upload!) and mark `server_userdb_scrubbed` when canonical
+            // encoded bytes changed so the scrubbed snapshot is guaranteed to be returned!
+            let mut merged_map = existing_srv_map.clone();
+            let mut server_changed = false;
+            if let Some(ref client_udb) = req.userdb_snapshot_b64 {
                 let client_map = decode_map(client_udb)
                     .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-                let existing_srv_map = srv_userdb
-                    .as_deref()
-                    .and_then(|s| decode_map(s).ok())
-                    .unwrap_or_default();
-
-                let mut merged_map = existing_srv_map.clone();
-                let mut server_changed = false;
                 for (word, &cnt) in &client_map {
                     let entry = merged_map.entry(word.clone()).or_insert(0);
                     if cnt > *entry {
@@ -850,13 +902,16 @@ async fn sync_exchange(
                         client_udb_needs_merged = true;
                     }
                 }
-                if server_changed || (srv_userdb.is_none() && !merged_map.is_empty()) {
-                    let encoded = trim_and_encode(&merged_map)?;
-                    if srv_userdb.as_deref() != Some(encoded.as_str()) {
-                        srv_userdb = Some(encoded);
-                        srv_userdb_ts = srv_userdb_ts.max(clamped_udb_ts).max(now_ms).saturating_add(1);
-                        mutated = true;
+            }
+            if srv_userdb.is_some() || server_changed || !merged_map.is_empty() {
+                let encoded = trim_and_encode(&merged_map)?;
+                if srv_userdb.as_deref() != Some(encoded.as_str()) {
+                    if !server_changed && srv_userdb.is_some() {
+                        server_userdb_scrubbed = true;
                     }
+                    srv_userdb = Some(encoded);
+                    srv_userdb_ts = srv_userdb_ts.max(clamped_udb_ts).max(now_ms).saturating_add(1);
+                    mutated = true;
                 }
             }
         }
@@ -927,17 +982,14 @@ async fn sync_exchange(
 
         tx.commit().map_err(|e| internal_err("commit sync", e))?;
 
-        // NEW-PRIV05: Always sanitize device-private fields & strip custom_phrases from outbound settings!
+        // NEW-PRIV05 + R31-16: Always sanitize ALL device-private AI/Sync/AppCompat fields & strip custom_phrases!
         let merged_settings = if req.include_settings {
             srv_settings_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<XingYuSettings>(s).ok())
                 .map(|mut s| {
-                    s.ai.enabled = false;
-                    s.ai.endpoint_url.clear();
-                    s.ai.api_token.clear();
-                    s.sync.server_url.clear();
-                    s.sync.allow_lan_http = false;
+                    s.ai = xingyu_core::settings::AiSettings::default();
+                    s.sync = xingyu_core::settings::SyncSettings::default();
                     s.app_compat = xingyu_core::settings::AppCompatSettings::default();
                     s.dict.custom_phrases.clear();
                     s
@@ -952,7 +1004,7 @@ async fn sync_exchange(
         };
 
         let return_userdb = if req.include_userdb
-            && (client_udb_needs_merged || srv_userdb_ts > req.userdb_updated_at_ms)
+            && (client_udb_needs_merged || server_userdb_scrubbed || srv_userdb_ts > clamped_udb_ts)
         {
             srv_userdb
         } else {
@@ -1073,6 +1125,271 @@ mod tests {
         assert_eq!(merged_map.get("星语"), Some(&5));
         assert_eq!(merged_map.get("测试"), Some(&3));
         assert!(remote_udb_ts > 2000);
+
+        // R31-16 + R31-17 + R31-18: Direct HTTP sync endpoint MUST strip E2EE/WebDAV secrets on
+        // ingest & response, reject invalid settings (`page_size=0`), and reject negative phrase timestamps!
+        async fn post_sync_raw(addr: std::net::SocketAddr, token: &str, body: &serde_json::Value) -> (u16, String) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let payload = body.to_string();
+            let req = format!(
+                "POST /v1/sync/exchange HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body_str = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            (status, body_str)
+        }
+        let mut secret_settings = XingYuSettings::default();
+        secret_settings.updated_at_ms = chrono::Utc::now().timestamp_millis() + 500;
+        secret_settings.sync.e2ee_passphrase = "super-secret-e2ee-pass".into();
+        secret_settings.sync.e2ee_webdav_username = "dav-user".into();
+        secret_settings.sync.e2ee_webdav_password = "dav-secret-password".into();
+        let (st_secret, body_raw) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": true,
+                "include_prefs": false,
+                "include_userdb": false,
+                "settings": secret_settings,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_secret, 200);
+        let body_secret: serde_json::Value = serde_json::from_str(&body_raw).unwrap();
+        assert_eq!(body_secret["settings"]["sync"]["e2ee_passphrase"], "", "R31-16: response must strip e2ee_passphrase");
+        assert_eq!(body_secret["settings"]["sync"]["e2ee_webdav_password"], "", "R31-16: response must strip webdav password");
+        {
+            let db = db_check.lock().unwrap();
+            let raw_db_s: String = db
+                .query_row("SELECT settings_json FROM users LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(!raw_db_s.contains("super-secret-e2ee-pass"), "R31-16: DB must not persist e2ee_passphrase");
+            assert!(!raw_db_s.contains("dav-secret-password"), "R31-16: DB must not persist webdav password");
+        }
+        let mut bad_ps = XingYuSettings::default();
+        bad_ps.updated_at_ms = chrono::Utc::now().timestamp_millis() + 900;
+        bad_ps.input.page_size = 0;
+        let (st_bad_ps, _) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": true,
+                "include_prefs": false,
+                "include_userdb": false,
+                "settings": bad_ps,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_bad_ps, 400, "R31-17: page_size=0 must return 400");
+        let (st_bad_phrase, _) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": true,
+                "include_userdb": false,
+                "custom_phrases": [{"abbr": "bad", "text": "非法", "rank": 1, "enabled": true, "updated_at_ms": -1}],
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_bad_phrase, 400, "R31-18: negative phrase timestamp must return 400");
+
+        // R32-15: Server userdb merge must drop sensitive/control keys (`user@example.com`, `a\tb`)
+        // AND clamp counts to `<= 50_000`!
+        let dirty_udb = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"user@example.com":999999,"a\tb":100,"合法词":999999}"#.as_bytes(),
+        );
+        let (st_udb, udb_body_raw) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": dirty_udb,
+                "userdb_updated_at_ms": chrono::Utc::now().timestamp_millis() + 1200
+            }),
+        )
+        .await;
+        assert_eq!(st_udb, 200);
+        let udb_resp: serde_json::Value = serde_json::from_str(&udb_body_raw).unwrap();
+        let ret_b64 = udb_resp["userdb_snapshot_b64"].as_str().unwrap();
+        let ret_raw = base64::engine::general_purpose::STANDARD.decode(ret_b64).unwrap();
+        let ret_map: std::collections::BTreeMap<String, u32> = serde_json::from_slice(&ret_raw).unwrap();
+        assert!(!ret_map.contains_key("user@example.com"), "R32-15: email must be filtered out");
+        assert!(!ret_map.contains_key("a\tb"), "R32-15: control char key must be filtered out");
+        assert_eq!(ret_map.get("合法词"), Some(&50_000), "R32-15: count must clamp to 50_000");
+
+        // R33-15: Legacy pre-existing dirty DB userdb snapshot is scrubbed even when client uploads `null`!
+        {
+            let db = db_check.lock().unwrap();
+            let legacy_dirty = base64::engine::general_purpose::STANDARD.encode(
+                r#"{"legacy@secret.com":777777,"保留词":888888}"#.as_bytes(),
+            );
+            db.execute("UPDATE users SET userdb_b64=?1, userdb_updated_at=?2", params![legacy_dirty, 9_999_999_999_999i64]).unwrap();
+        }
+        let (st_clean, clean_body_raw) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_clean, 200);
+        let clean_resp: serde_json::Value = serde_json::from_str(&clean_body_raw).unwrap();
+        let clean_b64 = clean_resp["userdb_snapshot_b64"].as_str().unwrap();
+        let clean_raw = base64::engine::general_purpose::STANDARD.decode(clean_b64).unwrap();
+        let clean_map: std::collections::BTreeMap<String, u32> = serde_json::from_slice(&clean_raw).unwrap();
+        assert!(!clean_map.contains_key("legacy@secret.com"), "R33-15: legacy email must be scrubbed on null upload");
+        assert_eq!(clean_map.get("保留词"), Some(&50_000), "R33-15: legacy count must be clamped to 50_000");
+
+        // R34-16: Scrubbed legacy snapshot MUST still be returned even when client sends a far-future
+        // unclamped `userdb_updated_at_ms` alongside `userdb_snapshot_b64: null`!
+        {
+            let db = db_check.lock().unwrap();
+            let legacy_dirty2 = base64::engine::general_purpose::STANDARD.encode(
+                r#"{"future@leak.com":900000,"稳健词":700000}"#.as_bytes(),
+            );
+            db.execute("UPDATE users SET userdb_b64=?1, userdb_updated_at=?2", params![legacy_dirty2, 1_700_000_000_000i64]).unwrap();
+        }
+        let (st_fut, fut_body_raw) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": chrono::Utc::now().timestamp_millis() + 999_999_999
+            }),
+        )
+        .await;
+        assert_eq!(st_fut, 200);
+        let fut_resp: serde_json::Value = serde_json::from_str(&fut_body_raw).unwrap();
+        let fut_b64 = fut_resp["userdb_snapshot_b64"].as_str().expect("R34-16: scrubbed snapshot must be returned");
+        let fut_raw = base64::engine::general_purpose::STANDARD.decode(fut_b64).unwrap();
+        let fut_map: std::collections::BTreeMap<String, u32> = serde_json::from_slice(&fut_raw).unwrap();
+        assert!(!fut_map.contains_key("future@leak.com"));
+        assert_eq!(fut_map.get("稳健词"), Some(&50_000));
+
+        // R34-15: Corrupt stored `userdb_b64` in DB must fail closed (HTTP 500) and preserve raw DB column untouched!
+        let corrupt_marker = "!!!NOT_VALID_BASE64_OR_JSON!!!";
+        {
+            let db = db_check.lock().unwrap();
+            db.execute("UPDATE users SET userdb_b64=?1", params![corrupt_marker]).unwrap();
+        }
+        let (st_corrupt, _) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_corrupt, 500, "R34-15: corrupt stored server userdb must fail closed with 500");
+        {
+            let db = db_check.lock().unwrap();
+            let preserved: String = db.query_row("SELECT userdb_b64 FROM users LIMIT 1", [], |r| r.get(0)).unwrap();
+            assert_eq!(preserved, corrupt_marker, "R34-15: corrupt stored userdb must NOT be overwritten with empty map!");
+        }
+
+        // R35-13: Duplicate-key userdb JSON must return 500 & preserve DB on stored snapshot, and 400 on client upload!
+        let dup_key_b64 = base64::engine::general_purpose::STANDARD.encode(r#"{"测试词":500,"测试词":1}"#.as_bytes());
+        {
+            let db = db_check.lock().unwrap();
+            db.execute("UPDATE users SET userdb_b64=?1", params![dup_key_b64]).unwrap();
+        }
+        let (st_dup_srv, _) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": null,
+                "userdb_updated_at_ms": 0
+            }),
+        )
+        .await;
+        assert_eq!(st_dup_srv, 500, "R35-13: duplicate-key stored userdb must return 500");
+        {
+            let db = db_check.lock().unwrap();
+            let preserved_dup: String = db.query_row("SELECT userdb_b64 FROM users LIMIT 1", [], |r| r.get(0)).unwrap();
+            assert_eq!(preserved_dup, dup_key_b64, "R35-13: duplicate-key stored snapshot must remain untouched");
+            db.execute("UPDATE users SET userdb_b64=NULL", []).unwrap();
+        }
+        let (st_dup_cli, _) = post_sync_raw(
+            addr,
+            &pc_sess.access_token,
+            &serde_json::json!({
+                "device_id": pc_sess.device_id,
+                "since_rev": 0,
+                "include_settings": false,
+                "include_prefs": false,
+                "include_userdb": true,
+                "settings": null,
+                "pref_deltas": [],
+                "userdb_snapshot_b64": dup_key_b64,
+                "userdb_updated_at_ms": chrono::Utc::now().timestamp_millis()
+            }),
+        )
+        .await;
+        assert_eq!(st_dup_cli, 400, "R35-13: duplicate-key client userdb upload must return 400");
 
         // App Store Guideline 5.1.1(v): permanent account deletion removes user, devices, & prefs and returns 401 (A35)
         client.delete_account(&pc_sess).await.unwrap();

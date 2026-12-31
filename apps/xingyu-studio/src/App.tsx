@@ -80,6 +80,7 @@ export default function App() {
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const settingsRef = useRef<XingYuSettings | null>(null);
   const lastCommittedSettingsRef = useRef<XingYuSettings | null>(null);
+  const lastCommittedAuthRevRef = useRef<number>(0);
   const saveTimerRef = useRef<number | null>(null);
   const settingsSeqRef = useRef<number>(0);
   const prefsSeqRef = useRef<number>(0);
@@ -96,18 +97,68 @@ export default function App() {
   const [migratingLegacy, setMigratingLegacy] = useState<boolean>(false);
   const [lastReloadFailed, setLastReloadFailed] = useState<boolean>(false);
   const [unresolvedOpError, setUnresolvedOpError] = useState<string | null>(null);
+  // R4-30: Incremented strictly AFTER backend `patchSettings` completes (never a fixed timer!)
+  const [syncSaveVersion, setSyncSaveVersion] = useState<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const pendingPatchRef = useRef<Record<string, unknown>>({});
   const failedPatchRef = useRef<Record<string, unknown>>({});
+  const pendingAuthBumpRef = useRef<boolean>(false);
+  const failedAuthBumpRef = useRef<boolean>(false);
   const inFlightPatchesRef = useRef<Map<number, Record<string, unknown>>>(new Map());
   const nextInFlightPatchIdRef = useRef<number>(0);
   const unresolvedOpErrorRef = useRef<string | null>(null);
   const activeSaveErrorCountRef = useRef<number>(0);
 
-  // BAR03-C: Treat `skin_overrides` as whole-object replacement so clearing `{}` never merges over stale keys
+  // BAR03-C + R4-22 + R9-04: Treat `skin_overrides` as whole-object replacement, preserve the EARLIEST
+  // `__custom_phrases_baseline` AND earliest `__webdav_cred_guard` baseline (`expected_url`/`expected_username`)
+  // while OR-combining `sets_url`/`sets_username` when coalescing failed patches with newer queued patches!
   const mergePlainPatch = (target: Record<string, unknown>, src: Record<string, unknown>) => {
     for (const [k, v] of Object.entries(src)) {
-      if (k === "skin_overrides") {
+      if (k === "__custom_phrases_baseline") {
+        if (!(k in target)) {
+          target[k] = v;
+        }
+      } else if (k === "__webdav_cred_guard" && v !== null && typeof v === "object") {
+        const nextG = v as {
+          expected_url?: string;
+          expected_username?: string;
+          sets_url?: boolean;
+          sets_username?: boolean;
+        };
+        const prevG = target[k] as
+          | {
+              expected_url?: string;
+              expected_username?: string;
+              sets_url?: boolean;
+              sets_username?: boolean;
+            }
+          | undefined;
+        const srcSync =
+          src.sync !== null && typeof src.sync === "object"
+            ? (src.sync as Record<string, unknown>)
+            : null;
+        const srcSetsUrl = Boolean(nextG.sets_url || (srcSync && "e2ee_webdav_url" in srcSync));
+        const srcSetsUser = Boolean(nextG.sets_username || (srcSync && "e2ee_webdav_username" in srcSync));
+        if (prevG && typeof prevG === "object") {
+          target[k] = {
+            expected_url: srcSetsUrl
+              ? (nextG.expected_url ?? prevG.expected_url ?? "")
+              : (prevG.expected_url ?? nextG.expected_url ?? ""),
+            expected_username: srcSetsUser
+              ? (nextG.expected_username ?? prevG.expected_username ?? "")
+              : (prevG.expected_username ?? nextG.expected_username ?? ""),
+            sets_url: Boolean(prevG.sets_url || srcSetsUrl),
+            sets_username: Boolean(prevG.sets_username || srcSetsUser),
+          };
+        } else {
+          target[k] = {
+            expected_url: nextG.expected_url ?? "",
+            expected_username: nextG.expected_username ?? "",
+            sets_url: srcSetsUrl,
+            sets_username: srcSetsUser,
+          };
+        }
+      } else if (k === "skin_overrides") {
         target[k] = v;
       } else if (
         v !== null &&
@@ -122,6 +173,65 @@ export default function App() {
         target[k] = v;
       }
     }
+    // R11-01: When a standalone `e2ee_webdav_url` or `e2ee_webdav_username` edit merges onto an existing
+    // `__webdav_cred_guard` (e.g. failed password patch followed by same-origin URL `/one -> /two`), advance
+    // the guard's `expected_url` / `expected_username` and `sets_*` flags to the merged payload's new value!
+    const tgtGuard = target.__webdav_cred_guard as
+      | {
+          expected_url?: string;
+          expected_username?: string;
+          sets_url?: boolean;
+          sets_username?: boolean;
+        }
+      | undefined;
+    const srcSyncObj =
+      src.sync !== null && typeof src.sync === "object"
+        ? (src.sync as Record<string, unknown>)
+        : null;
+    if (tgtGuard && typeof tgtGuard === "object" && srcSyncObj) {
+      if ("e2ee_webdav_url" in srcSyncObj) {
+        tgtGuard.expected_url = String(srcSyncObj.e2ee_webdav_url ?? "");
+        tgtGuard.sets_url = true;
+      }
+      if ("e2ee_webdav_username" in srcSyncObj) {
+        tgtGuard.expected_username = String(srcSyncObj.e2ee_webdav_username ?? "");
+        tgtGuard.sets_username = true;
+      }
+    }
+  };
+
+  // R9-04 + R11-01: Recompute `__webdav_cred_guard` flags & explicit URL/username targets from the FINAL
+  // merged `sync` payload right before dispatch. Drop guard if final payload touches neither username nor
+  // password (so standalone URL switches are never blocked by stale usernames on the previous host!).
+  const finalizeOutgoingPatch = (payload: Record<string, unknown>) => {
+    const g = payload.__webdav_cred_guard as
+      | {
+          expected_url?: string;
+          expected_username?: string;
+          sets_url?: boolean;
+          sets_username?: boolean;
+        }
+      | undefined;
+    if (!g || typeof g !== "object") return;
+    const syncObj =
+      payload.sync !== null && typeof payload.sync === "object"
+        ? (payload.sync as Record<string, unknown>)
+        : null;
+    const touchesCreds = Boolean(
+      syncObj && ("e2ee_webdav_username" in syncObj || "e2ee_webdav_password" in syncObj)
+    );
+    if (!touchesCreds) {
+      delete payload.__webdav_cred_guard;
+      return;
+    }
+    const setsUrl = Boolean(syncObj && "e2ee_webdav_url" in syncObj);
+    const setsUser = Boolean(syncObj && "e2ee_webdav_username" in syncObj);
+    payload.__webdav_cred_guard = {
+      expected_url: setsUrl ? String(syncObj?.e2ee_webdav_url ?? "") : (g.expected_url ?? ""),
+      expected_username: setsUser ? String(syncObj?.e2ee_webdav_username ?? "") : (g.expected_username ?? ""),
+      sets_url: setsUrl,
+      sets_username: setsUser,
+    };
   };
 
   // BAR03-H: Overlay ALL uncommitted edits (failed -> queued in-flight -> debounced pending) on top of an
@@ -137,6 +247,8 @@ export default function App() {
       mergePlainPatch(cloned, p);
     }
     if (hasPending) mergePlainPatch(cloned, pendingPatchRef.current);
+    delete cloned.__custom_phrases_baseline;
+    delete cloned.__webdav_cred_guard;
     return cloned as unknown as XingYuSettings;
   };
 
@@ -160,8 +272,11 @@ export default function App() {
 
   const reportSaveToast = useCallback(
     (baseOkMsg: string | null, reloadStatus: ReloadStatus) => {
-      updateLastReloadFailed(reloadStatus === "failed");
-      if (reloadStatus === "failed") {
+      updateLastReloadFailed(reloadStatus === "failed" || reloadStatus === "dict_reload_failed");
+      if (reloadStatus === "dict_reload_failed") {
+        const prefix = baseOkMsg ? `${baseOkMsg}（配置已提交保存）` : "配置已提交保存";
+        showToast(`${prefix}，但扩展词库热重载失败（词库文件可能损坏或超限），请前往词库页检查并重试`, true, 6500);
+      } else if (reloadStatus === "failed") {
         const prefix = baseOkMsg ? `${baseOkMsg}（已保存至本地）` : "配置已保存至本地";
         showToast(`${prefix}，但通知运行中的星语服务热重载失败，请点击热刷新或重启服务后生效`, true, 6000);
       } else if (reloadStatus === "not_running") {
@@ -189,6 +304,7 @@ export default function App() {
         setBootstrapStale(false);
         setBootError(null);
         lastCommittedSettingsRef.current = data.settings;
+        lastCommittedAuthRevRef.current = data.e2ee_auth_rev;
         settingsRef.current = data.settings;
         setBoot(data);
       } catch (err) {
@@ -218,6 +334,7 @@ export default function App() {
       if (
         switchingAccountRef.current ||
         saveTimerRef.current !== null ||
+        inFlightPatchesRef.current.size > 0 ||
         Object.keys(pendingPatchRef.current).length > 0 ||
         Object.keys(failedPatchRef.current).length > 0
       ) {
@@ -230,6 +347,7 @@ export default function App() {
         if (
           switchingAccountRef.current ||
           saveTimerRef.current !== null ||
+          inFlightPatchesRef.current.size > 0 ||
           Object.keys(pendingPatchRef.current).length > 0 ||
           Object.keys(failedPatchRef.current).length > 0 ||
           epoch !== accountEpochRef.current ||
@@ -244,8 +362,9 @@ export default function App() {
             bootstrapStaleRef.current = false;
             setBootstrapStale(false);
             setBootError(null);
-            // BAR03-H: Keep lastCommittedSettingsRef synchronized on focus refresh!
+            // BAR03-H: Keep lastCommittedSettingsRef & lastCommittedAuthRevRef synchronized on focus refresh!
             lastCommittedSettingsRef.current = data.settings;
+            lastCommittedAuthRevRef.current = data.e2ee_auth_rev;
             settingsRef.current = data.settings;
             setBoot(data);
           }
@@ -280,6 +399,8 @@ export default function App() {
       }
       const pendingToFlush = pendingPatchRef.current;
       pendingPatchRef.current = {};
+      const pendingAuthBump = pendingAuthBumpRef.current;
+      pendingAuthBumpRef.current = false;
       const patchId = ++nextInFlightPatchIdRef.current;
       if (Object.keys(pendingToFlush).length > 0) {
         inFlightPatchesRef.current.set(patchId, pendingToFlush);
@@ -291,22 +412,38 @@ export default function App() {
       const flushTask = saveChainRef.current.then(async () => {
         if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
           inFlightPatchesRef.current.delete(patchId);
+          // R2-37: Explicitly mark skipped flush as failed so dependent E2EE operations NEVER run on stale config!
+          resultBox.ok = false;
           return;
         }
         const effectiveFlush: Record<string, unknown> = {};
         mergePlainPatch(effectiveFlush, failedPatchRef.current);
         mergePlainPatch(effectiveFlush, pendingToFlush);
         failedPatchRef.current = {};
-        if (Object.keys(effectiveFlush).length === 0) {
+        const mustBumpAuth = pendingAuthBump || failedAuthBumpRef.current;
+        failedAuthBumpRef.current = false;
+        if (Object.keys(effectiveFlush).length === 0 && !mustBumpAuth) {
           inFlightPatchesRef.current.delete(patchId);
           return;
         }
         try {
+          if (mustBumpAuth) {
+            await api.bumpE2eeAuthRev();
+          }
+          if (Object.keys(effectiveFlush).length === 0) {
+            inFlightPatchesRef.current.delete(patchId);
+            return;
+          }
+          finalizeOutgoingPatch(effectiveFlush);
           const flushed = await api.patchSettings(effectiveFlush);
           inFlightPatchesRef.current.delete(patchId);
           resultBox.reloadStatus = flushed.reload_status;
           if (epoch === accountEpochRef.current) {
             lastCommittedSettingsRef.current = flushed.data;
+            if (typeof flushed.e2ee_auth_rev === "number") {
+              lastCommittedAuthRevRef.current = flushed.e2ee_auth_rev;
+            }
+            setSyncSaveVersion((v) => v + 1);
             updateLastReloadFailed(flushed.reload_status === "failed");
             if (opts?.updateUi !== false) {
               const nextUi = overlayUncommittedEdits(flushed.data);
@@ -331,6 +468,9 @@ export default function App() {
           mergePlainPatch(restored, effectiveFlush);
           mergePlainPatch(restored, failedPatchRef.current);
           failedPatchRef.current = restored;
+          if (mustBumpAuth) {
+            failedAuthBumpRef.current = true;
+          }
           activeSaveErrorCountRef.current += 1;
           resultBox.ok = false;
           if (epoch === accountEpochRef.current) {
@@ -394,6 +534,7 @@ export default function App() {
       bootstrapStaleRef.current = false;
       setBootstrapStale(false);
       lastCommittedSettingsRef.current = outcome.bootstrap.settings;
+      lastCommittedAuthRevRef.current = outcome.bootstrap.e2ee_auth_rev;
       settingsRef.current = outcome.bootstrap.settings;
       setBoot(outcome.bootstrap);
       if (outcome.reload_warning) {
@@ -415,6 +556,7 @@ export default function App() {
         bootstrapStaleRef.current = false;
         setBootstrapStale(false);
         lastCommittedSettingsRef.current = refreshed.settings;
+        lastCommittedAuthRevRef.current = refreshed.e2ee_auth_rev;
         settingsRef.current = refreshed.settings;
         setBoot(refreshed);
       } catch {
@@ -432,7 +574,8 @@ export default function App() {
       patchObj: Record<string, unknown>,
       updater: (prev: XingYuSettings) => XingYuSettings,
       immediate = false,
-      progressMsg?: { start: string; done: string }
+      progressMsg?: { start: string; done: string },
+      bumpAuthRev = false
     ) => {
       if (switchingAccountRef.current || bootstrapStaleRef.current) {
         if (bootstrapStaleRef.current) {
@@ -446,6 +589,9 @@ export default function App() {
       settingsRef.current = nextSnapshot;
       setBoot((prev) => (prev ? { ...prev, settings: nextSnapshot } : prev));
       mergePlainPatch(pendingPatchRef.current, patchObj);
+      if (bumpAuthRev) {
+        pendingAuthBumpRef.current = true;
+      }
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -457,18 +603,22 @@ export default function App() {
         saveTimerRef.current = null;
         const queuedPatch = pendingPatchRef.current;
         pendingPatchRef.current = {};
-        if (Object.keys(queuedPatch).length === 0) return;
+        const queuedAuthBump = pendingAuthBumpRef.current;
+        pendingAuthBumpRef.current = false;
+        if (Object.keys(queuedPatch).length === 0 && !queuedAuthBump) return;
         if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
           return;
         }
         const patchId = ++nextInFlightPatchIdRef.current;
-        inFlightPatchesRef.current.set(patchId, queuedPatch);
+        if (Object.keys(queuedPatch).length > 0) {
+          inFlightPatchesRef.current.set(patchId, queuedPatch);
+        }
         if (progressMsg) {
           showToast(progressMsg.start, false, 20000);
         }
         saveChainRef.current = saveChainRef.current.then(async () => {
-          // APP01-D: Already-accepted saves MUST run to completion and merge failedPatchRef AT EXECUTION TIME
-          // so newer field edits cleanly supersede earlier failed keys instead of leaving stale retries behind!
+          // APP01-D + R7-04: Already-accepted saves run in strict FIFO order on saveChainRef;
+          // auth version bump and settings persistence share the same chain so flushPendingForE2ee never races!
           if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) {
             inFlightPatchesRef.current.delete(patchId);
             return;
@@ -477,11 +627,25 @@ export default function App() {
           mergePlainPatch(effectivePayload, failedPatchRef.current);
           mergePlainPatch(effectivePayload, queuedPatch);
           failedPatchRef.current = {};
+          const mustBumpAuth = queuedAuthBump || failedAuthBumpRef.current;
+          failedAuthBumpRef.current = false;
           try {
+            if (mustBumpAuth) {
+              await api.bumpE2eeAuthRev();
+            }
+            if (Object.keys(effectivePayload).length === 0) {
+              inFlightPatchesRef.current.delete(patchId);
+              return;
+            }
+            finalizeOutgoingPatch(effectivePayload);
             const res = await api.patchSettings(effectivePayload);
             inFlightPatchesRef.current.delete(patchId);
             if (epoch === accountEpochRef.current) {
               lastCommittedSettingsRef.current = res.data;
+              if (typeof res.e2ee_auth_rev === "number") {
+                lastCommittedAuthRevRef.current = res.e2ee_auth_rev;
+              }
+              setSyncSaveVersion((v) => v + 1);
               const nextUi = overlayUncommittedEdits(res.data);
               settingsRef.current = nextUi;
               setBoot((prev) =>
@@ -493,11 +657,14 @@ export default function App() {
             }
           } catch (err) {
             inFlightPatchesRef.current.delete(patchId);
-            // APP01-D: Retain merged failed payload (with any newer failed keys winning) for next retry/migration!
+            // APP01-D + R7-04: Retain merged failed payload & failed auth-bump flag for next retry/barrier!
             const restored: Record<string, unknown> = {};
             mergePlainPatch(restored, effectivePayload);
             mergePlainPatch(restored, failedPatchRef.current);
             failedPatchRef.current = restored;
+            if (mustBumpAuth) {
+              failedAuthBumpRef.current = true;
+            }
             activeSaveErrorCountRef.current += 1;
             if (epoch === accountEpochRef.current) {
               showToast(`保存设置失败: ${err}`, true);
@@ -548,6 +715,358 @@ export default function App() {
   const patchCompat = (patch: Partial<AppCompatSettings>) =>
     commitPatch({ app_compat: patch }, (s) => ({ ...s, app_compat: { ...s.app_compat, ...patch } }), true);
 
+  const patchSync = (patch: Partial<import("./types").SyncSettings>) => {
+    // R5-03 + R6-01 + R7-04 + R8-02: Synchronously register pending patch & auth-bump into the SAME saveChainRef
+    // AND bind expected WebDAV origin/username whenever saving WebDAV credentials so another window's URL
+    // change A->B can NEVER bind A's password onto B!
+    const touchesAuth =
+      "e2ee_mode" in patch ||
+      "e2ee_passphrase" in patch ||
+      "e2ee_folder_path" in patch ||
+      "e2ee_webdav_url" in patch ||
+      "e2ee_webdav_username" in patch ||
+      "e2ee_webdav_password" in patch ||
+      "e2ee_lan_peer_url" in patch ||
+      "allow_lan_http" in patch ||
+      "allow_webdav_lan_http" in patch ||
+      "e2ee_sync_settings" in patch ||
+      "e2ee_sync_prefs" in patch ||
+      "e2ee_sync_userdb" in patch;
+    const payload: Record<string, unknown> = { sync: patch };
+    if (
+      "e2ee_webdav_url" in patch ||
+      "e2ee_webdav_username" in patch ||
+      "e2ee_webdav_password" in patch
+    ) {
+      // R9-04 + R10-03 + R11-01: Capture the user's visible own-window WebDAV target/username intent at edit time
+      // (including standalone URL changes so merging onto a failed password patch advances `expected_url` cleanly!).
+      // Note: When changing ONLY URL (`!("e2ee_webdav_username" in patch || "e2ee_webdav_password" in patch)`),
+      // only attach guard if this window already has uncommitted/failed/in-flight credential edits OR same-origin
+      // credentials exist; otherwise `sets_url: true` + `sets_username: true` avoids blocking cross-origin URL switches!
+      const curSync = settingsRef.current?.sync;
+      payload.__webdav_cred_guard = {
+        expected_url: ("e2ee_webdav_url" in patch ? patch.e2ee_webdav_url : curSync?.e2ee_webdav_url) ?? "",
+        expected_username:
+          ("e2ee_webdav_username" in patch ? patch.e2ee_webdav_username : curSync?.e2ee_webdav_username) ?? "",
+        sets_url: "e2ee_webdav_url" in patch,
+        sets_username: "e2ee_webdav_username" in patch,
+      };
+    }
+    commitPatch(
+      payload,
+      (s) => ({ ...s, sync: { ...s.sync, ...patch } }),
+      touchesAuth,
+      undefined,
+      touchesAuth
+    );
+  };
+
+  // UI01 + R2-37 + R7-04 + R8-01: Wait until saveChainRef reaches quiescence AND confirm ZERO in-flight,
+  // pending, or failed patches/auth-bumps remain before releasing E2EE sync / WebDAV / LAN actions!
+  const flushPendingForE2ee = async (epoch: number): Promise<boolean> => {
+    if (bootstrapStaleRef.current || epoch !== accountEpochRef.current) {
+      return false;
+    }
+    const flushed = await enqueueFlushUncommitted(epoch, {
+      updateUi: false,
+      emitReloadToast: false,
+      showErrorToast: true,
+      errorPrefix: "保存同步配置失败",
+    });
+    for (let guard = 0; guard < 16; guard++) {
+      const chainSnapshot = saveChainRef.current;
+      await chainSnapshot.catch(() => {});
+      if (
+        saveChainRef.current === chainSnapshot &&
+        inFlightPatchesRef.current.size === 0 &&
+        Object.keys(pendingPatchRef.current).length === 0 &&
+        !pendingAuthBumpRef.current
+      ) {
+        break;
+      }
+      if (Object.keys(pendingPatchRef.current).length > 0 || pendingAuthBumpRef.current) {
+        const nextFlush = await enqueueFlushUncommitted(epoch, {
+          updateUi: false,
+          emitReloadToast: false,
+          showErrorToast: true,
+          errorPrefix: "保存同步配置失败",
+        });
+        if (!nextFlush.ok) return false;
+      }
+    }
+    if (
+      !flushed.ok ||
+      bootstrapStaleRef.current ||
+      epoch !== accountEpochRef.current ||
+      failedAuthBumpRef.current ||
+      pendingAuthBumpRef.current ||
+      inFlightPatchesRef.current.size > 0 ||
+      Object.keys(failedPatchRef.current).length > 0 ||
+      Object.keys(pendingPatchRef.current).length > 0
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  // R9-03: Serialize cross-window mismatch bootstrap refresh strictly through `saveChainRef` and gate
+  // by `settingsSeqRef` & `prefsSeqRef` so a late refresh NEVER overwrites newer committed saves!
+  const scheduleMismatchBootstrapRefresh = (epoch: number) => {
+    const sSeq = settingsSeqRef.current;
+    const pSeq = prefsSeqRef.current;
+    const task = saveChainRef.current.then(async () => {
+      if (
+        switchingAccountRef.current ||
+        epoch !== accountEpochRef.current ||
+        sSeq !== settingsSeqRef.current ||
+        pSeq !== prefsSeqRef.current ||
+        Object.keys(pendingPatchRef.current).length > 0 ||
+        Object.keys(failedPatchRef.current).length > 0
+      ) {
+        return;
+      }
+      try {
+        const fresh = await api.getBootstrap();
+        if (
+          epoch !== accountEpochRef.current ||
+          sSeq !== settingsSeqRef.current ||
+          pSeq !== prefsSeqRef.current
+        ) {
+          return;
+        }
+        lastCommittedSettingsRef.current = fresh.settings;
+        lastCommittedAuthRevRef.current = fresh.e2ee_auth_rev;
+        const nextUi = overlayUncommittedEdits(fresh.settings);
+        settingsRef.current = nextUi;
+        setBoot((prev) => (prev ? { ...prev, settings: nextUi, prefs: fresh.prefs } : prev));
+      } catch {
+        /* keep error toast visible */
+      }
+    });
+    saveChainRef.current = task.catch(() => {});
+  };
+
+  const handleTestE2eeWebdav = async () => {
+    const epoch = accountEpochRef.current;
+    // R9-01: Capture user-confirmed UI target, credentials & consent BEFORE the first `await` so a queued
+    // focus refresh that swaps A -> B while flushing can NEVER redirect this click to B!
+    const clicked = settingsRef.current;
+    if (!clicked) {
+      throw new Error("当前配置未就绪，已取消检测");
+    }
+    const clickedUrl = (clicked.sync.e2ee_webdav_url ?? "").trim();
+    const clickedUser = (clicked.sync.e2ee_webdav_username ?? "").trim();
+    const clickedPass = clicked.sync.e2ee_webdav_password ?? "";
+    const clickedAllowHttp = clicked.sync.allow_webdav_lan_http ?? false;
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("保存 WebDAV 配置失败或账号已切换，已取消检测以防使用旧凭据");
+    }
+    const cur = lastCommittedSettingsRef.current ?? settingsRef.current;
+    if (!cur) {
+      throw new Error("当前配置未就绪，已取消检测");
+    }
+    if (
+      (cur.sync.e2ee_webdav_url ?? "").trim() !== clickedUrl ||
+      (cur.sync.e2ee_webdav_username ?? "").trim() !== clickedUser ||
+      (cur.sync.e2ee_webdav_password ?? "") !== clickedPass ||
+      (cur.sync.allow_webdav_lan_http ?? false) !== clickedAllowHttp
+    ) {
+      throw new Error("检测到点击后 WebDAV 配置已发生变更，已取消检测，请确认最新配置后重试");
+    }
+    try {
+      return await api.testE2eeWebdav({
+        url: clickedUrl,
+        username: clickedUser,
+        allow_webdav_lan_http: clickedAllowHttp,
+        updated_at_ms: cur.updated_at_ms,
+        auth_rev: lastCommittedAuthRevRef.current,
+      });
+    } catch (err) {
+      if (epoch === accountEpochRef.current && String(err).includes("其他窗口")) {
+        scheduleMismatchBootstrapRefresh(epoch);
+      }
+      throw err;
+    }
+  };
+
+  const handleToggleLanE2eeRelay = async (currentlyRunning: boolean) => {
+    if (currentlyRunning) {
+      return api.stopLanE2eeRelay();
+    }
+    const epoch = accountEpochRef.current;
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("保存局域网中继配置失败或账号已切换，已取消启动以防使用旧口令");
+    }
+    return api.startLanE2eeRelay();
+  };
+
+  const handleE2eeSyncNow = async (silent = false) => {
+    const epoch = accountEpochRef.current;
+    // R9-01: Capture user-confirmed UI mode, target, credentials, HTTP consent & scopes BEFORE the first `await`!
+    const clicked = settingsRef.current;
+    if (!clicked) return;
+    const clickedMode = (clicked.sync.e2ee_mode ?? "off").trim().toLowerCase();
+    const clickedTarget = (
+      clickedMode === "folder"
+        ? (clicked.sync.e2ee_folder_path ?? "")
+        : clickedMode === "webdav"
+          ? (clicked.sync.e2ee_webdav_url ?? "")
+          : clickedMode === "lan"
+            ? (clicked.sync.e2ee_lan_peer_url ?? "")
+            : ""
+    ).trim();
+    const clickedAllowHttp =
+      clickedMode === "webdav"
+        ? (clicked.sync.allow_webdav_lan_http ?? false)
+        : clickedMode === "lan"
+          ? (clicked.sync.allow_lan_http ?? false)
+          : false;
+    const clickedUser = (clicked.sync.e2ee_webdav_username ?? "").trim();
+    const clickedDavPass = clicked.sync.e2ee_webdav_password ?? "";
+    const clickedPassphrase = clicked.sync.e2ee_passphrase ?? "";
+    const clickedSyncSettings = clicked.sync.e2ee_sync_settings ?? true;
+    const clickedSyncPrefs = clicked.sync.e2ee_sync_prefs ?? true;
+    const clickedSyncUserdb = clicked.sync.e2ee_sync_userdb ?? true;
+
+    if (!(await flushPendingForE2ee(epoch))) {
+      if (!silent) {
+        showToast("保存同步配置失败或账号已切换，已中止同步以防使用旧配置", true, 6000);
+      }
+      return;
+    }
+    // R8-03 + R9-01 + R9-02: Verify post-flush committed snapshot still matches the click-time UI snapshot
+    // AND bind durable `auth_rev` so password-only cross-window rotations are rejected inside `settings.lock`!
+    const cur = lastCommittedSettingsRef.current ?? settingsRef.current;
+    if (!cur) return;
+    const mode = (cur.sync.e2ee_mode ?? "off").trim().toLowerCase();
+    const target = (
+      mode === "folder"
+        ? (cur.sync.e2ee_folder_path ?? "")
+        : mode === "webdav"
+          ? (cur.sync.e2ee_webdav_url ?? "")
+          : mode === "lan"
+            ? (cur.sync.e2ee_lan_peer_url ?? "")
+            : ""
+    ).trim();
+    const allowHttp =
+      mode === "webdav"
+        ? (cur.sync.allow_webdav_lan_http ?? false)
+        : mode === "lan"
+          ? (cur.sync.allow_lan_http ?? false)
+          : false;
+    if (
+      mode !== clickedMode ||
+      target !== clickedTarget ||
+      allowHttp !== clickedAllowHttp ||
+      (cur.sync.e2ee_webdav_username ?? "").trim() !== clickedUser ||
+      (cur.sync.e2ee_webdav_password ?? "") !== clickedDavPass ||
+      (cur.sync.e2ee_passphrase ?? "") !== clickedPassphrase ||
+      (cur.sync.e2ee_sync_settings ?? true) !== clickedSyncSettings ||
+      (cur.sync.e2ee_sync_prefs ?? true) !== clickedSyncPrefs ||
+      (cur.sync.e2ee_sync_userdb ?? true) !== clickedSyncUserdb
+    ) {
+      if (!silent) {
+        showToast("检测到点击后同步目标、凭据或范围已变更，已取消本次同步，请确认页面后重试", true, 6000);
+      }
+      return;
+    }
+    // R5-09: Capture settings & prefs operation sequence numbers BEFORE sync so concurrent saves
+    // completed while waiting for service reload are NEVER overwritten by an earlier sync response!
+    const preSettingsSeq = settingsSeqRef.current;
+    const prePrefsSeq = prefsSeqRef.current;
+    try {
+      const res = await api.e2eeSyncNow({
+        mode,
+        target,
+        webdav_username: clickedUser,
+        allow_http: allowHttp,
+        sync_settings: clickedSyncSettings,
+        sync_prefs: clickedSyncPrefs,
+        sync_userdb: clickedSyncUserdb,
+        updated_at_ms: cur.updated_at_ms,
+        auth_rev: lastCommittedAuthRevRef.current,
+      });
+      const [rep, nextSettings, nextPrefs] = res.data;
+      if (epoch === accountEpochRef.current) {
+        const settingsMoved = settingsSeqRef.current !== preSettingsSeq;
+        const prefsMoved = prefsSeqRef.current !== prePrefsSeq;
+        // R6-10: Advance settings/prefs sequence numbers on sync commit so any in-flight focus refresh
+        // that read pre-sync bootstrap is strictly discarded, AND serialize applying the result inside saveChainRef!
+        ++settingsSeqRef.current;
+        ++prefsSeqRef.current;
+        const appliedSettingsSeq = settingsSeqRef.current;
+        const appliedPrefsSeq = prefsSeqRef.current;
+        const task = saveChainRef.current.then(async () => {
+          if (epoch !== accountEpochRef.current) return;
+          if (
+            settingsMoved ||
+            prefsMoved ||
+            settingsSeqRef.current !== appliedSettingsSeq ||
+            prefsSeqRef.current !== appliedPrefsSeq
+          ) {
+            try {
+              const fresh = await api.getBootstrap();
+              if (
+                epoch !== accountEpochRef.current ||
+                settingsSeqRef.current !== appliedSettingsSeq ||
+                prefsSeqRef.current !== appliedPrefsSeq
+              ) {
+                return;
+              }
+              lastCommittedSettingsRef.current = fresh.settings;
+              lastCommittedAuthRevRef.current = fresh.e2ee_auth_rev;
+              const nextUi = overlayUncommittedEdits(fresh.settings);
+              settingsRef.current = nextUi;
+              setBoot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      settings: nextUi,
+                      prefs: fresh.prefs,
+                      server_running: serverRunningFromReload(res.reload_status),
+                    }
+                  : prev
+              );
+            } catch {
+              /* keep live UI state */
+            }
+          } else {
+            // R3-28: Preserve any uncommitted/in-flight/failed UI edits made while E2EE sync was running!
+            lastCommittedSettingsRef.current = nextSettings;
+            if (typeof res.e2ee_auth_rev === "number") {
+              lastCommittedAuthRevRef.current = res.e2ee_auth_rev;
+            }
+            const nextUi = overlayUncommittedEdits(nextSettings);
+            settingsRef.current = nextUi;
+            setBoot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    settings: nextUi,
+                    prefs: nextPrefs,
+                    server_running: serverRunningFromReload(res.reload_status),
+                  }
+                : prev
+            );
+          }
+        });
+        saveChainRef.current = task.catch(() => {});
+        await task;
+        if (!silent && epoch === accountEpochRef.current) {
+          reportSaveToast(rep.message, res.reload_status);
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        showToast(`E2EE 同步失败: ${err}`, true, 6000);
+      }
+      // R8-03 + R9-03: Serialize cross-window mismatch refresh through `saveChainRef` gated by seq!
+      if (epoch === accountEpochRef.current && String(err).includes("其他窗口")) {
+        scheduleMismatchBootstrapRefresh(epoch);
+      }
+    }
+  };
+
   const patchAppearance = (patch: Partial<AppearanceSettings>) =>
     commitPatch({ appearance: patch }, (s) => ({ ...s, appearance: { ...s.appearance, ...patch } }));
 
@@ -567,8 +1086,18 @@ export default function App() {
   const patchHotkeys = (patch: Partial<HotkeySettings>) =>
     commitPatch({ hotkeys: patch }, (s) => ({ ...s, hotkeys: { ...s.hotkeys, ...patch } }));
 
-  const patchDict = (patch: Partial<DictSettings>) =>
-    commitPatch({ dict: patch }, (s) => ({ ...s, dict: { ...s.dict, ...patch } }), true);
+  const patchDict = (patch: Partial<DictSettings>) => {
+    // R3-16 + R4-22: Capture the REAL pre-edit optimistic snapshot (not stale committed ref!) so rapid
+    // Add-then-Delete before the first IPC returns sends `[P]` as delete baseline instead of `[]`!
+    const wirePatch: Record<string, unknown> = { dict: patch };
+    if ("custom_phrases" in patch) {
+      wirePatch.__custom_phrases_baseline =
+        settingsRef.current?.dict.custom_phrases ??
+        lastCommittedSettingsRef.current?.dict.custom_phrases ??
+        [];
+    }
+    commitPatch(wirePatch, (s) => ({ ...s, dict: { ...s.dict, ...patch } }), true);
+  };
 
   const patchAdvanced = (patch: Partial<AdvancedSettings>) =>
     commitPatch({ advanced: patch }, (s) => ({ ...s, advanced: { ...s.advanced, ...patch } }), true);
@@ -608,6 +1137,9 @@ export default function App() {
         const res = await api.resetDefaultSettings();
         if (epoch !== accountEpochRef.current) return;
         lastCommittedSettingsRef.current = res.data;
+        if (typeof res.e2ee_auth_rev === "number") {
+          lastCommittedAuthRevRef.current = res.e2ee_auth_rev;
+        }
         // BAR03-H: Overlay ALL post-reset uncommitted edits (queued in-flight + debounced pending + failed)
         // on top of the freshly reset settings so neither queued edits nor reset defaults are ever lost!
         const nextUi = overlayUncommittedEdits(res.data);
@@ -957,6 +1489,7 @@ export default function App() {
   const handleImportBackup = async (replaceSettings: boolean) => {
     if (switchingAccountRef.current || bootstrapStaleRef.current) return;
     const epoch = accountEpochRef.current;
+    ++settingsSeqRef.current;
     ++prefsSeqRef.current;
     const task = saveChainRef.current.then(async () => {
       if (epoch !== accountEpochRef.current || bootstrapStaleRef.current) return;
@@ -965,11 +1498,19 @@ export default function App() {
         if (!res) return;
         const [rep, nextSettings, nextPrefs] = res.data;
         if (epoch !== accountEpochRef.current) return;
+        // R10-02: Synchronize ALL 3 refs (`lastCommittedSettingsRef`, `lastCommittedAuthRevRef`, `settingsRef`)
+        // AND re-overlay any uncommitted edits so subsequent WebDAV/E2EE actions bind the freshly imported state!
+        lastCommittedSettingsRef.current = nextSettings;
+        if (typeof res.e2ee_auth_rev === "number") {
+          lastCommittedAuthRevRef.current = res.e2ee_auth_rev;
+        }
+        const nextUi = overlayUncommittedEdits(nextSettings);
+        settingsRef.current = nextUi;
         setBoot((prev) =>
           prev
             ? {
                 ...prev,
-                settings: nextSettings,
+                settings: nextUi,
                 prefs: nextPrefs,
                 server_running: serverRunningFromReload(res.reload_status),
               }
@@ -1046,6 +1587,7 @@ export default function App() {
         unresolvedOpErrorRef.current = null;
         setUnresolvedOpError(null);
         lastCommittedSettingsRef.current = fresh.settings;
+        lastCommittedAuthRevRef.current = fresh.e2ee_auth_rev;
         settingsRef.current = fresh.settings;
         setBoot(fresh);
         bootstrapStaleRef.current = false;
@@ -1412,7 +1954,12 @@ export default function App() {
           <DictPage
             settings={boot.settings}
             prefs={boot.prefs}
+            syncSaveVersion={syncSaveVersion}
             onPatchDict={patchDict}
+            onPatchSync={patchSync}
+            onE2eeSyncNow={() => handleE2eeSyncNow(false)}
+            onTestE2eeWebdav={handleTestE2eeWebdav}
+            onToggleLanE2eeRelay={handleToggleLanE2eeRelay}
             onInstallExtraDict={handleInstallExtraDict}
             onImportCustomDict={handleImportCustomDict}
             onRemoveExtraDict={handleRemoveExtraDict}

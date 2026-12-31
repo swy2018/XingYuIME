@@ -15,6 +15,23 @@ interface EcosystemPageProps {
   onInstallUpdate: () => void;
 }
 
+function studioCreditLabel(): string {
+  const lang = (
+    (typeof navigator !== "undefined" && (navigator.languages?.[0] || navigator.language)) ||
+    "zh-CN"
+  ).toLowerCase();
+  if (lang.startsWith("zh-tw") || lang.startsWith("zh-hk") || lang.startsWith("zh-mo") || lang.includes("hant")) {
+    return "蘇晚顏軟體工作室出品";
+  }
+  if (lang.startsWith("ja")) {
+    return "Su Wanyan Software Studio 制作";
+  }
+  if (lang.startsWith("zh")) {
+    return "苏晚颜软件工作室出品";
+  }
+  return "Created by Su Wanyan Software Studio";
+}
+
 const PLATFORMS = [
   {
     name: "Windows 10 / 11",
@@ -77,7 +94,10 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
             <RefreshCw size={17} style={{ color: "var(--accent)" }} />
             <h2 className="card-title">软件版本与在线自更新</h2>
           </div>
-          <span className="badge badge-accent">v{appVersion}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span className="badge badge-muted">{studioCreditLabel()}</span>
+            <span className="badge badge-accent">v{appVersion}</span>
+          </div>
         </div>
 
         <div className="item-row" style={{ alignItems: "flex-start" }}>
@@ -196,7 +216,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
               许可协议与第三方署名
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              Windows / macOS / Android 与核心引擎以 Apache-2.0 协议永久免费开源，iOS / iPadOS 版在 App Store 以 $0.99 一次性买断分发；全端严格保留万象词库（CC-BY-4.0）及全部第三方许可声明。
+              {studioCreditLabel()} · Copyright © 2026 Wanyan Su。Windows / macOS / Android 与核心引擎以 Apache-2.0 协议永久免费开源，iOS / iPadOS 版在 App Store 以 $0.99 一次性买断分发；全端严格保留万象词库（CC-BY-4.0）及全部第三方许可声明。
             </p>
           </div>
         </div>

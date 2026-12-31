@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// App Store Guideline & iOS Sandbox compliant storage coordinator (P0-01 / P0-09).
@@ -148,16 +149,188 @@ public final class XingYuSharedStorage {
     private static let maxUserFreqEntries: Int = 4000
     private static let maxUserFreqKeyBytes: Int = 64
     private static let maxUserBigramsEntries: Int = 3000
-    private static let maxUserBigramKeyBytes: Int = 96
+    // R3-25: Match Rust `bg.len() <= 136` (`lang\t` <= 9B + two 64B words + `\t` = 138B max, 136B cap).
+    private static let maxUserBigramKeyBytes: Int = 136
+
+    /// R3-19 + R3-25: Extract real `(prev, next)` words from BOTH Rust 3-field (`lang\tprev\tnext`)
+    /// and legacy 2-field (`prev\tnext`) bigram keys.
+    /// R11-10 + R12-04 + R12-05: Shared canonical bigram key normalizer matching Rust `evolution::normalize_bigram_key`
+    /// byte-for-byte: rejects empty, >136B, ANY control scalar except `\t` (matching Rust `char::is_control() && c != '\t'`),
+    /// unknown namespaces, and sensitive words on either side; upgrades legacy 2-field `prev\tnext` -> `cn/ja\tprev\tnext`.
+    public static func normalizeCanonicalBigramKey(_ raw: String) -> String? {
+        if raw.isEmpty || raw.utf8.count > 136 { return nil }
+        for s in raw.unicodeScalars {
+            let v = s.value
+            if v != 0x09 && (v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)) {
+                return nil
+            }
+        }
+        let parts = raw.split(separator: "\t", omittingEmptySubsequences: false)
+        if parts.count == 3 {
+            let lang = String(parts[0])
+            let p0 = String(parts[1])
+            let p1 = String(parts[2])
+            guard (lang == "cn" || lang == "ja"),
+                  !p0.isEmpty, p0.utf8.count <= maxUserFreqKeyBytes,
+                  !p1.isEmpty, p1.utf8.count <= maxUserFreqKeyBytes,
+                  !XingYuEngine.isSensitiveWord(p0),
+                  !XingYuEngine.isSensitiveWord(p1) else {
+                return nil
+            }
+            return raw
+        } else if parts.count == 2 {
+            let p0 = String(parts[0])
+            let p1 = String(parts[1])
+            guard !p0.isEmpty, p0.utf8.count <= maxUserFreqKeyBytes,
+                  !p1.isEmpty, p1.utf8.count <= maxUserFreqKeyBytes,
+                  !XingYuEngine.isSensitiveWord(p0),
+                  !XingYuEngine.isSensitiveWord(p1) else {
+                return nil
+            }
+            let isJa = (p0 + p1).unicodeScalars.contains { $0.value >= 0x3040 && $0.value <= 0x30FF }
+            let norm = "\(isJa ? "ja" : "cn")\t\(p0)\t\(p1)"
+            return norm.utf8.count <= 136 ? norm : nil
+        }
+        return nil
+    }
+
+    public static func isSafeEvolutionWordKey(_ word: String) -> Bool {
+        if word.isEmpty || word.utf8.count > maxUserFreqKeyBytes { return false }
+        for s in word.unicodeScalars {
+            let v = s.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                return false
+            }
+        }
+        return !XingYuEngine.isSensitiveWord(word)
+    }
+
+    /// R13-03 + R14-08 + R14-09 + R15-01 + R15-02: Normalize & validate OS app identifier matching Rust
+    /// `evolution::normalize_app_key` byte-for-byte:
+    /// 1) Validate RAW untrimmed input FIRST (rejecting control chars incl. `\t`/`\n`, `://`, and `?`/`#`/`@`/`=`);
+    /// 2) Trim Unicode whitespace via `unicodeScalars` (`properties.isWhitespace`);
+    /// 3) Split on Unicode scalar `U+002F` (`/`) or `U+005C` (`\`) so extended grapheme clusters like
+    ///    `"dir\u{0600}/Code.exe"` split identically to Rust `rsplit`;
+    /// 4) Validate raw ASCII bytes (`0-9`, `A-Z`, `a-z`, `.`, `_`, `-`) BEFORE ASCII-only lowercasing!
+    private static func normalizeAppIdKey(_ raw: String) -> String? {
+        if raw.contains("://") { return nil }
+        for s in raw.unicodeScalars {
+            let v = s.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+                || v == 0x3F || v == 0x23 || v == 0x40 || v == 0x3D { // ?, #, @, =
+                return nil
+            }
+        }
+        func trimUnicodeWhitespaceScalars(_ view: Substring.UnicodeScalarView) -> Substring.UnicodeScalarView {
+            var start = view.startIndex
+            var end = view.endIndex
+            while start < end && view[start].properties.isWhitespace {
+                start = view.index(after: start)
+            }
+            while end > start {
+                let prev = view.index(before: end)
+                if view[prev].properties.isWhitespace {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            return view[start..<end]
+        }
+        let trimmedScalars = trimUnicodeWhitespaceScalars(raw[...].unicodeScalars)
+        if trimmedScalars.isEmpty { return nil }
+        var sepAfter = trimmedScalars.startIndex
+        var idx = trimmedScalars.startIndex
+        while idx < trimmedScalars.endIndex {
+            let v = trimmedScalars[idx].value
+            let next = trimmedScalars.index(after: idx)
+            if v == 0x2F || v == 0x5C { // '/' or '\\'
+                sepAfter = next
+            }
+            idx = next
+        }
+        let baseScalars = trimUnicodeWhitespaceScalars(trimmedScalars[sepAfter..<trimmedScalars.endIndex])
+        if baseScalars.isEmpty { return nil }
+        let baseRaw = String(baseScalars)
+        if baseRaw.utf8.count > 64 { return nil }
+        var lowerBytes: [UInt8] = []
+        lowerBytes.reserveCapacity(baseRaw.utf8.count)
+        for b in baseRaw.utf8 {
+            let isDigit = (b >= 0x30 && b <= 0x39)
+            let isUpper = (b >= 0x41 && b <= 0x5A)
+            let isLower = (b >= 0x61 && b <= 0x7A)
+            if isUpper {
+                lowerBytes.append(b + 0x20)
+            } else if isDigit || isLower || b == 0x2E || b == 0x5F || b == 0x2D {
+                lowerBytes.append(b)
+            } else {
+                return nil
+            }
+        }
+        return String(bytes: lowerBytes, encoding: .ascii)
+    }
+
+    private static func isSafeEvolutionOuterKey(_ key: String) -> Bool {
+        if key.isEmpty || key.utf8.count > 128 { return false }
+        for s in key.unicodeScalars {
+            let v = s.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                return false
+            }
+        }
+        return !XingYuEngine.isSensitiveWord(key)
+    }
+
+    public static func bigramKeyWords(_ key: String) -> (String, String)? {
+        let parts = key.split(separator: "\t", omittingEmptySubsequences: false)
+        if parts.count == 3 {
+            let lang = parts[0]
+            let w0 = parts[1]
+            let w1 = parts[2]
+            guard !lang.isEmpty, lang.utf8.count <= 8,
+                  lang.unicodeScalars.allSatisfy({ s in
+                      (s.value >= 0x30 && s.value <= 0x39)
+                          || (s.value >= 0x41 && s.value <= 0x5A)
+                          || (s.value >= 0x61 && s.value <= 0x7A)
+                          || s.value == 0x5F
+                  }),
+                  !w0.isEmpty, w0.utf8.count <= maxUserFreqKeyBytes,
+                  !w1.isEmpty, w1.utf8.count <= maxUserFreqKeyBytes else {
+                return nil
+            }
+            return (String(w0), String(w1))
+        } else if parts.count == 2 {
+            let w0 = parts[0]
+            let w1 = parts[1]
+            guard !w0.isEmpty, w0.utf8.count <= maxUserFreqKeyBytes,
+                  !w1.isEmpty, w1.utf8.count <= maxUserFreqKeyBytes else {
+                return nil
+            }
+            return (String(w0), String(w1))
+        }
+        return nil
+    }
+
+    public static func isValidBigramKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.utf8.count <= maxUserBigramKeyBytes else { return false }
+        return bigramKeyWords(key) != nil
+    }
+
+    public static func bigramKeyMatchesWord(_ key: String, word: String) -> Bool {
+        guard let (w0, w1) = bigramKeyWords(key) else { return false }
+        return w0 == word || w1 == word
+    }
     private static let maxExtraDictBytes: Int = 80 * 1024 * 1024
     // AP-01 + A03: Cap BOTH per-dict and aggregate extra dicts synced into iOS Keyboard Extension to stay safely below Jetsam (~48-64 MB).
     private static let maxExtensionExtraDictBytes: Int = 4 * 1024 * 1024
     private static let maxExtensionTotalExtraDictBytes: Int = 4 * 1024 * 1024
     private static let officialExtraDictIds: Set<String> = [
         "huaxue", "yixue", "yaopin", "wuzhong", "shici", "fangyan", "taifeng",
+        "mingren", "yiren", "diming",
         "zhwiki", "zhwiktionary", "web_slang",
         "thuocl_it", "thuocl_caijing", "thuocl_law", "thuocl_chengyu",
         "thuocl_lishi", "thuocl_diming", "thuocl_food", "thuocl_car",
+        "thuocl_animal", "thuocl_medical",
     ]
 
     public static func isValidExtraDictId(_ id: String) -> Bool {
@@ -319,6 +492,11 @@ public final class XingYuSharedStorage {
         public let evolutionOrigBytes: Data?
         public let evolutionMergedBytes: Data?
         public let evolutionChanged: Bool
+        // R18-22: Raw App Group extension bytes exposed so iCloud sync performs ONE single 3-way
+        // `[Host, Extension, iCloud]` reconciliation without premature 2-stage bounding!
+        public let groupFreqOrigBytes: Data?
+        public let groupBigramsOrigBytes: Data?
+        public let groupEvolutionOrigBytes: Data?
     }
 
     private static func compositeProfileKey(appleKey: String, legacyKey: String) -> String {
@@ -545,7 +723,8 @@ public final class XingYuSharedStorage {
         if fname == "applied_userdb_reset_gen.txt" { return 64 }
         return (fname == "builtin_user_freq.json"
             || fname == "builtin_user_bigrams.json"
-            || fname == "builtin_user_evolution.json")
+            || fname == "builtin_user_evolution.json"
+            || fname == "deleted_custom_phrases.json")
             ? maxUserFreqBytes
             : maxSnapshotBytes
     }
@@ -580,8 +759,9 @@ public final class XingYuSharedStorage {
         return merged
     }
 
-    /// IC09: Strict `parseUserFreq`-backed max-merge preserving full local capacity (4000 entries);
-    /// returns `nil` if EITHER local or remote JSON is corrupt/non-integer/out-of-UInt32-range!
+    /// IC09 + R10-12: Strict `parseUserFreq`-backed max-merge preserving full local capacity (4000 entries);
+    /// filters sensitive keys BEFORE sorting/truncating so a high-count sensitive entry can NEVER evict a
+    /// legitimate word, and returns `nil` if EITHER local or remote JSON is corrupt/non-integer/out-of-UInt32-range!
     public static func mergeUserFreqDictStrict(local: Data?, remote: Data?, maxEntries: Int = 4000) -> [String: UInt32]? {
         let localRes: BoundedReadResult = local.map { $0.count <= maxUserFreqBytes * 2 ? .ok($0) : .failed } ?? .missing
         let remoteRes: BoundedReadResult = remote.map { $0.count <= maxUserFreqBytes * 2 ? .ok($0) : .failed } ?? .missing
@@ -589,8 +769,12 @@ public final class XingYuSharedStorage {
               let remoteMap = parseUserFreq(remoteRes) else {
             return nil
         }
-        var merged = localMap
-        for (k, v) in remoteMap {
+        var merged: [String: UInt32] = [:]
+        merged.reserveCapacity(localMap.count + remoteMap.count)
+        for (k, v) in localMap where isSafeEvolutionWordKey(k) {
+            merged[k] = v
+        }
+        for (k, v) in remoteMap where isSafeEvolutionWordKey(k) {
             merged[k] = max(merged[k] ?? 0, v)
         }
         if merged.count > maxEntries {
@@ -657,7 +841,7 @@ public final class XingYuSharedStorage {
         }
     }
 
-    private static func currentExtensionProfileKey(in privateDir: URL) -> String? {
+    public static func currentExtensionProfileKey(in privateDir: URL) -> String? {
         let journal = privateDir.appendingPathComponent("profile_switch.journal")
         if FileManager.default.fileExists(atPath: journal.path) {
             return nil
@@ -705,24 +889,25 @@ public final class XingYuSharedStorage {
         return num.int64Value
     }
 
-    /// B15B: Exact validation matching Rust `#[serde(tag = "kind", content = "slot")] enum PrefOp`:
-    /// `{"kind": "Pin", "slot": 1..=999}` (strict integer, never floats!), `{"kind": "Delete"}`, or `{"kind": "Cleared"}`.
-    private static func isValidPrefOp(_ op: Any?) -> Bool {
-        guard let d = op as? [String: Any], let kind = d["kind"] as? String else {
-            return false
-        }
+    /// R28-22 + R29-21 + R30-15: Strictly validate & rebuild canonical Rust `PrefOp` dictionary matching
+    /// Rust `serde 1.0` `#[serde(tag = "kind", content = "slot")]`: unit variants (`Delete`/`Cleared`)
+    /// reject non-null `"slot"` while ignoring unknown extension fields!
+    private static func canonicalPrefOp(_ op: Any?) -> [String: Any]? {
+        guard let d = op as? [String: Any], let kind = d["kind"] as? String else { return nil }
         switch kind {
         case "Delete", "Cleared":
-            return d.count == 1
-        case "Pin":
-            guard d.count == 2,
-                  let v = exactInt64(d["slot"]),
-                  v >= 1 && v <= 999 else {
-                return false
+            if let slotVal = d["slot"], !(slotVal is NSNull) {
+                return nil
             }
-            return true
+            return ["kind": kind]
+        case "Pin":
+            guard let v = exactInt64(d["slot"]),
+                  v >= 1 && v <= 999 else {
+                return nil
+            }
+            return ["kind": "Pin", "slot": NSNumber(value: v)]
         default:
-            return false
+            return nil
         }
     }
 
@@ -731,6 +916,8 @@ public final class XingYuSharedStorage {
         String(s.unicodeScalars.filter { $0 != "\t" && $0 != "\r" && $0 != "\n" && $0 != "\0" })
     }
 
+    /// R28-20 + R28-22: Validate `0 <= updated_at_ms <= 9_007_199_254_740_991` (matching Rust
+    /// `MAX_VALID_EPOCH_MS`) and reconstruct strictly the 6 canonical Rust `PrefRecord` keys!
     private static func parsePrefRecords(_ res: BoundedReadResult) -> [[String: Any]]? {
         switch res {
         case .missing:
@@ -748,8 +935,9 @@ public final class XingYuSharedStorage {
                       let rawCd = rec["code"] as? String,
                       let rawWd = rec["word"] as? String,
                       let rawDev = rec["device_id"] as? String,
-                      exactInt64(rec["updated_at_ms"]) != nil,
-                      isValidPrefOp(rec["op"]) else {
+                      let ts = exactInt64(rec["updated_at_ms"]),
+                      ts >= 0 && ts <= 9_007_199_254_740_991,
+                      let cleanOp = canonicalPrefOp(rec["op"]) else {
                     return nil
                 }
                 let sc = sanitizePrefToken(rawSc)
@@ -759,11 +947,14 @@ public final class XingYuSharedStorage {
                 guard !sc.isEmpty, !cd.isEmpty, !wd.isEmpty else {
                     return nil
                 }
-                var cleanRec = rec
-                cleanRec["schema_id"] = sc
-                cleanRec["code"] = cd
-                cleanRec["word"] = wd
-                cleanRec["device_id"] = dev
+                let cleanRec: [String: Any] = [
+                    "schema_id": sc,
+                    "code": cd,
+                    "word": wd,
+                    "op": cleanOp,
+                    "updated_at_ms": NSNumber(value: ts),
+                    "device_id": dev,
+                ]
                 sanitized.append(cleanRec)
             }
             return sanitized
@@ -799,6 +990,18 @@ public final class XingYuSharedStorage {
         }
     }
 
+    /// R27-23: Deterministic total-order tie-breaker matching Rust `prefs::pref_op_lww_key`
+    /// (`Cleared=(0,0) < Delete=(1,0) < Pin(slot)=(2,slot)`) so equal `(ts, device_id)` commutes!
+    private static func prefOpLwwKey(_ op: Any?) -> (Int, Int) {
+        guard let d = op as? [String: Any], let kind = d["kind"] as? String else { return (0, 0) }
+        switch kind {
+        case "Cleared": return (0, 0)
+        case "Delete": return (1, 0)
+        case "Pin": return (2, Int(exactInt64(d["slot"]) ?? 0))
+        default: return (0, 0)
+        }
+    }
+
     private static func mergePrefJsonData(base: BoundedReadResult, incoming: BoundedReadResult) -> Data? {
         guard let baseRecords = parsePrefRecords(base),
               let incomingRecords = parsePrefRecords(incoming) else {
@@ -819,7 +1022,15 @@ public final class XingYuSharedStorage {
             if let existing = byKey[key] {
                 let ets = (existing["updated_at_ms"] as! NSNumber).int64Value
                 let edev = existing["device_id"] as! String
-                if ts > ets || (ts == ets && edev.utf8.lexicographicallyPrecedes(dev.utf8)) {
+                let takeNew: Bool
+                if ts != ets {
+                    takeNew = ts > ets
+                } else if !dev.utf8.elementsEqual(edev.utf8) {
+                    takeNew = edev.utf8.lexicographicallyPrecedes(dev.utf8)
+                } else {
+                    takeNew = prefOpLwwKey(rec["op"]) > prefOpLwwKey(existing["op"])
+                }
+                if takeNew {
                     byKey[key] = rec
                 }
             } else {
@@ -904,7 +1115,7 @@ public final class XingYuSharedStorage {
             }
             var map: [String: UInt32] = [:]
             for (k, v) in raw {
-                guard !k.isEmpty, k.utf8.count <= maxUserBigramKeyBytes,
+                guard isValidBigramKey(k),
                       let intVal = exactInt64(v),
                       intVal > 0, intVal <= Int64(UInt32.max) else {
                     return nil
@@ -946,187 +1157,6 @@ public final class XingYuSharedStorage {
             return nil
         }
         return out
-    }
-
-    /// A01: Bounded deterministic max-merge for `builtin_user_evolution.json` matching Rust `UserEvolutionData`.
-    private static func mergeUserEvolutionData(base: BoundedReadResult, incoming: BoundedReadResult) -> Data? {
-        func parseEvo(_ res: BoundedReadResult) -> [String: Any]? {
-            switch res {
-            case .missing:
-                return [:]
-            case .failed:
-                return nil
-            case .ok(let data):
-                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    return nil
-                }
-                return obj
-            }
-        }
-        guard let baseObj = parseEvo(base), let incObj = parseEvo(incoming) else {
-            return nil
-        }
-        var phrases: [String: [String: (count: UInt32, lastDay: UInt32)]] = [:]
-        var demotions: [String: [String: (penalty: UInt32, lastDay: UInt32)]] = [:]
-        var wordDays: [String: UInt32] = [:]
-        var appWords: [String: [String: UInt32]] = [:]
-
-        for obj in [baseObj, incObj] {
-            if let pMap = obj["phrases"] as? [String: Any] {
-                for (pyKey, rawList) in pMap {
-                    guard !pyKey.isEmpty, pyKey.utf8.count <= 96,
-                          let arr = rawList as? [[String: Any]] else { return nil }
-                    for item in arr {
-                        guard let word = item["word"] as? String, !word.isEmpty, word.utf8.count <= 32,
-                              let c64 = exactInt64(item["count"]), c64 > 0, c64 <= Int64(UInt32.max),
-                              let d64 = exactInt64(item["last_day"]), d64 >= 0, d64 <= Int64(UInt32.max) else {
-                            return nil
-                        }
-                        let c = UInt32(min(c64, 50_000))
-                        let d = UInt32(d64)
-                        var bucket = phrases[pyKey] ?? [:]
-                        if let cur = bucket[word] {
-                            bucket[word] = (max(cur.count, c), max(cur.lastDay, d))
-                        } else {
-                            bucket[word] = (c, d)
-                        }
-                        phrases[pyKey] = bucket
-                    }
-                }
-            }
-            if let dMap = obj["demotions"] as? [String: Any] {
-                for (pyKey, rawList) in dMap {
-                    guard !pyKey.isEmpty, pyKey.utf8.count <= 96,
-                          let arr = rawList as? [[String: Any]] else { return nil }
-                    for item in arr {
-                        guard let word = item["word"] as? String, !word.isEmpty, word.utf8.count <= 32,
-                              let p64 = exactInt64(item["penalty"]), p64 > 0, p64 <= Int64(UInt32.max),
-                              let d64 = exactInt64(item["last_day"]), d64 >= 0, d64 <= Int64(UInt32.max) else {
-                            return nil
-                        }
-                        let p = UInt32(min(p64, 5000))
-                        let d = UInt32(d64)
-                        var bucket = demotions[pyKey] ?? [:]
-                        if let cur = bucket[word] {
-                            bucket[word] = (max(cur.penalty, p), max(cur.lastDay, d))
-                        } else {
-                            bucket[word] = (p, d)
-                        }
-                        demotions[pyKey] = bucket
-                    }
-                }
-            }
-            if let wdMap = obj["word_days"] as? [String: Any] {
-                for (w, v) in wdMap {
-                    guard !w.isEmpty, w.utf8.count <= 64,
-                          let d64 = exactInt64(v), d64 >= 0, d64 <= Int64(UInt32.max) else { return nil }
-                    let d = UInt32(d64)
-                    wordDays[w] = max(wordDays[w] ?? 0, d)
-                }
-            }
-            if let awMap = obj["app_words"] as? [String: Any] {
-                for (app, rawWords) in awMap {
-                    guard !app.isEmpty, app.utf8.count <= 64,
-                          let wMap = rawWords as? [String: Any] else { return nil }
-                    var curApp = appWords[app] ?? [:]
-                    for (w, v) in wMap {
-                        guard !w.isEmpty, w.utf8.count <= 32,
-                              let c64 = exactInt64(v), c64 > 0, c64 <= Int64(UInt32.max) else { return nil }
-                        curApp[w] = max(curApp[w] ?? 0, UInt32(min(c64, 10_000)))
-                    }
-                    if !curApp.isEmpty { appWords[app] = curApp }
-                }
-            }
-        }
-
-        // Deterministically cap to Rust bounds (2500 phrases x 4, 1200 demotions x 4, 4096 word_days, 16 apps x 128)
-        // R3-D02: Also mirror Rust `to_bounded_json_vec()` progressive 25%-per-round byte-budget trimming so
-        // merging two valid <=512 KiB files NEVER fails with nil!
-        var phraseLimit = 2500
-        var demLimit = 1200
-        var wordDayLimit = 4096
-        var appWordLimit = 128
-
-        let sortedPhraseKeysAll = phrases.keys.sorted { a, b in
-            let maxA = phrases[a]?.values.map { $0.count }.max() ?? 0
-            let maxB = phrases[b]?.values.map { $0.count }.max() ?? 0
-            return maxA != maxB ? maxA > maxB : a < b
-        }
-        let sortedDemKeysAll = demotions.keys.sorted { a, b in
-            let maxA = demotions[a]?.values.map { $0.penalty }.max() ?? 0
-            let maxB = demotions[b]?.values.map { $0.penalty }.max() ?? 0
-            return maxA != maxB ? maxA > maxB : a < b
-        }
-        let sortedWordDaysAll = wordDays.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-        let sortedAppsAll = appWords.keys.sorted { a, b in
-            let sA = appWords[a]?.values.reduce(0, +) ?? 0
-            let sB = appWords[b]?.values.reduce(0, +) ?? 0
-            return sA != sB ? sA > sB : a < b
-        }
-
-        for _ in 0..<14 {
-            var phrasesOut: [String: [[String: Any]]] = [:]
-            for k in sortedPhraseKeysAll.prefix(phraseLimit) {
-                guard let bucket = phrases[k] else { continue }
-                let entries = bucket.sorted { a, b in
-                    if a.value.count != b.value.count { return a.value.count > b.value.count }
-                    if a.value.lastDay != b.value.lastDay { return a.value.lastDay > b.value.lastDay }
-                    return a.key < b.key
-                }.prefix(4)
-                phrasesOut[k] = entries.map { [
-                    "word": $0.key,
-                    "count": NSNumber(value: $0.value.count),
-                    "last_day": NSNumber(value: $0.value.lastDay),
-                ] }
-            }
-
-            var demotionsOut: [String: [[String: Any]]] = [:]
-            for k in sortedDemKeysAll.prefix(demLimit) {
-                guard let bucket = demotions[k] else { continue }
-                let entries = bucket.sorted { a, b in
-                    if a.value.penalty != b.value.penalty { return a.value.penalty > b.value.penalty }
-                    if a.value.lastDay != b.value.lastDay { return a.value.lastDay > b.value.lastDay }
-                    return a.key < b.key
-                }.prefix(4)
-                demotionsOut[k] = entries.map { [
-                    "word": $0.key,
-                    "penalty": NSNumber(value: $0.value.penalty),
-                    "last_day": NSNumber(value: $0.value.lastDay),
-                ] }
-            }
-
-            var wordDaysOut: [String: NSNumber] = [:]
-            for (w, d) in sortedWordDaysAll.prefix(wordDayLimit) {
-                wordDaysOut[w] = NSNumber(value: d)
-            }
-
-            var appWordsOut: [String: [String: NSNumber]] = [:]
-            for app in sortedAppsAll.prefix(16) {
-                guard let wm = appWords[app] else { continue }
-                var sub: [String: NSNumber] = [:]
-                for (w, c) in wm.sorted(by: { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }).prefix(appWordLimit) {
-                    sub[w] = NSNumber(value: c)
-                }
-                if !sub.isEmpty { appWordsOut[app] = sub }
-            }
-
-            let outDict: [String: Any] = [
-                "version": NSNumber(value: 1),
-                "phrases": phrasesOut,
-                "demotions": demotionsOut,
-                "word_days": wordDaysOut,
-                "app_words": appWordsOut,
-            ]
-            if let out = try? JSONSerialization.data(withJSONObject: outDict, options: [.sortedKeys]),
-               out.count <= maxUserFreqBytes {
-                return out
-            }
-            phraseLimit = max(32, (phraseLimit * 3) / 4)
-            demLimit = max(32, (demLimit * 3) / 4)
-            wordDayLimit = max(64, (wordDayLimit * 3) / 4)
-            appWordLimit = max(8, (appWordLimit * 3) / 4)
-        }
-        return nil
     }
 
     private static func dataOf(_ res: BoundedReadResult) -> Data? {
@@ -1199,7 +1229,106 @@ public final class XingYuSharedStorage {
         return resolved
     }
 
-    /// NEW-SYNC01/02 + PRIV01-C/E + AG01A/AG01C + IC03A + IC07B:
+    /// R7-20: Independently inspect live App Group `host_snapshot.json`'s `profileKey` under coordination
+    /// so KeyboardExtension can verify host account identity even when full sync fails!
+    public static func readLiveAppGroupProfileKey() -> String? {
+        #if os(macOS)
+        return nil
+        #else
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return nil
+        }
+        var found: String? = nil
+        var txErr: NSError?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+            let srcEnv = groupDir.appendingPathComponent("host_snapshot.json")
+            if let parsed = parseEnvelope(at: srcEnv), parsed.meta.known {
+                found = parsed.meta.profileKey
+            }
+        }
+        guard txErr == nil else { return nil }
+        return found
+        #endif
+    }
+
+    /// R7-24 + R8-26: Fast read-only check whether an unrecovered mirror journal file exists.
+    private static func hasPendingMirrorUserdbTxJournal(in groupProfDir: URL) -> Bool {
+        FileManager.default.fileExists(
+            atPath: groupProfDir.appendingPathComponent(".xy_mirror_userdb_tx.journal").path
+        )
+    }
+
+    /// R7-24: Durable crash-recovery journal for App Group 3-file userdb mirror writes.
+    /// Must be called strictly inside an EXCLUSIVE `.forMerging` `.xy_appgroup_tx.lock`! Returns `false` if recovery fails
+    /// (retaining journal and blocking subsequent App Group userdb reads/writes until recovery succeeds!).
+    private static func recoverMirrorUserdbTxJournalLocked(in groupProfDir: URL) -> Bool {
+        let fm = FileManager.default
+        let journalUrl = groupProfDir.appendingPathComponent(".xy_mirror_userdb_tx.journal")
+        guard fm.fileExists(atPath: journalUrl.path) else { return true }
+        guard case .ok(let raw) = readBoundedFile(at: journalUrl, maxBytes: 8 * 1024 * 1024),
+              let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              let committed = obj["committed"] as? Bool else {
+            return false
+        }
+        if committed {
+            do {
+                try fm.removeItem(at: journalUrl)
+                return !fm.fileExists(atPath: journalUrl.path)
+            } catch {
+                return false
+            }
+        }
+        guard let entries = obj["entries"] as? [[String: Any]] else { return false }
+        let allowedNames: Set<String> = [
+            "builtin_user_freq.json",
+            "builtin_user_bigrams.json",
+            "builtin_user_evolution.json",
+        ]
+        var allOk = true
+        for entry in entries.reversed() {
+            guard let name = entry["name"] as? String, allowedNames.contains(name) else {
+                allOk = false
+                continue
+            }
+            let targetUrl = groupProfDir.appendingPathComponent(name)
+            if let b64 = entry["orig_b64"] as? String {
+                guard let origBytes = Data(base64Encoded: b64) else {
+                    allOk = false
+                    continue
+                }
+                do {
+                    try origBytes.write(to: targetUrl, options: .atomic)
+                    if (try? Data(contentsOf: targetUrl)) != origBytes {
+                        allOk = false
+                    }
+                } catch {
+                    allOk = false
+                }
+            } else {
+                if fm.fileExists(atPath: targetUrl.path) {
+                    do {
+                        try fm.removeItem(at: targetUrl)
+                    } catch {
+                        allOk = false
+                    }
+                }
+                if fm.fileExists(atPath: targetUrl.path) {
+                    allOk = false
+                }
+            }
+        }
+        guard allOk else { return false }
+        do {
+            try fm.removeItem(at: journalUrl)
+            return !fm.fileExists(atPath: journalUrl.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// NEW-SYNC01/02 + PRIV01-C/E + AG01A/AG01C + IC03A + IC07B + R7-01:
     /// Strictly read-only toward Host personal files (never mutates Host prefs/freq during publish!),
     /// checks `isStillAuthorized()` inside EVERY NSFileCoordinator callback and right before final commit,
     /// and rolls back all App Group writes + `host_quick_field_ts.json` with read-back verification on revocation or error!
@@ -1209,6 +1338,7 @@ public final class XingYuSharedStorage {
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
         replaceGroupUserdb: Bool = false,
+        bumpResetGen: Bool? = nil,
         isStillAuthorized: () -> Bool = { true }
     ) -> Bool {
         return publishSanitizedSnapshotFromHostDetailed(
@@ -1216,6 +1346,7 @@ public final class XingYuSharedStorage {
             engine: engine,
             isRemoteApply: isRemoteApply,
             replaceGroupUserdb: replaceGroupUserdb,
+            bumpResetGen: bumpResetGen,
             isStillAuthorized: isStillAuthorized
         ) == .ok
     }
@@ -1225,6 +1356,7 @@ public final class XingYuSharedStorage {
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
         replaceGroupUserdb: Bool = false,
+        bumpResetGen: Bool? = nil,
         isStillAuthorized: () -> Bool = { true }
     ) -> PublishSnapshotResult {
         return publishSanitizedSnapshotFromHostWithRollback(
@@ -1232,7 +1364,70 @@ public final class XingYuSharedStorage {
             engine: engine,
             isRemoteApply: isRemoteApply,
             replaceGroupUserdb: replaceGroupUserdb,
+            bumpResetGen: bumpResetGen,
             isStillAuthorized: isStillAuthorized
+        ).result
+    }
+
+    /// R3-22: Execute an atomic Host harvest -> merge -> write -> publish transaction inside ONE continuous
+    /// `publishLock` + `.xy_appgroup_tx.lock` exclusive NSFileCoordinator write lock so KeyboardExtension
+    /// CANNOT interleave new words between final harvest and `replaceGroupUserdb: true` replacement!
+    public static func withExclusiveAppGroupTxLock<T>(
+        body: () -> T
+    ) -> T? {
+        #if os(macOS)
+        return body()
+        #else
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return nil
+        }
+        var txErr: NSError?
+        var out: T? = nil
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+            out = body()
+        }
+        guard txErr == nil else { return nil }
+        return out
+        #endif
+    }
+
+    public static func stageExtensionDataForHostAlreadyHoldingTxLock(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        includePrefs: Bool,
+        includeUserFreq: Bool,
+        deferUserdbMerge: Bool = false
+    ) -> ExtensionStageOutcome {
+        return stageExtensionDataForHostImpl(
+            privateDir: privateDir,
+            engine: engine,
+            includePrefs: includePrefs,
+            includeUserFreq: includeUserFreq,
+            alreadyHoldingTxLock: true,
+            deferUserdbMerge: deferUserdbMerge
+        )
+    }
+
+    public static func publishSanitizedSnapshotFromHostDetailedAlreadyHoldingTxLock(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        isRemoteApply: Bool = false,
+        replaceGroupUserdb: Bool = false,
+        bumpResetGen: Bool? = nil,
+        isStillAuthorized: () -> Bool = { true }
+    ) -> PublishSnapshotResult {
+        return publishSanitizedSnapshotFromHostWithRollbackImpl(
+            privateDir: privateDir,
+            engine: engine,
+            isRemoteApply: isRemoteApply,
+            replaceGroupUserdb: replaceGroupUserdb,
+            bumpResetGen: bumpResetGen ?? replaceGroupUserdb,
+            isStillAuthorized: isStillAuthorized,
+            alreadyHoldingTxLock: true
         ).result
     }
 
@@ -1240,18 +1435,86 @@ public final class XingYuSharedStorage {
     /// Holds `.xy_appgroup_tx.lock` across ALL App Group files so Extension NEVER interleaves partial reads/writes,
     /// snapshots EVERY mutated file (including `extra_dicts/*.dict.yaml` via APFS clone and `host_snapshot.json`),
     /// checks `isStillAuthorized()` before EVERY disk mutation, and returns an exact `PublishRollbackHandle` on `.ok`.
+    /// R5-18: Jointly merge all 3 userdb files (`user_freq`, `user_bigrams`, `user_evolution`) so clear watermark
+    /// and per-word `forgotten_words` tombstones are applied independently to EACH side using that side's own
+    /// timestamps BEFORE max-merging counts!
+    /// R5-18 + R16-03..R16-10: Delegate 100% of 3-table `(user_freq, user_bigrams, user_evolution)` CRDT
+    /// reconciliation directly to Rust's single source of truth `XingYuEngine.reconcileUserdbTriplets`!
+    private static func mergeUserdbTripletData(
+        baseFreq: BoundedReadResult,
+        baseBigrams: BoundedReadResult,
+        baseEvo: BoundedReadResult,
+        incomingFreq: BoundedReadResult,
+        incomingBigrams: BoundedReadResult,
+        incomingEvo: BoundedReadResult
+    ) -> (freq: Data?, bigrams: Data?, evo: Data?)? {
+        if case .failed = baseFreq { return nil }
+        if case .failed = baseBigrams { return nil }
+        if case .failed = baseEvo { return nil }
+        if case .failed = incomingFreq { return nil }
+        if case .failed = incomingBigrams { return nil }
+        if case .failed = incomingEvo { return nil }
+        if baseFreq.isMissing && incomingFreq.isMissing
+            && baseBigrams.isMissing && incomingBigrams.isMissing
+            && baseEvo.isMissing && incomingEvo.isMissing {
+            return (nil, nil, nil)
+        }
+        guard let reconciled = XingYuEngine.reconcileUserdbTriplets(
+            aFreq: dataOf(baseFreq),
+            aBigrams: dataOf(baseBigrams),
+            aEvo: dataOf(baseEvo),
+            bFreq: dataOf(incomingFreq),
+            bBigrams: dataOf(incomingBigrams),
+            bEvo: dataOf(incomingEvo)
+        ) else {
+            return nil
+        }
+        return (
+            (baseFreq.isMissing && incomingFreq.isMissing) ? nil : reconciled.freq,
+            (baseBigrams.isMissing && incomingBigrams.isMissing) ? nil : reconciled.bigrams,
+            (baseEvo.isMissing && incomingEvo.isMissing) ? nil : reconciled.evolution
+        )
+    }
+
     public static func publishSanitizedSnapshotFromHostWithRollback(
         privateDir: URL,
         engine: XingYuEngine? = nil,
         isRemoteApply: Bool = false,
         replaceGroupUserdb: Bool = false,
+        bumpResetGen: Bool? = nil,
         isStillAuthorized: () -> Bool = { true }
+    ) -> (result: PublishSnapshotResult, rollbackHandle: PublishRollbackHandle?) {
+        return publishSanitizedSnapshotFromHostWithRollbackImpl(
+            privateDir: privateDir,
+            engine: engine,
+            isRemoteApply: isRemoteApply,
+            replaceGroupUserdb: replaceGroupUserdb,
+            bumpResetGen: bumpResetGen ?? replaceGroupUserdb,
+            isStillAuthorized: isStillAuthorized,
+            alreadyHoldingTxLock: false
+        )
+    }
+
+    private static func publishSanitizedSnapshotFromHostWithRollbackImpl(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        isRemoteApply: Bool = false,
+        replaceGroupUserdb: Bool = false,
+        bumpResetGen: Bool = false,
+        isStillAuthorized: () -> Bool = { true },
+        alreadyHoldingTxLock: Bool
     ) -> (result: PublishSnapshotResult, rollbackHandle: PublishRollbackHandle?) {
         #if os(macOS)
         return (.ok, nil)
         #else
-        publishLock.lock()
-        defer { publishLock.unlock() }
+        if !alreadyHoldingTxLock {
+            publishLock.lock()
+        }
+        defer {
+            if !alreadyHoldingTxLock {
+                publishLock.unlock()
+            }
+        }
         guard isStillAuthorized() else { return (.revoked(rolledBack: true), nil) }
         guard let groupDir = appGroupDataDirectory(),
               let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
@@ -1275,6 +1538,17 @@ public final class XingYuSharedStorage {
             ai["api_token"] = ""
             ai["send_context"] = false
             dict["ai"] = ai
+        }
+        // Strictly scrub device-local E2EE sync credentials & passphrases before writing App Group snapshot!
+        if var sy = dict["sync"] as? [String: Any] {
+            sy["e2ee_passphrase"] = ""
+            sy["e2ee_webdav_password"] = ""
+            sy["e2ee_webdav_username"] = ""
+            sy["e2ee_webdav_url"] = ""
+            sy["e2ee_webdav_cred_origin"] = ""
+            sy["allow_webdav_lan_http"] = false
+            sy["e2ee_lan_peer_url"] = ""
+            dict["sync"] = sy
         }
 
         // AG01A + IC07B: Compute updated quick-field timestamps in memory first; capture original `host_quick_field_ts.json`
@@ -1331,12 +1605,29 @@ public final class XingYuSharedStorage {
             nextQtsBytes = qOut
         }
 
-        // NEW-SYNC01: Strictly distinguish missing/invalid type from explicit boolean false!
+        // NEW-SYNC01 + R3-04: Strictly distinguish missing/invalid type from explicit boolean false,
+        // enabling local on-device App Group userdb mirroring whenever EITHER iCloud `sync_userdb` OR
+        // active E2EE `e2ee_sync_userdb` is enabled (without coupling iCloud authorization to E2EE!).
         let syncDict = dict["sync"] as? [String: Any]
         let explicitSyncUserdb: Bool? = {
-            guard let num = syncDict?["sync_userdb"] as? NSNumber,
-                  CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
-            return num.boolValue
+            let icloudUdb: Bool? = {
+                guard let num = syncDict?["sync_userdb"] as? NSNumber,
+                      CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+                return num.boolValue
+            }()
+            let e2eeMode = ((syncDict?["e2ee_mode"] as? String) ?? "off")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let e2eeActive = !e2eeMode.isEmpty && e2eeMode != "off"
+            let e2eeUdb: Bool = {
+                guard e2eeActive else { return false }
+                if let num = syncDict?["e2ee_sync_userdb"] as? NSNumber,
+                   CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return num.boolValue
+                }
+                return true
+            }()
+            if e2eeUdb { return true }
+            return icloudUdb
         }()
         let syncUserdbForEnv = explicitSyncUserdb ?? false
 
@@ -1355,8 +1646,11 @@ public final class XingYuSharedStorage {
                 curResetGen = parsedGen
             }
         }
-        let nextResetGen: Int64 = replaceGroupUserdb ? (curResetGen &+ 1) : curResetGen
-        let nextResetGenBytes: Data? = replaceGroupUserdb ? Data("\(nextResetGen)".utf8) : nil
+        // R5-19: Separate shared file replacement from extension reset generation — ONLY bump `userdb_reset_gen`
+        // on genuine clear/reset/forget, NOT on ordinary E2EE sync merge!
+        let shouldBumpResetGen = replaceGroupUserdb && bumpResetGen
+        let nextResetGen: Int64 = shouldBumpResetGen ? (curResetGen &+ 1) : curResetGen
+        let nextResetGenBytes: Data? = shouldBumpResetGen ? Data("\(nextResetGen)".utf8) : nil
 
         // Build final envelope bytes BEFORE touching any shared file
         let envelope: [String: Any] = [
@@ -1467,7 +1761,7 @@ public final class XingYuSharedStorage {
         var txErr: NSError?
         var txResult: PublishSnapshotResult = .failed(rolledBack: true)
 
-        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+        func executePublishTx() {
             func abortInTx(revoked: Bool) {
                 let rbOk = applyBackupsInReverse(publishBackups)
                 cleanupTempBackupDir()
@@ -1476,6 +1770,11 @@ public final class XingYuSharedStorage {
 
             guard isStillAuthorized() else {
                 abortInTx(revoked: true)
+                return
+            }
+            // R7-24: Recover any interrupted App Group mirror userdb journal BEFORE publishing!
+            guard recoverMirrorUserdbTxJournalLocked(in: groupProfDir) else {
+                abortInTx(revoked: false)
                 return
             }
             reclaimOrphanedPublishBackupDirs(in: groupDir, fm: fm)
@@ -1535,60 +1834,81 @@ public final class XingYuSharedStorage {
                 }
             }
 
-            // 3. builtin_user_freq.json, builtin_user_bigrams.json & builtin_user_evolution.json (A01)
-            let userdbSpecs: [(String, (BoundedReadResult, BoundedReadResult) -> Data?)] = [
-                ("builtin_user_freq.json", mergeUserFreqData),
-                ("builtin_user_bigrams.json", mergeUserBigramsData),
-                ("builtin_user_evolution.json", mergeUserEvolutionData),
-            ]
-            for (fname, mergeFn) in userdbSpecs {
-                let hostFile = hostDataDir.appendingPathComponent(fname)
-                let groupFile = groupProfDir.appendingPathComponent(fname)
-                if explicitSyncUserdb == true {
-                    let hostRes = readBoundedFile(at: hostFile, maxBytes: maxUserFreqBytes)
-                    let groupRes = readBoundedFile(at: groupFile, maxBytes: maxUserFreqBytes)
-                    if case .failed = hostRes { abortInTx(revoked: false); return }
-                    if case .failed = groupRes { abortInTx(revoked: false); return }
-                    let prevBytes = dataOf(groupRes)
-                    if replaceGroupUserdb {
-                        if let hostBytes = dataOf(hostRes) {
-                            if hostBytes != prevBytes {
-                                guard isStillAuthorized() else { abortInTx(revoked: true); return }
-                                do {
-                                    try hostBytes.write(to: groupFile, options: .atomic)
-                                    publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
-                                } catch {
-                                    abortInTx(revoked: false)
-                                    return
-                                }
-                            }
-                        } else if fm.fileExists(atPath: groupFile.path) {
+            // 3. builtin_user_freq.json, builtin_user_bigrams.json & builtin_user_evolution.json (A01 + R5-18)
+            let userdbNames = ["builtin_user_freq.json", "builtin_user_bigrams.json", "builtin_user_evolution.json"]
+            if explicitSyncUserdb == true {
+                let hostFreqRes = readBoundedFile(at: hostDataDir.appendingPathComponent(userdbNames[0]), maxBytes: maxUserFreqBytes)
+                let hostBgRes = readBoundedFile(at: hostDataDir.appendingPathComponent(userdbNames[1]), maxBytes: maxUserFreqBytes)
+                let hostEvoRes = readBoundedFile(at: hostDataDir.appendingPathComponent(userdbNames[2]), maxBytes: maxUserFreqBytes)
+                let groupFreqRes = readBoundedFile(at: groupProfDir.appendingPathComponent(userdbNames[0]), maxBytes: maxUserFreqBytes)
+                let groupBgRes = readBoundedFile(at: groupProfDir.appendingPathComponent(userdbNames[1]), maxBytes: maxUserFreqBytes)
+                let groupEvoRes = readBoundedFile(at: groupProfDir.appendingPathComponent(userdbNames[2]), maxBytes: maxUserFreqBytes)
+                if case .failed = hostFreqRes { abortInTx(revoked: false); return }
+                if case .failed = hostBgRes { abortInTx(revoked: false); return }
+                if case .failed = hostEvoRes { abortInTx(revoked: false); return }
+                if case .failed = groupFreqRes { abortInTx(revoked: false); return }
+                if case .failed = groupBgRes { abortInTx(revoked: false); return }
+                if case .failed = groupEvoRes { abortInTx(revoked: false); return }
+
+                // R10-11 + R16-10: BOTH `replaceGroupUserdb == true` (standalone cross-table clear/tombstone
+                // sanitization against empty base!) AND `false` (2-way merge) route through Rust's single
+                // source of truth `mergeUserdbTripletData` -> `reconcileUserdbTriplets`!
+                let mergedOpt: (freq: Data?, bigrams: Data?, evo: Data?)?
+                if replaceGroupUserdb {
+                    mergedOpt = mergeUserdbTripletData(
+                        baseFreq: .missing,
+                        baseBigrams: .missing,
+                        baseEvo: .missing,
+                        incomingFreq: hostFreqRes,
+                        incomingBigrams: hostBgRes,
+                        incomingEvo: hostEvoRes
+                    )
+                } else {
+                    mergedOpt = mergeUserdbTripletData(
+                        baseFreq: groupFreqRes,
+                        baseBigrams: groupBgRes,
+                        baseEvo: groupEvoRes,
+                        incomingFreq: hostFreqRes,
+                        incomingBigrams: hostBgRes,
+                        incomingEvo: hostEvoRes
+                    )
+                }
+                guard let merged = mergedOpt else {
+                    abortInTx(revoked: false)
+                    return
+                }
+                let targets: [(String, Data?, Data?)] = [
+                    (userdbNames[0], merged.freq, dataOf(groupFreqRes)),
+                    (userdbNames[1], merged.bigrams, dataOf(groupBgRes)),
+                    (userdbNames[2], merged.evo, dataOf(groupEvoRes)),
+                ]
+                for (fname, nextBytesOpt, prevBytes) in targets {
+                    let groupFile = groupProfDir.appendingPathComponent(fname)
+                    if let nextBytes = nextBytesOpt {
+                        if nextBytes != prevBytes {
                             guard isStillAuthorized() else { abortInTx(revoked: true); return }
                             do {
-                                try fm.removeItem(at: groupFile)
+                                try nextBytes.write(to: groupFile, options: .atomic)
                                 publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
                             } catch {
                                 abortInTx(revoked: false)
                                 return
                             }
                         }
-                    } else if !(hostRes.isMissing && groupRes.isMissing) {
-                        guard let mergedBytes = mergeFn(groupRes, hostRes) else {
+                    } else if replaceGroupUserdb && fm.fileExists(atPath: groupFile.path) {
+                        guard isStillAuthorized() else { abortInTx(revoked: true); return }
+                        do {
+                            try fm.removeItem(at: groupFile)
+                            publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
+                        } catch {
                             abortInTx(revoked: false)
                             return
                         }
-                        if mergedBytes != prevBytes {
-                            guard isStillAuthorized() else { abortInTx(revoked: true); return }
-                            do {
-                                try mergedBytes.write(to: groupFile, options: .atomic)
-                                publishBackups.append(PublishBackup(url: groupFile, original: prevBytes.map { .bytes($0) } ?? .absent))
-                            } catch {
-                                abortInTx(revoked: false)
-                                return
-                            }
-                        }
                     }
-                } else if explicitSyncUserdb == false {
+                }
+            } else if explicitSyncUserdb == false {
+                for fname in userdbNames {
+                    let groupFile = groupProfDir.appendingPathComponent(fname)
                     if fm.fileExists(atPath: groupFile.path) {
                         let existingFile = readBoundedFile(at: groupFile, maxBytes: maxUserFreqBytes)
                         if case .failed = existingFile { abortInTx(revoked: false); return }
@@ -1756,6 +2076,14 @@ public final class XingYuSharedStorage {
             txResult = .ok
         }
 
+        if alreadyHoldingTxLock {
+            executePublishTx()
+        } else {
+            coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+                executePublishTx()
+            }
+        }
+
         if txErr != nil {
             cleanupTempBackupDir()
             return (.failed(rolledBack: true), nil)
@@ -1855,6 +2183,23 @@ public final class XingYuSharedStorage {
         includePrefs: Bool,
         includeUserFreq: Bool
     ) -> ExtensionStageOutcome {
+        return stageExtensionDataForHostImpl(
+            privateDir: privateDir,
+            engine: engine,
+            includePrefs: includePrefs,
+            includeUserFreq: includeUserFreq,
+            alreadyHoldingTxLock: false
+        )
+    }
+
+    private static func stageExtensionDataForHostImpl(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        includePrefs: Bool,
+        includeUserFreq: Bool,
+        alreadyHoldingTxLock: Bool,
+        deferUserdbMerge: Bool = false
+    ) -> ExtensionStageOutcome {
         #if os(macOS)
         guard case .ok(let profileKey, let hostDataDir, let hasLegacy) = resolveHostProfile(privateDir: privateDir, engine: engine) else {
             return .failure("检测到异常旧会话文件 (auth_session.json)")
@@ -1874,11 +2219,20 @@ public final class XingYuSharedStorage {
             bigramsChanged: false,
             evolutionOrigBytes: nil,
             evolutionMergedBytes: nil,
-            evolutionChanged: false
+            evolutionChanged: false,
+            groupFreqOrigBytes: nil,
+            groupBigramsOrigBytes: nil,
+            groupEvolutionOrigBytes: nil
         ))
         #else
-        publishLock.lock()
-        defer { publishLock.unlock() }
+        if !alreadyHoldingTxLock {
+            publishLock.lock()
+        }
+        defer {
+            if !alreadyHoldingTxLock {
+                publishLock.unlock()
+            }
+        }
         guard let groupDir = appGroupDataDirectory(),
               let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
             return .failure("App Group 共享容器不可用，已中止上传以防遗漏键盘扩展数据")
@@ -1901,6 +2255,9 @@ public final class XingYuSharedStorage {
         var evolutionOrig: Data? = nil
         var evolutionMerged: Data? = nil
         var evolutionChanged = false
+        var groupFreqOrig: Data? = nil
+        var groupBigramsOrig: Data? = nil
+        var groupEvolutionOrig: Data? = nil
         var stepErr: String? = nil
 
         let hostPrefsRes: BoundedReadResult
@@ -1946,75 +2303,90 @@ public final class XingYuSharedStorage {
         }
 
         var txErr: NSError?
-        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+        func executeStageRead(exclusiveLockHeld: Bool) -> Bool {
+            // R7-24 + R8-26: NEVER mutate/recover mirror tx journal inside a shared read lock!
+            if includeUserFreq && hasPendingMirrorUserdbTxJournal(in: groupProfDir) {
+                if !exclusiveLockHeld {
+                    return false // Signal caller to upgrade to exclusive `.forMerging` write lock!
+                }
+                if !recoverMirrorUserdbTxJournalLocked(in: groupProfDir) {
+                    stepErr = "恢复键盘扩展共享词库事务日志失败，已中止汇总以保护数据"
+                    return true
+                }
+            }
             if includePrefs {
                 let groupPrefs = groupProfDir.appendingPathComponent("candidate_prefs.json")
                 let groupRes = readBoundedFile(at: groupPrefs)
                 switch groupRes {
                 case .failed:
                     stepErr = "读取键盘扩展候选偏好失败"
-                    return
+                    return true
                 case .missing:
                     break
                 case .ok:
                     guard let merged = mergePrefJsonData(base: hostPrefsRes, incoming: groupRes) else {
                         stepErr = "合并键盘扩展候选偏好校验失败"
-                        return
+                        return true
                     }
                     prefsMerged = merged
                     prefsChanged = (merged != prefsOrig)
                 }
             }
             if includeUserFreq {
-                let groupFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-                let groupRes = readBoundedFile(at: groupFreq, maxBytes: maxUserFreqBytes)
-                switch groupRes {
-                case .failed:
-                    stepErr = "读取键盘扩展学习词频失败"
-                    return
-                case .missing:
-                    break
-                case .ok:
-                    guard let merged = mergeUserFreqData(base: hostFreqRes, incoming: groupRes) else {
-                        stepErr = "合并键盘扩展学习词频校验失败"
-                        return
+                // R5-18: Jointly read & merge all 3 App Group userdb files so clear watermark & forgotten_words
+                // filter each side independently against its own timestamps BEFORE max-merging counts!
+                let groupFreqRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_freq.json"), maxBytes: maxUserFreqBytes)
+                let groupBigramsRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_bigrams.json"), maxBytes: maxUserFreqBytes)
+                let groupEvoRes = readBoundedFile(at: groupProfDir.appendingPathComponent("builtin_user_evolution.json"), maxBytes: maxUserFreqBytes)
+                if case .failed = groupFreqRes { stepErr = "读取键盘扩展学习词频失败"; return true }
+                if case .failed = groupBigramsRes { stepErr = "读取键盘扩展二元联想失败"; return true }
+                if case .failed = groupEvoRes { stepErr = "读取键盘扩展自进化词库失败"; return true }
+                groupFreqOrig = dataOf(groupFreqRes)
+                groupBigramsOrig = dataOf(groupBigramsRes)
+                groupEvolutionOrig = dataOf(groupEvoRes)
+                // R19-20: When `deferUserdbMerge` is true (iCloud 3-way sync), skip premature 2-way
+                // `mergeUserdbTripletData(Host, Ext)` so Host + Ext tombstones > 512 KiB do NOT fail
+                // before iCloud's newer `cleared_at_ms` gets a chance to prune them in 3-way reconciliation!
+                if !deferUserdbMerge {
+                    guard let merged = mergeUserdbTripletData(
+                        baseFreq: hostFreqRes,
+                        baseBigrams: hostBigramsRes,
+                        baseEvo: hostEvolutionRes,
+                        incomingFreq: groupFreqRes,
+                        incomingBigrams: groupBigramsRes,
+                        incomingEvo: groupEvoRes
+                    ) else {
+                        stepErr = "联合合并键盘扩展学习词库校验失败"
+                        return true
                     }
-                    freqMerged = merged
-                    freqChanged = (merged != freqOrig)
+                    if let mf = merged.freq {
+                        freqMerged = mf
+                        freqChanged = (mf != freqOrig)
+                    }
+                    if let mb = merged.bigrams {
+                        bigramsMerged = mb
+                        bigramsChanged = (mb != bigramsOrig)
+                    }
+                    if let me = merged.evo {
+                        evolutionMerged = me
+                        evolutionChanged = (me != evolutionOrig)
+                    }
                 }
-
-                let groupBigrams = groupProfDir.appendingPathComponent("builtin_user_bigrams.json")
-                let groupBigramsRes = readBoundedFile(at: groupBigrams, maxBytes: maxUserFreqBytes)
-                switch groupBigramsRes {
-                case .failed:
-                    stepErr = "读取键盘扩展二元联想失败"
-                    return
-                case .missing:
-                    break
-                case .ok:
-                    guard let merged = mergeUserBigramsData(base: hostBigramsRes, incoming: groupBigramsRes) else {
-                        stepErr = "合并键盘扩展二元联想校验失败"
-                        return
-                    }
-                    bigramsMerged = merged
-                    bigramsChanged = (merged != bigramsOrig)
+            }
+            return true
+        }
+        if alreadyHoldingTxLock {
+            _ = executeStageRead(exclusiveLockHeld: true)
+        } else {
+            var needsExclusiveUpgrade = false
+            coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+                if !executeStageRead(exclusiveLockHeld: false) {
+                    needsExclusiveUpgrade = true
                 }
-
-                let groupEvo = groupProfDir.appendingPathComponent("builtin_user_evolution.json")
-                let groupEvoRes = readBoundedFile(at: groupEvo, maxBytes: maxUserFreqBytes)
-                switch groupEvoRes {
-                case .failed:
-                    stepErr = "读取键盘扩展自进化词库失败"
-                    return
-                case .missing:
-                    break
-                case .ok:
-                    guard let merged = mergeUserEvolutionData(base: hostEvolutionRes, incoming: groupEvoRes) else {
-                        stepErr = "合并键盘扩展自进化词库校验失败"
-                        return
-                    }
-                    evolutionMerged = merged
-                    evolutionChanged = (merged != evolutionOrig)
+            }
+            if txErr == nil && needsExclusiveUpgrade {
+                coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+                    _ = executeStageRead(exclusiveLockHeld: true)
                 }
             }
         }
@@ -2036,7 +2408,10 @@ public final class XingYuSharedStorage {
             bigramsChanged: bigramsChanged,
             evolutionOrigBytes: evolutionOrig,
             evolutionMergedBytes: evolutionMerged,
-            evolutionChanged: evolutionChanged
+            evolutionChanged: evolutionChanged,
+            groupFreqOrigBytes: groupFreqOrig,
+            groupBigramsOrigBytes: groupBigramsOrig,
+            groupEvolutionOrigBytes: groupEvolutionOrig
         ))
         #endif
     }
@@ -2048,50 +2423,277 @@ public final class XingYuSharedStorage {
         engine: XingYuEngine? = nil,
         includeUserFreq: Bool
     ) -> Bool {
+        return mergeExtensionDataIntoHostImpl(
+            privateDir: privateDir,
+            engine: engine,
+            includeUserFreq: includeUserFreq,
+            alreadyHoldingTxLock: false
+        )
+    }
+
+    /// R30-09 + R32-13 + R32-14: Shared cross-process POSIX `flock` matching Rust `settings::with_settings_lock`
+    /// on `<dir>/.xingyu_settings.lock`. Always acquired strictly INNER to App Group `NSFileCoordinator` when nested!
+    private static func acquireSettingsFileLock(in dir: URL, timeout: TimeInterval = 10.0) -> Int32 {
+        let lockPath = dir.appendingPathComponent(".xingyu_settings.lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return -1 }
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                return fd
+            }
+            if errno == EWOULDBLOCK || errno == EINTR {
+                if Date() >= deadline {
+                    close(fd)
+                    return -1
+                }
+                Thread.sleep(forTimeInterval: 0.012)
+            } else {
+                close(fd)
+                return -1
+            }
+        }
+    }
+
+    private static func releaseSettingsFileLock(_ fd: inout Int32) {
+        if fd >= 0 {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+            fd = -1
+        }
+    }
+
+    private static func mergeExtensionDataIntoHostImpl(
+        privateDir: URL,
+        engine: XingYuEngine? = nil,
+        includeUserFreq: Bool,
+        alreadyHoldingTxLock: Bool
+    ) -> Bool {
         #if os(macOS)
         return true
         #else
-        switch stageExtensionDataForHost(
-            privateDir: privateDir,
-            engine: engine,
-            includePrefs: true,
-            includeUserFreq: includeUserFreq
-        ) {
-        case .failure:
-            return false
-        case .ok(let staged):
-            let fm = FileManager.default
-            do {
-                try fm.createDirectory(at: staged.personalDir, withIntermediateDirectories: true)
-            } catch {
+        let fm = FileManager.default
+        // R32-13: Hold `.xingyu_settings.lock` (strictly INNER to App Group `NSFileCoordinator`)
+        // continuously across Rust `.xy_e2ee_tx.journal` recovery check, Host file reads, merge,
+        // and atomic write-back so concurrent Rust writes can NEVER be clobbered!
+        func performLockedHostMerge() -> Bool {
+            // R34-14: Snapshot engine profile identity strictly OUTSIDE `.xingyu_settings.lock` so Swift
+            // NEVER acquires Rust `core.lock()` while holding `.xingyu_settings.lock` (eliminates ABBA deadlock)!
+            var engineProfileSnap: (profileKey: String, personalDirPath: String, hasLegacy: Bool)? = nil
+            if let eng = engine {
+                guard case .ok(let engKey, let engDir, let engLegacy) = resolveHostProfile(privateDir: privateDir, engine: eng) else {
+                    return false
+                }
+                engineProfileSnap = (engKey, engDir.standardizedFileURL.path, engLegacy)
+            }
+
+            var lockFd = acquireSettingsFileLock(in: privateDir)
+            guard lockFd >= 0 else { return false }
+            defer { releaseSettingsFileLock(&lockFd) }
+
+            let rustTxJournal = privateDir.appendingPathComponent(".xy_e2ee_tx.journal")
+            if fm.fileExists(atPath: rustTxJournal.path) {
+                releaseSettingsFileLock(&lockFd)
+                let recOk = engine?.reloadSettings() ?? false
+                guard recOk else { return false }
+                if let eng = engine {
+                    guard case .ok(let engKey, let engDir, let engLegacy) = resolveHostProfile(privateDir: privateDir, engine: eng) else {
+                        return false
+                    }
+                    engineProfileSnap = (engKey, engDir.standardizedFileURL.path, engLegacy)
+                }
+                lockFd = acquireSettingsFileLock(in: privateDir)
+                guard lockFd >= 0, !fm.fileExists(atPath: rustTxJournal.path) else {
+                    return false
+                }
+            }
+            if fm.fileExists(atPath: privateDir.appendingPathComponent("profile_switch.journal").path) {
                 return false
             }
-            let targets: [(url: URL, changed: Bool, merged: Data?, orig: Data?)] = [
-                (staged.personalDir.appendingPathComponent("candidate_prefs.json"), staged.prefsChanged, staged.prefsMergedBytes, staged.prefsOrigBytes),
-                (staged.personalDir.appendingPathComponent("builtin_user_freq.json"), staged.freqChanged, staged.freqMergedBytes, staged.freqOrigBytes),
-                (staged.personalDir.appendingPathComponent("builtin_user_bigrams.json"), staged.bigramsChanged, staged.bigramsMergedBytes, staged.bigramsOrigBytes),
-                (staged.personalDir.appendingPathComponent("builtin_user_evolution.json"), staged.evolutionChanged, staged.evolutionMergedBytes, staged.evolutionOrigBytes),
-            ]
-            var written: [(url: URL, orig: Data?)] = []
-            do {
-                for t in targets {
-                    if t.changed, let bytes = t.merged {
-                        try bytes.write(to: t.url, options: .atomic)
-                        written.append((t.url, t.orig))
-                    }
-                }
-                return true
-            } catch {
-                for w in written.reversed() {
-                    if let orig = w.orig {
-                        try? orig.write(to: w.url, options: .atomic)
-                    } else {
-                        try? fm.removeItem(at: w.url)
-                    }
-                }
+
+            // R34-14: Verify live disk profile strictly with `engine: nil` (ZERO Rust `core.lock()` inside file lock!)
+            // and confirm it still matches our pre-lock engine identity snapshot!
+            guard case .ok(let diskKey, let diskDir, let diskLegacy) = resolveHostProfile(privateDir: privateDir, engine: nil) else {
                 return false
+            }
+            if let snap = engineProfileSnap {
+                guard diskKey == snap.profileKey
+                    && diskDir.standardizedFileURL.path == snap.personalDirPath
+                    && diskLegacy == snap.hasLegacy else {
+                    return false
+                }
+            }
+
+            switch stageExtensionDataForHostImpl(
+                privateDir: privateDir,
+                engine: nil,
+                includePrefs: true,
+                includeUserFreq: includeUserFreq,
+                alreadyHoldingTxLock: true
+            ) {
+            case .failure:
+                return false
+            case .ok(let staged):
+                do {
+                    try fm.createDirectory(at: staged.personalDir, withIntermediateDirectories: true)
+                } catch {
+                    return false
+                }
+                let targets: [(url: URL, changed: Bool, merged: Data?, orig: Data?, isUserdb: Bool)] = [
+                    (staged.personalDir.appendingPathComponent("candidate_prefs.json"), staged.prefsChanged, staged.prefsMergedBytes, staged.prefsOrigBytes, false),
+                    (staged.personalDir.appendingPathComponent("builtin_user_freq.json"), staged.freqChanged, staged.freqMergedBytes, staged.freqOrigBytes, true),
+                    (staged.personalDir.appendingPathComponent("builtin_user_bigrams.json"), staged.bigramsChanged, staged.bigramsMergedBytes, staged.bigramsOrigBytes, true),
+                    (staged.personalDir.appendingPathComponent("builtin_user_evolution.json"), staged.evolutionChanged, staged.evolutionMergedBytes, staged.evolutionOrigBytes, true),
+                ]
+                let changedTargets = targets.filter { $0.changed && $0.merged != nil }
+                if changedTargets.isEmpty {
+                    return true
+                }
+                // R33-14: Persist durable Rust-compatible `.xy_e2ee_tx.journal` (`settings-hostmerge-*`)
+                // BEFORE writing the first target file so a mid-merge crash rolls back ALL 4 files atomically!
+                let txId = "settings-hostmerge-\(UUID().uuidString)"
+                let journalEntries: [[String: Any]] = changedTargets.map { t in
+                    var entry: [String: Any] = [
+                        "path": t.url.path,
+                        "is_userdb": t.isUserdb,
+                    ]
+                    if let orig = t.orig {
+                        entry["orig_bytes"] = orig.map { Int($0) }
+                    } else {
+                        entry["orig_bytes"] = NSNull()
+                    }
+                    return entry
+                }
+                let preJournal: [String: Any] = [
+                    "tx_id": txId,
+                    "committed": false,
+                    "entries": journalEntries,
+                ]
+                guard let preJournalBytes = try? JSONSerialization.data(withJSONObject: preJournal, options: []),
+                      (try? preJournalBytes.write(to: rustTxJournal, options: .atomic)) != nil,
+                      (try? Data(contentsOf: rustTxJournal)) == preJournalBytes else {
+                    return false
+                }
+                var written: [(url: URL, orig: Data?)] = []
+                do {
+                    for t in changedTargets {
+                        if let bytes = t.merged {
+                            try bytes.write(to: t.url, options: .atomic)
+                            written.append((t.url, t.orig))
+                        }
+                    }
+                    let committedJournal: [String: Any] = [
+                        "tx_id": txId,
+                        "committed": true,
+                        "entries": [],
+                    ]
+                    let committedBytes = try JSONSerialization.data(withJSONObject: committedJournal, options: [])
+                    try committedBytes.write(to: rustTxJournal, options: .atomic)
+                    try? fm.removeItem(at: rustTxJournal)
+                    return true
+                } catch {
+                    var restoredAll = true
+                    for w in written.reversed() {
+                        do {
+                            if let orig = w.orig {
+                                try orig.write(to: w.url, options: .atomic)
+                                if (try? Data(contentsOf: w.url)) != orig { restoredAll = false }
+                            } else if fm.fileExists(atPath: w.url.path) {
+                                try fm.removeItem(at: w.url)
+                                if fm.fileExists(atPath: w.url.path) { restoredAll = false }
+                            }
+                        } catch {
+                            restoredAll = false
+                        }
+                    }
+                    if restoredAll {
+                        try? fm.removeItem(at: rustTxJournal)
+                    }
+                    return false
+                }
             }
         }
+
+        if alreadyHoldingTxLock {
+            return performLockedHostMerge()
+        }
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return false
+        }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var txErr: NSError?
+        var ok = false
+        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+            ok = performLockedHostMerge()
+        }
+        return txErr == nil && ok
+        #endif
+    }
+
+    /// R2-09 (SYNC07): Single coordinated `.xy_appgroup_tx.lock` transaction for E2EE Phase 3 on iOS:
+    /// holds `publishLock` + exclusive App Group coordinator lock continuously across:
+    /// (1) final Extension -> Host harvest -> (2) Host engine userdb reload -> (3) Host E2EE commit ->
+    /// (4) forced `replaceGroupUserdb: true` App Group publish, preventing KeyboardExtension writes from
+    /// interleaving between final harvest and group replacement!
+    public static func runCoordinatedHostE2eeCommit(
+        privateDir: URL,
+        engine: XingYuEngine,
+        includeUserFreq: Bool,
+        commitHost: () -> Bool
+    ) -> (harvestOk: Bool, reloadOk: Bool, committed: Bool, publishOk: Bool) {
+        #if os(macOS)
+        let ok = commitHost()
+        return (true, true, ok, ok)
+        #else
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        guard let groupDir = appGroupDataDirectory(),
+              let txLockUrl = ensureAppGroupTxLock(in: groupDir) else {
+            return (false, false, false, false)
+        }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var txErr: NSError?
+        var harvestOk = false
+        var reloadOk = false
+        var committed = false
+        var publishOk = false
+        coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+            harvestOk = mergeExtensionDataIntoHostImpl(
+                privateDir: privateDir,
+                engine: engine,
+                includeUserFreq: includeUserFreq,
+                alreadyHoldingTxLock: true
+            )
+            guard harvestOk else { return }
+            if includeUserFreq {
+                reloadOk = engine.replaceUserFreqFromDisk()
+                guard reloadOk else { return }
+            } else {
+                reloadOk = true
+            }
+            committed = commitHost()
+            guard committed else { return }
+            // R4-23 + R5-19: Replace shared group userdb when `includeUserFreq == true`, WITHOUT bumping
+            // `userdb_reset_gen` (which is reserved strictly for genuine clear/reset/forget so un-mirrored
+            // private extension typing is never dropped by ordinary E2EE sync!).
+            let pub = publishSanitizedSnapshotFromHostWithRollbackImpl(
+                privateDir: privateDir,
+                engine: engine,
+                isRemoteApply: false,
+                replaceGroupUserdb: includeUserFreq,
+                bumpResetGen: false,
+                isStillAuthorized: { true },
+                alreadyHoldingTxLock: true
+            )
+            publishOk = (pub.result == .ok)
+        }
+        if txErr != nil {
+            return (false, false, false, false)
+        }
+        return (harvestOk, reloadOk, committed, publishOk)
         #endif
     }
 
@@ -2118,6 +2720,7 @@ public final class XingYuSharedStorage {
         into privateDir: URL,
         force: Bool = false,
         isStillAllowed: () -> Bool = { true },
+        onTargetProfileConfirmed: ((String, Bool) -> Void)? = nil,
         reloadEngine: (() -> Bool)? = nil,
         replaceEngineFreq: (() -> Bool)? = nil
     ) -> HostSyncOutcome {
@@ -2129,9 +2732,190 @@ public final class XingYuSharedStorage {
                 into: privateDir,
                 force: force,
                 isStillAllowed: isStillAllowed,
+                onTargetProfileConfirmed: onTargetProfileConfirmed,
                 reloadEngine: reloadEngine,
                 replaceEngineFreq: replaceEngineFreq
             )
+        }
+    }
+
+    /// R32-01: Public crash-recovery entry point invoked by Extension sync callers BEFORE calling
+    /// `eng.flushUserFreq()` so a leftover `profile_switch.journal` from an earlier crash never
+    /// deadlocks pre-sync flushing!
+    @discardableResult
+    public static func recoverInterruptedExtensionSwitchIfNeeded(
+        in privateDir: URL,
+        reloadEngine: (() -> Bool)? = nil,
+        replaceEngineFreq: (() -> Bool)? = nil
+    ) -> Bool {
+        extensionStorageLock.lock()
+        defer { extensionStorageLock.unlock() }
+        return autoreleasepool {
+            recoverInterruptedExtensionSwitchLocked(
+                in: privateDir,
+                reloadEngine: reloadEngine,
+                replaceEngineFreq: replaceEngineFreq
+            ) != nil
+        }
+    }
+
+    private static func recoverInterruptedExtensionSwitchLocked(
+        in privateDir: URL,
+        reloadEngine: (() -> Bool)?,
+        replaceEngineFreq: (() -> Bool)?
+    ) -> (prevKey: String, hadMarker: Bool)? {
+        let dirKey = privateDir.standardizedFileURL.path
+        let dstEnv = privateDir.appendingPathComponent("host_snapshot.json")
+        let unknownMeta = HostMeta(known: false, aiRequiresToken: true, syncUserdb: false, profileKey: "local")
+        let fm = FileManager.default
+        let marker = privateDir.appendingPathComponent("active_profile_key.txt")
+        let journal = privateDir.appendingPathComponent("profile_switch.journal")
+        let cacheRoot = privateDir.appendingPathComponent("profile_cache", isDirectory: true)
+        let extExtraDir = privateDir.appendingPathComponent("extra_dicts", isDirectory: true)
+        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "builtin_user_evolution.json", "applied_userdb_reset_gen.txt", "custom_phrases.json", "deleted_custom_phrases.json"]
+        let allRollbackFiles = ["settings.json", "mobile_quick_overrides.json"] + personalFiles
+
+        var lockFd: Int32 = -1
+        defer { releaseSettingsFileLock(&lockFd) }
+
+        var prevKey: String
+        var hadMarker: Bool
+        switch readBoundedFile(at: marker, maxBytes: 256) {
+        case .missing:
+            prevKey = "local"
+            hadMarker = false
+        case .failed:
+            return nil
+        case .ok(let data):
+            guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  isValidProfileKey(s) else {
+                return nil
+            }
+            prevKey = s
+            hadMarker = true
+        }
+
+        switch readBoundedFile(at: journal, maxBytes: 256) {
+        case .failed:
+            return nil
+        case .missing:
+            return (prevKey, hadMarker)
+        case .ok(let jData):
+            guard let raw = String(data: jData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return nil
+            }
+            let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            let fromKey: String
+            let toKey: String
+            let origHadMarker: Bool
+            let requireFullSnap: Bool
+            if parts.count == 4, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]),
+               (parts[2] == "0" || parts[2] == "1"), parts[3] == "STAGING" {
+                fromKey = parts[0]
+                toKey = parts[1]
+                origHadMarker = (parts[2] == "1")
+                requireFullSnap = true
+            } else if parts.count == 2, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]) {
+                fromKey = parts[0]
+                toKey = parts[1]
+                origHadMarker = (fromKey != "local")
+                requireFullSnap = false
+            } else {
+                return nil
+            }
+            guard prevKey == fromKey || prevKey == toKey else {
+                return nil
+            }
+            let fromCache = cacheRoot.appendingPathComponent(fromKey, isDirectory: true)
+            let hasFullSnap = fm.fileExists(atPath: fromCache.appendingPathComponent(".full_snap_v2").path)
+            if requireFullSnap && !hasFullSnap {
+                return nil
+            }
+            lockFd = acquireSettingsFileLock(in: privateDir)
+            guard lockFd >= 0 else { return nil }
+            let filesToRecover = hasFullSnap ? allRollbackFiles : personalFiles
+            for fname in filesToRecover {
+                let src = fromCache.appendingPathComponent(fname)
+                let dst = privateDir.appendingPathComponent(fname)
+                let limit = (fname == "mobile_quick_overrides.json") ? (16 * 1024) : maxBytesForPersonalFile(fname)
+                switch readBoundedFile(at: src, maxBytes: limit) {
+                case .ok(let bytes):
+                    do {
+                        try bytes.write(to: dst, options: .atomic)
+                        guard (try? Data(contentsOf: dst)) == bytes else { return nil }
+                    } catch { return nil }
+                case .missing:
+                    if fm.fileExists(atPath: dst.path) {
+                        do { try fm.removeItem(at: dst) } catch { return nil }
+                    }
+                case .failed:
+                    return nil
+                }
+            }
+            if hasFullSnap {
+                let fromExtraCache = fromCache.appendingPathComponent("extra_dicts", isDirectory: true)
+                do { try fm.createDirectory(at: extExtraDir, withIntermediateDirectories: true) } catch { return nil }
+                guard let recoverExtraIds = discoverExtraDictIds(in: [fromExtraCache, extExtraDir], fm: fm) else {
+                    return nil
+                }
+                var recoveredTotalExtraBytes = 0
+                for id in recoverExtraIds {
+                    let fname = "\(id).dict.yaml"
+                    let src = fromExtraCache.appendingPathComponent(fname)
+                    let dst = extExtraDir.appendingPathComponent(fname)
+                    switch probeFilePresence(at: src) {
+                    case .error:
+                        return nil
+                    case .present:
+                        guard let metaSrc = fileSizeAndMtime(at: src) else { return nil }
+                        if metaSrc.size > maxExtensionExtraDictBytes
+                            || (recoveredTotalExtraBytes + metaSrc.size) > maxExtensionTotalExtraDictBytes {
+                            switch probeFilePresence(at: dst) {
+                            case .error: return nil
+                            case .present: do { try fm.removeItem(at: dst) } catch { return nil }
+                            case .missing: break
+                            }
+                            continue
+                        }
+                        recoveredTotalExtraBytes += metaSrc.size
+                        guard atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else { return nil }
+                    case .missing:
+                        switch probeFilePresence(at: dst) {
+                        case .error: return nil
+                        case .present: do { try fm.removeItem(at: dst) } catch { return nil }
+                        case .missing: break
+                        }
+                    }
+                }
+            }
+            if origHadMarker {
+                do {
+                    try Data(fromKey.utf8).write(to: marker, options: .atomic)
+                    guard readMarkerState(at: marker) == .valid(fromKey) else { return nil }
+                } catch { return nil }
+            } else if fm.fileExists(atPath: marker.path) {
+                do { try fm.removeItem(at: marker) } catch { return nil }
+            }
+            releaseSettingsFileLock(&lockFd)
+            let r1 = reloadEngine?() ?? true
+            let r2 = replaceEngineFreq?() ?? true
+            guard r1 && r2 else { return nil }
+            invalidatedEnvDirs.insert(dirKey)
+            if fm.fileExists(atPath: dstEnv.path) {
+                do { try fm.removeItem(at: dstEnv) } catch { return nil }
+            }
+            var journalRemoveFailed = false
+            metaCacheLock.lock()
+            cachedHostMetaByDir[dirKey] = unknownMeta
+            metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
+            do {
+                try fm.removeItem(at: journal)
+            } catch {
+                journalRemoveFailed = true
+            }
+            metaCacheLock.unlock()
+            if journalRemoveFailed { return nil }
+            return (fromKey, origHadMarker)
         }
     }
 
@@ -2139,6 +2923,7 @@ public final class XingYuSharedStorage {
         into privateDir: URL,
         force: Bool = false,
         isStillAllowed: () -> Bool = { true },
+        onTargetProfileConfirmed: ((String, Bool) -> Void)? = nil,
         reloadEngine: (() -> Bool)? = nil,
         replaceEngineFreq: (() -> Bool)? = nil
     ) -> HostSyncOutcome {
@@ -2164,161 +2949,35 @@ public final class XingYuSharedStorage {
             return outcome
         }
 
-        // AG01C: ALWAYS recover any interrupted local `profile_switch.journal` FIRST — BEFORE throttle checks,
-        // BEFORE App Group snapshot reads (which may return early on missing/failed snapshot!), and BEFORE
-        // computing extra_dicts diffs (so recovered old extra_dicts are NEVER skipped as unchanged)!
         let marker = privateDir.appendingPathComponent("active_profile_key.txt")
         let journal = privateDir.appendingPathComponent("profile_switch.journal")
         let cacheRoot = privateDir.appendingPathComponent("profile_cache", isDirectory: true)
         let extExtraDir = privateDir.appendingPathComponent("extra_dicts", isDirectory: true)
-        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "builtin_user_evolution.json", "applied_userdb_reset_gen.txt", "custom_phrases.json"]
+        let personalFiles = ["candidate_prefs.json", "builtin_user_freq.json", "builtin_user_bigrams.json", "builtin_user_evolution.json", "applied_userdb_reset_gen.txt", "custom_phrases.json", "deleted_custom_phrases.json"]
         let allRollbackFiles = ["settings.json", "mobile_quick_overrides.json"] + personalFiles
 
-        var prevKey: String
-        var hadMarker: Bool
-        switch readBoundedFile(at: marker, maxBytes: 256) {
-        case .missing:
-            prevKey = "local"
-            hadMarker = false
-        case .failed:
+        // R30-09 + R32-01: Delegate interrupted-journal recovery to the shared helper, then manage
+        // `.xingyu_settings.lock` via class-level helpers across Stages 1-4a & rollback!
+        guard let recoveredState = recoverInterruptedExtensionSwitchLocked(
+            in: privateDir,
+            reloadEngine: reloadEngine,
+            replaceEngineFreq: replaceEngineFreq
+        ) else {
             return failSync()
-        case .ok(let data):
-            guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  isValidProfileKey(s) else {
-                return failSync()
-            }
-            prevKey = s
-            hadMarker = true
         }
+        var prevKey = recoveredState.prevKey
+        var hadMarker = recoveredState.hadMarker
 
-        switch readBoundedFile(at: journal, maxBytes: 256) {
-        case .failed:
-            return failSync()
-        case .missing:
-            break
-        case .ok(let jData):
-            guard let raw = String(data: jData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                return failSync()
-            }
-            let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-            let fromKey: String
-            let toKey: String
-            let origHadMarker: Bool
-            let requireFullSnap: Bool
-            if parts.count == 4, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]),
-               (parts[2] == "0" || parts[2] == "1"), parts[3] == "STAGING" {
-                fromKey = parts[0]
-                toKey = parts[1]
-                origHadMarker = (parts[2] == "1")
-                requireFullSnap = true
-            } else if parts.count == 2, isValidProfileKey(parts[0]), isValidProfileKey(parts[1]) {
-                fromKey = parts[0]
-                toKey = parts[1]
-                origHadMarker = (fromKey != "local")
-                requireFullSnap = false
-            } else {
-                return failSync()
-            }
-            guard prevKey == fromKey || prevKey == toKey else {
-                return failSync()
-            }
-            let fromCache = cacheRoot.appendingPathComponent(fromKey, isDirectory: true)
-            let hasFullSnap = fm.fileExists(atPath: fromCache.appendingPathComponent(".full_snap_v2").path)
-            // AG01C: A 4-part STAGING journal MUST have `.full_snap_v2` intact; NEVER downgrade or delete journal if missing!
-            if requireFullSnap && !hasFullSnap {
-                return failSync()
-            }
-            let filesToRecover = hasFullSnap ? allRollbackFiles : personalFiles
-            for fname in filesToRecover {
-                let src = fromCache.appendingPathComponent(fname)
-                let dst = privateDir.appendingPathComponent(fname)
-                let limit = (fname == "mobile_quick_overrides.json") ? (16 * 1024) : maxBytesForPersonalFile(fname)
-                switch readBoundedFile(at: src, maxBytes: limit) {
-                case .ok(let bytes):
-                    do {
-                        try bytes.write(to: dst, options: .atomic)
-                        guard (try? Data(contentsOf: dst)) == bytes else { return failSync() }
-                    } catch { return failSync() }
-                case .missing:
-                    if fm.fileExists(atPath: dst.path) {
-                        do { try fm.removeItem(at: dst) } catch { return failSync() }
-                    }
-                case .failed:
-                    return failSync()
-                }
-            }
-            if hasFullSnap {
-                let fromExtraCache = fromCache.appendingPathComponent("extra_dicts", isDirectory: true)
-                do { try fm.createDirectory(at: extExtraDir, withIntermediateDirectories: true) } catch { return failSync() }
-                guard let recoverExtraIds = discoverExtraDictIds(in: [fromExtraCache, extExtraDir], fm: fm) else {
-                    return failSync()
-                }
-                var recoveredTotalExtraBytes = 0
-                for id in recoverExtraIds {
-                    let fname = "\(id).dict.yaml"
-                    let src = fromExtraCache.appendingPathComponent(fname)
-                    let dst = extExtraDir.appendingPathComponent(fname)
-                    switch probeFilePresence(at: src) {
-                    case .error:
-                        return failSync()
-                    case .present:
-                        guard let metaSrc = fileSizeAndMtime(at: src) else {
-                            return failSync()
-                        }
-                        // APL03 + D03: Strictly enforce BOTH per-file and aggregate 4 MiB Jetsam ceiling during recovery!
-                        if metaSrc.size > maxExtensionExtraDictBytes
-                            || (recoveredTotalExtraBytes + metaSrc.size) > maxExtensionTotalExtraDictBytes {
-                            switch probeFilePresence(at: dst) {
-                            case .error: return failSync()
-                            case .present: do { try fm.removeItem(at: dst) } catch { return failSync() }
-                            case .missing: break
-                            }
-                            continue
-                        }
-                        recoveredTotalExtraBytes += metaSrc.size
-                        guard atomicCloneFile(from: src, to: dst, preserveMtime: metaSrc.mtime) else {
-                            return failSync()
-                        }
-                    case .missing:
-                        switch probeFilePresence(at: dst) {
-                        case .error: return failSync()
-                        case .present: do { try fm.removeItem(at: dst) } catch { return failSync() }
-                        case .missing: break
-                        }
-                    }
-                }
-            }
-            if origHadMarker {
-                do {
-                    try Data(fromKey.utf8).write(to: marker, options: .atomic)
-                    guard readMarkerState(at: marker) == .valid(fromKey) else { return failSync() }
-                } catch { return failSync() }
-            } else if fm.fileExists(atPath: marker.path) {
-                do { try fm.removeItem(at: marker) } catch { return failSync() }
-            }
-            let r1 = reloadEngine?() ?? true
-            let r2 = replaceEngineFreq?() ?? true
-            guard r1 && r2 else { return failSync() }
-            // AG01C-01: Remove any uncommitted `host_snapshot.json` BEFORE deleting `profile_switch.journal`,
-            // then atomically reset cache + bump generation + remove journal under `metaCacheLock`!
-            invalidatedEnvDirs.insert(dirKey)
-            if fm.fileExists(atPath: dstEnv.path) {
-                do { try fm.removeItem(at: dstEnv) } catch { return failSync() }
-            }
-            var journalRemoveFailed = false
-            metaCacheLock.lock()
-            cachedHostMetaByDir[dirKey] = unknownMeta
-            metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
-            do {
-                try fm.removeItem(at: journal)
-            } catch {
-                journalRemoveFailed = true
-            }
-            metaCacheLock.unlock()
-            if journalRemoveFailed { return failSync() }
-            prevKey = fromKey
-            hadMarker = origHadMarker
+        var settingsLockFd: Int32 = -1
+        func acquireSettingsFileLock() -> Bool {
+            if settingsLockFd >= 0 { return true }
+            settingsLockFd = Self.acquireSettingsFileLock(in: privateDir)
+            return settingsLockFd >= 0
         }
+        func releaseSettingsFileLock() {
+            Self.releaseSettingsFileLock(&settingsLockFd)
+        }
+        defer { releaseSettingsFileLock() }
 
         guard isStillAllowed() else {
             return failSync()
@@ -2380,7 +3039,8 @@ public final class XingYuSharedStorage {
         var readStageOk = false
 
         var txErr: NSError?
-        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+        var needsExclusiveJournalUpgrade = false
+        func performAppGroupReadStage(exclusiveLockHeld: Bool) {
             guard isStillAllowed() else { return }
             let srcEnv = groupDir.appendingPathComponent("host_snapshot.json")
             let envRead = readBoundedFile(at: srcEnv)
@@ -2391,13 +3051,22 @@ public final class XingYuSharedStorage {
             guard case .ok(let data) = envRead,
                   let parsed = parseEnvelope(at: srcEnv),
                   let envMeta = fileSizeAndMtime(at: srcEnv) else { return }
+            let groupProfDir = groupProfileDir(in: groupDir, profileKey: parsed.meta.profileKey)
+            // R7-24 + R8-26: NEVER mutate/recover mirror tx journal inside a shared `.withoutChanges` read lock!
+            if parsed.meta.syncUserdb && hasPendingMirrorUserdbTxJournal(in: groupProfDir) {
+                if !exclusiveLockHeld {
+                    needsExclusiveJournalUpgrade = true
+                    return
+                }
+                guard recoverMirrorUserdbTxJournalLocked(in: groupProfDir) else {
+                    return
+                }
+            }
             envBytes = data
             hostMeta = parsed.meta
             parsedSettings = parsed.settings
             parsedQuickTs = parsed.quickFieldTs
             stagedGroupEnvMtime = envMeta.mtime
-
-            let groupProfDir = groupProfileDir(in: groupDir, profileKey: parsed.meta.profileKey)
             stagedGroupProfMod = (try? fm.attributesOfItem(atPath: groupProfDir.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             stagedPhrasesRes = readBoundedFile(at: groupProfDir.appendingPathComponent("custom_phrases.json"), maxBytes: maxSnapshotBytes)
             if case .failed = stagedPhrasesRes { return }
@@ -2479,6 +3148,14 @@ public final class XingYuSharedStorage {
             }
             readStageOk = true
         }
+        coordinator.coordinate(readingItemAt: txLockUrl, options: .withoutChanges, error: &txErr) { _ in
+            performAppGroupReadStage(exclusiveLockHeld: false)
+        }
+        if txErr == nil && needsExclusiveJournalUpgrade {
+            coordinator.coordinate(writingItemAt: txLockUrl, options: .forMerging, error: &txErr) { _ in
+                performAppGroupReadStage(exclusiveLockHeld: true)
+            }
+        }
 
         if isStillAllowed() && txErr == nil && envMissing {
             return failSync(.noHostSnapshotYet)
@@ -2492,7 +3169,36 @@ public final class XingYuSharedStorage {
             return failSync()
         }
 
-        // Snapshot ALL current root files AND current extra_dicts BEFORE modifying anything!
+        // R31-05 + R31-08: Acquire `.xingyu_settings.lock` BEFORE reading marker or snapshotting ANY
+        // root file, recover any pending Rust `.xy_e2ee_tx.journal` on the untouched current profile
+        // first (refusing sync if still present!), then re-read marker + snapshot under the lock!
+        guard acquireSettingsFileLock() else {
+            return failSync()
+        }
+        let rustTxJournal = privateDir.appendingPathComponent(".xy_e2ee_tx.journal")
+        if fm.fileExists(atPath: rustTxJournal.path) {
+            releaseSettingsFileLock()
+            let recovered = reloadEngine?() ?? false
+            guard recovered, acquireSettingsFileLock(), !fm.fileExists(atPath: rustTxJournal.path) else {
+                return failSync()
+            }
+        }
+        switch readBoundedFile(at: marker, maxBytes: 256) {
+        case .missing:
+            prevKey = "local"
+            hadMarker = false
+        case .failed:
+            return failSync()
+        case .ok(let data):
+            guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  isValidProfileKey(s) else {
+                return failSync()
+            }
+            prevKey = s
+            hadMarker = true
+        }
+
+        // Snapshot ALL current root files AND current extra_dicts STRICTLY INSIDE `.xingyu_settings.lock`!
         var prevRootSnapshot: [String: Data] = [:]
         for fname in allRollbackFiles {
             let limit = (fname == "mobile_quick_overrides.json") ? (16 * 1024) : maxBytesForPersonalFile(fname)
@@ -2557,33 +3263,37 @@ public final class XingYuSharedStorage {
 
         let newKey = meta.profileKey
         let switchingProfile = (prevKey != newKey)
+        // R40-01: Notify caller of the validated transaction target profile BEFORE writing
+        // `profile_switch.journal`, mutating files, or invoking `reloadEngine`!
+        onTargetProfileConfirmed?(newKey, switchingProfile)
         var nextCacheSnapshot: [String: Data] = [:]
         var wroteJournal = false
 
-        if switchingProfile {
+        // R31-06: UNCONDITIONALLY snapshot `prevCache` + `.full_snap_v2` and write `profile_switch.journal`
+        // for BOTH switching-profile AND same-profile syncs so Stage 4 reload callbacks & final `dstEnv`
+        // commit ALWAYS have an active write barrier blocking concurrent Rust mutations!
+        do {
             let prevCache = cacheRoot.appendingPathComponent(prevKey, isDirectory: true)
-            let nextCache = cacheRoot.appendingPathComponent(newKey, isDirectory: true)
             let prevExtraCache = prevCache.appendingPathComponent("extra_dicts", isDirectory: true)
-            do {
-                try fm.createDirectory(at: prevCache, withIntermediateDirectories: true)
+            try fm.createDirectory(at: prevCache, withIntermediateDirectories: true)
+            try fm.createDirectory(at: prevExtraCache, withIntermediateDirectories: true)
+            if switchingProfile {
+                let nextCache = cacheRoot.appendingPathComponent(newKey, isDirectory: true)
                 try fm.createDirectory(at: nextCache, withIntermediateDirectories: true)
-                try fm.createDirectory(at: prevExtraCache, withIntermediateDirectories: true)
-            } catch {
-                return failSync()
-            }
-            for fname in personalFiles {
-                switch readBoundedFile(at: nextCache.appendingPathComponent(fname), maxBytes: maxBytesForPersonalFile(fname)) {
-                case .ok(let bytes): nextCacheSnapshot[fname] = bytes
-                case .missing: break
-                case .failed: return failSync()
+                for fname in personalFiles {
+                    switch readBoundedFile(at: nextCache.appendingPathComponent(fname), maxBytes: maxBytesForPersonalFile(fname)) {
+                    case .ok(let bytes): nextCacheSnapshot[fname] = bytes
+                    case .missing: break
+                    case .failed: return failSync()
+                    }
                 }
             }
             for fname in allRollbackFiles {
                 let pf = prevCache.appendingPathComponent(fname)
                 if let bytes = prevRootSnapshot[fname] {
-                    do { try bytes.write(to: pf, options: .atomic) } catch { return failSync() }
+                    try bytes.write(to: pf, options: .atomic)
                 } else if fm.fileExists(atPath: pf.path) {
-                    do { try fm.removeItem(at: pf) } catch { return failSync() }
+                    try fm.removeItem(at: pf)
                 }
             }
             guard let prevCacheDiscovered = discoverExtraDictIds(in: [prevExtraCache], fm: fm) else {
@@ -2600,98 +3310,101 @@ public final class XingYuSharedStorage {
                 } else {
                     switch probeFilePresence(at: dstCache) {
                     case .error: return failSync()
-                    case .present: do { try fm.removeItem(at: dstCache) } catch { return failSync() }
+                    case .present: try fm.removeItem(at: dstCache)
                     case .missing: break
                     }
                 }
             }
+            try Data("2".utf8).write(to: prevCache.appendingPathComponent(".full_snap_v2"), options: .atomic)
+            var writeJournalFailed = false
+            metaCacheLock.lock()
             do {
-                try Data("2".utf8).write(to: prevCache.appendingPathComponent(".full_snap_v2"), options: .atomic)
-                var writeJournalFailed = false
-                metaCacheLock.lock()
-                do {
-                    try Data("\(prevKey)|\(newKey)|\(hadMarker ? 1 : 0)|STAGING".utf8).write(to: journal, options: .atomic)
-                    cachedHostMetaByDir[dirKey] = unknownMeta
-                    metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
-                } catch {
-                    writeJournalFailed = true
-                }
-                metaCacheLock.unlock()
-                if writeJournalFailed {
-                    return failSync()
-                }
-                wroteJournal = true
+                try Data("\(prevKey)|\(newKey)|\(hadMarker ? 1 : 0)|STAGING".utf8).write(to: journal, options: .atomic)
+                cachedHostMetaByDir[dirKey] = unknownMeta
+                metaCacheGenByDir[dirKey] = (metaCacheGenByDir[dirKey] ?? 0) &+ 1
             } catch {
+                writeJournalFailed = true
+            }
+            metaCacheLock.unlock()
+            if writeJournalFailed {
                 return failSync()
             }
+            wroteJournal = true
+        } catch {
+            return failSync()
         }
 
         var markerWasUpdated = false
         func rollbackTransaction() {
-            var restoredAll = true
-            for fname in allRollbackFiles {
-                let rootFile = privateDir.appendingPathComponent(fname)
-                if let bytes = prevRootSnapshot[fname] {
-                    do {
-                        try bytes.write(to: rootFile, options: .atomic)
-                        if (try? Data(contentsOf: rootFile)) != bytes { restoredAll = false }
-                    } catch {
-                        restoredAll = false
-                    }
-                } else if fm.fileExists(atPath: rootFile.path) {
-                    do {
-                        try fm.removeItem(at: rootFile)
-                        if fm.fileExists(atPath: rootFile.path) { restoredAll = false }
-                    } catch {
-                        restoredAll = false
-                    }
-                }
-            }
-            // AG01C + APL03: Restore/remove extra_dicts/*.dict.yaml from pre-transaction snapshot (<= 4 MiB only)!
-            for id in allSyncedExtraIds {
-                let fname = "\(id).dict.yaml"
-                let dstFile = extExtraDir.appendingPathComponent(fname)
-                if let bak = prevExtraSnapshot[id], bak.size <= maxExtensionExtraDictBytes {
-                    if !atomicCloneFile(from: bak.url, to: dstFile, preserveMtime: bak.mtime) {
-                        restoredAll = false
-                    } else if let meta = fileSizeAndMtime(at: dstFile) {
-                        if meta.size != bak.size { restoredAll = false }
-                    } else {
-                        restoredAll = false
-                    }
-                } else {
-                    switch probeFilePresence(at: dstFile) {
-                    case .error:
-                        restoredAll = false
-                    case .present:
+            var restoredAll = acquireSettingsFileLock()
+            if restoredAll {
+                for fname in allRollbackFiles {
+                    let rootFile = privateDir.appendingPathComponent(fname)
+                    if let bytes = prevRootSnapshot[fname] {
                         do {
-                            try fm.removeItem(at: dstFile)
-                            if probeFilePresence(at: dstFile) != .missing { restoredAll = false }
+                            try bytes.write(to: rootFile, options: .atomic)
+                            if (try? Data(contentsOf: rootFile)) != bytes { restoredAll = false }
                         } catch {
                             restoredAll = false
                         }
-                    case .missing:
-                        break
+                    } else if fm.fileExists(atPath: rootFile.path) {
+                        do {
+                            try fm.removeItem(at: rootFile)
+                            if fm.fileExists(atPath: rootFile.path) { restoredAll = false }
+                        } catch {
+                            restoredAll = false
+                        }
+                    }
+                }
+                // AG01C + APL03: Restore/remove extra_dicts/*.dict.yaml from pre-transaction snapshot (<= 4 MiB only)!
+                for id in allSyncedExtraIds {
+                    let fname = "\(id).dict.yaml"
+                    let dstFile = extExtraDir.appendingPathComponent(fname)
+                    if let bak = prevExtraSnapshot[id], bak.size <= maxExtensionExtraDictBytes {
+                        if !atomicCloneFile(from: bak.url, to: dstFile, preserveMtime: bak.mtime) {
+                            restoredAll = false
+                        } else if let meta = fileSizeAndMtime(at: dstFile) {
+                            if meta.size != bak.size { restoredAll = false }
+                        } else {
+                            restoredAll = false
+                        }
+                    } else {
+                        switch probeFilePresence(at: dstFile) {
+                        case .error:
+                            restoredAll = false
+                        case .present:
+                            do {
+                                try fm.removeItem(at: dstFile)
+                                if probeFilePresence(at: dstFile) != .missing { restoredAll = false }
+                            } catch {
+                                restoredAll = false
+                            }
+                        case .missing:
+                            break
+                        }
+                    }
+                }
+                if markerWasUpdated {
+                    if hadMarker {
+                        do {
+                            try Data(prevKey.utf8).write(to: marker, options: .atomic)
+                            if readMarkerState(at: marker) != .valid(prevKey) { restoredAll = false }
+                        } catch {
+                            restoredAll = false
+                        }
+                    } else if fm.fileExists(atPath: marker.path) {
+                        do {
+                            try fm.removeItem(at: marker)
+                            if fm.fileExists(atPath: marker.path) { restoredAll = false }
+                        } catch {
+                            restoredAll = false
+                        }
                     }
                 }
             }
-            if markerWasUpdated {
-                if hadMarker {
-                    do {
-                        try Data(prevKey.utf8).write(to: marker, options: .atomic)
-                        if readMarkerState(at: marker) != .valid(prevKey) { restoredAll = false }
-                    } catch {
-                        restoredAll = false
-                    }
-                } else if fm.fileExists(atPath: marker.path) {
-                    do {
-                        try fm.removeItem(at: marker)
-                        if fm.fileExists(atPath: marker.path) { restoredAll = false }
-                    } catch {
-                        restoredAll = false
-                    }
-                }
-            }
+            // R30-09: Release `.xingyu_settings.lock` right before calling Rust reload callbacks so
+            // `xingyu_reload_settings` can acquire it cleanly while `profile_switch.journal` blocks mutations!
+            releaseSettingsFileLock()
             // AG01C: Run BOTH engine reload & freq disk replacement WITHOUT short-circuiting and verify BOTH!
             let r1 = reloadEngine?() ?? true
             let r2 = replaceEngineFreq?() ?? true
@@ -2820,23 +3533,40 @@ public final class XingYuSharedStorage {
             }
         }
 
-        // R2-D01 + R3-D01: Read per-profile `applied_userdb_reset_gen.txt` (survives failSync & swaps cleanly per profile_cache/<key>!).
-        // Only inherit fallback dstEnv.meta.userdbResetGen when that snapshot actually had `syncUserdb == true`!
+        // R2-D01 + R3-D01 + R6-21: Read per-profile `applied_userdb_reset_gen.txt` and ALWAYS merge the
+        // 3 userdb files jointly via `mergeUserdbTripletData` (never per-file max-merge!) so remote clear
+        // watermarks & per-word tombstones from E2EE / iCloud never resurrect stale extension counts!
         let appliedResetUrl = privateDir.appendingPathComponent("applied_userdb_reset_gen.txt")
         let prevResetGen = readResetGenFile(at: appliedResetUrl)
             ?? (switchingProfile ? 0 : (parseEnvelope(at: dstEnv).map { $0.meta.syncUserdb ? $0.meta.userdbResetGen : 0 } ?? 0))
         let forceReplaceUserdb = (meta.userdbResetGen > prevResetGen)
-        let extUserdbSpecs: [(String, BoundedReadResult, (BoundedReadResult, BoundedReadResult) -> Data?)] = [
-            ("builtin_user_freq.json", stagedFreqRes, mergeUserFreqData),
-            ("builtin_user_bigrams.json", stagedBigramsRes, mergeUserBigramsData),
-            ("builtin_user_evolution.json", stagedEvolutionRes, mergeUserEvolutionData),
-        ]
         if meta.syncUserdb {
-            for (fname, stagedRes, mergeFn) in extUserdbSpecs {
-                let dstFile = privateDir.appendingPathComponent(fname)
-                if forceReplaceUserdb {
-                    if let sBytes = dataOf(stagedRes) {
-                        do { try sBytes.write(to: dstFile, options: .atomic) } catch {
+            let dstFreqUrl = privateDir.appendingPathComponent("builtin_user_freq.json")
+            let dstBgUrl = privateDir.appendingPathComponent("builtin_user_bigrams.json")
+            let dstEvoUrl = privateDir.appendingPathComponent("builtin_user_evolution.json")
+            if forceReplaceUserdb && switchingProfile {
+                // R17-25: Route switching-profile forced reset through unified `mergeUserdbTripletData` with
+                // empty base so malformed JSON, truncated 0-byte files, and stale pre-clear entries are strictly
+                // validated & sanitized BEFORE writing into Extension privateDir or advancing resetGen!
+                guard let sanitized = mergeUserdbTripletData(
+                    baseFreq: .missing,
+                    baseBigrams: .missing,
+                    baseEvo: .missing,
+                    incomingFreq: stagedFreqRes,
+                    incomingBigrams: stagedBigramsRes,
+                    incomingEvo: stagedEvolutionRes
+                ) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+                let replaceTargets: [(URL, Data?)] = [
+                    (dstFreqUrl, sanitized.freq),
+                    (dstBgUrl, sanitized.bigrams),
+                    (dstEvoUrl, sanitized.evo),
+                ]
+                for (dstFile, sBytes) in replaceTargets {
+                    if let b = sBytes {
+                        do { try b.write(to: dstFile, options: .atomic) } catch {
                             rollbackTransaction()
                             return failSync()
                         }
@@ -2846,15 +3576,68 @@ public final class XingYuSharedStorage {
                             return failSync()
                         }
                     }
-                } else if case .ok = stagedRes {
-                    let localRes = readBoundedFile(at: dstFile, maxBytes: maxUserFreqBytes)
-                    guard !localRes.isFailed,
-                          let merged = mergeFn(localRes, stagedRes) else {
-                        rollbackTransaction()
-                        return failSync()
+                }
+            } else if forceReplaceUserdb {
+                // R8-25: Same-account clear (`resetGen` bumped): merge Extension's own un-mirrored private userdb
+                // against Host's cleared triplet via `mergeUserdbTripletData` so pre-clear words are purged while
+                // any post-clear words typed in Extension AFTER Host's `cleared_at_ms` are preserved!
+                let localFreqRes = readBoundedFile(at: dstFreqUrl, maxBytes: maxUserFreqBytes)
+                let localBgRes = readBoundedFile(at: dstBgUrl, maxBytes: maxUserFreqBytes)
+                let localEvoRes = readBoundedFile(at: dstEvoUrl, maxBytes: maxUserFreqBytes)
+                guard !localFreqRes.isFailed, !localBgRes.isFailed, !localEvoRes.isFailed,
+                      let merged = mergeUserdbTripletData(
+                          baseFreq: stagedFreqRes,
+                          baseBigrams: stagedBigramsRes,
+                          baseEvo: stagedEvolutionRes,
+                          incomingFreq: localFreqRes,
+                          incomingBigrams: localBgRes,
+                          incomingEvo: localEvoRes
+                      ) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+                let mergedTargets: [(URL, Data?)] = [
+                    (dstFreqUrl, merged.freq),
+                    (dstBgUrl, merged.bigrams),
+                    (dstEvoUrl, merged.evo),
+                ]
+                for (dstFile, mBytes) in mergedTargets {
+                    if let b = mBytes {
+                        do { try b.write(to: dstFile, options: .atomic) } catch {
+                            rollbackTransaction()
+                            return failSync()
+                        }
+                    } else if fm.fileExists(atPath: dstFile.path) {
+                        do { try fm.removeItem(at: dstFile) } catch {
+                            rollbackTransaction()
+                            return failSync()
+                        }
                     }
-                    if merged != dataOf(localRes) {
-                        do { try merged.write(to: dstFile, options: .atomic) } catch {
+                }
+            } else {
+                let localFreqRes = readBoundedFile(at: dstFreqUrl, maxBytes: maxUserFreqBytes)
+                let localBgRes = readBoundedFile(at: dstBgUrl, maxBytes: maxUserFreqBytes)
+                let localEvoRes = readBoundedFile(at: dstEvoUrl, maxBytes: maxUserFreqBytes)
+                guard !localFreqRes.isFailed, !localBgRes.isFailed, !localEvoRes.isFailed,
+                      let merged = mergeUserdbTripletData(
+                          baseFreq: localFreqRes,
+                          baseBigrams: localBgRes,
+                          baseEvo: localEvoRes,
+                          incomingFreq: stagedFreqRes,
+                          incomingBigrams: stagedBigramsRes,
+                          incomingEvo: stagedEvolutionRes
+                      ) else {
+                    rollbackTransaction()
+                    return failSync()
+                }
+                let writeTriplet: [(URL, Data?, Data?)] = [
+                    (dstFreqUrl, merged.freq, dataOf(localFreqRes)),
+                    (dstBgUrl, merged.bigrams, dataOf(localBgRes)),
+                    (dstEvoUrl, merged.evo, dataOf(localEvoRes)),
+                ]
+                for (dstFile, nextOpt, prevOpt) in writeTriplet {
+                    if let nextBytes = nextOpt, nextBytes != prevOpt {
+                        do { try nextBytes.write(to: dstFile, options: .atomic) } catch {
                             rollbackTransaction()
                             return failSync()
                         }
@@ -2921,6 +3704,9 @@ public final class XingYuSharedStorage {
                 return failSync()
             }
         }
+        // R30-09: Release `.xingyu_settings.lock` BEFORE invoking Rust engine reloads (profile_switch.journal
+        // remains on disk until Stage 4 completes to block any concurrent Rust mutation!).
+        releaseSettingsFileLock()
         if let reloadFn = reloadEngine {
             guard reloadFn() else {
                 rollbackTransaction()
@@ -2981,8 +3767,10 @@ public final class XingYuSharedStorage {
         return .synced
     }
 
-    /// PRIV01-D2 + NEW-SYNC01 + AP04-R1 + IC07B: Serialized under `extensionStorageLock` AND `.xy_appgroup_tx.lock`
-    /// so Extension mirroring NEVER interleaves with Host publish/rollback!
+    /// PRIV01-D2 + NEW-SYNC01 + AP04-R1 + IC07B + R32-14: Serialized under `extensionStorageLock`,
+    /// snapshots private Extension files atomically under `.xingyu_settings.lock` (refusing pending
+    /// `.xy_e2ee_tx.journal` / `profile_switch.journal`), releases `.xingyu_settings.lock` BEFORE
+    /// entering `.xy_appgroup_tx.lock` (acyclic lock order!) so App Group never sees torn/uncommitted triplets!
     public static func mirrorExtensionChangesIfAllowed(
         from privateDir: URL,
         hasFullAccess: Bool,
@@ -2993,8 +3781,20 @@ public final class XingYuSharedStorage {
         guard hasFullAccess && isStillAllowed(),
               let groupDir = appGroupDataDirectory(),
               let txLockUrl = ensureAppGroupTxLock(in: groupDir) else { return }
-        guard let localProfileKey = currentExtensionProfileKey(in: privateDir) else { return }
 
+        let fm = FileManager.default
+        var lockFd = acquireSettingsFileLock(in: privateDir)
+        guard lockFd >= 0 else { return }
+        if fm.fileExists(atPath: privateDir.appendingPathComponent("profile_switch.journal").path)
+            || fm.fileExists(atPath: privateDir.appendingPathComponent(".xy_e2ee_tx.journal").path)
+        {
+            releaseSettingsFileLock(&lockFd)
+            return
+        }
+        guard let localProfileKey = currentExtensionProfileKey(in: privateDir) else {
+            releaseSettingsFileLock(&lockFd)
+            return
+        }
         let localResetGen = readResetGenFile(at: privateDir.appendingPathComponent("applied_userdb_reset_gen.txt"))
             ?? (parseEnvelope(at: privateDir.appendingPathComponent("host_snapshot.json")).map { $0.meta.syncUserdb ? $0.meta.userdbResetGen : 0 } ?? 0)
         let srcPrefs = privateDir.appendingPathComponent("candidate_prefs.json")
@@ -3005,6 +3805,7 @@ public final class XingYuSharedStorage {
         let localBigramsRes = readBoundedFile(at: srcBigrams, maxBytes: maxUserFreqBytes)
         let srcEvolution = privateDir.appendingPathComponent("builtin_user_evolution.json")
         let localEvolutionRes = readBoundedFile(at: srcEvolution, maxBytes: maxUserFreqBytes)
+        releaseSettingsFileLock(&lockFd)
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var txErr: NSError?
@@ -3025,34 +3826,79 @@ public final class XingYuSharedStorage {
                 }
             }
 
-            // D01: NEVER max-merge stale pre-reset Extension freq/bigrams/evolution back into App Group
-            // after Host has forgotten/cleared learned data (`meta.userdbResetGen > localResetGen`)!
+            // D01 + R6-21 + R7-24: Jointly merge all 3 userdb files via `mergeUserdbTripletData` with durable
+            // crash-recovery journal & read-back verified rollback so partial failures NEVER expose mixed versions!
             let canMirrorUserdb = meta.syncUserdb && (meta.userdbResetGen <= localResetGen) && isStillAllowed()
-            if canMirrorUserdb, case .ok = localFreqRes {
+            if canMirrorUserdb {
+                guard recoverMirrorUserdbTxJournalLocked(in: groupProfDir) else { return }
                 let dstFreq = groupProfDir.appendingPathComponent("builtin_user_freq.json")
-                let existingRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
-                if let merged = mergeUserFreqData(base: existingRes, incoming: localFreqRes),
-                   merged != dataOf(existingRes) {
-                    guard isStillAllowed() else { return }
-                    try? merged.write(to: dstFreq, options: .atomic)
-                }
-            }
-            if canMirrorUserdb, case .ok = localBigramsRes {
                 let dstBigrams = groupProfDir.appendingPathComponent("builtin_user_bigrams.json")
-                let existingRes = readBoundedFile(at: dstBigrams, maxBytes: maxUserFreqBytes)
-                if let merged = mergeUserBigramsData(base: existingRes, incoming: localBigramsRes),
-                   merged != dataOf(existingRes) {
-                    guard isStillAllowed() else { return }
-                    try? merged.write(to: dstBigrams, options: .atomic)
-                }
-            }
-            if canMirrorUserdb, case .ok = localEvolutionRes {
                 let dstEvo = groupProfDir.appendingPathComponent("builtin_user_evolution.json")
-                let existingRes = readBoundedFile(at: dstEvo, maxBytes: maxUserFreqBytes)
-                if let merged = mergeUserEvolutionData(base: existingRes, incoming: localEvolutionRes),
-                   merged != dataOf(existingRes) {
-                    guard isStillAllowed() else { return }
-                    try? merged.write(to: dstEvo, options: .atomic)
+                let existingFreqRes = readBoundedFile(at: dstFreq, maxBytes: maxUserFreqBytes)
+                let existingBgRes = readBoundedFile(at: dstBigrams, maxBytes: maxUserFreqBytes)
+                let existingEvoRes = readBoundedFile(at: dstEvo, maxBytes: maxUserFreqBytes)
+                if !existingFreqRes.isFailed, !existingBgRes.isFailed, !existingEvoRes.isFailed,
+                   !localFreqRes.isFailed, !localBigramsRes.isFailed, !localEvolutionRes.isFailed,
+                   let merged = mergeUserdbTripletData(
+                       baseFreq: existingFreqRes,
+                       baseBigrams: existingBgRes,
+                       baseEvo: existingEvoRes,
+                       incomingFreq: localFreqRes,
+                       incomingBigrams: localBigramsRes,
+                       incomingEvo: localEvolutionRes
+                   ) {
+                    let targets: [(String, URL, Data?, Data?)] = [
+                        ("builtin_user_freq.json", dstFreq, merged.freq, dataOf(existingFreqRes)),
+                        ("builtin_user_bigrams.json", dstBigrams, merged.bigrams, dataOf(existingBgRes)),
+                        ("builtin_user_evolution.json", dstEvo, merged.evo, dataOf(existingEvoRes)),
+                    ]
+                    let changedTargets = targets.filter { (_, _, nextOpt, prevOpt) in
+                        guard let nextBytes = nextOpt else { return false }
+                        return nextBytes != prevOpt
+                    }
+                    if !changedTargets.isEmpty {
+                        let journalUrl = groupProfDir.appendingPathComponent(".xy_mirror_userdb_tx.journal")
+                        var journalEntries: [[String: Any]] = []
+                        for (name, _, _, prevOpt) in changedTargets {
+                            var rec: [String: Any] = ["name": name]
+                            if let prev = prevOpt {
+                                rec["orig_b64"] = prev.base64EncodedString()
+                            }
+                            journalEntries.append(rec)
+                        }
+                        let preJournalObj: [String: Any] = [
+                            "committed": false,
+                            "entries": journalEntries,
+                        ]
+                        guard let preJournalBytes = try? JSONSerialization.data(withJSONObject: preJournalObj, options: [.sortedKeys]),
+                              (try? preJournalBytes.write(to: journalUrl, options: .atomic)) != nil,
+                              (try? Data(contentsOf: journalUrl)) == preJournalBytes else {
+                            return
+                        }
+                        var mirrorFailed = false
+                        for (_, dstUrl, nextOpt, _) in changedTargets {
+                            guard let nextBytes = nextOpt, isStillAllowed() else {
+                                mirrorFailed = true
+                                break
+                            }
+                            do {
+                                try nextBytes.write(to: dstUrl, options: .atomic)
+                            } catch {
+                                mirrorFailed = true
+                                break
+                            }
+                        }
+                        if mirrorFailed {
+                            // Read-back verified rollback; retains journal on failure to block subsequent reads/writes!
+                            _ = recoverMirrorUserdbTxJournalLocked(in: groupProfDir)
+                        } else {
+                            let doneObj: [String: Any] = ["committed": true, "entries": []]
+                            if let doneBytes = try? JSONSerialization.data(withJSONObject: doneObj, options: [.sortedKeys]),
+                               (try? doneBytes.write(to: journalUrl, options: .atomic)) != nil {
+                                _ = try? FileManager.default.removeItem(at: journalUrl)
+                            }
+                        }
+                    }
                 }
             }
         }

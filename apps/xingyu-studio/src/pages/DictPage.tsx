@@ -8,13 +8,19 @@ import type {
   ExtraDictStatus,
   PrefRecord,
   SelfEvolutionStats,
+  SyncSettings,
   XingYuSettings,
 } from "../types";
 
 interface DictPageProps {
   settings: XingYuSettings;
   prefs: PrefRecord[];
+  syncSaveVersion: number;
   onPatchDict: (patch: Partial<DictSettings>) => void;
+  onPatchSync: (patch: Partial<SyncSettings>) => void;
+  onE2eeSyncNow: () => Promise<void>;
+  onTestE2eeWebdav: () => Promise<string>;
+  onToggleLanE2eeRelay: (currentlyRunning: boolean) => Promise<string>;
   onInstallExtraDict: (id: string, name: string, approxSize: string) => Promise<ExtraDictStatus[] | null>;
   onImportCustomDict: () => Promise<ExtraDictStatus[] | null>;
   onRemoveExtraDict: (id: string, name: string) => Promise<ExtraDictStatus[] | null>;
@@ -29,7 +35,12 @@ interface DictPageProps {
 export const DictPage: React.FC<DictPageProps> = ({
   settings,
   prefs,
+  syncSaveVersion,
   onPatchDict,
+  onPatchSync,
+  onE2eeSyncNow,
+  onTestE2eeWebdav,
+  onToggleLanE2eeRelay,
   onInstallExtraDict,
   onImportCustomDict,
   onRemoveExtraDict,
@@ -41,6 +52,10 @@ export const DictPage: React.FC<DictPageProps> = ({
   onImportBackup,
 }) => {
   const dict = settings.dict;
+  const sync = settings.sync;
+  const [e2eeBusy, setE2eeBusy] = useState(false);
+  const [e2eeMsg, setE2eeMsg] = useState("");
+  const [relayRunning, setRelayRunning] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "pin" | "delete">("all");
   const [newSchema, setNewSchema] = useState("wanxiang_pro");
@@ -57,6 +72,7 @@ export const DictPage: React.FC<DictPageProps> = ({
     "all" | "wanxiang" | "zhwiki" | "thuocl" | "custom"
   >("all");
   const listReqSeqRef = useRef<number>(0);
+  const relayReqSeqRef = useRef<number>(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +86,24 @@ export const DictPage: React.FC<DictPageProps> = ({
       cancelled = true;
     };
   }, []);
+
+  // R3-29 + R4-30: Query backend LAN relay status on mount AND strictly AFTER every committed backend
+  // settings save (`syncSaveVersion`), discarding stale responses by monotonic request sequence!
+  useEffect(() => {
+    let cancelled = false;
+    const reqSeq = ++relayReqSeqRef.current;
+    api
+      .getLanE2eeRelayStatus()
+      .then((running) => {
+        if (!cancelled && reqSeq === relayReqSeqRef.current) {
+          setRelayRunning(Boolean(running));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [syncSaveVersion]);
 
   // BAR03-G: Version-tag listExtraDicts queries so late responses can NEVER overwrite a newer install/remove list!
   useEffect(() => {
@@ -220,7 +254,7 @@ export const DictPage: React.FC<DictPageProps> = ({
         <div>
           <h1 className="page-title">词库、自定义短语与置顶删词</h1>
           <p className="page-desc">
-            管理专业扩展词库、自定义短语与本机置顶/删词偏好（所有个人数据 100% 离线保存在本机）。
+            管理专业扩展词库、自定义短语与本机置顶/删词偏好（默认 100% 离线保存在本机，仅在您主动开启并点击 E2EE 同步时经本地端到端加密同步至自选目录或节点）。
           </p>
         </div>
         <div className="page-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -269,6 +303,305 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
       </div>
 
+      {/* 0. 跨端零账号端到端加密自动同步（Folder / WebDAV / LAN） */}
+      <section className="card">
+        <div className="card-head">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ShieldCheck size={17} style={{ color: "var(--accent)" }} />
+            <h2 className="card-title">跨端零账号端到端加密同步（E2EE）</h2>
+          </div>
+          <span className="badge badge-ok">Argon2id + AES-256-GCM</span>
+        </div>
+        <p className="field-hint" style={{ marginBottom: 12 }}>
+          无需注册星语账号，点击「立即 E2EE 双向同步」时在本地以 Argon2id + AES-256-GCM 加密后与您的 OneDrive / iCloud Drive / WebDAV 或局域网节点手动双向合并（默认关闭，绝不后台静默联网，AI 密钥与本机应用列表绝不离开本机）。
+        </p>
+
+        <div className="segmented" role="group" aria-label="E2EE 同步方式" style={{ marginBottom: 12 }}>
+          {[
+            { id: "off", label: "关闭" },
+            { id: "folder", label: "同步文件夹 (OneDrive/iCloud)" },
+            { id: "webdav", label: "WebDAV (坚果云/NAS)" },
+            { id: "lan", label: "局域网直连" },
+          ].map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className="seg-opt"
+              aria-pressed={(sync.e2ee_mode || "off") === m.id}
+              onClick={async () => {
+                // UI02: Automatically stop an active LAN relay listener when leaving LAN mode!
+                if (m.id !== "lan" && relayRunning) {
+                  try {
+                    const stopMsg = await onToggleLanE2eeRelay(true);
+                    const stillRunning = await api.getLanE2eeRelayStatus().catch(() => false);
+                    setRelayRunning(stillRunning);
+                    setE2eeMsg(stopMsg);
+                  } catch (err) {
+                    setE2eeMsg(`停止局域网中继失败: ${err}`);
+                  }
+                }
+                onPatchSync({ e2ee_mode: m.id });
+              }}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+
+        {/* UI02: Independent active LAN relay banner & stop button, always visible while listening regardless of selected mode */}
+        {relayRunning && sync.e2ee_mode !== "lan" && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "8px 10px",
+              marginBottom: 12,
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--bg-subtle)",
+            }}
+          >
+            <span style={{ fontSize: 12 }}>
+              本机局域网中继仍在监听端口 :{sync.e2ee_lan_listen_port || 37890}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              onClick={async () => {
+                try {
+                  const m = await onToggleLanE2eeRelay(true);
+                  const stillRunning = await api.getLanE2eeRelayStatus().catch(() => false);
+                  setRelayRunning(stillRunning);
+                  setE2eeMsg(m);
+                } catch (err) {
+                  setE2eeMsg(String(err));
+                }
+              }}
+            >
+              停止本机局域网中继
+            </button>
+          </div>
+        )}
+
+        {(sync.e2ee_mode || "off") !== "off" && (
+          <div className="stack" style={{ gap: 10 }}>
+            <label className="field">
+              <span className="field-label">端到端加密口令（各设备填写相同口令，仅存本机绝不上传）</span>
+              <input
+                className="input"
+                type="password"
+                placeholder="至少 4 位，建议 10 位以上混合口令"
+                value={sync.e2ee_passphrase || ""}
+                onChange={(e) => onPatchSync({ e2ee_passphrase: e.target.value })}
+              />
+            </label>
+
+            {sync.e2ee_mode === "folder" && (
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+                <label className="field" style={{ flex: 1 }}>
+                  <span className="field-label">同步文件夹路径（如 OneDrive\XingYuIME 或 iCloud Drive 目录）</span>
+                  <input
+                    className="input"
+                    type="text"
+                    placeholder="选择或粘贴本地网盘同步目录"
+                    value={sync.e2ee_folder_path || ""}
+                    onChange={(e) => onPatchSync({ e2ee_folder_path: e.target.value })}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    const p = await api.pickE2eeSyncFolder();
+                    if (p) onPatchSync({ e2ee_folder_path: p });
+                  }}
+                >
+                  选择文件夹
+                </button>
+              </div>
+            )}
+
+            {sync.e2ee_mode === "webdav" && (
+              <>
+                <label className="field">
+                  <span className="field-label">WebDAV 目录地址（含用户名/密码时强制 HTTPS；如 https://dav.jianguoyun.com/dav/XingYu）</span>
+                  <input
+                    className="input"
+                    type="url"
+                    placeholder="https://dav.jianguoyun.com/dav/XingYu"
+                    value={sync.e2ee_webdav_url || ""}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      // R2-28: Clear stored WebDAV credentials immediately when switching to a different origin!
+                      const originOf = (raw: string) => {
+                        try {
+                          const u = new URL(raw.trim());
+                          const p = u.port || (u.protocol === "https:" ? "443" : "80");
+                          return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}:${p}`;
+                        } catch {
+                          return "";
+                        }
+                      };
+                      const prevOrig = (sync.e2ee_webdav_cred_origin || originOf(sync.e2ee_webdav_url || "")).toLowerCase();
+                      const nextOrig = originOf(nextUrl);
+                      // R2-28 + R3-01: Clear stored WebDAV credentials on cross-origin change OR when URL becomes empty/invalid!
+                      if (!nextOrig || (prevOrig && prevOrig !== nextOrig)) {
+                        onPatchSync({
+                          e2ee_webdav_url: nextUrl,
+                          e2ee_webdav_username: "",
+                          e2ee_webdav_password: "",
+                          e2ee_webdav_cred_origin: "",
+                        });
+                      } else {
+                        onPatchSync({ e2ee_webdav_url: nextUrl });
+                      }
+                    }}
+                  />
+                </label>
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <label className="field">
+                    <span className="field-label">WebDAV 用户名</span>
+                    <input
+                      className="input"
+                      type="text"
+                      value={sync.e2ee_webdav_username || ""}
+                      onChange={(e) => onPatchSync({ e2ee_webdav_username: e.target.value })}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">应用专用密码（仅存本机，跨站修改地址自动清空）</span>
+                    <input
+                      className="input"
+                      type="password"
+                      value={sync.e2ee_webdav_password || ""}
+                      onChange={(e) => onPatchSync({ e2ee_webdav_password: e.target.value })}
+                    />
+                  </label>
+                </div>
+                <SwitchRow
+                  title="允许局域网匿名 HTTP WebDAV（不含账号密码）"
+                  description="仅针对无认证的 192.168.x.x / 10.x.x.x / .local 内网节点；填写用户名或密码时始终强制 HTTPS"
+                  checked={!!sync.allow_webdav_lan_http}
+                  onChange={(v) => onPatchSync({ allow_webdav_lan_http: v })}
+                />
+              </>
+            )}
+
+            {sync.e2ee_mode === "lan" && (
+              <>
+                <label className="field">
+                  <span className="field-label">对端局域网中继地址（例如 http://192.168.1.10:37890）</span>
+                  <input
+                    className="input"
+                    type="url"
+                    placeholder="http://192.168.x.x:37890"
+                    value={sync.e2ee_lan_peer_url || ""}
+                    onChange={(e) => onPatchSync({ e2ee_lan_peer_url: e.target.value })}
+                  />
+                </label>
+                <SwitchRow
+                  title="允许局域网 HTTP 中继通信"
+                  description="同一家庭 Wi-Fi 下启用（载荷本身全程 AES-256-GCM 端到端加密）"
+                  checked={sync.allow_lan_http}
+                  onChange={(v) => onPatchSync({ allow_lan_http: v })}
+                />
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      try {
+                        const m = await onToggleLanE2eeRelay(relayRunning);
+                        const runningNow = await api.getLanE2eeRelayStatus().catch(() => !relayRunning);
+                        setRelayRunning(runningNow);
+                        setE2eeMsg(m);
+                      } catch (err) {
+                        setE2eeMsg(String(err));
+                      }
+                    }}
+                  >
+                    {relayRunning ? "停止本机局域网中继" : "在本机启动局域网中继 (:37890)"}
+                  </button>
+                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    供 Mac / Android / iPhone 填写本机局域网 IP 一键拉取/合并密文
+                  </span>
+                </div>
+              </>
+            )}
+
+            {/* R2-42 + R3-04: Granular per-category E2EE consent toggles (`e2ee_sync_*`, decoupled from iCloud) */}
+            <div className="stack" style={{ gap: 6, padding: "8px 10px", borderRadius: 8, background: "var(--bg-subtle)" }}>
+              <span className="field-label">同步数据类别（关闭的类别绝不上传，也不覆盖远端数据）</span>
+              <SwitchRow
+                title="同步输入法与外观设置"
+                description="拼音/双拼方案、外观主题与快捷键（始终剔除本机 AI 密钥与应用列表）"
+                checked={sync.e2ee_sync_settings ?? true}
+                onChange={(v) => onPatchSync({ e2ee_sync_settings: v })}
+              />
+              <SwitchRow
+                title="同步候选偏好与自定义短语"
+                description="置顶/排序/删词记录、个人自定义短语及删除墓碑"
+                checked={sync.e2ee_sync_prefs ?? true}
+                onChange={(v) => onPatchSync({ e2ee_sync_prefs: v })}
+              />
+              <SwitchRow
+                title="同步学习词频与自进化数据"
+                description="个人词频、二元记忆、自造词、纠错降权、遗忘与清空墓碑"
+                checked={sync.e2ee_sync_userdb ?? true}
+                onChange={(v) => onPatchSync({ e2ee_sync_userdb: v })}
+              />
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={e2eeBusy}
+                onClick={async () => {
+                  setE2eeBusy(true);
+                  setE2eeMsg("正在执行端到端加密双向合并...");
+                  try {
+                    await onE2eeSyncNow();
+                    setE2eeMsg("");
+                  } finally {
+                    setE2eeBusy(false);
+                  }
+                }}
+              >
+                {e2eeBusy ? "加密同步中..." : "立即 E2EE 双向同步"}
+              </button>
+              {sync.e2ee_mode === "webdav" && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={e2eeBusy}
+                  onClick={async () => {
+                    setE2eeBusy(true);
+                    try {
+                      const msg = await onTestE2eeWebdav();
+                      setE2eeMsg(msg);
+                    } catch (err) {
+                      setE2eeMsg(String(err));
+                    } finally {
+                      setE2eeBusy(false);
+                    }
+                  }}
+                >
+                  检测 WebDAV 连通性
+                </button>
+              )}
+              {(e2eeMsg || sync.e2ee_last_status) && (
+                <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  {e2eeMsg || sync.e2ee_last_status}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* 1. 词库自动更新与专业词库 */}
       <section className="card">
         <div className="card-head">
@@ -282,7 +615,7 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
 
         <p className="field-hint" style={{ marginBottom: 12 }}>
-          以下 18 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇或开源转换词库）或纯中文词表 <code>.txt</code>。
+          以下 23 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇或开源转换词库）或纯中文词表 <code>.txt</code>。
         </p>
 
         <div className="switch-list">
@@ -310,8 +643,8 @@ export const DictPage: React.FC<DictPageProps> = ({
         >
           <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
           <span>
-            <strong>个人词库 100% 本地离线存储：</strong>
-            Windows / macOS / Android 无需联网账号，您的个人词频、二元联想、自定义短语与置顶/删词记忆全部仅保存在本机目录，绝不上传任何第三方服务器，公开安装包中不包含任何个人词库。
+            <strong>默认纯本地离线存储 · 零账号零遥测：</strong>
+            Windows / macOS / Android 无需注册账号，您的个人词频、二元联想、自定义短语与置顶/删词记忆默认 100% 仅保存在本机目录；仅当您主动开启并点击上方 E2EE 手动同步时，才会先在本机以 Argon2id + AES-256-GCM 加密后写入您自选的同步文件夹、WebDAV 服务器或局域网节点，公开安装包中不包含任何个人词库。
           </span>
         </div>
       </section>
@@ -322,7 +655,7 @@ export const DictPage: React.FC<DictPageProps> = ({
           <div>
             <h2 className="card-title">本地自进化词库（100% 离线学习）</h2>
             <p className="card-subtitle">
-              自动从多段组词、人名、撤回重打纠错与分应用词频中持续进化；严格过滤密码、数字、网址、邮箱与英文凭据，仅存本机并随个人备份互通。
+              自动从多段组词、人名、撤回重打纠错与分应用词频中持续进化；严格过滤密码、数字、网址、邮箱与英文凭据。默认仅保存在本机并可通过手动备份互通；仅当您在上方主动开启 E2EE 同步且勾选「学习词频、二元记忆与自进化词库」时，相关进化记录（含分应用词频、自造词与纠错规则）才会以本机加密密文同步至您指定的存储位置，可随时取消勾选关闭。
             </p>
           </div>
           <span className="badge badge-ok">
@@ -419,12 +752,12 @@ export const DictPage: React.FC<DictPageProps> = ({
           <div>
             <h2 className="card-title">专业扩展词库与本地导入</h2>
             <p className="card-subtitle">
-              内置万象（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 18 套开源合规词库，并支持导入任意本地 Rime <code>.dict.yaml</code> 或中文词表 <code>.txt</code>。
+              内置开源合规专业词库（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 {extraDicts.filter((d) => !d.is_custom).length || 23} 套开源合规词库，并支持导入任意本地 Rime <code>.dict.yaml</code> 或中文词表 <code>.txt</code>。
             </p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
             <span className="badge badge-accent">
-              已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 18}
+              已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 23}
             </span>
             <button
               type="button"
@@ -441,11 +774,11 @@ export const DictPage: React.FC<DictPageProps> = ({
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
           {(
             [
-              ["all", `全部 (${extraDicts.length || 18})`],
+              ["all", `全部 (${extraDicts.length || 23})`],
               ["custom", `本机导入 (${customDictCount})`],
-              ["wanxiang", "万象官方 · CC-BY-4.0 (7)"],
-              ["zhwiki", "维基百科与词典 · Unlicense (3)"],
-              ["thuocl", "清华 THUOCL · MIT (8)"],
+              ["wanxiang", `专业与实体词库 · CC-BY-4.0 (${extraDicts.filter((d) => d.source === "wanxiang").length || 10})`],
+              ["zhwiki", `维基百科与词典 · Unlicense (${extraDicts.filter((d) => d.source === "zhwiki").length || 3})`],
+              ["thuocl", `清华 THUOCL · MIT (${extraDicts.filter((d) => d.source === "thuocl").length || 10})`],
             ] as const
           ).map(([key, label]) => (
             <button

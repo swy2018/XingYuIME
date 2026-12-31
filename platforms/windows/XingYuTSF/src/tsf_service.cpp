@@ -412,6 +412,28 @@ int32_t VkToX11Keycode(UINT vk, LPARAM lParam, const BYTE key_state[256], int32_
         return 0xFFBE + static_cast<int32_t>(vk - VK_F1);
     }
 
+    // NUMPAD01: Map active Numpad digits (when NumLock ON) and Numpad operators to canonical X11 keypad
+    // keysyms BEFORE ToUnicodeEx so they enter active composition without colliding with top-row 1..9!
+    bool has_ctrl_or_alt_early = (out_mask & ((1 << 2) | (1 << 3))) != 0;
+    bool shift_early = (out_mask & (1 << 0)) != 0;
+    if (!has_ctrl_or_alt_early && !shift_early) {
+        if ((key_state[VK_NUMLOCK] & 0x01) != 0) {
+            if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+                return 0xFFB0 + static_cast<int32_t>(vk - VK_NUMPAD0);
+            }
+            if (vk == VK_DECIMAL) {
+                return 0xFFAE;
+            }
+        }
+        switch (vk) {
+        case VK_MULTIPLY: return 0xFFAA;
+        case VK_ADD: return 0xFFAB;
+        case VK_SUBTRACT: return 0xFFAD;
+        case VK_DIVIDE: return 0xFFAF;
+        default: break;
+        }
+    }
+
     BYTE clean_state[256];
     std::memcpy(clean_state, key_state, 256);
     clean_state[VK_CONTROL] = 0;
@@ -446,6 +468,19 @@ int32_t VkToX11Keycode(UINT vk, LPARAM lParam, const BYTE key_state[256], int32_
         }
     }
     return 0;
+}
+
+bool IsActiveNumpadInputVk(UINT vk, const BYTE ks[256]) {
+    if ((ks[VK_CONTROL] & 0x80) != 0 || (ks[VK_MENU] & 0x80) != 0 || (ks[VK_SHIFT] & 0x80) != 0) {
+        return false;
+    }
+    if (vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_MULTIPLY || vk == VK_DIVIDE) {
+        return true;
+    }
+    if ((vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_DECIMAL) {
+        return (ks[VK_NUMLOCK] & 0x01) != 0;
+    }
+    return false;
 }
 
 bool IsChinesePunctVk(UINT vk, bool shift) {
@@ -2542,6 +2577,7 @@ bool XingYuTextService::ShouldEatKeyDown(
     if (cached_composing_ || HasInflightReplay()) {
         if (ctrl) return false;
         if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return finish(true);
+        if (IsActiveNumpadInputVk(vk, ks)) return finish(true);
         switch (vk) {
         case VK_SPACE: case VK_RETURN: case VK_BACK: case VK_ESCAPE: case VK_TAB:
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
@@ -2579,8 +2615,8 @@ bool XingYuTextService::ShouldEatKeyDown(
     }
     if (!cached_ascii_punct_ && IsChinesePunctVk(vk, shift)) return finish(true);
     if (cached_full_shape_) {
-        // TSF02: Route ALL printable ASCII/OEM keys (including Shift+[ / Shift+] / Shift+\) to full-width converter
-        if ((vk >= '0' && vk <= '9') || vk == VK_SPACE ||
+        // TSF02 + NUMPAD01: Route ALL printable ASCII/OEM/active-Numpad keys to full-width converter
+        if ((vk >= '0' && vk <= '9') || vk == VK_SPACE || IsActiveNumpadInputVk(vk, ks) ||
             vk == VK_OEM_1 || vk == VK_OEM_2 || vk == VK_OEM_3 || vk == VK_OEM_4 ||
             vk == VK_OEM_5 || vk == VK_OEM_6 || vk == VK_OEM_7 || vk == VK_OEM_8 ||
             vk == VK_OEM_102 || vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD ||
@@ -3821,7 +3857,8 @@ STDMETHODIMP XingYuTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LP
     bool win_held = (ks[VK_LWIN] & 0x80) != 0 || (ks[VK_RWIN] & 0x80) != 0;
     if (!eat && !cached_composing_ && !cached_ascii_mode_ && !cached_full_shape_ &&
         !ctrl_held && !shift_held && !alt_held && !win_held &&
-        ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9))) {
+        ((vk >= '0' && vk <= '9') ||
+         (((ks[VK_NUMLOCK] & 0x01) != 0) && (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)))) {
         last_idle_digit_ = true;
     } else {
         last_idle_digit_ = false;
@@ -3965,11 +4002,31 @@ void XingYuTextService::DrainPendingReplayKeys() {
             break;
         }
         if (!handled) {
-            // R05b1-A: Never degrade Ctrl/Alt shortcuts into literal text; handle plain ASCII via CommitText and
-            // ALL idle eaten navigation/control keys via marked self-injected SendInput preserving Shift semantics!
+            // R05b1-A + R7-28: Never degrade Ctrl/Alt shortcuts into literal text; handle plain ASCII AND
+            // X11 keypad keysyms (0xFFB0..0xFFBD, after a queued Space ended composition!) via CommitText,
+            // and ALL idle eaten navigation/control keys via marked self-injected SendInput preserving Shift!
             constexpr int32_t kCtrlAltMask = (1 << 2) | (1 << 3);
+            char kp_ascii = 0;
+            if (item.kc >= 0xFFB0 && item.kc <= 0xFFB9) {
+                kp_ascii = static_cast<char>('0' + (item.kc - 0xFFB0));
+            } else if (item.kc == 0xFFAE) {
+                kp_ascii = '.';
+            } else if (item.kc == 0xFFAA) {
+                kp_ascii = '*';
+            } else if (item.kc == 0xFFAB) {
+                kp_ascii = '+';
+            } else if (item.kc == 0xFFAD) {
+                kp_ascii = '-';
+            } else if (item.kc == 0xFFAF) {
+                kp_ascii = '/';
+            } else if (item.kc == 0xFFBD) {
+                kp_ascii = '=';
+            }
             if ((item.mask & kCtrlAltMask) == 0 && item.kc >= 0x20 && item.kc <= 0x7E) {
                 std::string ch(1, static_cast<char>(item.kc));
+                CommitText(item.ctx, ch, true);
+            } else if ((item.mask & kCtrlAltMask) == 0 && kp_ascii != 0) {
+                std::string ch(1, kp_ascii);
                 CommitText(item.ctx, ch, true);
             } else if ((item.mask & kCtrlAltMask) == 0 && !cached_composing_ && is_ctrl_nav &&
                        IsCurrentThreadForeground(true)) {

@@ -64,9 +64,9 @@ mod tests {
     #[test]
     fn expands_date_and_symbol_custom_phrases() {
         let entries = vec![
-            CustomPhraseEntry { abbr: "rq".into(), rank: 1, text: "$year-$month-$day".into(), enabled: true },
-            CustomPhraseEntry { abbr: "aerfa".into(), rank: 1, text: "α".into(), enabled: true },
-            CustomPhraseEntry { abbr: "off".into(), rank: 1, text: "hidden".into(), enabled: false },
+            CustomPhraseEntry { abbr: "rq".into(), rank: 1, text: "$year-$month-$day".into(), enabled: true, updated_at_ms: 0 },
+            CustomPhraseEntry { abbr: "aerfa".into(), rank: 1, text: "α".into(), enabled: true, updated_at_ms: 0 },
+            CustomPhraseEntry { abbr: "off".into(), rank: 1, text: "hidden".into(), enabled: false, updated_at_ms: 0 },
         ];
         let rq = match_custom_phrases(&entries, "rq");
         assert_eq!(rq.len(), 1);

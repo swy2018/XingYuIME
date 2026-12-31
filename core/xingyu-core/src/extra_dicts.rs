@@ -134,6 +134,39 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         url_path: "taifeng.dict.yaml",
         format: DictDownloadFormat::WanxiangYaml,
     },
+    ExtraDictSpec {
+        id: "mingren",
+        name: "中外名人与人物全库",
+        name_en: "Famous People & Entities",
+        description: "完整版中外历史人物、科学家、作家、当代名人与译名专名增量包（零遥测离线补齐）",
+        approx_size: "656 KB",
+        source: "wanxiang",
+        license: "CC-BY-4.0",
+        url_path: "mingren.dict.yaml",
+        format: DictDownloadFormat::WanxiangYaml,
+    },
+    ExtraDictSpec {
+        id: "yiren",
+        name: "文娱演艺与流行人物热词",
+        name_en: "Pop Culture & Entertainment",
+        description: "影视演员、歌手、创作者、流行文化与当代文娱热词增量包",
+        approx_size: "414 KB",
+        source: "wanxiang",
+        license: "CC-BY-4.0",
+        url_path: "yiren.dict.yaml",
+        format: DictDownloadFormat::WanxiangYaml,
+    },
+    ExtraDictSpec {
+        id: "diming",
+        name: "全量地名与行政区划词库",
+        name_en: "Full Geographic Places",
+        description: "全国省市县乡镇、街道地标与全球知名地理专名全量扩展包",
+        approx_size: "3.2 MB",
+        source: "wanxiang",
+        license: "CC-BY-4.0",
+        url_path: "diming.dict.yaml",
+        format: DictDownloadFormat::WanxiangYaml,
+    },
     // --- Wikipedia / Wiktionary / Web-Slang (Unlicense) ---
     ExtraDictSpec {
         id: "zhwiki",
@@ -256,6 +289,28 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         license: "MIT",
         url_path: "THUOCL_car.txt",
         format: DictDownloadFormat::WordFreqText { default_weight: 350 },
+    },
+    ExtraDictSpec {
+        id: "thuocl_animal",
+        name: "清华动物博物词库",
+        name_en: "THUOCL Animals",
+        description: "清华大学开放词库：野生动物、宠物、昆虫与鸟类专名",
+        approx_size: "313 KB",
+        source: "thuocl",
+        license: "MIT",
+        url_path: "THUOCL_animal.txt",
+        format: DictDownloadFormat::WordFreqText { default_weight: 350 },
+    },
+    ExtraDictSpec {
+        id: "thuocl_medical",
+        name: "清华医学健康词库",
+        name_en: "THUOCL Medical",
+        description: "清华大学开放词库：临床症状、药物、诊疗与生物医学专名",
+        approx_size: "302 KB",
+        source: "thuocl",
+        license: "MIT",
+        url_path: "THUOCL_medical.txt",
+        format: DictDownloadFormat::WordFreqText { default_weight: 380 },
     },
 ];
 
@@ -718,34 +773,107 @@ fn stamp_unique_tx_rev(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.into_bytes())
 }
 
-/// D08 / D09 / D10 / D10c / D10d / D10e / D11 / N01: Unified pure-disk transactional commit & conditional rollback
-/// executed strictly inside `with_settings_lock()` (ZERO core mutex acquisition inside settings lock!).
-pub struct CommittedDictTx {
-    pub dict_id: String,
-    pub dict_path: PathBuf,
-    pub prev_dict_bytes: Option<Vec<u8>>,
-    pub committed_dict_bytes: Vec<u8>,
-    pub settings_path: PathBuf,
-    pub prev_settings_bytes: Option<Vec<u8>>,
-    pub committed_settings_bytes: Vec<u8>,
-    pub prev_use_extended: bool,
-    pub ensure_master_enabled: bool,
-    pub was_previously_enabled: bool,
-    pub prev_enabled_ids: Vec<String>,
-    pub updated_use_extended: bool,
-    pub updated_enabled_ids: Vec<String>,
+/// R33-09 + R33-11: Mandatory profile identity bound to every production extra-dict disk transaction
+/// (install, import, remove, and conditional rollback) so stale handles can NEVER modify or roll back
+/// another profile's dictionary files or `settings.json`!
+#[derive(Debug, Clone)]
+pub struct DictTxIdentity {
+    pub profile_marker: String,
+    pub session: Option<crate::sync_client::AuthSession>,
 }
 
-/// Atomically backs up existing dict + `settings.json`, parses `settings.json` BEFORE writing anything,
-/// refuses missing `settings.json` when signed in (`auth_session.json` present), stamps a unique tx revision,
-/// writes dict and updates ONLY `dict.enabled_extra_dicts` (+ optional `use_extended_dicts = true`),
-/// rolling back cleanly inside the SAME cross-process `with_settings_lock` if settings save fails.
+/// D08 / D09 / D10 / D10c / D10d / D10e / D11 / N01 / R34-11: Unified pure-disk transactional commit
+/// & conditional rollback executed strictly inside `with_settings_lock()` (ZERO core mutex acquisition
+/// inside settings lock!). Immutable original `data_dir`, paths, and required `identity` are private
+/// so callers can NEVER tamper with or bypass the original directory's identity barrier during rollback!
+pub struct CommittedDictTx {
+    data_dir: PathBuf,
+    dict_id: String,
+    dict_path: PathBuf,
+    prev_dict_bytes: Option<Vec<u8>>,
+    committed_dict_bytes: Vec<u8>,
+    settings_path: PathBuf,
+    prev_settings_bytes: Option<Vec<u8>>,
+    committed_settings_bytes: Vec<u8>,
+    prev_use_extended: bool,
+    ensure_master_enabled: bool,
+    was_previously_enabled: bool,
+    prev_enabled_ids: Vec<String>,
+    pub updated_use_extended: bool,
+    pub updated_enabled_ids: Vec<String>,
+    identity: DictTxIdentity,
+}
+
+/// R32-12 + R33-09 + R33-11: Verify absence of Apple `profile_switch.journal`, recover any pending
+/// `.xy_e2ee_tx.journal`, and verify live `(active_profile_key.txt, full same_auth_session)` inside `with_settings_lock`!
+fn guard_dict_tx_in_lock(
+    data_dir: &Path,
+    expected_identity: Option<&DictTxIdentity>,
+) -> Result<(), String> {
+    crate::recover_e2ee_tx_journal_in_lock(data_dir)?;
+    if data_dir.join("profile_switch.journal").exists() {
+        return Err("检测到未完成的账号配置切换事务 (profile_switch.journal)，已中止词库配置写入".into());
+    }
+    if let Some(ident) = expected_identity {
+        let live_marker = crate::read_active_profile_marker(data_dir)?;
+        if live_marker != ident.profile_marker {
+            return Err("当前账号配置标记已切换，已中止词库配置写入".into());
+        }
+        let auth_path = data_dir.join("auth_session.json");
+        let disk_sess: Option<crate::sync_client::AuthSession> = match fs::read_to_string(&auth_path) {
+            Ok(raw) => Some(
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("核验磁盘账号会话失败，已中止词库配置写入: {e}"))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("读取磁盘账号会话失败，已中止词库配置写入: {e}")),
+        };
+        let sess_matches = match (ident.session.as_ref(), disk_sess.as_ref()) {
+            (Some(a), Some(b)) => crate::same_auth_session(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !sess_matches {
+            return Err("磁盘账号会话已切换或重新登录，已中止词库配置写入".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn commit_dict_tx_on_disk(
     data_dir: &Path,
     dict_id: &str,
     new_dict_bytes: &[u8],
     ensure_master_enabled: bool,
     fallback_settings: &crate::settings::XingYuSettings,
+) -> Result<CommittedDictTx, String> {
+    let profile_marker =
+        crate::read_active_profile_marker(data_dir).unwrap_or_else(|_| "local".to_string());
+    let session = fs::read_to_string(data_dir.join("auth_session.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<crate::sync_client::AuthSession>(&raw).ok());
+    let identity = DictTxIdentity {
+        profile_marker,
+        session,
+    };
+    commit_dict_tx_on_disk_for_identity(
+        data_dir,
+        dict_id,
+        new_dict_bytes,
+        ensure_master_enabled,
+        fallback_settings,
+        &identity,
+    )
+}
+
+pub fn commit_dict_tx_on_disk_for_identity(
+    data_dir: &Path,
+    dict_id: &str,
+    new_dict_bytes: &[u8],
+    ensure_master_enabled: bool,
+    fallback_settings: &crate::settings::XingYuSettings,
+    expected_identity: &DictTxIdentity,
 ) -> Result<CommittedDictTx, String> {
     let dict_path = extra_dict_path(data_dir, dict_id)
         .ok_or_else(|| format!("不支持的扩展词库 ID: {dict_id}"))?;
@@ -754,6 +882,7 @@ pub fn commit_dict_tx_on_disk(
     let stamped_dict_bytes = stamp_unique_tx_rev(new_dict_bytes)?;
 
     crate::settings::with_settings_lock(data_dir, || -> Result<CommittedDictTx, String> {
+        guard_dict_tx_in_lock(data_dir, Some(expected_identity))?;
         let prev_dict_bytes =
             read_existing_file_bounded_distinguishing_missing(&dict_path, MAX_EXTRA_DICT_BYTES)?;
         let prev_settings_bytes =
@@ -764,7 +893,7 @@ pub fn commit_dict_tx_on_disk(
         let mut disk_s = if let Some(ref raw_b) = prev_settings_bytes {
             let raw = std::str::from_utf8(raw_b)
                 .map_err(|e| format!("设置文件编码异常: {e}"))?;
-            serde_json::from_str::<crate::settings::XingYuSettings>(raw)
+            crate::settings::parse_settings_json_strict_preserve_consent(raw)
                 .map_err(|e| format!("解析设置文件失败: {e}"))?
         } else {
             if auth_session_path.exists() {
@@ -772,11 +901,11 @@ pub fn commit_dict_tx_on_disk(
                     "已登录状态下 settings.json 缺失，为防覆盖或泄露账号配置已中止词库提交".into(),
                 );
             }
-            let mut safe = fallback_settings.clone();
-            // Never accidentally dump account-scoped phrases into shared settings.json if caller passed dirty fallback
-            if data_dir.join("profiles").is_dir() && auth_session_path.exists() {
-                safe.dict.custom_phrases.clear();
-            }
+            // R22-24: When `settings.json` was deleted while logged out, NEVER resurrect stale in-memory
+            // sync consents, E2EE passphrases, WebDAV credentials, or AI tokens!
+            let mut safe = crate::settings::XingYuSettings::default_without_cloud_sync_consent();
+            safe.dict.use_extended_dicts = fallback_settings.dict.use_extended_dicts;
+            safe.dict.enabled_extra_dicts = fallback_settings.dict.enabled_extra_dicts.clone();
             safe
         };
 
@@ -789,11 +918,8 @@ pub fn commit_dict_tx_on_disk(
         if !was_previously_enabled {
             disk_s.dict.enabled_extra_dicts.push(dict_id.to_string());
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        disk_s.updated_at_ms = now_ms.max(disk_s.updated_at_ms.saturating_add(1));
+        disk_s.updated_at_ms =
+            crate::evolution::next_monotonic_epoch_ms_after(&[disk_s.updated_at_ms])?;
 
         let committed_settings_bytes = serde_json::to_vec_pretty(&disk_s)
             .map_err(|e| format!("序列化词库设置失败: {e}"))?;
@@ -818,6 +944,7 @@ pub fn commit_dict_tx_on_disk(
         }
 
         Ok(CommittedDictTx {
+            data_dir: data_dir.to_path_buf(),
             dict_id: dict_id.to_string(),
             dict_path,
             prev_dict_bytes,
@@ -831,17 +958,42 @@ pub fn commit_dict_tx_on_disk(
             prev_enabled_ids,
             updated_use_extended: disk_s.dict.use_extended_dicts,
             updated_enabled_ids: disk_s.dict.enabled_extra_dicts,
+            identity: expected_identity.clone(),
         })
     })
 }
 
 impl CommittedDictTx {
-    /// D10c + D10d + D10e + D11b: Conditional byte-exact revision-verified rollback inside cross-process
-    /// `with_settings_lock`. Never overwrites newer dict files (distinct `# xingyu-rev:`) or newer `settings.json`
-    /// commits (byte-exact comparison), while cleanly merge-reverting BOTH `enabled_extra_dicts` and
-    /// `use_extended_dicts` when concurrent edits touched unrelated fields!
-    pub fn rollback_conditional_on_disk(&self, data_dir: &Path) -> Result<(bool, Vec<String>), String> {
-        crate::settings::with_settings_lock(data_dir, || -> Result<(bool, Vec<String>), String> {
+    /// R35-12: Immutable read-only accessor for the transaction's original dictionary ID.
+    pub fn dict_id(&self) -> &str {
+        &self.dict_id
+    }
+
+    /// R36-10: Exact byte length of the committed dictionary file (including stamped `# xingyu-rev:` header),
+    /// matching `list_extra_dicts()` on-disk `size_bytes` across Core, FFI, and Studio!
+    pub fn committed_dict_len(&self) -> u64 {
+        self.committed_dict_bytes.len() as u64
+    }
+
+    /// R35-11 + R37-09: Verify inside caller's `with_settings_lock` that BOTH the transaction's original
+    /// profile identity (`active_profile_key.txt`, full `same_auth_session`, absence of `profile_switch.journal`)
+    /// AND the committed dictionary file's exact revision bytes are STILL live on disk!
+    pub fn matches_live_bytes_in_lock(&self) -> Result<bool, String> {
+        guard_dict_tx_in_lock(&self.data_dir, Some(&self.identity))?;
+        match read_existing_file_bounded_distinguishing_missing(
+            &self.dict_path,
+            MAX_EXTRA_DICT_BYTES,
+        )? {
+            Some(cur) => Ok(cur == self.committed_dict_bytes),
+            None => Ok(false),
+        }
+    }
+
+    /// D10c + D10d + D10e + D11b + R33-11 + R34-11 + R35-12: Conditional byte-exact revision-verified rollback
+    /// locked strictly on the transaction's immutable private `self.data_dir`, `self.dict_id` & `self.identity`!
+    pub fn rollback_conditional_on_disk(&self) -> Result<(bool, Vec<String>), String> {
+        crate::settings::with_settings_lock(&self.data_dir, || -> Result<(bool, Vec<String>), String> {
+            guard_dict_tx_in_lock(&self.data_dir, Some(&self.identity))?;
             let mut errs: Vec<String> = Vec::new();
             let cur_dict = read_existing_file_bounded_distinguishing_missing(
                 &self.dict_path,
@@ -880,7 +1032,7 @@ impl CommittedDictTx {
                             if let Ok(prev_s) = std::str::from_utf8(prev_sb)
                                 .ok()
                                 .and_then(|s| {
-                                    serde_json::from_str::<crate::settings::XingYuSettings>(s).ok()
+                                    crate::settings::parse_settings_json_strict_preserve_consent(s).ok()
                                 })
                                 .ok_or(())
                             {
@@ -894,7 +1046,7 @@ impl CommittedDictTx {
                         }
                     } else if let Ok(raw) = std::str::from_utf8(&cur_sb) {
                         if let Ok(mut parsed) =
-                            serde_json::from_str::<crate::settings::XingYuSettings>(raw)
+                            crate::settings::parse_settings_json_strict_preserve_consent(raw)
                         {
                             // D10e: Another writer modified settings concurrently; preserve their unrelated edits,
                             // while reverting BOTH newly-enabled dict_id AND master switch if we still own the dict tx!
@@ -919,14 +1071,16 @@ impl CommittedDictTx {
                                     mutated = true;
                                 }
                                 if mutated {
-                                    let now_ms = std::time::SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as i64)
-                                        .unwrap_or(0);
-                                    parsed.updated_at_ms =
-                                        now_ms.max(parsed.updated_at_ms.saturating_add(1));
-                                    if let Err(e) = parsed.save_atomic(&self.settings_path) {
-                                        errs.push(format!("合并回滚设置失败: {e}"));
+                                    match crate::evolution::next_monotonic_epoch_ms_after(&[
+                                        parsed.updated_at_ms,
+                                    ]) {
+                                        Ok(ts) => {
+                                            parsed.updated_at_ms = ts;
+                                            if let Err(e) = parsed.save_atomic(&self.settings_path) {
+                                                errs.push(format!("合并回滚设置失败: {e}"));
+                                            }
+                                        }
+                                        Err(e) => errs.push(format!("合并回滚设置时间戳异常: {e}")),
                                     }
                                 }
                             }
@@ -955,12 +1109,31 @@ impl CommittedDictTx {
     }
 }
 
-/// N01 + D11: Removes a dictionary file AND its `enabled_extra_dicts` entry inside ONE cross-process
-/// `with_settings_lock`, refusing missing `settings.json` when signed in and rolling back with verification!
+/// N01 + D11 + R33-09: Removes a dictionary file AND its `enabled_extra_dicts` entry inside ONE
+/// cross-process `with_settings_lock` while enforcing full live profile identity & journal barrier!
+pub fn remove_dict_tx_on_disk_for_identity(
+    data_dir: &Path,
+    dict_id: &str,
+    fallback_settings: &crate::settings::XingYuSettings,
+    expected_identity: &DictTxIdentity,
+) -> Result<(bool, Vec<String>), String> {
+    remove_dict_tx_on_disk_inner(data_dir, dict_id, fallback_settings, Some(expected_identity))
+}
+
+#[cfg(test)]
 pub fn remove_dict_tx_on_disk(
     data_dir: &Path,
     dict_id: &str,
     fallback_settings: &crate::settings::XingYuSettings,
+) -> Result<(bool, Vec<String>), String> {
+    remove_dict_tx_on_disk_inner(data_dir, dict_id, fallback_settings, None)
+}
+
+fn remove_dict_tx_on_disk_inner(
+    data_dir: &Path,
+    dict_id: &str,
+    fallback_settings: &crate::settings::XingYuSettings,
+    expected_identity: Option<&DictTxIdentity>,
 ) -> Result<(bool, Vec<String>), String> {
     let _ = extra_dict_path(data_dir, dict_id)
         .ok_or_else(|| format!("不支持的扩展词库 ID: {dict_id}"))?;
@@ -968,12 +1141,13 @@ pub fn remove_dict_tx_on_disk(
     let auth_session_path = data_dir.join("auth_session.json");
 
     crate::settings::with_settings_lock(data_dir, || -> Result<(bool, Vec<String>), String> {
+        guard_dict_tx_in_lock(data_dir, expected_identity)?;
         let prev_settings_bytes =
             read_existing_file_bounded_distinguishing_missing(&settings_path, 4 * 1024 * 1024)?;
         let mut disk_s = if let Some(ref raw_b) = prev_settings_bytes {
             let raw = std::str::from_utf8(raw_b)
                 .map_err(|e| format!("设置文件编码异常: {e}"))?;
-            serde_json::from_str::<crate::settings::XingYuSettings>(raw)
+            crate::settings::parse_settings_json_strict_preserve_consent(raw)
                 .map_err(|e| format!("解析设置文件失败: {e}"))?
         } else {
             if auth_session_path.exists() {
@@ -981,14 +1155,15 @@ pub fn remove_dict_tx_on_disk(
                     "已登录状态下 settings.json 缺失，为防覆盖或泄露账号配置已中止词库删除".into(),
                 );
             }
-            fallback_settings.clone()
+            // R22-24: Build a clean no-consent/no-credential baseline when `settings.json` is absent!
+            let mut safe = crate::settings::XingYuSettings::default_without_cloud_sync_consent();
+            safe.dict.use_extended_dicts = fallback_settings.dict.use_extended_dicts;
+            safe.dict.enabled_extra_dicts = fallback_settings.dict.enabled_extra_dicts.clone();
+            safe
         };
         disk_s.dict.enabled_extra_dicts.retain(|x| x != dict_id);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        disk_s.updated_at_ms = now_ms.max(disk_s.updated_at_ms.saturating_add(1));
+        disk_s.updated_at_ms =
+            crate::evolution::next_monotonic_epoch_ms_after(&[disk_s.updated_at_ms])?;
         let rm_settings_bytes = serde_json::to_vec_pretty(&disk_s)
             .map_err(|e| format!("序列化词库设置失败: {e}"))?;
         if rm_settings_bytes.len() > 4 * 1024 * 1024 {
@@ -1973,6 +2148,26 @@ pub fn write_custom_dict_bytes(
     })
 }
 
+/// R34-07: Write downloaded official extra dict bytes strictly inside `with_settings_lock` after
+/// verifying journal recovery, absence of `profile_switch.journal`, and original `DictTxIdentity`!
+pub fn write_extra_dict_bytes_for_identity(
+    data_dir: &Path,
+    spec: ExtraDictSpec,
+    url: String,
+    bytes: &[u8],
+    entries: usize,
+    expected_identity: &DictTxIdentity,
+) -> Result<(ExtraDictStatus, bool), String> {
+    crate::settings::with_settings_lock(data_dir, || -> Result<(ExtraDictStatus, bool), String> {
+        guard_dict_tx_in_lock(data_dir, Some(expected_identity))?;
+        let existed_before = extra_dict_path(data_dir, spec.id)
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        let status = write_extra_dict_bytes(data_dir, spec, url, bytes, entries)?;
+        Ok((status, existed_before))
+    })
+}
+
 pub async fn install_extra_dict(data_dir: &Path, id: &str) -> Result<ExtraDictStatus, String> {
     let (spec, url, bytes, entries) = download_extra_dict_bytes(id).await?;
     write_extra_dict_bytes(data_dir, spec, url, &bytes, entries)
@@ -2172,13 +2367,18 @@ mod tests {
 
     #[test]
     fn allowlist_rejects_traversal_and_unknown_ids() {
-        assert_eq!(EXTRA_DICT_CATALOG.len(), 18);
+        assert_eq!(EXTRA_DICT_CATALOG.len(), 23);
         assert!(find_extra_dict("huaxue").is_some());
+        assert!(find_extra_dict("mingren").is_some());
+        assert!(find_extra_dict("yiren").is_some());
+        assert!(find_extra_dict("diming").is_some());
         assert!(find_extra_dict("zhwiki").is_some());
         assert!(find_extra_dict("zhwiktionary").is_some());
         assert!(find_extra_dict("web_slang").is_some());
         assert!(find_extra_dict("thuocl_it").is_some());
         assert!(find_extra_dict("thuocl_car").is_some());
+        assert!(find_extra_dict("thuocl_animal").is_some());
+        assert!(find_extra_dict("thuocl_medical").is_some());
         assert!(find_extra_dict("../etc/passwd").is_none());
         assert!(find_extra_dict("sogou_user").is_none());
         assert!(extra_dict_path(Path::new("/tmp"), "../evil").is_none());
@@ -2378,7 +2578,7 @@ columns:
             serde_json::from_str(&fs::read_to_string(tx_dir.join("settings.json")).unwrap()).unwrap();
         s_conc.appearance.theme = "obsidian_dark".into();
         s_conc.save_atomic(&tx_dir.join("settings.json")).unwrap();
-        let (u_after, en_after) = tx1.rollback_conditional_on_disk(&tx_dir).unwrap();
+        let (u_after, en_after) = tx1.rollback_conditional_on_disk().unwrap();
         assert!(!u_after, "D10e: master switch must revert to false");
         assert!(en_after.is_empty(), "D10e: dict id must be removed");
         let s_after: crate::settings::XingYuSettings =
@@ -2389,11 +2589,18 @@ columns:
         let tx_a = commit_dict_tx_on_disk(&tx_dir, "web_slang", payload_65.as_bytes(), true, &s_after).unwrap();
         let tx_b = commit_dict_tx_on_disk(&tx_dir, "web_slang", payload_65.as_bytes(), true, &s_after).unwrap();
         assert_ne!(tx_a.committed_dict_bytes, tx_b.committed_dict_bytes);
-        let _ = tx_a.rollback_conditional_on_disk(&tx_dir).unwrap();
+        let _ = tx_a.rollback_conditional_on_disk().unwrap();
         assert_eq!(
             fs::read(extra_dict_path(&tx_dir, "web_slang").unwrap()).unwrap(),
             tx_b.committed_dict_bytes,
             "D10d: earlier failed tx_a must NOT clobber later succeeded tx_b"
+        );
+        // R34-11: Rollback always locks & guards against immutable original `tx_b.data_dir` + `tx_b.identity`,
+        // failing closed if active profile switched after commit!
+        fs::write(tx_dir.join("active_profile_key.txt"), b"acct_switched_profile").unwrap();
+        assert!(
+            tx_b.rollback_conditional_on_disk().is_err(),
+            "R34-11: rollback must fail closed when active profile marker changed"
         );
         let _ = fs::remove_dir_all(&tx_dir);
     }

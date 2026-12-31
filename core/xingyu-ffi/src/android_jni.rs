@@ -7,17 +7,16 @@ use crate::{
     XingYuHandle, xingyu_ai_health, xingyu_auth_login, xingyu_auth_logout, xingyu_auth_register,
     xingyu_candidate_action, xingyu_clear_composition, xingyu_clear_learned_data, xingyu_close,
     xingyu_delete_account, xingyu_delete_account_for, xingyu_drop_extra_dicts,
-    xingyu_export_personal_backup_json, xingyu_flush_user_freq, xingyu_focus_app,
-    xingyu_forget_learned_word, xingyu_free_string, xingyu_get_active_prefs_json,
-    xingyu_get_builtin_skins_json, xingyu_get_resolved_skin_for_mode_json,
-    xingyu_get_resolved_skin_json, xingyu_get_self_evolution_stats_json, xingyu_get_session_json,
-    xingyu_get_settings_json, xingyu_get_snapshot_json, xingyu_import_custom_dict,
-    xingyu_import_personal_backup_json,
+    xingyu_e2ee_sync_now, xingyu_export_personal_backup_json, xingyu_flush_user_freq,
+    xingyu_focus_app, xingyu_forget_learned_word, xingyu_free_string, xingyu_get_active_prefs_json,
+    xingyu_get_builtin_skins_json, xingyu_get_next_key_weights,
+    xingyu_get_resolved_skin_for_mode_json, xingyu_get_resolved_skin_json,
+    xingyu_get_self_evolution_stats_json, xingyu_get_session_json, xingyu_get_settings_json,
+    xingyu_get_snapshot_json, xingyu_import_custom_dict, xingyu_import_personal_backup_json,
     xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
     xingyu_reload_settings, xingyu_remove_extra_dict, xingyu_select_candidate_rev,
-    xingyu_set_ephemeral_mode,
-    xingyu_shift_tap, xingyu_sync_now, xingyu_toggle_mode, xingyu_trigger_ai,
-    xingyu_update_settings_json,
+    xingyu_set_ephemeral_mode, xingyu_shift_tap, xingyu_sync_now, xingyu_test_e2ee_webdav,
+    xingyu_toggle_mode, xingyu_trigger_ai, xingyu_update_settings_json,
 };
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
@@ -577,4 +576,128 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_clearLearnedData(
 ) -> jstring {
     let ptr = xingyu_clear_learned_data(handle as *mut XingYuHandle);
     cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_getNextKeyWeights(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jni::sys::jfloatArray {
+    let mut buf = [0.5f32; 26];
+    let _ = xingyu_get_next_key_weights(handle as *mut XingYuHandle, buf.as_mut_ptr());
+    match env.new_float_array(26) {
+        Ok(arr) => {
+            let _ = env.set_float_array_region(&arr, 0, &buf);
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncNow(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let plat = CString::new("android").unwrap();
+    let ptr = xingyu_e2ee_sync_now(handle as *mut XingYuHandle, plat.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_testE2eeWebdav(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = xingyu_test_e2ee_webdav(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_testE2eeWebdavChecked(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    expected_manual_rev: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_test_e2ee_webdav_checked(handle as *mut XingYuHandle, expected_manual_rev as u64);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_bumpE2eeAuthRev(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jlong {
+    crate::xingyu_bump_e2ee_auth_rev() as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_currentE2eeAuthRev(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jlong {
+    crate::xingyu_current_e2ee_auth_rev() as jlong
+}
+
+// R5-05 + R6-02: 3-phase E2EE JNI bindings so Phase 1 (prepare) and Phase 3 (commit) stay serialized on `coreIo`
+// while Phase 2 (slow Argon2id + network I/O) runs off `coreIo` on `e2eeNetExecutor`!
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncPrepare(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let plat = CString::new("android").unwrap();
+    let ptr = crate::xingyu_e2ee_sync_prepare(handle as *mut XingYuHandle, plat.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncPrepareChecked(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    expected_manual_rev: jlong,
+) -> jstring {
+    let plat = CString::new("android").unwrap();
+    let ptr = crate::xingyu_e2ee_sync_prepare_checked(
+        handle as *mut XingYuHandle,
+        plat.as_ptr(),
+        expected_manual_rev as u64,
+    );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncExecute(
+    mut env: JNIEnv,
+    _cls: JClass,
+    token: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_e2ee_sync_execute(token as u64);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncCommit(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    token: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_e2ee_sync_commit(handle as *mut XingYuHandle, token as u64);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncAbort(
+    _env: JNIEnv,
+    _cls: JClass,
+    token: jlong,
+) {
+    crate::xingyu_e2ee_sync_abort(token as u64);
 }

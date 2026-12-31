@@ -65,6 +65,17 @@ fn valid_op(op: &PrefOp) -> bool {
     }
 }
 
+/// R27-23: Deterministic total-order tie-breaker for `PrefOp` matching Swift `XingYuSharedStorage`
+/// so equal `(updated_at_ms, device_id)` records merge commutatively (`A+B == B+A`).
+#[inline]
+pub fn pref_op_lww_key(op: &PrefOp) -> (u8, u16) {
+    match op {
+        PrefOp::Cleared => (0, 0),
+        PrefOp::Delete => (1, 0),
+        PrefOp::Pin(slot) => (2, *slot),
+    }
+}
+
 impl CandidatePrefStore {
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
@@ -101,10 +112,18 @@ impl CandidatePrefStore {
                     let sc = sanitize_pref_token(&rec.schema_id);
                     let cd = sanitize_pref_token(&rec.code);
                     let wd = sanitize_pref_token(&rec.word);
-                    if sc.is_empty() || cd.is_empty() || wd.is_empty() || !valid_op(&rec.op) {
+                    if sc.is_empty()
+                        || cd.is_empty()
+                        || wd.is_empty()
+                        || !valid_op(&rec.op)
+                        || !(0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&rec.updated_at_ms)
+                    {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            format!("偏好文件 {} 包含非法槽位或空字段记录", path.display()),
+                            format!(
+                                "偏好文件 {} 包含非法槽位、空字段或越界时间戳记录",
+                                path.display()
+                            ),
                         ));
                     }
                     store.insert_lww(rec);
@@ -155,7 +174,20 @@ impl CandidatePrefStore {
             .collect()
     }
 
-    fn next_local_ts(&self, sc: &str, cd: &str, word_opt: Option<&str>) -> i64 {
+    /// R27-24: Validate all preference timestamps stay within `0..=MAX_VALID_EPOCH_MS`.
+    pub fn validate_timestamps(&self) -> Result<(), String> {
+        for rec in self.records.values() {
+            if !(0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&rec.updated_at_ms) {
+                return Err(format!(
+                    "候选偏好记录 {}({}) 时间戳 {} 超出合法范围",
+                    rec.word, rec.code, rec.updated_at_ms
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn next_local_ts(&self, sc: &str, cd: &str, word_opt: Option<&str>) -> Option<i64> {
         let mut max_existing = 0i64;
         if let Some(w) = word_opt {
             if let Some(rec) = self
@@ -173,7 +205,11 @@ impl CandidatePrefStore {
                 max_existing = max_existing.max(rec.updated_at_ms);
             }
         }
-        now_ms().max(max_existing.saturating_add(1))
+        let min_next = max_existing
+            .checked_add(1)
+            .filter(|&v| v <= crate::evolution::MAX_VALID_EPOCH_MS)?;
+        let wall = now_ms().clamp(1, crate::evolution::MAX_VALID_EPOCH_MS);
+        Some(wall.max(min_next))
     }
 
     fn insert_lww(&mut self, mut rec: PrefRecord) -> bool {
@@ -185,16 +221,25 @@ impl CandidatePrefStore {
             || rec.code.is_empty()
             || rec.word.is_empty()
             || !valid_op(&rec.op)
+            || !(0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&rec.updated_at_ms)
         {
             return false;
         }
         let key = (rec.schema_id.clone(), rec.code.clone(), rec.word.clone());
         match self.records.get(&key) {
             Some(existing) => {
-                let newer = rec.updated_at_ms > existing.updated_at_ms
-                    || (rec.updated_at_ms == existing.updated_at_ms
-                        && rec.device_id > existing.device_id);
-                if newer {
+                // R27-23: Strict deterministic total order `(updated_at_ms, device_id, pref_op_lww_key)`!
+                let cand_k = (
+                    rec.updated_at_ms,
+                    rec.device_id.as_bytes(),
+                    pref_op_lww_key(&rec.op),
+                );
+                let ex_k = (
+                    existing.updated_at_ms,
+                    existing.device_id.as_bytes(),
+                    pref_op_lww_key(&existing.op),
+                );
+                if cand_k > ex_k {
                     self.records.insert(key, rec);
                     true
                 } else {
@@ -220,7 +265,7 @@ impl CandidatePrefStore {
         stats
     }
 
-    fn set_pin_position(
+    fn try_set_pin_position(
         &mut self,
         schema_id: &str,
         code: &str,
@@ -229,15 +274,17 @@ impl CandidatePrefStore {
         swap_word: Option<&str>,
         from_pos: u16,
         device_id: &str,
-    ) {
+    ) -> Result<(), String> {
         let sc = sanitize_pref_token(schema_id);
         let cd = sanitize_pref_token(code);
         let wd = sanitize_pref_token(word);
         if sc.is_empty() || cd.is_empty() || wd.is_empty() || new_pos == 0 {
-            return;
+            return Ok(());
         }
         let target_pos = new_pos.clamp(1, MAX_PIN_SLOT);
-        let ts = self.next_local_ts(&sc, &cd, None);
+        let ts = self
+            .next_local_ts(&sc, &cd, None)
+            .ok_or_else(|| "候选偏好时间戳已达上限，无法继续修改".to_string())?;
 
         let start = (sc.clone(), cd.clone(), String::new());
         let mut active_pins: Vec<(String, u16)> = Vec::new();
@@ -304,13 +351,22 @@ impl CandidatePrefStore {
                 },
             );
         }
+        Ok(())
     }
 
-    pub fn pin_top(&mut self, schema_id: &str, code: &str, word: &str, from_pos: u16, device_id: &str) {
-        self.set_pin_position(schema_id, code, word, 1, None, from_pos, device_id);
+    /// R28-21: Fallible preference mutation API propagating timestamp exhaustion cleanly.
+    pub fn try_pin_top(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        word: &str,
+        from_pos: u16,
+        device_id: &str,
+    ) -> Result<(), String> {
+        self.try_set_pin_position(schema_id, code, word, 1, None, from_pos, device_id)
     }
 
-    pub fn move_up(
+    pub fn try_move_up(
         &mut self,
         schema_id: &str,
         code: &str,
@@ -318,11 +374,11 @@ impl CandidatePrefStore {
         from_pos: u16,
         prev_word: Option<&str>,
         device_id: &str,
-    ) {
+    ) -> Result<(), String> {
         if from_pos <= 1 {
-            return;
+            return Ok(());
         }
-        self.set_pin_position(
+        self.try_set_pin_position(
             schema_id,
             code,
             word,
@@ -330,10 +386,10 @@ impl CandidatePrefStore {
             prev_word,
             from_pos,
             device_id,
-        );
+        )
     }
 
-    pub fn move_down(
+    pub fn try_move_down(
         &mut self,
         schema_id: &str,
         code: &str,
@@ -341,11 +397,11 @@ impl CandidatePrefStore {
         from_pos: u16,
         next_word: Option<&str>,
         device_id: &str,
-    ) {
+    ) -> Result<(), String> {
         if next_word.map(|s| s.is_empty()).unwrap_or(true) || from_pos >= MAX_PIN_SLOT {
-            return;
+            return Ok(());
         }
-        self.set_pin_position(
+        self.try_set_pin_position(
             schema_id,
             code,
             word,
@@ -353,17 +409,25 @@ impl CandidatePrefStore {
             next_word,
             from_pos,
             device_id,
-        );
+        )
     }
 
-    pub fn delete_word(&mut self, schema_id: &str, code: &str, word: &str, device_id: &str) {
+    pub fn try_delete_word(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        word: &str,
+        device_id: &str,
+    ) -> Result<(), String> {
         let sc = sanitize_pref_token(schema_id);
         let cd = sanitize_pref_token(code);
         let wd = sanitize_pref_token(word);
         if sc.is_empty() || cd.is_empty() || wd.is_empty() {
-            return;
+            return Ok(());
         }
-        let ts = self.next_local_ts(&sc, &cd, Some(&wd));
+        let ts = self
+            .next_local_ts(&sc, &cd, Some(&wd))
+            .ok_or_else(|| "候选偏好时间戳已达上限，无法继续修改".to_string())?;
         self.records.insert(
             (sc.clone(), cd.clone(), wd.clone()),
             PrefRecord {
@@ -375,25 +439,52 @@ impl CandidatePrefStore {
                 device_id: sanitize_pref_token(device_id),
             },
         );
+        Ok(())
     }
 
-    pub fn clear_word(&mut self, schema_id: &str, code: &str, word: &str, device_id: &str) {
+    pub fn try_clear_word(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        word: &str,
+        device_id: &str,
+    ) -> Result<(), String> {
         let sc = sanitize_pref_token(schema_id);
         let cd = sanitize_pref_token(code);
         let wd = sanitize_pref_token(word);
-        let ts = self.next_local_ts(&sc, &cd, Some(&wd));
-        let key = (sc, cd, wd);
+        let key = (sc.clone(), cd.clone(), wd.clone());
+        if !self.records.contains_key(&key) {
+            return Ok(());
+        }
+        let ts = self
+            .next_local_ts(&sc, &cd, Some(&wd))
+            .ok_or_else(|| "候选偏好时间戳已达上限，无法继续修改".to_string())?;
         if let Some(rec) = self.records.get_mut(&key) {
             rec.op = PrefOp::Cleared;
             rec.updated_at_ms = ts;
             rec.device_id = sanitize_pref_token(device_id);
         }
+        Ok(())
     }
 
-    pub fn reset_code(&mut self, schema_id: &str, code: &str, device_id: &str) -> usize {
+    pub fn try_reset_code(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        device_id: &str,
+    ) -> Result<usize, String> {
         let sc = sanitize_pref_token(schema_id);
         let cd = sanitize_pref_token(code);
-        let ts = self.next_local_ts(&sc, &cd, None);
+        let has_active = self
+            .records
+            .values()
+            .any(|rec| rec.schema_id == sc && rec.code == cd && !matches!(rec.op, PrefOp::Cleared));
+        if !has_active {
+            return Ok(0);
+        }
+        let ts = self
+            .next_local_ts(&sc, &cd, None)
+            .ok_or_else(|| "候选偏好时间戳已达上限，无法继续修改".to_string())?;
         let dev = sanitize_pref_token(device_id);
         let mut count = 0;
         for rec in self.records.values_mut() {
@@ -404,7 +495,47 @@ impl CandidatePrefStore {
                 count += 1;
             }
         }
-        count
+        Ok(count)
+    }
+
+    pub fn pin_top(&mut self, schema_id: &str, code: &str, word: &str, from_pos: u16, device_id: &str) {
+        let _ = self.try_pin_top(schema_id, code, word, from_pos, device_id);
+    }
+
+    pub fn move_up(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        word: &str,
+        from_pos: u16,
+        prev_word: Option<&str>,
+        device_id: &str,
+    ) {
+        let _ = self.try_move_up(schema_id, code, word, from_pos, prev_word, device_id);
+    }
+
+    pub fn move_down(
+        &mut self,
+        schema_id: &str,
+        code: &str,
+        word: &str,
+        from_pos: u16,
+        next_word: Option<&str>,
+        device_id: &str,
+    ) {
+        let _ = self.try_move_down(schema_id, code, word, from_pos, next_word, device_id);
+    }
+
+    pub fn delete_word(&mut self, schema_id: &str, code: &str, word: &str, device_id: &str) {
+        let _ = self.try_delete_word(schema_id, code, word, device_id);
+    }
+
+    pub fn clear_word(&mut self, schema_id: &str, code: &str, word: &str, device_id: &str) {
+        let _ = self.try_clear_word(schema_id, code, word, device_id);
+    }
+
+    pub fn reset_code(&mut self, schema_id: &str, code: &str, device_id: &str) -> usize {
+        self.try_reset_code(schema_id, code, device_id).unwrap_or(0)
     }
 
     /// Applies per-(schema, code) pin/reorder & delete rules deterministically,
@@ -522,7 +653,7 @@ impl CandidatePrefStore {
         let pin_raw = read_optional(&rime_dir.join("user_pinned_words.txt"))?;
         let del_raw = read_optional(&rime_dir.join("user_deleted_words.txt"))?;
         let mut imported = 0;
-        let ts = now_ms();
+        let ts = now_ms().clamp(1, crate::evolution::MAX_VALID_EPOCH_MS);
         if let Some(raw) = pin_raw {
             for line in raw.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();

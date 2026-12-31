@@ -3,6 +3,7 @@ import type {
   AiHealthReport,
   AppUpdateInfo,
   BootstrapState,
+  E2eeSyncReport,
   ExtraDictStatus,
   MigrationOutcome,
   PrefRecord,
@@ -63,4 +64,30 @@ export const api = {
     invoke<SaveOutcome<SelfEvolutionStats>>("forget_learned_word", { word }),
   clearLearnedData: () =>
     invoke<SaveOutcome<SelfEvolutionStats>>("clear_learned_data"),
+  bumpE2eeAuthRev: () => invoke<number>("bump_e2ee_auth_rev"),
+  e2eeSyncNow: (expected?: {
+    mode: string;
+    target: string;
+    webdav_username: string;
+    allow_http: boolean;
+    sync_settings: boolean;
+    sync_prefs: boolean;
+    sync_userdb: boolean;
+    updated_at_ms: number;
+    auth_rev: number;
+  }) =>
+    invoke<SaveOutcome<[E2eeSyncReport, XingYuSettings, PrefRecord[]]>>("e2ee_sync_now", {
+      expected: expected ?? null,
+    }),
+  testE2eeWebdav: (expected?: {
+    url: string;
+    username: string;
+    allow_webdav_lan_http: boolean;
+    updated_at_ms: number;
+    auth_rev: number;
+  }) => invoke<string>("test_e2ee_webdav", { expected: expected ?? null }),
+  pickE2eeSyncFolder: () => invoke<string | null>("pick_e2ee_sync_folder"),
+  getLanE2eeRelayStatus: () => invoke<boolean>("get_lan_e2ee_relay_status"),
+  startLanE2eeRelay: () => invoke<string>("start_lan_e2ee_relay"),
+  stopLanE2eeRelay: () => invoke<string>("stop_lan_e2ee_relay"),
 };

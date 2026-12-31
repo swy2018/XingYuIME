@@ -3,6 +3,11 @@ name = "xingyu-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["neural_reranker_embedded"]
+neural_reranker_embedded = []
 
 [dependencies]
 serde.workspace = true
@@ -16,6 +21,9 @@ chrono.workspace = true
 libloading.workspace = true
 base64 = "0.22"
 unicode-segmentation = "1.12"
+argon2 = "0.5"
+ring = "0.17"
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

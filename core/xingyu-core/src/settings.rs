@@ -85,6 +85,8 @@ pub struct InputSettings {
     pub double_space_period: bool,
     /// Contextual next-word prediction bar after committing a word
     pub next_word_prediction: bool,
+    /// Mobile dynamic invisible adaptive touch hitbox weighting based on next-key probabilities
+    pub adaptive_touch_hitbox: bool,
     pub fuzzy: FuzzyPinyinSettings,
 }
 
@@ -122,6 +124,7 @@ impl Default for InputSettings {
             auto_capitalize: true,
             double_space_period: true,
             next_word_prediction: true,
+            adaptive_touch_hitbox: true,
             fuzzy: FuzzyPinyinSettings::default(),
         }
     }
@@ -497,6 +500,7 @@ pub struct CustomPhraseEntry {
     pub rank: u8,
     pub text: String,
     pub enabled: bool,
+    pub updated_at_ms: i64,
 }
 
 impl Default for CustomPhraseEntry {
@@ -506,6 +510,7 @@ impl Default for CustomPhraseEntry {
             rank: 1,
             text: String::new(),
             enabled: true,
+            updated_at_ms: 0,
         }
     }
 }
@@ -527,12 +532,12 @@ impl Default for DictSettings {
             auto_update_hours: 8,
             use_extended_dicts: true,
             custom_phrases: vec![
-                CustomPhraseEntry { abbr: "rq".into(), rank: 2, text: "$year-$month-$day".into(), enabled: true },
-                CustomPhraseEntry { abbr: "sj".into(), rank: 2, text: "$hour:$minute".into(), enabled: true },
-                CustomPhraseEntry { abbr: "aerfa".into(), rank: 2, text: "α".into(), enabled: true },
-                CustomPhraseEntry { abbr: "qiuhe".into(), rank: 2, text: "∑".into(), enabled: true },
-                CustomPhraseEntry { abbr: "sanjiao".into(), rank: 2, text: "△".into(), enabled: true },
-                CustomPhraseEntry { abbr: "dui".into(), rank: 2, text: "✅".into(), enabled: true },
+                CustomPhraseEntry { abbr: "rq".into(), rank: 2, text: "$year-$month-$day".into(), enabled: true, updated_at_ms: 0 },
+                CustomPhraseEntry { abbr: "sj".into(), rank: 2, text: "$hour:$minute".into(), enabled: true, updated_at_ms: 0 },
+                CustomPhraseEntry { abbr: "aerfa".into(), rank: 2, text: "α".into(), enabled: true, updated_at_ms: 0 },
+                CustomPhraseEntry { abbr: "qiuhe".into(), rank: 2, text: "∑".into(), enabled: true, updated_at_ms: 0 },
+                CustomPhraseEntry { abbr: "sanjiao".into(), rank: 2, text: "△".into(), enabled: true, updated_at_ms: 0 },
+                CustomPhraseEntry { abbr: "dui".into(), rank: 2, text: "✅".into(), enabled: true, updated_at_ms: 0 },
             ],
             enabled_extra_dicts: Vec::new(),
         }
@@ -595,8 +600,39 @@ pub struct SyncSettings {
     pub sync_settings: bool,
     pub sync_prefs: bool,
     pub sync_userdb: bool,
-    /// NEW-PRIV02: Explicit opt-in required to allow cleartext HTTP on private LAN (RFC1918/.local) sync nodes.
+    /// R3-04: Independent E2EE category consent toggles strictly decoupled from Apple iCloud `sync_*` toggles!
+    pub e2ee_sync_settings: bool,
+    pub e2ee_sync_prefs: bool,
+    pub e2ee_sync_userdb: bool,
+    /// NEW-PRIV02: Explicit opt-in required to allow cleartext HTTP on private LAN E2EE direct relay nodes
+    /// (Argon2id + HMAC-SHA256 challenge-response + AES-256-GCM ciphertext; NEVER authorizes cleartext Basic Auth!).
     pub allow_lan_http: bool,
+    /// R2-29: Separate opt-in strictly for anonymous private-LAN WebDAV HTTP (WebDAV with Basic Auth credentials
+    /// ALWAYS requires HTTPS except localhost loopback!).
+    pub allow_webdav_lan_http: bool,
+    /// Zero-account E2EE sync transport: "off" | "folder" | "webdav" | "lan"
+    pub e2ee_mode: String,
+    /// Local synced folder path (OneDrive / iCloud Drive / Syncthing / NAS share) for `e2ee_mode == "folder"`
+    pub e2ee_folder_path: String,
+    /// WebDAV base URL (e.g. Jianguoyun / Nextcloud / NAS WebDAV) for `e2ee_mode == "webdav"`
+    pub e2ee_webdav_url: String,
+    /// R2-28: Normalized origin (`scheme://host:port`) to which `e2ee_webdav_username`/`password` are bound
+    /// so changing WebDAV URL to a different host NEVER forwards old Basic Auth credentials!
+    pub e2ee_webdav_cred_origin: String,
+    /// Device-local WebDAV username (NEVER exported or synced)
+    pub e2ee_webdav_username: String,
+    /// Device-local WebDAV app password (NEVER exported or synced)
+    pub e2ee_webdav_password: String,
+    /// Device-local E2EE sync passphrase (Argon2id + AES-256-GCM key derivation; NEVER exported or synced)
+    pub e2ee_passphrase: String,
+    /// Direct LAN peer URL (e.g. `http://192.168.1.10:37890`) for `e2ee_mode == "lan"`
+    pub e2ee_lan_peer_url: String,
+    /// Optional local LAN E2EE relay listen port (0 = disabled, default 37890 when enabled)
+    pub e2ee_lan_listen_port: u16,
+    /// Timestamp (ms) of last successful E2EE sync
+    pub e2ee_last_sync_ms: i64,
+    /// Human-readable status summary of last E2EE sync
+    pub e2ee_last_status: String,
 }
 
 impl Default for SyncSettings {
@@ -607,7 +643,22 @@ impl Default for SyncSettings {
             sync_settings: true,
             sync_prefs: true,
             sync_userdb: true,
+            e2ee_sync_settings: true,
+            e2ee_sync_prefs: true,
+            e2ee_sync_userdb: true,
             allow_lan_http: false,
+            allow_webdav_lan_http: false,
+            e2ee_mode: "off".to_string(),
+            e2ee_folder_path: String::new(),
+            e2ee_webdav_url: String::new(),
+            e2ee_webdav_cred_origin: String::new(),
+            e2ee_webdav_username: String::new(),
+            e2ee_webdav_password: String::new(),
+            e2ee_passphrase: String::new(),
+            e2ee_lan_peer_url: String::new(),
+            e2ee_lan_listen_port: 37890,
+            e2ee_last_sync_ms: 0,
+            e2ee_last_status: String::new(),
         }
     }
 }
@@ -644,17 +695,212 @@ impl Default for XingYuSettings {
     }
 }
 
+/// R23-14: Single-source-of-truth JSON object validator for `CustomPhraseEntry`, requiring explicit
+/// non-blank string `"abbr"` and `"text"` fields so `#[serde(default)]` never admits missing/blank entries!
+pub fn validate_custom_phrase_json_obj(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<(), String> {
+    let abbr = obj
+        .get("abbr")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{label} 缺少字符串字段 abbr"))?;
+    let text = obj
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{label} 缺少字符串字段 text"))?;
+    if abbr.trim().is_empty() || text.trim().is_empty() {
+        return Err(format!("{label} 的 abbr 和 text 不能为空"));
+    }
+    Ok(())
+}
+
+/// R23-14: Single-source-of-truth invariant validator for `CustomPhraseEntry` (non-blank `abbr`/`text`
+/// and valid epoch-ms timestamp `0..=MAX_VALID_EPOCH_MS`).
+pub fn validate_custom_phrase_entry(p: &CustomPhraseEntry) -> Result<(), String> {
+    if p.abbr.trim().is_empty() || p.text.trim().is_empty() {
+        return Err("自定义短语的 abbr 和 text 不能为空".into());
+    }
+    if !(0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&p.updated_at_ms) {
+        return Err("自定义短语包含超出合法范围的时间戳".into());
+    }
+    Ok(())
+}
+
+/// R21-12 + R22-13 + R23-14: Validate that a `serde_json::Value` representing `XingYuSettings` uses JSON
+/// objects (NOT tuple-arrays!) for EVERY nested struct section and EVERY element of `custom_phrases`
+/// (with explicit non-blank `"abbr"`/`"text"` strings!) and `custom_skins` (including `custom_skins[*].overrides`!).
+pub fn validate_settings_json_value_shape(val: &serde_json::Value) -> Result<(), String> {
+    let Some(root) = val.as_object() else {
+        return Err("settings.json 根节点必须是 JSON 对象".into());
+    };
+    fn require_opt_obj<'a>(
+        parent: &'a serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        label: &str,
+    ) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, String> {
+        match parent.get(key) {
+            None => Ok(None),
+            Some(v) => match v.as_object() {
+                Some(o) => Ok(Some(o)),
+                None => Err(format!("settings.json 中 {label} 字段必须是 JSON 对象")),
+            },
+        }
+    }
+    fn require_opt_obj_array<'a>(
+        parent: &'a serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        label: &str,
+    ) -> Result<Option<&'a [serde_json::Value]>, String> {
+        match parent.get(key) {
+            None => Ok(None),
+            Some(v) => {
+                let Some(arr) = v.as_array() else {
+                    return Err(format!("settings.json 中 {label} 字段必须是 JSON 数组"));
+                };
+                if arr.iter().any(|item| !item.is_object()) {
+                    return Err(format!("settings.json 中 {label} 的每个元素必须是 JSON 对象"));
+                }
+                Ok(Some(arr.as_slice()))
+            }
+        }
+    }
+
+    if let Some(inp) = require_opt_obj(root, "input", "input")? {
+        let _ = require_opt_obj(inp, "fuzzy", "input.fuzzy")?;
+    }
+    if let Some(app) = require_opt_obj(root, "appearance", "appearance")? {
+        let _ = require_opt_obj(app, "floating_bar", "appearance.floating_bar")?;
+        let _ = require_opt_obj(app, "skin_overrides", "appearance.skin_overrides")?;
+        if let Some(skins) = require_opt_obj_array(app, "custom_skins", "appearance.custom_skins")? {
+            for skin in skins {
+                if let Some(skin_obj) = skin.as_object() {
+                    let _ = require_opt_obj(skin_obj, "overrides", "appearance.custom_skins[].overrides")?;
+                }
+            }
+        }
+    }
+    let _ = require_opt_obj(root, "ai", "ai")?;
+    let _ = require_opt_obj(root, "hotkeys", "hotkeys")?;
+    if let Some(dict) = require_opt_obj(root, "dict", "dict")? {
+        if let Some(phrases) = require_opt_obj_array(dict, "custom_phrases", "dict.custom_phrases")? {
+            for item in phrases {
+                if let Some(obj) = item.as_object() {
+                    validate_custom_phrase_json_obj(obj, "settings.json 中 dict.custom_phrases[]")?;
+                }
+            }
+        }
+    }
+    let _ = require_opt_obj(root, "app_compat", "app_compat")?;
+    let _ = require_opt_obj(root, "advanced", "advanced")?;
+    let _ = require_opt_obj(root, "sync", "sync")?;
+    Ok(())
+}
+
+/// R21-13 + R22-14 + R22-15 + R22-16: Single-source-of-truth semantic & finite-float validator for
+/// `XingYuSettings` shared across local parsing, FFI validation/update, Studio `patch_settings`,
+/// backup import, and E2EE payload decryption/sealing!
+pub fn validate_settings_invariants(s: &XingYuSettings) -> Result<(), String> {
+    if s.input.page_size < 1 || s.input.page_size > 12 {
+        return Err("settings.json 中 input.page_size 超出 1..=12 合法范围".into());
+    }
+    if s.dict.custom_phrases.len() > 2000 {
+        return Err("settings.json 中 dict.custom_phrases 超过 2000 条上限".into());
+    }
+    let valid_ts = |ts: i64| (0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&ts);
+    if !valid_ts(s.updated_at_ms) {
+        return Err("settings.json 包含超出合法范围的时间戳".into());
+    }
+    for p in &s.dict.custom_phrases {
+        validate_custom_phrase_entry(p)
+            .map_err(|e| format!("settings.json 中 dict.custom_phrases 无效: {e}"))?;
+    }
+    let check_overrides_finite = |ov: &crate::skins::SkinOverrides| -> bool {
+        [
+            ov.gradient_angle,
+            ov.border_width,
+            ov.panel_opacity,
+            ov.shadow_strength,
+            ov.corner_radius,
+            ov.highlight_radius,
+            ov.padding_x,
+            ov.padding_y,
+        ]
+        .into_iter()
+        .flatten()
+        .all(f32::is_finite)
+    };
+    let app = &s.appearance;
+    let floats_ok = app.font_size.is_finite()
+        && app.font_contrast.is_finite()
+        && app.label_spacing.is_finite()
+        && app.candidate_spacing.is_finite()
+        && app.corner_radius.is_finite()
+        && check_overrides_finite(&app.skin_overrides)
+        && app
+            .custom_skins
+            .iter()
+            .all(|sk| check_overrides_finite(&sk.overrides));
+    if !floats_ok {
+        return Err("settings.json 包含非有限浮点数（NaN/Infinity）".into());
+    }
+    Ok(())
+}
+
+/// R20-09..R20-11 + R21-06/12/13 + R22-13..16: Canonical strict settings parser shared across ALL
+/// settings startup, read-modify-write, validation, session, E2EE auth-guard, Studio patch, and backup paths.
+pub fn parse_settings_json_strict_preserve_consent(raw: &str) -> Result<XingYuSettings, String> {
+    crate::evolution::validate_json_root_object_no_dup_keys(raw)
+        .map_err(|e| format!("settings.json 格式非法或存在重复键: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("解析 settings.json 失败: {e}"))?;
+    validate_settings_json_value_shape(&val)?;
+    let sync_obj = val
+        .as_object()
+        .and_then(|root| root.get("sync"))
+        .and_then(|v| v.as_object());
+
+    let read_opt_bool = |key: &str| -> Result<bool, String> {
+        match sync_obj.and_then(|o| o.get(key)) {
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("settings.json 中 sync.{key} 字段类型非法")),
+            None => Ok(false),
+        }
+    };
+    let exp_s = read_opt_bool("sync_settings")?;
+    let exp_p = read_opt_bool("sync_prefs")?;
+    let exp_u = read_opt_bool("sync_userdb")?;
+    let mut parsed: XingYuSettings =
+        serde_json::from_str(raw).map_err(|e| format!("解析 settings.json 失败: {e}"))?;
+    validate_settings_invariants(&parsed)?;
+    parsed.sync.sync_settings = exp_s;
+    parsed.sync.sync_prefs = exp_p;
+    parsed.sync.sync_userdb = exp_u;
+    Ok(parsed)
+}
+
 impl XingYuSettings {
+    /// R21-06: Startup/fallback default settings with all cloud-sync consent flags forced to `false`
+    /// so missing, empty (`{}`), or corrupt `settings.json` NEVER silently fabricates upload consent!
+    pub fn default_without_cloud_sync_consent() -> Self {
+        let mut s = Self::default();
+        s.sync.sync_settings = false;
+        s.sync.sync_prefs = false;
+        s.sync.sync_userdb = false;
+        s
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(raw) => match parse_settings_json_strict_preserve_consent(&raw) {
                 Ok(parsed) => parsed,
                 Err(_) => {
                     backup_corrupt_file(path);
-                    Self::default()
+                    Self::default_without_cloud_sync_consent()
                 }
             },
-            Err(_) => Self::default(),
+            Err(_) => Self::default_without_cloud_sync_consent(),
         }
     }
 
@@ -673,25 +919,23 @@ impl XingYuSettings {
     /// when `sync_prefs` is disabled.
     pub fn merge_remote(&mut self, remote: &XingYuSettings) -> bool {
         if remote.updated_at_ms > self.updated_at_ms {
-            let local_ai_enabled = self.ai.enabled;
-            let local_ai_endpoint = self.ai.endpoint_url.clone();
-            let local_ai_token = self.ai.api_token.clone();
-            let local_ai_model = self.ai.model_name.clone();
-            let local_ai_send_ctx = self.ai.send_context;
+            // R4-28 + R31-17: Preserve device-local `AiSettings`/`SyncSettings`/`AppCompatSettings`
+            // and reject any remote settings snapshot violating `validate_settings_invariants`!
+            let local_ai = self.ai.clone();
             let local_sync = self.sync.clone();
             let local_app_compat = self.app_compat.clone();
             let local_custom_phrases = self.dict.custom_phrases.clone();
-            *self = remote.clone();
-            self.ai.enabled = local_ai_enabled;
-            self.ai.endpoint_url = local_ai_endpoint;
-            self.ai.api_token = local_ai_token;
-            self.ai.model_name = local_ai_model;
-            self.ai.send_context = local_ai_send_ctx;
-            self.sync = local_sync;
-            self.app_compat = local_app_compat;
-            if !self.sync.sync_prefs {
-                self.dict.custom_phrases = local_custom_phrases;
+            let mut candidate = remote.clone();
+            candidate.ai = local_ai;
+            candidate.sync = local_sync;
+            candidate.app_compat = local_app_compat;
+            if !candidate.sync.sync_prefs {
+                candidate.dict.custom_phrases = local_custom_phrases;
             }
+            if validate_settings_invariants(&candidate).is_err() {
+                return false;
+            }
+            *self = candidate;
             true
         } else {
             false
@@ -743,13 +987,19 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
 }
 
-/// BAR02 / BAR03-E / MIG01: Kernel-enforced cross-process advisory file lock (`LockFileEx` on Windows,
-/// `flock` on Unix) via `std::fs::File::try_lock()`. Never stolen by wall-clock timeouts, never unlinked
-/// while another holder owns it, and automatically released by the OS on drop or crash!
-pub fn with_file_lock<T, F>(data_dir: &Path, lock_filename: &str, f: F) -> Result<T, String>
-where
-    F: FnOnce() -> Result<T, String>,
-{
+/// R25-01: RAII cross-process advisory file lock guard that releases the OS lock on drop.
+/// Used for lock crabbing across `with_settings_lock` (Level 1) -> `acquire_e2ee_upload_lock` (Level 2)
+/// so Phase 2 E2EE remote commits (Folder/WebDAV/LAN) serialize cleanly with local clear/auth revocation!
+pub struct FileLockGuard {
+    _file: fs::File,
+}
+
+/// Acquire a cross-process advisory file lock with a caller-specified timeout and return an RAII guard.
+pub fn acquire_file_lock_timeout(
+    data_dir: &Path,
+    lock_filename: &str,
+    timeout: std::time::Duration,
+) -> Result<FileLockGuard, String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     let lock_path = data_dir.join(lock_filename);
     let file = fs::OpenOptions::new()
@@ -758,10 +1008,10 @@ where
         .create(true)
         .open(&lock_path)
         .map_err(|e| format!("打开跨进程锁文件 {} 失败: {e}", lock_path.display()))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(FileLockGuard { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(format!("等待跨进程写锁 {lock_filename} 超时"));
@@ -773,17 +1023,65 @@ where
             }
         }
     }
-    let _guard = file;
+}
+
+/// BAR02 / BAR03-E / MIG01: Kernel-enforced cross-process advisory file lock (`LockFileEx` on Windows,
+/// `flock` on Unix) via `std::fs::File::try_lock()`. Never stolen by wall-clock timeouts, never unlinked
+/// while another holder owns it, and automatically released by the OS on drop or crash!
+pub fn with_file_lock<T, F>(data_dir: &Path, lock_filename: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let _guard =
+        acquire_file_lock_timeout(data_dir, lock_filename, std::time::Duration::from_secs(10))?;
     f()
 }
 
-/// BAR02 / BAR03-E: Cross-process OS file lock guarding read-modify-write updates to `settings.json`
-/// across XingYuServer, XingYuStudio, FFI updates, sync, and extra-dict operations.
+/// R25-01: Level-2a cross-process outbound upload commit lock (strictly ordered AFTER `settings.lock`
+/// Level 1 and BEFORE `lan_relay_write.lock` Level 2b and `e2ee_auth_rev.lock` Level 3!). Held across
+/// final Folder write / WebDAV PUT / LAN client PUT, Phase 3 commit, clear/login/logout/migrate/backup-import,
+/// and `bump_e2ee_auth_rev_for_dir`.
+pub fn acquire_e2ee_upload_lock(data_dir: &Path) -> Result<FileLockGuard, String> {
+    acquire_file_lock_timeout(
+        data_dir,
+        ".xingyu_e2ee_upload.lock",
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// R27-06: Level-2b cross-process inbound LAN relay write lock (strictly ordered AFTER `e2ee_upload.lock`
+/// Level 2a and BEFORE `e2ee_auth_rev.lock` Level 3!). Split from Level-2a so a local client pushing to a
+/// same-directory LAN relay (or mutual A<->B LAN pushes) NEVER self-deadlocks, while `bump_e2ee_auth_rev_for_dir`
+/// acquires `2a -> 2b -> 3` in strict acyclic order!
+pub fn acquire_lan_relay_write_lock(data_dir: &Path) -> Result<FileLockGuard, String> {
+    acquire_file_lock_timeout(
+        data_dir,
+        ".xingyu_lan_relay_write.lock",
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// BAR02 / BAR03-E / R6-11 / R6-12: Cross-process OS file lock guarding read-modify-write updates
+/// across XingYuServer, XingYuStudio, FFI updates, prefs, backups, sync, and extra-dict operations.
+/// Automatically recovers any incomplete `.xy_e2ee_tx.journal` BEFORE the caller reads a single byte
+/// and fails closed if rollback verification fails.
 pub fn with_settings_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
 {
-    with_file_lock(data_dir, ".xingyu_settings.lock", f)
+    with_file_lock(data_dir, ".xingyu_settings.lock", || {
+        crate::recover_e2ee_tx_journal_in_lock(data_dir)?;
+        f()
+    })
+}
+
+/// R6-01: Dedicated cross-process lock serializing durable `.e2ee_auth_rev` monotonic increments
+/// without contending with `settings.lock` or being blocked by unrelated settings journal errors.
+pub fn with_e2ee_auth_rev_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    with_file_lock(data_dir, ".xingyu_e2ee_auth_rev.lock", f)
 }
 
 /// MIG01: Cross-process OS file lock serializing session migration, login, logout, and sync-rev resets.
@@ -792,6 +1090,14 @@ where
     F: FnOnce() -> Result<T, String>,
 {
     with_file_lock(data_dir, ".xingyu_migrate.lock", f)
+}
+
+/// R3-09: Cross-process OS file lock serializing E2EE sync transactions and stage-file handoff per `data_dir`.
+pub fn with_e2ee_sync_lock<T, F>(data_dir: &Path, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    with_file_lock(data_dir, ".xingyu_e2ee_sync.lock", f)
 }
 
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {

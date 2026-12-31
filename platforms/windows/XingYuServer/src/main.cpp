@@ -3334,6 +3334,72 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return out;
         }
 
+        if (type == xingyu::ipc::MsgType::MergeE2eeUserdb) {
+            // SYNC06 + R5-08 + R7-12: Atomically merge Studio's staged E2EE userdb with live in-memory typing
+            // under tx_mu, forwarding IPC-bound `tx_id` so stale/cancelled stages can NEVER commit!
+            bool committed = false;
+            bool reload_failed = false;
+            std::string tx_id(reinterpret_cast<const char*>(payload.data()), payload.size());
+            // R8-11: Reject empty/whitespace IPC 23 payload immediately before touching stage or FFI!
+            auto has_non_ws = [](const std::string& s) {
+                for (unsigned char c : s) {
+                    if (c > ' ') return true;
+                }
+                return false;
+            };
+            if (!has_non_ws(tx_id)) {
+                out.handled = false;
+                return out;
+            }
+            {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) {
+                    out.handled = false;
+                    return out;
+                }
+                if (app.core && app.ffi.candidate_action) {
+                    if (char* js = app.ffi.candidate_action(app.core, "merge_e2ee_userdb_stage", "", "", tx_id.c_str(), 1, "")) {
+                        JsonValue root;
+                        if (JsonParser(js).Parse(root) && root.IsObject()) {
+                            bool ok = root.Get("ok") && root.Get("ok")->AsBool(false);
+                            committed = root.Get("committed") ? root.Get("committed")->AsBool(ok) : ok;
+                            reload_failed = root.Get("extra_dict_reload_failed") && root.Get("extra_dict_reload_failed")->AsBool(false);
+                        }
+                        app.ffi.free_string(js);
+                    }
+                }
+            }
+            out.handled = committed;
+            if (reload_failed) {
+                out.state_flags |= xingyu::ipc::kRespFlagExtraDictReloadFailed;
+            }
+            return out;
+        }
+
+        if (type == xingyu::ipc::MsgType::ForgetOrClearLearned) {
+            // R5-07: Execute forget (non-empty UTF-8 payload) or clear-all (empty payload) atomically
+            // inside `app.tx_mu` so zero concurrent typing is lost between flush and reload!
+            bool ok = false;
+            std::string word(reinterpret_cast<const char*>(payload.data()), payload.size());
+            {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (app.shutting_down.load(std::memory_order_acquire)) {
+                    out.handled = false;
+                    return out;
+                }
+                if (app.core && app.ffi.candidate_action) {
+                    const char* act = word.empty() ? "clear_learned_data" : "forget_learned_word";
+                    if (char* js = app.ffi.candidate_action(app.core, act, "", "", word.c_str(), 1, "")) {
+                        JsonValue root;
+                        ok = JsonParser(js).Parse(root) && root.IsObject() && root.Get("ok") && root.Get("ok")->AsBool(false);
+                        app.ffi.free_string(js);
+                    }
+                }
+            }
+            out.handled = ok;
+            return out;
+        }
+
         if (type == xingyu::ipc::MsgType::ReloadSettings) {
             bool ok = false;
             {

@@ -8,10 +8,14 @@ android {
 
     defaultConfig {
         applicationId = "com.xingyuime.android"
+        val devSuffix = (project.findProperty("xingyuAppIdSuffix") as String?)?.trim().orEmpty()
+        if (devSuffix.isNotEmpty()) {
+            applicationIdSuffix = devSuffix
+        }
         minSdk = 26
         targetSdk = 36
-        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1020099
-        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.2.0"
+        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1020599
+        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.2.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

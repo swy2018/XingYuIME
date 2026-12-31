@@ -227,19 +227,20 @@ def build_cn_lexicon():
 
     # 4. diming.pro (Chinese places): top 24,000 by freq (captures ALL 2/3-char famous places like 张家界/景德镇/九寨沟)
     # PLUS top 12,000 4..7-char places (captures 乌鲁木齐/呼和浩特/齐齐哈尔/克拉玛依)!
-    # Keep gentle 1.5x scale so village names (`史家庄`) never beat provincial capitals (`石家庄` = 3385*4 = 13540)!
+    # Avoid inflating rare freq<50 village/town names (e.g. `集兵镇` must NEVER shred everyday `疾病诊断与`!).
     dm_path = os.path.join(WANXIANG_DIR, "dicts", "diming.pro.dict.yaml")
     dm_list = list(parse_wanxiang_dict(dm_path, max_len=7))
     dm_by_freq = sorted(dm_list, key=lambda x: -x[3])[:24000]
     dm_long = sorted([x for x in dm_list if len(x[0]) >= 4], key=lambda x: -x[3])[:12000]
     dm_seen = set()
     dm_added = 0
-    dm_floors = {2: 120, 3: 3200, 4: 6000, 5: 14000, 6: 16000, 7: 18000}
+    dm_floors = {2: 80, 3: 320, 4: 1800, 5: 8000, 6: 12000, 7: 15000}
     for w, py, _, f in dm_by_freq + dm_long:
         if len(w) < 2 or (w, py) in dm_seen:
             continue
         dm_seen.add((w, py))
-        scaled = max(dm_floors.get(len(w), 1200), int(f * 1.5))
+        floor_v = dm_floors.get(len(w), 400) if f >= 40 else min(120, f * 2)
+        scaled = max(floor_v, int(f * 1.5))
         if (w, py) not in merged or scaled > merged[(w, py)]:
             upsert(w, py, scaled)
             dm_added += 1
@@ -295,6 +296,34 @@ def build_cn_lexicon():
         ("高德地图", "gao de di tu", 150000),
         ("网易云音乐", "wang yi yun yin yue", 150000),
         ("哈尔滨工业大学", "ha er bin gong ye da xue", 120000),
+        ("浙江大学", "zhe jiang da xue", 180000),
+        ("北京大学", "bei jing da xue", 220000),
+        ("清华大学", "qing hua da xue", 220000),
+        ("复旦大学", "fu dan da xue", 180000),
+        ("上海交通大学", "shang hai jiao tong da xue", 160000),
+        ("中国科学技术大学", "zhong guo ke xue ji shu da xue", 150000),
+        ("南京大学", "nan jing da xue", 170000),
+        ("武汉大学", "wu han da xue", 170000),
+        ("中山大学", "zhong shan da xue", 160000),
+        ("华中科技大学", "hua zhong ke ji da xue", 150000),
+        ("西安交通大学", "xi an jiao tong da xue", 150000),
+        ("四川大学", "si chuan da xue", 150000),
+        ("同济大学", "tong ji da xue", 160000),
+        ("南开大学", "nan kai da xue", 150000),
+        ("天津大学", "tian jin da xue", 150000),
+        ("厦门大学", "xia men da xue", 160000),
+        ("东南大学", "dong nan da xue", 150000),
+        ("山东大学", "shan dong da xue", 150000),
+        ("中国人民大学", "zhong guo ren min da xue", 160000),
+        ("北京师范大学", "bei jing shi fan da xue", 150000),
+        ("北京航空航天大学", "bei jing hang kong hang tian da xue", 140000),
+        ("记住", "ji zhu", 260000), ("记得", "ji de", 280000),
+        ("统一", "tong yi", 280000), ("重置", "chong zhi", 220000),
+        ("恢复", "hui fu", 280000), ("启用", "qi yong", 240000),
+        ("导出", "dao chu", 240000), ("导入", "dao ru", 240000),
+        ("核验", "he yan", 180000), ("悬浮", "xuan fu", 200000),
+        ("退格键", "tui ge jian", 160000), ("公证", "gong zheng", 200000),
+        ("全半角", "quan ban jiao", 150000), ("便携版", "bian xie ban", 160000),
         ("亚甲二氧基", "ya jia er yang ji", 90000),
         ("奥司他韦", "ao si ta wei", 100000),
         ("二甲双胍", "er jia shuang gua", 100000),
@@ -415,6 +444,8 @@ def build_en_lexicon():
         "WebAssembly", "WebGPU", "DirectX", "Vulkan", "DLSS", "FSR", "OLED", "MiniLED",
         "Thunderbolt", "TypeC", "NVMe", "DDR5", "PCIe", "WiFi7", "IPv6", "IPv4", "ARM64",
         "RTX5090", "RTX4090", "M4", "M5", "visionOS", "watchOS", "tvOS", "TSF", "IME", "VRAM",
+        "Codex", "WebDAV", "Syncthing", "Argon2", "OnePlus", "Snapdragon", "Rime", "ChaCha20",
+        "Zeroize", "Voronoi", "Haptic", "Taptic", "Jetsam", "TestFlight", "AppStore", "OpenCC",
     ]
     for b in brands:
         words[b.lower()] = (b, 500000, True)

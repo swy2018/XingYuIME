@@ -40,6 +40,32 @@ char* xingyu_toggle_mode(XingYuHandle* handle, unsigned int mode_cmd);
 char* xingyu_get_self_evolution_stats_json(XingYuHandle* handle);
 char* xingyu_forget_learned_word(XingYuHandle* handle, const char* word_utf8);
 char* xingyu_clear_learned_data(XingYuHandle* handle);
+int xingyu_get_next_key_weights(XingYuHandle* handle, float* out_weights_26);
+char* xingyu_e2ee_sync_now(XingYuHandle* handle, const char* platform);
+char* xingyu_e2ee_sync_prepare(XingYuHandle* handle, const char* platform);
+char* xingyu_e2ee_sync_prepare_checked(XingYuHandle* handle, const char* platform, uint64_t expected_manual_rev);
+char* xingyu_e2ee_sync_execute(uint64_t token);
+char* xingyu_e2ee_sync_commit(XingYuHandle* handle, uint64_t token);
+void xingyu_e2ee_sync_abort(uint64_t token);
+uint64_t xingyu_bump_e2ee_auth_rev(void);
+uint64_t xingyu_current_e2ee_auth_rev(void);
+char* xingyu_sanitize_evolution_json(const char* json_utf8);
+int xingyu_is_sensitive_word(const char* word_utf8);
+char* xingyu_sanitize_user_freq_json(const char* json_utf8);
+char* xingyu_sanitize_user_bigrams_json(const char* json_utf8);
+char* xingyu_reconcile_userdb_triplets_json(
+    const char* a_freq_json,
+    const char* a_bigrams_json,
+    const char* a_evo_json,
+    const char* b_freq_json,
+    const char* b_bigrams_json,
+    const char* b_evo_json,
+    int is_manual_restore);
+char* xingyu_reconcile_userdb_triplets_many_json(
+    const char* sides_json_utf8,
+    int manual_restore_from_idx);
+char* xingyu_test_e2ee_webdav(XingYuHandle* handle);
+char* xingyu_test_e2ee_webdav_checked(XingYuHandle* handle, uint64_t expected_manual_rev);
 
 char* xingyu_process_key(XingYuHandle* handle, int keycode, int mask);
 char* xingyu_process_key_ex(XingYuHandle* handle, int keycode, int mask, int sensitive);
@@ -62,6 +88,15 @@ int xingyu_drop_extra_dicts(XingYuHandle* handle);
 char* xingyu_get_builtin_skins_json(void);
 int xingyu_update_settings_json(XingYuHandle* handle, const char* json_utf8);
 int xingyu_validate_settings_json(const char* json_utf8);
+int xingyu_validate_json_object_no_dup_keys(const char* json_utf8);
+char* xingyu_canonical_syncable_settings_json(const char* json_utf8);
+char* xingyu_icloud_decode_userfreq_blob_json(const char* raw_json_utf8);
+char* xingyu_icloud_encode_userfreq_envelope_json(
+    const char* freq_json_utf8,
+    const char* evo_json_utf8,
+    int64_t fallback_updated_at_ms,
+    int max_cloud_entries,
+    int max_payload_bytes);
 char* xingyu_active_profile_info_json(XingYuHandle* handle);
 char* xingyu_get_active_prefs_json(XingYuHandle* handle);
 int xingyu_import_legacy_rime_prefs(XingYuHandle* handle, const char* rime_dir);

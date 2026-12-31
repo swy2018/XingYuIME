@@ -8,7 +8,7 @@
 use crate::prefs::{CandidateItem, CandidatePrefStore};
 use crate::rime_engine::{CandidateSource, CompositionSnapshot};
 use crate::settings::{FuzzyPinyinSettings, XingYuSettings};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "ios"))]
@@ -16,68 +16,499 @@ use std::sync::Condvar;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_os = "ios"))]
+struct AsyncProfileFlushBatch {
+    owner_engine_id: u64,
+    seq: u64,
+    mem_cleared_at_ms: i64,
+    expected_disk_fp: [u8; 32],
+    expected_profile_marker: String,
+    freq: Option<(PathBuf, Vec<u8>)>,
+    bigrams: Option<(PathBuf, Vec<u8>)>,
+    evolution: Option<(PathBuf, Vec<u8>)>,
+}
+
+#[cfg(not(target_os = "ios"))]
 struct AsyncFreqFlushQueue {
-    state: Mutex<HashMap<PathBuf, (u64, Vec<u8>)>>,
+    // R16-14 + R17-07 + R37-04: Keyed by `(profile_dir, owner_engine_id)` so distinct engines sharing
+    // a profile dir NEVER overwrite each other's queued async flush batches!
+    state: Mutex<HashMap<(PathBuf, u64), AsyncProfileFlushBatch>>,
     cv: Condvar,
 }
 
+/// R7-14 + R16-14 + R17-07: Track invalidation barriers, per-file persisted async batch seqs, and exact
+/// post-async disk triplet fingerprint + owner engine ID so sequential in-flight batches Q1->Q2 from the
+/// same engine chain cleanly while ANY external mutation invalidates CAS!
+#[derive(Default)]
+struct UserFreqDiskState {
+    barrier_gen: HashMap<PathBuf, u64>,
+    persisted_gen: HashMap<PathBuf, u64>,
+    persisted_profile_fp: HashMap<PathBuf, (u64, u64, [u8; 32])>,
+    // R36-04: Keyed by `(profile_dir, owner_engine_id) -> max_conflicted_seq` so concurrent engines
+    // writing to the same profile directory NEVER overwrite each other's CAS conflict notices!
+    cas_conflict_engine: HashMap<(PathBuf, u64), u64>,
+}
+
+fn record_cas_conflict(state: &mut UserFreqDiskState, pdir: PathBuf, owner_engine_id: u64, seq: u64) {
+    let slot = state
+        .cas_conflict_engine
+        .entry((pdir, owner_engine_id))
+        .or_insert(0);
+    if seq > *slot {
+        *slot = seq;
+    }
+}
+
+fn drop_and_record_async_batches(
+    state: &mut UserFreqDiskState,
+    pdir: &Path,
+    seq: u64,
+    skip_self_engine: Option<u64>,
+) {
+    for (owner_id, dropped_seq) in drop_queued_async_profile_batches(pdir, seq) {
+        if skip_self_engine != Some(owner_id) {
+            record_cas_conflict(state, pdir.to_path_buf(), owner_id, dropped_seq);
+        }
+    }
+}
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 static USER_FREQ_FLUSH_GEN: AtomicU64 = AtomicU64::new(1);
-static USER_FREQ_DISK_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+static USER_FREQ_DISK_LOCK: OnceLock<Mutex<UserFreqDiskState>> = OnceLock::new();
 #[cfg(not(target_os = "ios"))]
 static USER_FREQ_ASYNC_Q: OnceLock<&'static AsyncFreqFlushQueue> = OnceLock::new();
 
-fn user_freq_disk_lock() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    USER_FREQ_DISK_LOCK.get_or_init(|| Mutex::new(HashMap::new()))
+fn user_freq_disk_lock() -> &'static Mutex<UserFreqDiskState> {
+    USER_FREQ_DISK_LOCK.get_or_init(|| Mutex::new(UserFreqDiskState::default()))
 }
 
-pub fn write_user_freq_atomic_serialized(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut flushed = user_freq_disk_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    #[cfg(not(target_os = "ios"))]
+fn profile_dir_for_userdb_path(path: &Path) -> PathBuf {
+    path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+}
+
+/// R16-14: Compute a deterministic SHA-256 fingerprint over all 3 persisted userdb files in `profile_dir`
+/// (enforcing the 512 KiB per-file ceiling; `NotFound` hashes an explicit missing sentinel).
+pub fn compute_userdb_disk_fingerprint_for_dir(profile_dir: &Path) -> std::io::Result<[u8; 32]> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    for fname in [
+        "builtin_user_freq.json",
+        "builtin_user_bigrams.json",
+        "builtin_user_evolution.json",
+    ] {
+        let p = profile_dir.join(fname);
+        hasher.update(fname.as_bytes());
+        hasher.update(&[0u8]);
+        match std::fs::metadata(&p) {
+            Ok(meta) => {
+                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{fname} 超过 512 KiB 上限"),
+                    ));
+                }
+                let raw = std::fs::read(&p)?;
+                if (raw.len() as u64) > MAX_USER_FREQ_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{fname} 超过 512 KiB 上限"),
+                    ));
+                }
+                hasher.update(&[1u8]);
+                hasher.update(&(raw.len() as u64).to_le_bytes());
+                hasher.update(&raw);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(&[0u8]);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let digest = hasher.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn drop_queued_async_profile_batches(profile_dir: &Path, seq: u64) -> Vec<(u64, u64)> {
+    let mut dropped = Vec::new();
     if let Some(q) = USER_FREQ_ASYNC_Q.get() {
         if let Ok(mut pending) = q.state.lock() {
-            if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
-                pending.remove(path);
+            let keys: Vec<(PathBuf, u64)> = pending
+                .iter()
+                .filter(|((d, _), b)| d == profile_dir && b.seq < seq)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some(removed) = pending.remove(&k) {
+                    dropped.push((removed.owner_engine_id, removed.seq));
+                }
             }
         }
     }
-    if flushed.get(path).copied().unwrap_or(0) >= seq {
+    dropped
+}
+
+#[cfg(target_os = "ios")]
+fn drop_queued_async_profile_batches(_profile_dir: &Path, _seq: u64) -> Vec<(u64, u64)> {
+    Vec::new()
+}
+
+fn journal_root_for_userdb_path(path: &Path) -> PathBuf {
+    let prof = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(p1) = prof.parent() {
+        if p1.file_name().and_then(|n| n.to_str()) == Some("profiles") {
+            if let Some(root) = p1.parent() {
+                return root.to_path_buf();
+            }
+        }
+    }
+    prof.to_path_buf()
+}
+
+fn has_profile_switch_journal_for_dir(j_dir: &Path) -> bool {
+    j_dir.join("profile_switch.journal").exists()
+}
+
+/// R7-16 + R32-05: True whenever ANY `.xy_e2ee_tx.journal` exists for this userdb path's data_dir
+/// (including `committed == true` journals awaiting receipt verification!), blocking background/direct
+/// userdb writes until synchronous `recover_e2ee_tx_journal_in_lock` completes receipt verification & cleanup!
+fn has_uncommitted_tx_journal_for_path(path: &Path) -> bool {
+    journal_root_for_userdb_path(path)
+        .join(".xy_e2ee_tx.journal")
+        .exists()
+}
+
+/// R8-13 + R9-07 + R19-18: Strictly read live on-disk `cleared_at_ms` from sibling `builtin_user_evolution.json`
+/// inside `settings.lock`, rejecting duplicate keys & non-object roots. ONLY `ErrorKind::NotFound` defaults to `0`;
+/// any I/O error, corrupt JSON, duplicate keys, or invalid `cleared_at_ms` fails closed with `Err`!
+fn read_disk_cleared_at_ms_for_path(path: &Path) -> Result<i64, String> {
+    let evo_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("builtin_user_evolution.json");
+    let raw = match std::fs::read(&evo_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("读取磁盘清空水位失败: {e}")),
+    };
+    let raw_str = std::str::from_utf8(&raw)
+        .map_err(|e| format!("解析磁盘清空水位 UTF-8 失败: {e}"))?;
+    crate::evolution::validate_json_root_object_no_dup_keys(raw_str)
+        .map_err(|e| format!("磁盘自进化文件 JSON 结构异常或存在重复键: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(raw_str).map_err(|e| format!("解析磁盘清空水位 JSON 失败: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("磁盘自进化文件根节点不是 JSON 对象".into());
+    };
+    // R10-05 + R18-23: Reject explicit `null` or any out-of-range/non-integer value; ONLY missing field defaults to `0`!
+    match obj.get("cleared_at_ms") {
+        None => Ok(0),
+        Some(v) => v
+            .as_i64()
+            .filter(|&n| (0..=crate::evolution::MAX_VALID_EPOCH_MS).contains(&n))
+            .ok_or_else(|| "磁盘 cleared_at_ms 字段为 null 或超出有效时间戳范围".to_string()),
+    }
+}
+
+fn rollback_userdb_batch(
+    backups: &[(&PathBuf, Option<Vec<u8>>)],
+    written_count: usize,
+    journal_path: &Path,
+    cause: std::io::Error,
+) -> std::io::Error {
+    let mut rb_errs: Vec<String> = Vec::new();
+    for (bp, orig) in backups.iter().take(written_count).rev() {
+        let res = match orig {
+            Some(ob) => crate::settings::atomic_write_bytes(bp, ob),
+            None => match std::fs::remove_file(bp) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = res {
+            rb_errs.push(format!("恢复 {} 失败: {e}", bp.display()));
+            continue;
+        }
+        match (orig, std::fs::read(bp)) {
+            (Some(expected), Ok(actual)) if actual == *expected => {}
+            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => rb_errs.push(format!("回读核验 {} 未通过", bp.display())),
+        }
+    }
+    if rb_errs.is_empty() {
+        if let Err(rm_err) = std::fs::remove_file(journal_path) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                return std::io::Error::new(
+                    cause.kind(),
+                    format!("{cause}（已回滚但清理事务日志失败: {rm_err}）"),
+                );
+            }
+        }
+        return cause;
+    }
+    // R19-11: Retain uncommitted `.xy_e2ee_tx.journal` on rollback failure so next boot recovers!
+    std::io::Error::new(
+        cause.kind(),
+        format!("{cause}（回滚未完全成功，已保留事务日志: {}）", rb_errs.join("；")),
+    )
+}
+
+/// R18-13 + R19-11: Durable `.xy_e2ee_tx.journal`-backed multi-file transactional write (caller MUST
+/// hold `with_settings_lock(j_dir)` AND `user_freq_disk_lock`!). Writes pre-image journal BEFORE touching
+/// any live file, verifies every byte on rollback (retaining journal & propagating error if rollback fails!),
+/// and marks `committed: true` before removing the journal so crash recovery is 100% atomic across files!
+fn write_userdb_batch_journaled(j_dir: &Path, items: &[&(PathBuf, Vec<u8>)]) -> std::io::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items.len() == 1 {
+        let (p, b) = items[0];
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        return crate::settings::atomic_write_bytes(p, b);
+    }
+    let mut backups: Vec<(&PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(items.len());
+    let mut entries: Vec<crate::E2eeTxJournalEntry> = Vec::with_capacity(items.len());
+    for (p, _) in items {
+        let orig = match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        entries.push(crate::E2eeTxJournalEntry {
+            path: p.clone(),
+            orig_bytes: orig.clone(),
+            is_userdb: true,
+        });
+        backups.push((p, orig));
+    }
+    let tx_id = format!(
+        "userdb-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let journal = crate::E2eeTxJournal {
+        tx_id: tx_id.clone(),
+        committed: false,
+        entries,
+    };
+    std::fs::create_dir_all(j_dir)?;
+    let journal_path = j_dir.join(".xy_e2ee_tx.journal");
+    let journal_bytes = serde_json::to_vec(&journal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::settings::atomic_write_bytes(&journal_path, &journal_bytes)?;
+
+    for (idx, (p, b)) in items.iter().enumerate() {
+        if let Some(parent) = p.parent() {
+            if let Err(dir_err) = std::fs::create_dir_all(parent) {
+                return Err(rollback_userdb_batch(&backups, idx, &journal_path, dir_err));
+            }
+        }
+        if let Err(err) = crate::settings::atomic_write_bytes(p, b) {
+            return Err(rollback_userdb_batch(&backups, idx, &journal_path, err));
+        }
+    }
+    let committed_journal = crate::E2eeTxJournal {
+        tx_id,
+        committed: true,
+        entries: Vec::new(),
+    };
+    let committed_bytes = serde_json::to_vec(&committed_journal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::settings::atomic_write_bytes(&journal_path, &committed_bytes)?;
+    let _ = std::fs::remove_file(&journal_path);
+    Ok(())
+}
+
+pub fn write_user_freq_atomic_serialized(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut state = user_freq_disk_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let pdir = profile_dir_for_userdb_path(path);
+    // R35-05 + R36-03 + R36-04 + R37-04: Drop ALL queued batches for `pdir` and record per-engine CAS
+    // conflicts IMMEDIATELY BEFORE any fallible filesystem call!
+    drop_and_record_async_batches(&mut state, &pdir, seq, None);
+    if state.barrier_gen.get(path).copied().unwrap_or(0) >= seq {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     crate::settings::atomic_write_bytes(path, bytes)?;
-    flushed.insert(path.to_path_buf(), seq);
+    state.barrier_gen.insert(path.to_path_buf(), seq);
+    state.persisted_gen.remove(path);
+    state.persisted_profile_fp.remove(&pdir);
     Ok(())
 }
 
 pub fn remove_user_freq_serialized(path: &Path) -> std::io::Result<()> {
-    let mut flushed = user_freq_disk_lock()
+    let mut state = user_freq_disk_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    #[cfg(not(target_os = "ios"))]
-    if let Some(q) = USER_FREQ_ASYNC_Q.get() {
-        if let Ok(mut pending) = q.state.lock() {
-            if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
-                pending.remove(path);
-            }
-        }
-    }
+    let pdir = profile_dir_for_userdb_path(path);
+    // R35-05 + R36-03 + R36-04 + R37-04: Drop ALL queued batches for `pdir` and record per-engine CAS
+    // conflicts IMMEDIATELY BEFORE fallible file removal!
+    drop_and_record_async_batches(&mut state, &pdir, seq, None);
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    flushed.insert(path.to_path_buf(), seq);
+    state.barrier_gen.insert(path.to_path_buf(), seq);
+    state.persisted_gen.remove(path);
+    state.persisted_profile_fp.remove(&pdir);
+    Ok(())
+}
+
+/// R4-10 + R8-13 + R16-14 + R37-04 + R37-05: Synchronously drain ALL queued background flushes across all
+/// engines for the given paths under `USER_FREQ_DISK_LOCK` (caller MUST hold `with_settings_lock`!),
+/// recording CAS conflicts for EVERY un-persisted popped batch on ANY error exit!
+pub fn drain_async_user_freq_flushes_for_paths(paths: &[&Path]) -> std::io::Result<()> {
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut unique_dirs: Vec<PathBuf> = Vec::new();
+        for &p in paths {
+            let d = profile_dir_for_userdb_path(p);
+            if !unique_dirs.contains(&d) {
+                unique_dirs.push(d);
+            }
+        }
+        let mut state = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut to_write: Vec<(PathBuf, AsyncProfileFlushBatch)> = Vec::new();
+        if let Some(q) = USER_FREQ_ASYNC_Q.get() {
+            if let Ok(mut pending) = q.state.lock() {
+                let matching_keys: Vec<(PathBuf, u64)> = pending
+                    .keys()
+                    .filter(|(d, _)| unique_dirs.contains(d))
+                    .cloned()
+                    .collect();
+                for k in matching_keys {
+                    if let Some(batch) = pending.remove(&k) {
+                        to_write.push((k.0, batch));
+                    }
+                }
+            }
+        }
+        to_write.sort_by_key(|(_, b)| b.seq);
+        let mut iter = to_write.into_iter();
+        let record_unpersisted =
+            |state: &mut UserFreqDiskState,
+             cur_pdir: PathBuf,
+             cur_batch: &AsyncProfileFlushBatch,
+             rest: std::vec::IntoIter<(PathBuf, AsyncProfileFlushBatch)>| {
+                record_cas_conflict(state, cur_pdir, cur_batch.owner_engine_id, cur_batch.seq);
+                for (rp, rb) in rest {
+                    record_cas_conflict(state, rp, rb.owner_engine_id, rb.seq);
+                }
+            };
+        while let Some((pdir, batch)) = iter.next() {
+            let probe_path = pdir.join("builtin_user_freq.json");
+            let j_dir = journal_root_for_userdb_path(&probe_path);
+            if has_profile_switch_journal_for_dir(&j_dir)
+                || crate::read_active_profile_marker(&j_dir).as_deref()
+                    != Ok(batch.expected_profile_marker.as_str())
+            {
+                record_cas_conflict(&mut state, pdir, batch.owner_engine_id, batch.seq);
+                continue;
+            }
+            if has_uncommitted_tx_journal_for_path(&probe_path) {
+                record_unpersisted(&mut state, pdir, &batch, iter);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "存在未恢复的事务日志，已暂停排空异步词频写入",
+                ));
+            }
+            let disk_clr = match read_disk_cleared_at_ms_for_path(&probe_path) {
+                Ok(v) => v,
+                Err(e) => {
+                    record_unpersisted(&mut state, pdir, &batch, iter);
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+                }
+            };
+            if disk_clr > batch.mem_cleared_at_ms {
+                record_cas_conflict(&mut state, pdir, batch.owner_engine_id, batch.seq);
+                continue;
+            }
+            let live_fp = match compute_userdb_disk_fingerprint_for_dir(&pdir) {
+                Ok(fp) => fp,
+                Err(e) => {
+                    record_unpersisted(&mut state, pdir, &batch, iter);
+                    return Err(e);
+                }
+            };
+            let own_chained_fp = matches!(
+                state.persisted_profile_fp.get(&pdir),
+                Some(&(owner, prev_seq, prev_fp))
+                    if owner == batch.owner_engine_id
+                        && prev_seq < batch.seq
+                        && prev_fp == live_fp
+            );
+            if live_fp != batch.expected_disk_fp && !own_chained_fp {
+                // R16-14 + R18-11: External process mutated disk — abort stale blind async overwrite and
+                // record CAS conflict so owning engine reconciles cleanly!
+                record_cas_conflict(&mut state, pdir, batch.owner_engine_id, batch.seq);
+                continue;
+            }
+            let items: Vec<&(PathBuf, Vec<u8>)> = [
+                batch.freq.as_ref(),
+                batch.bigrams.as_ref(),
+                batch.evolution.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if items.is_empty()
+                || items
+                    .iter()
+                    .any(|(p, _)| state.barrier_gen.get(p).copied().unwrap_or(0) >= batch.seq)
+            {
+                continue;
+            }
+            if let Err(e) = std::fs::create_dir_all(&pdir) {
+                record_unpersisted(&mut state, pdir, &batch, iter);
+                return Err(e);
+            }
+            let j_dir = journal_root_for_userdb_path(&probe_path);
+            if let Err(e) = write_userdb_batch_journaled(&j_dir, &items) {
+                state.persisted_profile_fp.remove(&pdir);
+                record_unpersisted(&mut state, pdir, &batch, iter);
+                return Err(e);
+            }
+            for (p, _) in &items {
+                state.barrier_gen.insert(p.clone(), batch.seq);
+                state.persisted_gen.insert(p.clone(), batch.seq);
+            }
+            if let Ok(new_fp) = compute_userdb_disk_fingerprint_for_dir(&pdir) {
+                state
+                    .persisted_profile_fp
+                    .insert(pdir, (batch.owner_engine_id, batch.seq, new_fp));
+            }
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = paths;
+    }
     Ok(())
 }
 
 #[cfg(not(target_os = "ios"))]
-fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) -> u64 {
+fn enqueue_async_profile_flush(
+    owner_engine_id: u64,
+    profile_dir: PathBuf,
+    mem_cleared_at_ms: i64,
+    expected_disk_fp: [u8; 32],
+    expected_profile_marker: String,
+    freq: Option<(PathBuf, Vec<u8>)>,
+    bigrams: Option<(PathBuf, Vec<u8>)>,
+    evolution: Option<(PathBuf, Vec<u8>)>,
+) -> u64 {
     let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let q: &'static AsyncFreqFlushQueue = *USER_FREQ_ASYNC_Q.get_or_init(|| {
         let leaked: &'static AsyncFreqFlushQueue = Box::leak(Box::new(AsyncFreqFlushQueue {
@@ -86,35 +517,220 @@ fn enqueue_async_user_freq_flush(path: PathBuf, bytes: Vec<u8>) -> u64 {
         }));
         let _ = std::thread::Builder::new()
             .name("xingyu-freq-flush".into())
-            .spawn(move || loop {
-                let batch: Vec<(PathBuf, u64, Vec<u8>)> = {
-                    let mut guard = leaked.state.lock().unwrap_or_else(|e| e.into_inner());
-                    while guard.is_empty() {
-                        guard = leaked.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                    }
-                    guard.drain().map(|(p, (g, b))| (p, g, b)).collect()
-                };
-                for (p, g, b) in batch {
-                    let mut flushed = user_freq_disk_lock()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if flushed.get(&p).copied().unwrap_or(0) >= g {
-                        continue;
-                    }
-                    if let Some(parent) = p.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if crate::settings::atomic_write_bytes(&p, &b).is_ok() {
-                        flushed.insert(p, g);
+            .spawn(move || {
+                // R34-03: Track per-directory bounded retry backoff (`50ms..2000ms`) so persistent
+                // `with_settings_lock` failures NEVER hot-spin CPU/disk OR starve healthy directories!
+                let mut dir_backoff: HashMap<PathBuf, (std::time::Instant, u64)> = HashMap::new();
+                loop {
+                    // R33-02: Peek queued profile dirs WITHOUT popping before acquiring `with_settings_lock`!
+                    // Acquire `with_settings_lock -> user_freq_disk_lock -> leaked.state` (strictly matching
+                    // `drain_async_user_freq_flushes_for_paths`) so no batch is EVER "in-flight invisible" to drain!
+                    let pending_keys: Vec<(PathBuf, u64)> = {
+                        let mut guard = leaked.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            dir_backoff.retain(|d, _| guard.keys().any(|(kd, _)| kd == d));
+                            if guard.is_empty() {
+                                guard = leaked.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            let now = std::time::Instant::now();
+                            let mut ready: Vec<(PathBuf, u64)> = Vec::new();
+                            let mut earliest_retry: Option<std::time::Instant> = None;
+                            for (kd, eng_id) in guard.keys() {
+                                if let Some(&(retry_at, _)) = dir_backoff.get(kd) {
+                                    if retry_at > now {
+                                        earliest_retry = Some(match earliest_retry {
+                                            Some(cur) => cur.min(retry_at),
+                                            None => retry_at,
+                                        });
+                                        continue;
+                                    }
+                                }
+                                ready.push((kd.clone(), *eng_id));
+                            }
+                            if !ready.is_empty() {
+                                break ready;
+                            }
+                            let wait_dur = earliest_retry
+                                .map(|t| t.saturating_duration_since(now))
+                                .unwrap_or_else(|| std::time::Duration::from_millis(50))
+                                .max(std::time::Duration::from_millis(10));
+                            guard = leaked
+                                .cv
+                                .wait_timeout(guard, wait_dur)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    };
+                    for (pdir, eng_id) in pending_keys {
+                        let probe_path = pdir.join("builtin_user_freq.json");
+                        let j_dir = journal_root_for_userdb_path(&probe_path);
+                        let lock_res =
+                            crate::settings::with_settings_lock(&j_dir, || -> Result<(), String> {
+                                let mut state = user_freq_disk_lock()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let batch = {
+                                    let mut qguard =
+                                        leaked.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    match qguard.remove(&(pdir.clone(), eng_id)) {
+                                        Some(b) => b,
+                                        None => return Ok(()),
+                                    }
+                                };
+                                if has_profile_switch_journal_for_dir(&j_dir)
+                                    || crate::read_active_profile_marker(&j_dir).as_deref()
+                                        != Ok(batch.expected_profile_marker.as_str())
+                                {
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                }
+                                if has_uncommitted_tx_journal_for_path(&probe_path) {
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                }
+                                let Ok(disk_clr) = read_disk_cleared_at_ms_for_path(&probe_path) else {
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                };
+                                if disk_clr > batch.mem_cleared_at_ms {
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                }
+                                let Ok(live_fp) = compute_userdb_disk_fingerprint_for_dir(&pdir) else {
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                };
+                                let own_chained_fp = matches!(
+                                    state.persisted_profile_fp.get(&pdir),
+                                    Some(&(owner, prev_seq, prev_fp))
+                                        if owner == batch.owner_engine_id
+                                            && prev_seq < batch.seq
+                                            && prev_fp == live_fp
+                                );
+                                if live_fp != batch.expected_disk_fp && !own_chained_fp {
+                                    // R16-14 + R17-07: Disk changed externally — abort blind overwrite and record CAS
+                                    // conflict so owning engine reconciles & refreshes its disk baseline next cycle!
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                    return Ok(());
+                                }
+                                let items: Vec<&(PathBuf, Vec<u8>)> = [
+                                    batch.freq.as_ref(),
+                                    batch.bigrams.as_ref(),
+                                    batch.evolution.as_ref(),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                                if items.is_empty()
+                                    || items.iter().any(|(p, _)| {
+                                        state.barrier_gen.get(p).copied().unwrap_or(0) >= batch.seq
+                                    })
+                                {
+                                    return Ok(());
+                                }
+                                let _ = std::fs::create_dir_all(&pdir);
+                                // R18-13 + R19-11: Durable journaled multi-file write with verified rollback!
+                                if write_userdb_batch_journaled(&j_dir, &items).is_ok() {
+                                    for (p, _) in &items {
+                                        state.barrier_gen.insert(p.clone(), batch.seq);
+                                        state.persisted_gen.insert(p.clone(), batch.seq);
+                                    }
+                                    if let Ok(new_fp) =
+                                        compute_userdb_disk_fingerprint_for_dir(&pdir)
+                                    {
+                                        state.persisted_profile_fp.insert(
+                                            pdir.clone(),
+                                            (batch.owner_engine_id, batch.seq, new_fp),
+                                        );
+                                    }
+                                } else {
+                                    state.persisted_profile_fp.remove(&pdir);
+                                    record_cas_conflict(
+                                        &mut state,
+                                        pdir.clone(),
+                                        batch.owner_engine_id,
+                                        batch.seq,
+                                    );
+                                }
+                                Ok(())
+                            });
+                        if lock_res.is_ok() {
+                            dir_backoff.remove(&pdir);
+                        } else {
+                            let next_ms = dir_backoff
+                                .get(&pdir)
+                                .map(|(_, ms)| (*ms).saturating_mul(2).min(2_000))
+                                .unwrap_or(50);
+                            dir_backoff.insert(
+                                pdir,
+                                (
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(next_ms),
+                                    next_ms,
+                                ),
+                            );
+                        }
                     }
                 }
             });
         leaked
     });
     if let Ok(mut pending) = q.state.lock() {
-        let replace = pending.get(&path).map(|(old_g, _)| *old_g < seq).unwrap_or(true);
+        let key = (profile_dir, owner_engine_id);
+        let replace = pending.get(&key).map(|old| old.seq < seq).unwrap_or(true);
         if replace {
-            pending.insert(path, (seq, bytes));
+            let (merged_freq, merged_bg, merged_evo) = match pending.get(&key) {
+                Some(old) => (
+                    freq.or_else(|| old.freq.clone()),
+                    bigrams.or_else(|| old.bigrams.clone()),
+                    evolution.or_else(|| old.evolution.clone()),
+                ),
+                None => (freq, bigrams, evolution),
+            };
+            pending.insert(
+                key,
+                AsyncProfileFlushBatch {
+                    owner_engine_id,
+                    seq,
+                    mem_cleared_at_ms,
+                    expected_disk_fp,
+                    expected_profile_marker,
+                    freq: merged_freq,
+                    bigrams: merged_bg,
+                    evolution: merged_evo,
+                },
+            );
             q.cv.notify_one();
         }
     }
@@ -125,10 +741,11 @@ fn is_user_freq_path_flushed_at(path: &Path, seq: u64) -> bool {
     if seq == 0 {
         return false;
     }
-    let flushed = user_freq_disk_lock()
+    let state = user_freq_disk_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    flushed.get(path).copied().unwrap_or(0) >= seq
+    // R8-14: Require exact persisted batch receipt equality (never `>=` from an unrelated rollback write!)
+    state.persisted_gen.get(path).copied() == Some(seq)
 }
 
 const LEXICON_TSV: &str = include_str!("../../../shared/dicts/xingyu_core_lexicon.tsv");
@@ -1870,6 +2487,75 @@ fn accent_candidates(filter: Option<char>) -> Vec<CandidateItem> {
         .collect()
 }
 
+/// R23-01..R23-03: Resolve per-raw-bigram timestamp (for `bigram_updated_ms` or `bigram_prev_ts_ms`)
+/// BEFORE collapsing 2-field/3-field aliases, supporting BOTH `cn\t` and `ja\t` legacy aliases!
+fn lookup_raw_bg_ts_map(
+    raw_b: &HashMap<String, u32>,
+    raw_ts: &std::collections::BTreeMap<String, i64>,
+    raw_k: &str,
+) -> i64 {
+    if let Some(&ts) = raw_ts.get(raw_k) {
+        return ts;
+    }
+    let Some(norm_k) = crate::evolution::normalize_bigram_key(raw_k) else {
+        return 0;
+    };
+    if norm_k != raw_k && !raw_b.contains_key(&norm_k) {
+        if let Some(&ts) = raw_ts.get(&norm_k) {
+            return ts;
+        }
+    }
+    if let Some((_, rest)) = norm_k.split_once('\t') {
+        if rest != raw_k
+            && !raw_b.contains_key(rest)
+            && crate::evolution::normalize_bigram_key(rest).as_deref() == Some(norm_k.as_str())
+        {
+            if let Some(&ts) = raw_ts.get(rest) {
+                return ts;
+            }
+        }
+    }
+    0
+}
+
+#[derive(Clone, Debug)]
+enum PendingLearnOpKind {
+    Freq {
+        key: String,
+        delta: u32,
+        day: u32,
+        app: Option<String>,
+    },
+    Bigram {
+        key: String,
+        prev_ts_ms: i64,
+    },
+    Phrase {
+        py_key: String,
+        word: String,
+        delta: u32,
+        day: u32,
+        origin_ts_ms: i64,
+    },
+    Demotion {
+        py_key: String,
+        word: String,
+        delta: u32,
+        day: u32,
+    },
+    ClearDemotion {
+        py_key: String,
+        word: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingLearnOp {
+    id: u64,
+    ts_ms: i64,
+    kind: PendingLearnOpKind,
+}
+
 fn has_accent_group(ch: char) -> bool {
     matches!(
         ch,
@@ -1934,23 +2620,9 @@ struct LastCommitTrace {
     full_py: String,
     word_simp: String,
     char_len: usize,
-    at_ms: i64,
+    /// R26-26: Unclamped wall-clock ms for the 15s interactive Backspace-undo window (immune to future `cleared_at_ms`!).
+    at_wall_ms: i64,
     backspaces_seen: usize,
-}
-
-pub(crate) struct UserFreqStateSnapshot {
-    user_freq: HashMap<String, u32>,
-    user_freq_updated_at_ms: i64,
-    dirty_freq: bool,
-    pending_freq_writes: u32,
-    user_bigrams: HashMap<String, u32>,
-    dirty_bigrams: bool,
-    async_bigrams_pending: bool,
-    async_bigrams_seq: u64,
-    evolution: crate::evolution::UserEvolutionData,
-    dirty_evolution: bool,
-    async_evolution_pending: bool,
-    async_evolution_seq: u64,
 }
 
 pub struct BuiltinEngine {
@@ -1986,16 +2658,37 @@ pub struct BuiltinEngine {
     dirty_evolution: bool,
     async_evolution_pending: bool,
     async_evolution_seq: u64,
+    /// R16-14 + R17-07 + R17-22: Unique engine instance ID, optional verified 3-file disk SHA-256 baseline
+    /// (`None` when lenient load encountered a corrupt/oversized file so flushes NEVER blindly overwrite it!),
+    /// and last async batch seq for CAS concurrency.
+    engine_id: u64,
+    last_disk_userdb_fp: Option<[u8; 32]>,
+    async_batch_seq: u64,
+    /// R18-10 + R19-08..R19-10 + R21-01..R21-04: Track baseline clear epoch, uncommitted `pending_ops`,
+    /// and confirmed async batch watermarks (cross-process E2EE sync-window deltas live in durable
+    /// `profile_dir/.xy_e2ee_window_ops.jsonl` instead of process-local RAM!).
+    base_cleared_at_ms: i64,
+    pending_ops: Vec<PendingLearnOp>,
+    pending_ops_next_id: u64,
+    async_op_watermarks: VecDeque<(u64, u64)>,
     active_app_key: String,
     /// Volatile in-memory state for multi-segment & sequential auto-phrase synthesis and backspace-retype learning.
     partial_syls: Vec<String>,
     partial_text: String,
+    partial_origin_ms: i64,
     prev_commit_syls: Vec<String>,
     prev_commit_word: String,
+    /// R26-26: Unclamped wall-clock ms for the 10s interactive sequential phrase synthesis window.
+    prev_commit_wall_ms: i64,
     prev_commit_ms: i64,
+    prev_commit_origin_ms: i64,
     last_commit_trace: Option<LastCommitTrace>,
+    /// `(py_key, erased_word, wall_ms)` — uses unclamped wall clock for the 20s retype window (`R26-26`).
     pending_retype: Option<(String, String, i64)>,
     last_committed_word: String,
+    /// R20-04: Exact epoch-ms timestamp of `last_committed_word` so cross-clear bigrams (`prev@pre -> next@post`)
+    /// are strictly dropped when replaying post-clear operations!
+    last_committed_ms: i64,
     /// Rolling committed clause context (up to 32 chars) from our own commits ONLY (eligible for opt-in AI context).
     recent_context: String,
     /// F10: Read-only mobile editor `textBeforeCursor` (up to 24 chars) used EXCLUSIVELY for local next-word
@@ -2009,46 +2702,49 @@ pub struct BuiltinEngine {
     loaded_extra_sig: String,
     /// Mobile (Android/iOS) continuous candidate stream (up to 160 items, zero pagination) vs Desktop paginated (5..=9).
     continuous_candidates: bool,
+    /// R29-08: Active profile marker bound when this engine's userdb was loaded so stale handles can
+    /// NEVER flush old account words into a newly switched same-directory sandbox profile!
+    profile_marker: String,
 }
 
 impl BuiltinEngine {
-    /// MIG12: Shared language-prefix validation & normalization used by both disk loader and migration commit!
-    pub(crate) fn normalize_user_bigrams_map(raw_map: HashMap<String, u32>) -> HashMap<String, u32> {
+    /// R16-07/08: Normalize user_freq keys & cap individual counts at 50_000 WITHOUT premature 4000-entry truncation!
+    pub(crate) fn normalize_user_freq_unbounded(raw_map: HashMap<String, u32>) -> HashMap<String, u32> {
         let mut map: HashMap<String, u32> = HashMap::with_capacity(raw_map.len());
         for (k, v) in raw_map {
-            if k.is_empty() || k.len() > MAX_USER_FREQ_KEY_BYTES * 2 + 4 || v == 0 {
-                continue;
-            }
-            let parts: Vec<&str> = k.split('\t').collect();
-            let norm_key = match parts.as_slice() {
-                [lang, prev, next]
-                    if (*lang == "cn" || *lang == "ja")
-                        && !prev.is_empty()
-                        && !next.is_empty()
-                        && prev.len() <= MAX_USER_FREQ_KEY_BYTES
-                        && next.len() <= MAX_USER_FREQ_KEY_BYTES =>
-                {
-                    k
+            if v > 0 && crate::evolution::is_safe_user_freq_key(&k) {
+                let capped = v.min(50_000);
+                let slot = map.entry(k).or_insert(0);
+                if capped > *slot {
+                    *slot = capped;
                 }
-                [prev, next]
-                    if !prev.is_empty()
-                        && !next.is_empty()
-                        && prev.len() <= MAX_USER_FREQ_KEY_BYTES
-                        && next.len() <= MAX_USER_FREQ_KEY_BYTES =>
-                {
-                    let is_ja = prev
-                        .chars()
-                        .chain(next.chars())
-                        .any(|c| (0x3040..=0x30FF).contains(&(c as u32)));
-                    format!("{}\t{prev}\t{next}", if is_ja { "ja" } else { "cn" })
-                }
-                _ => continue,
-            };
-            let entry = map.entry(norm_key).or_insert(0);
-            if v > *entry {
-                *entry = v;
             }
         }
+        map
+    }
+
+    /// R16-08: Normalize 2-field/3-field bigram keys & strip sensitive/control keys WITHOUT premature 1500-entry truncation!
+    pub(crate) fn normalize_user_bigrams_unbounded(raw_map: HashMap<String, u32>) -> HashMap<String, u32> {
+        let mut map: HashMap<String, u32> = HashMap::with_capacity(raw_map.len());
+        for (k, v) in raw_map {
+            if v == 0 {
+                continue;
+            }
+            let Some(norm_key) = crate::evolution::normalize_bigram_key(&k) else {
+                continue;
+            };
+            let capped = v.min(50_000);
+            let entry = map.entry(norm_key).or_insert(0);
+            if capped > *entry {
+                *entry = capped;
+            }
+        }
+        map
+    }
+
+    /// MIG12: Shared language-prefix validation, normalization & 1500-entry cap (for post-filter bounding!).
+    pub(crate) fn normalize_user_bigrams_map(raw_map: HashMap<String, u32>) -> HashMap<String, u32> {
+        let mut map = Self::normalize_user_bigrams_unbounded(raw_map);
         if map.len() > MAX_USER_BIGRAM_ENTRIES {
             let mut pairs: Vec<(String, u32)> = map.into_iter().collect();
             pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2058,46 +2754,173 @@ impl BuiltinEngine {
         map
     }
 
-    fn load_user_bigrams_map(path: &Path) -> HashMap<String, u32> {
-        let raw_map: HashMap<String, u32> = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.len() <= MAX_USER_FREQ_FILE_BYTES)
-            .and_then(|_| std::fs::read_to_string(path).ok())
-            .and_then(|s| serde_json::from_str::<HashMap<String, u32>>(&s).ok())
-            .unwrap_or_default();
-        Self::normalize_user_bigrams_map(raw_map)
+    /// R17-22: Lenient raw u32-map reader distinguishing missing/valid (`ok == true`) from corrupt/oversized (`ok == false`).
+    fn read_raw_u32_map_lenient_checked(path: &Path) -> (HashMap<String, u32>, i64, bool) {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let updated_at_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                    return (HashMap::new(), updated_at_ms, false);
+                }
+                let Ok(s) = std::fs::read_to_string(path) else {
+                    return (HashMap::new(), updated_at_ms, false);
+                };
+                if crate::evolution::validate_json_root_object_no_dup_keys(&s).is_err() {
+                    return (HashMap::new(), updated_at_ms, false);
+                }
+                match serde_json::from_str::<HashMap<String, u32>>(&s) {
+                    Ok(m) => (m, updated_at_ms, true),
+                    Err(_) => (HashMap::new(), updated_at_ms, false),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), 0, true),
+            Err(_) => (HashMap::new(), 0, false),
+        }
     }
 
-    fn load_user_freq_map(path: &Path) -> (HashMap<String, u32>, i64) {
-        let updated_at_ms = std::fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let mut user_freq: HashMap<String, u32> = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.len() <= MAX_USER_FREQ_FILE_BYTES)
-            .and_then(|_| std::fs::read_to_string(path).ok())
-            .and_then(|s| serde_json::from_str::<HashMap<String, u32>>(&s).ok())
-            .unwrap_or_default();
-        user_freq.retain(|k, v| !k.is_empty() && k.len() <= MAX_USER_FREQ_KEY_BYTES && *v > 0);
-        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
-            let mut pairs: Vec<(String, u32)> = user_freq.into_iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            pairs.truncate(MAX_USER_FREQ_ENTRIES);
-            user_freq = pairs.into_iter().collect();
+    /// R16-13 + R17-22 + R19-06: Unified lenient whole-triplet disk loader that returns `fp = None` whenever ANY
+    /// existing file was corrupt/oversized/unreadable OR standalone sanitization fails (e.g. >512 KiB tombstones)!
+    pub(crate) fn load_userdb_triplet_lenient(
+        profile_dir: &Path,
+    ) -> (
+        HashMap<String, u32>,
+        HashMap<String, u32>,
+        crate::evolution::UserEvolutionData,
+        i64,
+        Option<[u8; 32]>,
+    ) {
+        let fp_res = compute_userdb_disk_fingerprint_for_dir(profile_dir).ok();
+        let (raw_freq, updated_at_ms, ok_f) =
+            Self::read_raw_u32_map_lenient_checked(&profile_dir.join("builtin_user_freq.json"));
+        let (raw_bg, _, ok_b) =
+            Self::read_raw_u32_map_lenient_checked(&profile_dir.join("builtin_user_bigrams.json"));
+        let (raw_evo, ok_e) = crate::evolution::UserEvolutionData::load_lenient_unbounded_checked(
+            &profile_dir.join("builtin_user_evolution.json"),
+        );
+        match Self::try_sanitize_standalone_disk_triplet(raw_freq, raw_bg, raw_evo) {
+            Ok((clean_f, clean_b, clean_e)) => {
+                let fp = if ok_f && ok_b && ok_e { fp_res } else { None };
+                (clean_f, clean_b, clean_e, updated_at_ms, fp)
+            }
+            Err(_) => (
+                HashMap::new(),
+                HashMap::new(),
+                crate::evolution::UserEvolutionData::new(),
+                updated_at_ms,
+                None,
+            ),
         }
-        (user_freq, updated_at_ms)
+    }
+
+    /// R17-11 + R19-18: Strict RAW unbounded disk triplet loader (enforces 512 KiB, object root, no duplicate
+    /// keys & strict JSON WITHOUT premature 4000/1500 truncation or alias collapsing!).
+    pub(crate) fn load_userdb_triplet_strict_raw(
+        profile_dir: &Path,
+    ) -> std::io::Result<(
+        HashMap<String, u32>,
+        HashMap<String, u32>,
+        crate::evolution::UserEvolutionData,
+        i64,
+        [u8; 32],
+    )> {
+        let fp = compute_userdb_disk_fingerprint_for_dir(profile_dir)?;
+        let read_map = |p: &Path, label: &str| -> std::io::Result<(HashMap<String, u32>, i64)> {
+            match std::fs::metadata(p) {
+                Ok(meta) => {
+                    if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("{label} 超过 512 KiB 上限"),
+                        ));
+                    }
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let raw = std::fs::read_to_string(p)?;
+                    crate::evolution::validate_json_root_object_no_dup_keys(&raw)?;
+                    let map = serde_json::from_str::<HashMap<String, u32>>(&raw)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    Ok((map, mtime))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((HashMap::new(), 0)),
+                Err(e) => Err(e),
+            }
+        };
+        let (raw_freq, mtime) = read_map(
+            &profile_dir.join("builtin_user_freq.json"),
+            "builtin_user_freq.json",
+        )?;
+        let (raw_bg, _) = read_map(
+            &profile_dir.join("builtin_user_bigrams.json"),
+            "builtin_user_bigrams.json",
+        )?;
+        // R20-08: Load strictly validated UNSANITIZED evolution JSON so callers diffing final reconciled state
+        // against raw disk (`final_e != raw_de`) detect and clean sensitive/invalid entries on disk!
+        let raw_evo = crate::evolution::UserEvolutionData::load_strict_unsanitized(
+            &profile_dir.join("builtin_user_evolution.json"),
+        )?;
+        Ok((raw_freq, raw_bg, raw_evo, mtime, fp))
+    }
+
+    /// R16-13 + R16-17 + R19-06: Strict standalone sanitized disk triplet loader propagating sanitization errors!
+    pub(crate) fn load_userdb_triplet_strict(
+        profile_dir: &Path,
+    ) -> std::io::Result<(
+        HashMap<String, u32>,
+        HashMap<String, u32>,
+        crate::evolution::UserEvolutionData,
+        i64,
+        [u8; 32],
+    )> {
+        let (raw_freq, raw_bg, raw_evo, mtime, fp) = Self::load_userdb_triplet_strict_raw(profile_dir)?;
+        let (clean_f, clean_b, clean_e) =
+            Self::try_sanitize_standalone_disk_triplet(raw_freq, raw_bg, raw_evo)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok((clean_f, clean_b, clean_e, mtime, fp))
+    }
+
+    pub fn read_disk_cleared_at_ms_for_dir(profile_dir: &Path) -> Result<i64, String> {
+        read_disk_cleared_at_ms_for_path(&profile_dir.join("builtin_user_freq.json"))
+    }
+
+    pub fn refresh_disk_userdb_fingerprint(&mut self) {
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        self.last_disk_userdb_fp = compute_userdb_disk_fingerprint_for_dir(&pdir).ok();
+        self.async_batch_seq = 0;
+    }
+
+    /// R17-03: Atomically commit complete reconciled 3-table state AND exact in-lock disk fingerprint!
+    pub fn commit_reconciled_userdb_with_fp(
+        &mut self,
+        freq: HashMap<String, u32>,
+        bigrams: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+        next_ts: i64,
+        disk_fp: [u8; 32],
+    ) {
+        self.commit_e2ee_userdb_memory(freq, bigrams, evo);
+        self.user_freq_updated_at_ms = self.user_freq_updated_at_ms.max(next_ts);
+        self.last_disk_userdb_fp = Some(disk_fp);
+        self.async_batch_seq = 0;
     }
 
     pub fn new(profile_dir: &Path) -> Self {
         let user_freq_path = profile_dir.join("builtin_user_freq.json");
-        let (user_freq, user_freq_updated_at_ms) = Self::load_user_freq_map(&user_freq_path);
         let user_bigrams_path = profile_dir.join("builtin_user_bigrams.json");
-        let user_bigrams = Self::load_user_bigrams_map(&user_bigrams_path);
         let evolution_path = profile_dir.join("builtin_user_evolution.json");
-        let evolution = crate::evolution::UserEvolutionData::load_lenient(&evolution_path);
+        let (user_freq, user_bigrams, evolution, user_freq_updated_at_ms, last_disk_userdb_fp) =
+            Self::load_userdb_triplet_lenient(profile_dir);
+        let base_cleared_at_ms = evolution.cleared_at_ms;
+        let j_dir = journal_root_for_userdb_path(&user_freq_path);
+        let profile_marker = crate::read_active_profile_marker(&j_dir).unwrap_or_default();
         Self {
             raw_buffer: String::new(),
             raw_is_t9: false,
@@ -2130,15 +2953,26 @@ impl BuiltinEngine {
             dirty_evolution: false,
             async_evolution_pending: false,
             async_evolution_seq: 0,
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+            last_disk_userdb_fp,
+            async_batch_seq: 0,
+            base_cleared_at_ms,
+            pending_ops: Vec::new(),
+            pending_ops_next_id: 0,
+            async_op_watermarks: VecDeque::new(),
             active_app_key: String::new(),
             partial_syls: Vec::new(),
             partial_text: String::new(),
+            partial_origin_ms: 0,
             prev_commit_syls: Vec::new(),
             prev_commit_word: String::new(),
+            prev_commit_wall_ms: 0,
             prev_commit_ms: 0,
+            prev_commit_origin_ms: 0,
             last_commit_trace: None,
             pending_retype: None,
             last_committed_word: String::new(),
+            last_committed_ms: 0,
             recent_context: String::new(),
             editor_context: String::new(),
             last_committed_learnable: false,
@@ -2146,15 +2980,23 @@ impl BuiltinEngine {
             loaded_extra_stats: HashMap::new(),
             loaded_extra_sig: String::new(),
             continuous_candidates: false,
+            profile_marker,
         }
+    }
+
+    pub(crate) fn set_profile_marker(&mut self, marker: String) {
+        self.profile_marker = marker;
     }
 
     pub(crate) fn reset_volatile_evolution_session(&mut self) {
         self.partial_syls.clear();
         self.partial_text.clear();
+        self.partial_origin_ms = 0;
         self.prev_commit_syls.clear();
         self.prev_commit_word.clear();
+        self.prev_commit_wall_ms = 0;
         self.prev_commit_ms = 0;
+        self.prev_commit_origin_ms = 0;
         self.last_commit_trace = None;
         self.pending_retype = None;
     }
@@ -2169,73 +3011,2652 @@ impl BuiltinEngine {
     }
 
     pub fn export_user_evolution(&self) -> crate::evolution::UserEvolutionData {
-        self.evolution.clone()
+        let mut ev = self.evolution.clone();
+        ev.sanitize_and_bound();
+        ev
     }
 
     pub fn self_evolution_stats(&self) -> crate::evolution::SelfEvolutionStats {
         self.evolution.stats(&self.user_freq, &self.user_bigrams)
     }
 
-    /// A21: Forget a single learned word across user_freq, user_bigrams, and self-evolution tables.
+    fn journal_data_dir(&self) -> PathBuf {
+        let prof = self
+            .user_freq_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(p1) = prof.parent() {
+            if p1.file_name().and_then(|n| n.to_str()) == Some("profiles") {
+                if let Some(root) = p1.parent() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+        prof.to_path_buf()
+    }
+
+    /// R19-08..R19-10: Append a timestamped operation into `pending_ops`.
+    fn push_pending_op(&mut self, ts_ms: i64, kind: PendingLearnOpKind) {
+        self.pending_ops_next_id = self.pending_ops_next_id.saturating_add(1);
+        self.pending_ops.push(PendingLearnOp {
+            id: self.pending_ops_next_id,
+            ts_ms,
+            kind,
+        });
+    }
+
+    /// R19-10: Drain `pending_ops` confirmed persisted by async batch `done_seq`.
+    fn drain_confirmed_async_ops(&mut self, done_seq: u64) {
+        let mut max_committed_id = 0u64;
+        while let Some(&(bseq, op_id)) = self.async_op_watermarks.front() {
+            if bseq <= done_seq {
+                self.async_op_watermarks.pop_front();
+                if op_id > max_committed_id {
+                    max_committed_id = op_id;
+                }
+            } else {
+                break;
+            }
+        }
+        if max_committed_id > 0 {
+            self.pending_ops.retain(|op| op.id > max_committed_id);
+        }
+    }
+
+    fn clear_pending_ops_clean(&mut self) {
+        self.pending_ops.clear();
+        self.async_op_watermarks.clear();
+    }
+
+    pub(crate) fn has_external_disk_change(&self, pdir: &Path) -> std::io::Result<bool> {
+        let live_fp = compute_userdb_disk_fingerprint_for_dir(pdir)?;
+        if self.last_disk_userdb_fp == Some(live_fp) {
+            return Ok(false);
+        }
+        let state = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let own_async = matches!(
+            state.persisted_profile_fp.get(pdir),
+            Some(&(owner, done_seq, done_fp))
+                if owner == self.engine_id
+                    && done_seq <= self.async_batch_seq
+                    && done_fp == live_fp
+        );
+        Ok(!own_async)
+    }
+
+    fn record_learned_phrase_with_origin(
+        &mut self,
+        py_key: &str,
+        word_simp: &str,
+        delta: u32,
+        day: u32,
+        origin_ts_ms: i64,
+    ) -> bool {
+        // R26-23 + R27-11 + R27-19 + R29-18: Advance the 2nd-segment mutation ts strictly past
+        // clear/forget tombstones (aborting cleanly if forget watermark is already MAX_VALID_EPOCH_MS!),
+        // while preserving the true 1st-segment `origin_ts_ms`.
+        let Some(now_ms) = self.evolution.try_next_mutation_ts_for_words(&[word_simp]) else {
+            return false;
+        };
+        let eff_origin_ms = if origin_ts_ms > 0 {
+            origin_ts_ms.min(now_ms)
+        } else {
+            now_ms
+        };
+        let eff_day = day
+            .min(crate::evolution::MAX_VALID_EPOCH_DAY)
+            .max(crate::evolution::epoch_day_from_ms(now_ms))
+            .max(1);
+        if self
+            .evolution
+            .record_phrase_at_with_origin(py_key, word_simp, delta, eff_day, now_ms, eff_origin_ms)
+        {
+            self.push_pending_op(
+                now_ms,
+                PendingLearnOpKind::Phrase {
+                    py_key: py_key.to_string(),
+                    word: word_simp.to_string(),
+                    delta,
+                    day: eff_day,
+                    origin_ts_ms: eff_origin_ms,
+                },
+            );
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_learned_phrase(&mut self, py_key: &str, word_simp: &str, delta: u32, day: u32) -> bool {
+        let Some(now_ms) = self.evolution.try_next_mutation_ts_for_words(&[word_simp]) else {
+            return false;
+        };
+        self.record_learned_phrase_with_origin(py_key, word_simp, delta, day, now_ms)
+    }
+
+    fn record_learned_demotion(&mut self, py_key: &str, word_simp: &str, delta: u32, day: u32) -> bool {
+        let Some(now_ms) = self.evolution.try_next_mutation_ts_for_words(&[word_simp]) else {
+            return false;
+        };
+        let eff_day = day
+            .min(crate::evolution::MAX_VALID_EPOCH_DAY)
+            .max(crate::evolution::epoch_day_from_ms(now_ms))
+            .max(1);
+        // R27-17: Record exact effective timestamp returned by `record_demotion_at_ts` into `pending_ops`!
+        if let Some(actual_ts) = self
+            .evolution
+            .record_demotion_at_ts(py_key, word_simp, delta, eff_day, now_ms)
+        {
+            let actual_day = eff_day.max(crate::evolution::epoch_day_from_ms(actual_ts)).max(1);
+            self.push_pending_op(
+                actual_ts,
+                PendingLearnOpKind::Demotion {
+                    py_key: py_key.to_string(),
+                    word: word_simp.to_string(),
+                    delta,
+                    day: actual_day,
+                },
+            );
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_learned_demotion(&mut self, py_key: &str, word_simp: &str) -> bool {
+        let Some(now_ms) = self.evolution.try_next_mutation_ts_for_words(&[word_simp]) else {
+            return false;
+        };
+        // R27-17: Record exact effective tombstone timestamp returned by `clear_demotion_at_ts` into `pending_ops`!
+        if let Some(actual_ts) = self.evolution.clear_demotion_at_ts(py_key, word_simp, now_ms) {
+            self.push_pending_op(
+                actual_ts,
+                PendingLearnOpKind::ClearDemotion {
+                    py_key: py_key.to_string(),
+                    word: word_simp.to_string(),
+                },
+            );
+            self.dirty_evolution = true;
+            self.async_evolution_pending = true;
+            self.async_evolution_seq = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// R19-08 + R19-09 + R20-04 + R24-08 + R25-12 + R26-21: Replay strictly post-clear local `pending_ops`
+    /// using each op's original timestamp FIRST, and merge `self.evolution.demotion_cleared_ms` AFTER replay
+    /// R19-08 + R19-09 + R20-04 + R24-08 + R25-12 + R26-21 + R26-24: Replay strictly post-clear AND
+    /// post-unobserved-tombstone local `pending_ops` into a clean current-epoch side triplet.
+    /// When `only_unobserved_words` is `Some(set)`, replays ONLY ops touching words in `set` (used
+    /// when `eff_clear <= base_cleared_at_ms` so unrelated words remain untouched on the live-memory side!).
+    fn replay_pending_ops_filtered(
+        &self,
+        eff_clear: i64,
+        ext_fg: &std::collections::BTreeMap<String, u32>,
+        ext_fg_ms: &std::collections::BTreeMap<String, i64>,
+        ext_dclr: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+        only_unobserved_words: Option<&HashSet<String>>,
+        only_unobserved_dclr: Option<&HashSet<(String, String)>>,
+    ) -> (HashMap<String, u32>, HashMap<String, u32>, crate::evolution::UserEvolutionData) {
+        let mut f: HashMap<String, u32> = HashMap::new();
+        let mut b: HashMap<String, u32> = HashMap::new();
+        let mut e = crate::evolution::UserEvolutionData::new();
+        e.cleared_at_ms = eff_clear.max(self.evolution.cleared_at_ms);
+        let mut fg_merged = ext_fg.clone();
+        let mut fg_ms_merged = ext_fg_ms.clone();
+        for (w, &d) in &self.evolution.forgotten_words {
+            let ms_opt = self.evolution.forgotten_at_ms.get(w).copied();
+            crate::evolution::merge_tombstone_entry(&mut fg_merged, &mut fg_ms_merged, w, d, ms_opt);
+        }
+        let mut dclr_merged = ext_dclr.clone();
+        for (py, words) in &self.evolution.demotion_cleared_ms {
+            let dst = dclr_merged.entry(py.clone()).or_default();
+            for (w, &ts) in words {
+                let slot = dst.entry(w.clone()).or_insert(0);
+                if ts > *slot {
+                    *slot = ts;
+                }
+            }
+        }
+        let fg_for = |w: &str| -> (u32, i64) {
+            let Some(&d) = fg_merged.get(w) else {
+                return (0, 0);
+            };
+            let ms = fg_ms_merged
+                .get(w)
+                .copied()
+                .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                .unwrap_or(0);
+            (d, ms)
+        };
+        let dclr_for = |py: &str, w: &str| -> i64 {
+            dclr_merged
+                .get(py)
+                .and_then(|m| m.get(w))
+                .copied()
+                .unwrap_or(0)
+        };
+        let partial_mode = only_unobserved_words.is_some() || only_unobserved_dclr.is_some();
+        if !partial_mode {
+            // R27-18: Evaluate ALL local tombstones (including legacy day-only tombstones with no ms!)
+            // via unified `tombstone_order_key` + `survives_clear_order` so valid day-only tombstones
+            // are NEVER dropped across same-day clears!
+            for (w, &d) in &self.evolution.forgotten_words {
+                let ms = self
+                    .evolution
+                    .forgotten_at_ms
+                    .get(w)
+                    .copied()
+                    .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                    .unwrap_or(0);
+                if crate::evolution::survives_clear_order(
+                    crate::evolution::tombstone_order_key(d, ms),
+                    eff_clear,
+                ) {
+                    e.forgotten_words.insert(w.clone(), d);
+                    if ms > 0 {
+                        e.forgotten_at_ms.insert(w.clone(), ms);
+                    }
+                }
+            }
+        }
+        let mut touched_unobs: HashSet<String> = HashSet::new();
+        let mut touched_unobs_dclr: HashSet<(String, String)> = HashSet::new();
+        let word_survives_ext_fg = |w: &str, ord: (i64, u8)| -> bool {
+            let (fd, fms) = fg_for(w);
+            crate::evolution::survives_tombstone_order(ord, fd, fms)
+        };
+        for op in &self.pending_ops {
+            if op.ts_ms < eff_clear {
+                continue;
+            }
+            match &op.kind {
+                PendingLearnOpKind::Freq {
+                    key,
+                    delta,
+                    day,
+                    app,
+                } => {
+                    if partial_mode {
+                        if !only_unobserved_words.is_some_and(|s| s.contains(key)) {
+                            continue;
+                        }
+                    }
+                    let ord = crate::evolution::record_order_key(op.ts_ms, *day);
+                    if !word_survives_ext_fg(key, ord) {
+                        continue;
+                    }
+                    if fg_merged.contains_key(key) {
+                        touched_unobs.insert(key.clone());
+                    }
+                    let slot = f.entry(key.clone()).or_insert(0);
+                    *slot = slot.saturating_add(*delta).min(50_000);
+                    e.record_word_updated_ms(key, op.ts_ms);
+                    if crate::evolution::is_safe_cjk_word(key) {
+                        e.record_word_day(key, *day);
+                        if let Some(a) = app {
+                            let _ = e.record_app_word_at(a, key, op.ts_ms);
+                        }
+                    }
+                }
+                PendingLearnOpKind::Bigram { key, prev_ts_ms } => {
+                    if *prev_ts_ms < eff_clear {
+                        continue;
+                    }
+                    let mut sp = key.split('\t');
+                    let (w1, w2) = match (sp.next(), sp.next(), sp.next()) {
+                        (Some(_ns), Some(p), Some(n)) => (p, n),
+                        (Some(p), Some(n), None) => (p, n),
+                        _ => ("", ""),
+                    };
+                    if partial_mode {
+                        if !only_unobserved_words
+                            .is_some_and(|s| s.contains(w1) || s.contains(w2))
+                        {
+                            continue;
+                        }
+                    }
+                    let ord = crate::evolution::effective_record_order_key(op.ts_ms, 0, *prev_ts_ms);
+                    if !word_survives_ext_fg(w1, ord) || !word_survives_ext_fg(w2, ord) {
+                        continue;
+                    }
+                    if fg_merged.contains_key(w1) {
+                        touched_unobs.insert(w1.to_string());
+                    }
+                    if fg_merged.contains_key(w2) {
+                        touched_unobs.insert(w2.to_string());
+                    }
+                    let slot = b.entry(key.clone()).or_insert(0);
+                    *slot = slot.saturating_add(1).min(50_000);
+                    e.record_bigram_updated_ms(key, op.ts_ms);
+                    e.record_bigram_prev_ts_ms(key, *prev_ts_ms);
+                }
+                PendingLearnOpKind::Phrase {
+                    py_key,
+                    word,
+                    delta,
+                    day,
+                    origin_ts_ms,
+                } => {
+                    if *origin_ts_ms > 0 && *origin_ts_ms < eff_clear {
+                        continue;
+                    }
+                    if partial_mode {
+                        if !only_unobserved_words.is_some_and(|s| s.contains(word)) {
+                            continue;
+                        }
+                    }
+                    let ord = crate::evolution::effective_record_order_key(
+                        op.ts_ms,
+                        *day,
+                        *origin_ts_ms,
+                    );
+                    if !word_survives_ext_fg(word, ord) {
+                        continue;
+                    }
+                    if fg_merged.contains_key(word) {
+                        touched_unobs.insert(word.clone());
+                    }
+                    let _ = e.record_phrase_at_with_origin(
+                        py_key,
+                        word,
+                        *delta,
+                        *day,
+                        op.ts_ms,
+                        *origin_ts_ms,
+                    );
+                }
+                PendingLearnOpKind::Demotion {
+                    py_key,
+                    word,
+                    delta,
+                    day,
+                } => {
+                    if partial_mode {
+                        let hit_w = only_unobserved_words.is_some_and(|s| s.contains(word));
+                        let hit_d = only_unobserved_dclr
+                            .is_some_and(|s| s.contains(&(py_key.clone(), word.clone())));
+                        if !hit_w && !hit_d {
+                            continue;
+                        }
+                    }
+                    let ord = crate::evolution::entry_order_key(op.ts_ms, *day);
+                    if !word_survives_ext_fg(word, ord) {
+                        continue;
+                    }
+                    // R27-16 + R28-16 + R29-17: Ignore dead pre-clear or forget-dominated `dclr` so
+                    // old clear watermarks are NEVER lifted to `eff_clear` during replay!
+                    let raw_d_clr = dclr_for(py_key, word);
+                    let d_clr = if raw_d_clr >= eff_clear
+                        && word_survives_ext_fg(word, (raw_d_clr, 1u8))
+                    {
+                        raw_d_clr
+                    } else {
+                        0
+                    };
+                    if d_clr > 0 && ord <= (d_clr, 1u8) {
+                        continue;
+                    }
+                    if fg_merged.contains_key(word) {
+                        touched_unobs.insert(word.clone());
+                    }
+                    if d_clr > 0 {
+                        touched_unobs_dclr.insert((py_key.clone(), word.clone()));
+                    }
+                    let _ = e.record_demotion_at(py_key, word, *delta, *day, op.ts_ms);
+                }
+                PendingLearnOpKind::ClearDemotion { py_key, word } => {
+                    if partial_mode {
+                        let hit_w = only_unobserved_words.is_some_and(|s| s.contains(word));
+                        let hit_d = only_unobserved_dclr
+                            .is_some_and(|s| s.contains(&(py_key.clone(), word.clone())));
+                        if !hit_w && !hit_d {
+                            continue;
+                        }
+                    }
+                    let _ = e.clear_demotion_at(py_key, word, op.ts_ms);
+                    e.record_demotion_cleared_ms(py_key, word, op.ts_ms);
+                }
+            }
+        }
+        for w in touched_unobs {
+            let (fd, fms) = fg_for(&w);
+            if fd > 0 {
+                let ms_opt = if fms > 0 { Some(fms) } else { None };
+                crate::evolution::merge_tombstone_entry(
+                    &mut e.forgotten_words,
+                    &mut e.forgotten_at_ms,
+                    &w,
+                    fd,
+                    ms_opt,
+                );
+            }
+        }
+        for (py, w) in touched_unobs_dclr {
+            let ts = dclr_for(&py, &w);
+            if ts >= eff_clear && word_survives_ext_fg(&w, (ts, 1u8)) {
+                e.record_demotion_cleared_ms(&py, &w, ts);
+            }
+        }
+        // R26-21 + R29-17: Merge persisted `demotion_cleared_ms` AFTER replaying chronological `pending_ops`,
+        // pruning any entry already superseded by `eff_clear` or `fg_merged`!
+        if !partial_mode {
+            for (py, words) in &self.evolution.demotion_cleared_ms {
+                for (w, &ms) in words {
+                    if ms >= eff_clear && word_survives_ext_fg(w, (ms, 1u8)) {
+                        e.record_demotion_cleared_ms(py, w, ms);
+                    }
+                }
+            }
+        }
+        (f, b, e)
+    }
+
+    fn unobserved_external_fg_words(
+        &self,
+        ext_fg: &std::collections::BTreeMap<String, u32>,
+        ext_fg_ms: &std::collections::BTreeMap<String, i64>,
+    ) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (w, &d) in ext_fg {
+            let fms = ext_fg_ms
+                .get(w)
+                .copied()
+                .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                .unwrap_or(0);
+            let ext_ord = crate::evolution::tombstone_order_key(d, fms);
+            let own_d = self.evolution.forgotten_words.get(w).copied().unwrap_or(0);
+            let own_ms = if own_d > 0 {
+                self.evolution
+                    .forgotten_at_ms
+                    .get(w)
+                    .copied()
+                    .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= own_d)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if ext_ord > crate::evolution::tombstone_order_key(own_d, own_ms) {
+                out.insert(w.clone());
+            }
+        }
+        out
+    }
+
+    fn unobserved_external_dclr_pairs(
+        &self,
+        ext_dclr: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+    ) -> HashSet<(String, String)> {
+        let mut out = HashSet::new();
+        for (py, words) in ext_dclr {
+            for (w, &ext_ts) in words {
+                if ext_ts <= 0 {
+                    continue;
+                }
+                let own_ts = self
+                    .evolution
+                    .demotion_cleared_ms
+                    .get(py)
+                    .and_then(|m| m.get(w))
+                    .copied()
+                    .unwrap_or(0);
+                if ext_ts > own_ts {
+                    out.insert((py.clone(), w.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn collect_mem_reconcile_sides(
+        &self,
+        eff_clear: i64,
+        ext_fg: &std::collections::BTreeMap<String, u32>,
+        ext_fg_ms: &std::collections::BTreeMap<String, i64>,
+        ext_dclr: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+        out: &mut Vec<(
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        )>,
+    ) {
+        if eff_clear > self.base_cleared_at_ms {
+            out.push(self.replay_pending_ops_filtered(
+                eff_clear, ext_fg, ext_fg_ms, ext_dclr, None, None,
+            ));
+            return;
+        }
+        out.push((
+            self.user_freq.clone(),
+            self.user_bigrams.clone(),
+            self.evolution.clone(),
+        ));
+        if !self.pending_ops.is_empty() && (!ext_fg.is_empty() || !ext_dclr.is_empty()) {
+            let unobs_w = self.unobserved_external_fg_words(ext_fg, ext_fg_ms);
+            let unobs_d = self.unobserved_external_dclr_pairs(ext_dclr);
+            if !unobs_w.is_empty() || !unobs_d.is_empty() {
+                let replayed = self.replay_pending_ops_filtered(
+                    eff_clear,
+                    ext_fg,
+                    ext_fg_ms,
+                    ext_dclr,
+                    Some(&unobs_w),
+                    Some(&unobs_d),
+                );
+                if !replayed.0.is_empty()
+                    || !replayed.1.is_empty()
+                    || !replayed.2.phrases.is_empty()
+                    || !replayed.2.demotions.is_empty()
+                    || !replayed.2.app_words.is_empty()
+                {
+                    out.push(replayed);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_phase3_mem_sides(
+        &self,
+        eff_clear: i64,
+        ext_fg: &std::collections::BTreeMap<String, u32>,
+        ext_fg_ms: &std::collections::BTreeMap<String, i64>,
+        ext_dclr: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+        out: &mut Vec<(
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        )>,
+    ) {
+        out.push((
+            self.user_freq.clone(),
+            self.user_bigrams.clone(),
+            self.evolution.clone(),
+        ));
+        if self.pending_ops.is_empty() {
+            return;
+        }
+        if eff_clear > self.base_cleared_at_ms {
+            out.push(self.replay_pending_ops_filtered(
+                eff_clear, ext_fg, ext_fg_ms, ext_dclr, None, None,
+            ));
+        } else if !ext_fg.is_empty() || !ext_dclr.is_empty() {
+            let unobs_w = self.unobserved_external_fg_words(ext_fg, ext_fg_ms);
+            let unobs_d = self.unobserved_external_dclr_pairs(ext_dclr);
+            if !unobs_w.is_empty() || !unobs_d.is_empty() {
+                let replayed = self.replay_pending_ops_filtered(
+                    eff_clear,
+                    ext_fg,
+                    ext_fg_ms,
+                    ext_dclr,
+                    Some(&unobs_w),
+                    Some(&unobs_d),
+                );
+                if !replayed.0.is_empty()
+                    || !replayed.1.is_empty()
+                    || !replayed.2.phrases.is_empty()
+                    || !replayed.2.demotions.is_empty()
+                    || !replayed.2.app_words.is_empty()
+                {
+                    out.push(replayed);
+                }
+            }
+        }
+    }
+
+    /// R28-07: Public `forget_learned_word` ALWAYS acquires `settings.lock` so it never runs
+    /// journal recovery while another process holds an uncommitted transaction!
     pub fn forget_learned_word(&mut self, word: &str) -> std::io::Result<bool> {
+        let j_dir = self.journal_data_dir();
+        crate::settings::with_settings_lock(&j_dir, || {
+            self.forget_learned_word_in_lock(word)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    pub(crate) fn forget_learned_word_in_lock(&mut self, word: &str) -> std::io::Result<bool> {
+        let j_dir = self.journal_data_dir();
+        if has_profile_switch_journal_for_dir(&j_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "检测到未完成的账号配置切换事务，已中止旧词库遗忘操作",
+            ));
+        }
+        let live_marker = crate::read_active_profile_marker(&j_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if live_marker != self.profile_marker {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "磁盘账号配置标记已切换，已中止旧词库遗忘操作",
+            ));
+        }
         let trimmed = word.trim();
         if trimmed.is_empty() {
             return Ok(false);
         }
+        // R32-04: Recover any pending `.xy_e2ee_tx.journal` BEFORE draining or reading disk so
+        // forget never computes against uncommitted/torn files!
+        crate::recover_e2ee_tx_journal_in_lock(&j_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        // R31-14: Drain any queued async flushes BEFORE verifying/reading disk so queued batches merge in!
+        drain_async_user_freq_flushes_for_paths(&[
+            self.user_freq_path.as_path(),
+            self.user_bigrams_path.as_path(),
+            self.evolution_path.as_path(),
+        ])?;
+        // R6-15: Never overwrite corrupt/oversized disk files with leniently-empty startup memory!
+        self.verify_userdb_files_strict()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        // R9-08 + R10-07 + R14-06 + R15-03 + R16-14 + R17-11 + R18-09 + R18-10 + R19-06: Strictly read RAW unbounded
+        // disk triplet BEFORE building forget candidates, propagating standalone sanitization errors!
+        let (raw_df, raw_db, raw_de, disk_fp) = self.read_userdb_triplet_strict_raw_in_lock()?;
+        let (disk_freq, disk_bg, disk_evo) =
+            Self::try_sanitize_standalone_disk_triplet(raw_df.clone(), raw_db.clone(), raw_de.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let has_local_dirty = self.dirty_freq || self.dirty_bigrams || self.dirty_evolution;
+        let (mut next_freq, mut next_bg, mut next_evo) =
+            if !has_local_dirty
+                && (disk_evo.cleared_at_ms > self.evolution.cleared_at_ms
+                    || self.last_disk_userdb_fp != Some(disk_fp))
+            {
+                (disk_freq.clone(), disk_bg.clone(), disk_evo.clone())
+            } else {
+                let mut sides = Vec::with_capacity(3);
+                self.collect_mem_reconcile_sides(
+                    raw_de.cleared_at_ms,
+                    &raw_de.forgotten_words,
+                    &raw_de.forgotten_at_ms,
+                    &raw_de.demotion_cleared_ms,
+                    &mut sides,
+                );
+                sides.push((raw_df.clone(), raw_db.clone(), raw_de.clone()));
+                let (mf, mb, me, _, _, _) =
+                    Self::reconcile_and_prepare_userdb_triplets_many(sides, None)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                (mf, mb, me)
+            };
+
         let simp = to_simplified_lookup_key(trimmed);
+        let self_had_word = self.user_freq.contains_key(trimmed)
+            || (simp != trimmed && self.user_freq.contains_key(&simp))
+            || self.user_bigrams.keys().any(|k| {
+                let mut sp = k.split('\t');
+                let _lang = sp.next();
+                let prev = sp.next().unwrap_or("");
+                let next = sp.next().unwrap_or("");
+                prev == trimmed || next == trimmed || prev == simp || next == simp
+            });
         let mut changed = false;
-        if self.user_freq.remove(trimmed).is_some() {
+
+        if next_freq.remove(trimmed).is_some() {
             changed = true;
-            self.dirty_freq = true;
         }
-        if simp != trimmed && self.user_freq.remove(&simp).is_some() {
+        if simp != trimmed && next_freq.remove(&simp).is_some() {
             changed = true;
-            self.dirty_freq = true;
         }
-        let bg_before = self.user_bigrams.len();
-        self.user_bigrams.retain(|k, _| {
+        let bg_before = next_bg.len();
+        next_bg.retain(|k, _| {
             let mut sp = k.split('\t');
             let _lang = sp.next();
             let prev = sp.next().unwrap_or("");
             let next = sp.next().unwrap_or("");
             prev != trimmed && next != trimmed && prev != simp && next != simp
         });
-        if self.user_bigrams.len() != bg_before {
+        if next_bg.len() != bg_before {
             changed = true;
-            self.dirty_bigrams = true;
-            self.async_bigrams_pending = true;
-            self.async_bigrams_seq = 0;
         }
-        if self.evolution.forget_word(&simp) || (simp != trimmed && self.evolution.forget_word(trimmed)) {
+        let f_simp = next_evo.forget_word(&simp);
+        let f_orig = simp != trimmed && next_evo.forget_word(trimmed);
+        if f_simp || f_orig {
+            // R18-08: Do NOT call standalone `to_bounded_json_vec()` (which drops timestamps separately from counts!);
+            // `apply_e2ee_merged_user_data` runs unified joint 512 KiB budget validation on cloned tables FIRST!
             changed = true;
-            self.dirty_evolution = true;
-            self.async_evolution_pending = true;
-            self.async_evolution_seq = 0;
         }
+
+        let prev_simp = to_simplified_lookup_key(&self.last_committed_word);
+        let prev_cw_simp = to_simplified_lookup_key(&self.prev_commit_word);
+        let touches_ctx = self.last_committed_word == trimmed
+            || self.last_committed_word == simp
+            || prev_simp == simp
+            || self.prev_commit_word == trimmed
+            || self.prev_commit_word == simp
+            || prev_cw_simp == simp
+            || self.recent_context.contains(trimmed)
+            || self.recent_context.contains(&simp)
+            || self.editor_context.contains(trimmed)
+            || self.editor_context.contains(&simp)
+            || self.partial_text.contains(trimmed)
+            || self.partial_text.contains(&simp)
+            || self.last_commit_trace.as_ref().is_some_and(|t| {
+                t.word_simp == trimmed || t.word_simp == simp
+            })
+            || self.pending_retype.as_ref().is_some_and(|(_, w, _)| {
+                w == trimmed || w == &simp
+            });
+
         if changed {
-            self.flush_user_freq()?;
+            self.apply_e2ee_merged_user_data_in_lock(next_freq, next_bg, next_evo)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        } else {
+            // R13-02 + R14-07 + R17-08: Validate & jointly bound ALL 3 merged tables (preserving 100% of
+            // surviving counts' timestamps within 512 KiB!) STRICTLY BEFORE modifying async queue or memory!
+            let (bf, bb, be, _, _, _) =
+                Self::prepare_e2ee_userdb_commit(next_freq, next_bg, next_evo)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            next_freq = bf;
+            next_bg = bb;
+            next_evo = be;
+            // R10-07 + R11-05 + R12-02 + R16-14: Invalidate stale queued async batch + advance `barrier_gen`
+            // for all 3 paths BEFORE updating live memory & reconciling dirty flags, and re-enqueue only genuine diffs!
+            {
+                let mut state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+                drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+                state.barrier_gen.insert(self.user_freq_path.clone(), seq);
+                state.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+                state.barrier_gen.insert(self.evolution_path.clone(), seq);
+                state.persisted_gen.remove(&self.user_freq_path);
+                state.persisted_gen.remove(&self.user_bigrams_path);
+                state.persisted_gen.remove(&self.evolution_path);
+                state.persisted_profile_fp.remove(&pdir);
+                state.cas_conflict_engine.remove(&(pdir, self.engine_id));
+            }
+            let keep_dirty_freq = next_freq != raw_df;
+            let keep_dirty_bg = next_bg != raw_db;
+            let keep_dirty_evo = next_evo != raw_de;
+            let eff_clr = next_evo.cleared_at_ms;
+            let saved_ops = if keep_dirty_freq || keep_dirty_bg || keep_dirty_evo {
+                std::mem::take(&mut self.pending_ops)
+            } else {
+                Vec::new()
+            };
+            if next_freq != self.user_freq
+                || next_bg != self.user_bigrams
+                || next_evo != self.evolution
+            {
+                self.commit_e2ee_userdb_memory(next_freq, next_bg, next_evo);
+            }
+            if keep_dirty_freq || keep_dirty_bg || keep_dirty_evo {
+                self.pending_ops = saved_ops
+                    .into_iter()
+                    .filter(|op| op.ts_ms >= eff_clr)
+                    .collect();
+            }
+            self.last_disk_userdb_fp = Some(disk_fp);
+            self.async_batch_seq = 0;
+            self.async_op_watermarks.clear();
+            self.dirty_freq = keep_dirty_freq;
+            if !keep_dirty_freq {
+                self.pending_freq_writes = 0;
+            }
+            self.dirty_bigrams = keep_dirty_bg;
+            self.async_bigrams_pending = keep_dirty_bg;
+            self.async_bigrams_seq = 0;
+            self.dirty_evolution = keep_dirty_evo;
+            self.async_evolution_pending = keep_dirty_evo;
+            self.async_evolution_seq = 0;
+            if keep_dirty_freq || keep_dirty_bg || keep_dirty_evo {
+                self.enqueue_async_flush_now(true);
+            }
         }
-        Ok(changed)
+        let effective_removed = changed || self_had_word;
+        if effective_removed || touches_ctx {
+            self.last_committed_word.clear();
+            self.last_committed_ms = 0;
+            self.recent_context.clear();
+            self.editor_context.clear();
+            self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
+        }
+        Ok(effective_removed)
     }
 
-    /// A21: Clear all local learned frequencies, bigrams, and self-evolution data for the active profile.
+    /// A21 + R6-13 + R6-14 + R9-07/08 + R16-15 + R17-14: Clear all local learned frequencies, bigrams,
+    /// and self-evolution data via durable journaled 3-file tx, advancing strictly past BOTH live memory
+    /// AND on-disk watermarks/timestamps (including `phrases` & `demotions` `updated_at_ms`) and failing
+    /// closed if timestamps are at `i64::MAX` and cannot strictly increment!
+    /// R28-07 + R29-09: Public `clear_all_learned_data` ALWAYS acquires Level-1 `settings.lock`
+    /// followed by Level-2a `e2ee_upload.lock` so local clear linearizes atomically with both
+    /// in-flight transaction journals AND Phase 2 E2EE uploads!
     pub fn clear_all_learned_data(&mut self) -> std::io::Result<()> {
-        self.user_freq.clear();
-        self.user_bigrams.clear();
-        self.evolution = crate::evolution::UserEvolutionData::new();
-        self.dirty_freq = true;
-        self.dirty_bigrams = true;
-        self.async_bigrams_pending = true;
+        let j_dir = self.journal_data_dir();
+        crate::settings::with_settings_lock(&j_dir, || {
+            let _upload_guard = crate::settings::acquire_e2ee_upload_lock(&j_dir)?;
+            self.clear_all_learned_data_in_lock()
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    pub(crate) fn clear_all_learned_data_in_lock(&mut self) -> std::io::Result<()> {
+        let j_dir = self.journal_data_dir();
+        if has_profile_switch_journal_for_dir(&j_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "检测到未完成的账号配置切换事务，已中止旧词库清空操作",
+            ));
+        }
+        let live_marker = crate::read_active_profile_marker(&j_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if live_marker != self.profile_marker {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "磁盘账号配置标记已切换，已中止旧词库清空操作",
+            ));
+        }
+        // R32-04: Recover any pending `.xy_e2ee_tx.journal` BEFORE draining or collecting max timestamps!
+        crate::recover_e2ee_tx_journal_in_lock(&j_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        // R31-14: Drain any queued async flushes BEFORE collecting max timestamps from disk!
+        drain_async_user_freq_flushes_for_paths(&[
+            self.user_freq_path.as_path(),
+            self.user_bigrams_path.as_path(),
+            self.evolution_path.as_path(),
+        ])?;
+        let collect_max = |evo: &crate::evolution::UserEvolutionData, acc: &mut i64| {
+            *acc = (*acc).max(evo.cleared_at_ms);
+            for &v in evo
+                .word_updated_ms
+                .values()
+                .chain(evo.bigram_updated_ms.values())
+                .chain(evo.bigram_prev_ts_ms.values())
+                .chain(evo.forgotten_at_ms.values())
+                .chain(evo.app_word_updated_ms.values().flat_map(|m| m.values()))
+                .chain(evo.demotion_cleared_ms.values().flat_map(|m| m.values()))
+            {
+                if v > *acc {
+                    *acc = v;
+                }
+            }
+            for &d in evo.word_days.values() {
+                let d_ms = crate::evolution::record_order_key(0, d).0;
+                if d_ms > *acc {
+                    *acc = d_ms;
+                }
+            }
+            for (w, &d) in &evo.forgotten_words {
+                let fg_ms = evo
+                    .forgotten_at_ms
+                    .get(w)
+                    .copied()
+                    .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                    .unwrap_or(0);
+                let t_ms = crate::evolution::tombstone_order_key(d, fg_ms).0;
+                if t_ms > *acc {
+                    *acc = t_ms;
+                }
+            }
+            for e in evo.phrases.values().flatten() {
+                let p_ms = crate::evolution::entry_order_key(e.updated_at_ms, e.last_day).0;
+                if p_ms > *acc {
+                    *acc = p_ms;
+                }
+            }
+            for e in evo.demotions.values().flatten() {
+                let d_ms = crate::evolution::entry_order_key(e.updated_at_ms, e.last_day).0;
+                if d_ms > *acc {
+                    *acc = d_ms;
+                }
+            }
+        };
+        let mut max_ts = 0i64;
+        collect_max(&self.evolution, &mut max_ts);
+        // R33-03: Propagate disk clear-watermark & evolution parse errors strictly (only `NotFound`
+        // defaults to empty!) so corrupt fields can NEVER hide newer timestamps and write a lower watermark!
+        let disk_clear = read_disk_cleared_at_ms_for_path(&self.user_freq_path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if disk_clear > max_ts {
+            max_ts = disk_clear;
+        }
+        let disk_evo = match crate::evolution::UserEvolutionData::load_strict_unbounded(&self.evolution_path) {
+            Ok(evo) => evo,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::evolution::UserEvolutionData::new(),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("读取磁盘自进化文件失败，已中止清空以防遗漏较新水位: {e}"),
+                ));
+            }
+        };
+        collect_max(&disk_evo, &mut max_ts);
+        let min_next = max_ts
+            .checked_add(1)
+            .filter(|&v| v <= crate::evolution::MAX_VALID_EPOCH_MS)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "清空水位时间戳已达上限，无法严格递增",
+                )
+            })?;
+        let mut fresh_evo = crate::evolution::UserEvolutionData::new();
+        fresh_evo.cleared_at_ms = chrono::Utc::now().timestamp_millis().max(min_next).max(1);
+        self.apply_e2ee_merged_user_data_in_lock(HashMap::new(), HashMap::new(), fresh_evo)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        Ok(())
+    }
+
+    /// R17-11: Strictly read RAW unbounded 3-file disk triplet under `user_freq_disk_lock` (NO premature bounding!).
+    fn read_userdb_triplet_strict_raw_in_lock(
+        &self,
+    ) -> std::io::Result<(
+        HashMap<String, u32>,
+        HashMap<String, u32>,
+        crate::evolution::UserEvolutionData,
+        [u8; 32],
+    )> {
+        let _guard = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let (raw_f, raw_b, raw_e, _, fp) = Self::load_userdb_triplet_strict_raw(&pdir)?;
+        Ok((raw_f, raw_b, raw_e, fp))
+    }
+
+    /// R15-03 + R16-13 + R19-06: Fallible standalone disk triplet sanitization returning `Err` whenever
+    /// timestamps are out-of-range or tombstones exceed the 512 KiB budget (NEVER silently returning empty maps!).
+    pub fn try_sanitize_standalone_disk_triplet(
+        freq: HashMap<String, u32>,
+        bg: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) -> Result<
+        (
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        ),
+        String,
+    > {
+        let (f, b, e, _, _, _) =
+            Self::reconcile_and_prepare_userdb_triplets_many(vec![(freq, bg, evo)], None)?;
+        Ok((f, b, e))
+    }
+
+    pub fn sanitize_standalone_disk_triplet(
+        freq: HashMap<String, u32>,
+        bg: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) -> (HashMap<String, u32>, HashMap<String, u32>, crate::evolution::UserEvolutionData) {
+        Self::try_sanitize_standalone_disk_triplet(freq, bg, evo)
+            .unwrap_or_else(|_| (HashMap::new(), HashMap::new(), crate::evolution::UserEvolutionData::new()))
+    }
+
+    /// R16-05..R16-16 + R17-08..R17-20 + R18-01..R18-09 + R19-01..R19-07 + R19-17:
+    /// Single authoritative N-way 3-table `(user_freq, user_bigrams, user_evolution)` CRDT reconciler
+    /// with strict timestamp validation, un-deduped phrase provenance, local-first manual restore filtering,
+    /// full `word_days` tombstone-shield protection, monotonic budget convergence, and fixed-point idempotency!
+    pub fn reconcile_and_prepare_userdb_triplets_many(
+        raw_sides: Vec<(
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        )>,
+        manual_restore_from_idx: Option<usize>,
+    ) -> Result<
+        (
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        String,
+    > {
+        if raw_sides.is_empty() {
+            let empty_e = crate::evolution::UserEvolutionData::new();
+            let eb = serde_json::to_vec(&empty_e).map_err(|e| format!("序列化自进化空表失败: {e}"))?;
+            return Ok((
+                HashMap::new(),
+                HashMap::new(),
+                empty_e,
+                b"{}".to_vec(),
+                b"{}".to_vec(),
+                eb,
+            ));
+        }
+
+        // R17-12 + R18-02 + R19-01 + R23-02/03: Shared per-raw-key bigram timestamp lookup BEFORE alias collapse.
+        let lookup_raw_bg_ts = lookup_raw_bg_ts_map;
+
+        // Step 1: Strict timestamp validation (`R19-17`, `R26-27`), raw unbounded sanitize, single-pass
+        // immutable raw bigram `(count, ts, prev_ts)` binding (`R26-18`), parent-word clamping on
+        // `app_word_updated_ms` (`R26-17`), and per-side orphan pruning (`R18-03`, `R19-02`)!
+        struct SideState {
+            own_clear: i64,
+            freq: HashMap<String, u32>,
+            /// R26-18: Bound ONCE per raw bigram key `(count, bg_ts, bg_prev_ts)` BEFORE any filtering;
+            /// aliases NEVER re-borrow each other's timestamps after Step 2/3 filtering!
+            raw_bg: HashMap<String, (u32, i64, i64)>,
+            evo: crate::evolution::UserEvolutionData,
+        }
+        let mut sides: Vec<SideState> = Vec::with_capacity(raw_sides.len());
+        let mut eff_clear: i64 = 0;
+        for (rf, rb, mut re) in raw_sides {
+            re.validate_timestamps()
+                .map_err(|e| format!("词库自进化数据包含超出合法范围的时间戳: {e}"))?;
+            let own_clear = re.cleared_at_ms;
+            if own_clear > eff_clear {
+                eff_clear = own_clear;
+            }
+            re.sanitize_raw_entries_no_dedup();
+            let freq = Self::normalize_user_freq_unbounded(rf);
+            let mut raw_bg_counts: HashMap<String, u32> = HashMap::with_capacity(rb.len());
+            for (k, v) in rb {
+                if v > 0 && crate::evolution::normalize_bigram_key(&k).is_some() {
+                    raw_bg_counts.insert(k, v.min(50_000));
+                }
+            }
+            // R26-18: Bind each raw bigram key's `(count, ts, prev_ts)` ONCE against the initial raw key set!
+            let mut raw_bg: HashMap<String, (u32, i64, i64)> =
+                HashMap::with_capacity(raw_bg_counts.len());
+            for (k, &v) in &raw_bg_counts {
+                let ts = lookup_raw_bg_ts(&raw_bg_counts, &re.bigram_updated_ms, k).max(0);
+                let prev_ts = lookup_raw_bg_ts(&raw_bg_counts, &re.bigram_prev_ts_ms, k).max(0);
+                raw_bg.insert(k.clone(), (v, ts, prev_ts));
+            }
+            re.bigram_updated_ms.clear();
+            re.bigram_prev_ts_ms.clear();
+
+            // R18-03 + R19-02 + R20-19 + R21-11 + R24-04 + R26-17: Prune orphan word/app metadata AND
+            // clamp each side's `app_word_updated_ms[app][w]` to `<= parent_word_order(w)`!
+            re.word_updated_ms.retain(|k, _| freq.contains_key(k));
+            re.word_days.retain(|w, _| freq.contains_key(w));
+            re.app_words.retain(|_, ws| {
+                ws.retain(|w, _| freq.contains_key(w));
+                !ws.is_empty()
+            });
+            let apps_ref = &re.app_words;
+            let w_ms_ref = &re.word_updated_ms;
+            let w_day_ref = &re.word_days;
+            re.app_word_updated_ms.retain(|app, ws| {
+                let Some(live_ws) = apps_ref.get(app) else {
+                    return false;
+                };
+                ws.retain(|w, ts| {
+                    if !live_ws.contains_key(w) || *ts <= 0 {
+                        return false;
+                    }
+                    // R26-17 + R27-13: Clamp child `app_word_updated_ms` strictly to FULL parent order
+                    // `record_order_key(p_ms, p_day)`:
+                    // - Untimestamped parent `(0, 0)`: drop child timestamp so child never outlives parent!
+                    // - Day-only parent `(D * 86_400_000, 0)`: clamp child ms to `D * 86_400_000 - 1` so
+                    //   exact midnight clears `D * 86_400_000` drop BOTH parent and child identically!
+                    // - Millisecond parent `(p_ms, 1)`: clamp child ms to `<= p_ms`!
+                    let p_ms = w_ms_ref.get(w).copied().unwrap_or(0);
+                    let p_day = w_day_ref.get(w).copied().unwrap_or(0);
+                    let parent_ord = crate::evolution::record_order_key(p_ms, p_day);
+                    if parent_ord == (0, 0) {
+                        return false;
+                    }
+                    let max_child_ms = if parent_ord.1 == 0 {
+                        parent_ord.0.saturating_sub(1)
+                    } else {
+                        parent_ord.0
+                    };
+                    if *ts > max_child_ms {
+                        *ts = max_child_ms;
+                    }
+                    *ts > 0
+                });
+                !ws.is_empty()
+            });
+            sides.push(SideState {
+                own_clear,
+                freq,
+                raw_bg,
+                evo: re,
+            });
+        }
+
+        // Step 2 (R24/R25/R26 Unified Total-Order Epoch-Reset CRDT): N-side clear-watermark filtering on RAW
+        // entries BEFORE alias collapse, app-key normalization, or phrase/demotion dedup!
+        if eff_clear > 0 {
+            for s in &mut sides {
+                let crossed_epoch = s.own_clear < eff_clear;
+                let w_ms_ref = &s.evo.word_updated_ms;
+                let w_day_ref = &s.evo.word_days;
+                s.freq.retain(|w, _| {
+                    let w_ms = w_ms_ref.get(w).copied().unwrap_or(0);
+                    let w_day = w_day_ref.get(w).copied().unwrap_or(0);
+                    crate::evolution::survives_clear_order(
+                        crate::evolution::record_order_key(w_ms, w_day),
+                        eff_clear,
+                    )
+                });
+                s.raw_bg.retain(|_, &mut (_, bg_ts, prev_ts)| {
+                    crate::evolution::survives_clear_order(
+                        crate::evolution::effective_record_order_key(bg_ts, 0, prev_ts),
+                        eff_clear,
+                    )
+                });
+                s.evo
+                    .word_updated_ms
+                    .retain(|k, ts| *ts >= eff_clear && s.freq.contains_key(k));
+                s.evo.word_days.retain(|w, _| s.freq.contains_key(w));
+                s.evo.phrases.retain(|_, list| {
+                    list.retain(|it| {
+                        crate::evolution::survives_clear_order(
+                            crate::evolution::effective_record_order_key(
+                                it.updated_at_ms,
+                                it.last_day,
+                                it.origin_ts_ms,
+                            ),
+                            eff_clear,
+                        )
+                    });
+                    !list.is_empty()
+                });
+                s.evo.demotions.retain(|_, list| {
+                    list.retain(|it| {
+                        crate::evolution::survives_clear_order(
+                            crate::evolution::entry_order_key(it.updated_at_ms, it.last_day),
+                            eff_clear,
+                        )
+                    });
+                    !list.is_empty()
+                });
+                s.evo.demotion_cleared_ms.retain(|_, words| {
+                    words.retain(|_, ts| *ts >= eff_clear);
+                    !words.is_empty()
+                });
+                // R24-02 + R24-04 + R25-07: Evaluate RAW `app_words` keys using exact RAW `app_word_updated_ms`
+                // BEFORE normalization so orphan case-alias timestamps can NEVER shield stale entries!
+                let freq_ref = &s.freq;
+                let app_ts_ref = &s.evo.app_word_updated_ms;
+                s.evo.app_words.retain(|raw_app, words| {
+                    words.retain(|w, _| {
+                        if !freq_ref.contains_key(w) {
+                            return false;
+                        }
+                        let a_ts = app_ts_ref
+                            .get(raw_app)
+                            .and_then(|m| m.get(w))
+                            .copied()
+                            .unwrap_or(0);
+                        if crossed_epoch {
+                            a_ts >= eff_clear
+                        } else {
+                            a_ts == 0 || a_ts >= eff_clear
+                        }
+                    });
+                    !words.is_empty()
+                });
+                let apps_ref = &s.evo.app_words;
+                s.evo.app_word_updated_ms.retain(|raw_app, words| {
+                    let Some(live_ws) = apps_ref.get(raw_app) else {
+                        return false;
+                    };
+                    words.retain(|w, ts| *ts >= eff_clear && live_ws.contains_key(w));
+                    !words.is_empty()
+                });
+                if crossed_epoch {
+                    for v in s.freq.values_mut() {
+                        *v = 1;
+                    }
+                    for (c, _, _) in s.raw_bg.values_mut() {
+                        *c = 1;
+                    }
+                    for ws in s.evo.app_words.values_mut() {
+                        for v in ws.values_mut() {
+                            *v = 1;
+                        }
+                    }
+                    for list in s.evo.phrases.values_mut() {
+                        for it in list.iter_mut() {
+                            it.count = 1;
+                        }
+                    }
+                    for list in s.evo.demotions.values_mut() {
+                        for it in list.iter_mut() {
+                            it.penalty = 1;
+                        }
+                    }
+                }
+                // R16-15 + R25-05: Epoch-isolated tombstones evaluated on the EXACT SAME total order!
+                let fg_ms_ref = &s.evo.forgotten_at_ms;
+                s.evo.forgotten_words.retain(|w, &mut d| {
+                    let fg_ms = fg_ms_ref
+                        .get(w)
+                        .copied()
+                        .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                        .unwrap_or(0);
+                    crate::evolution::survives_clear_order(
+                        crate::evolution::tombstone_order_key(d, fg_ms),
+                        eff_clear,
+                    )
+                });
+                let fg_ref = &s.evo.forgotten_words;
+                s.evo.forgotten_at_ms.retain(|w, _| fg_ref.contains_key(w));
+                s.evo.cleared_at_ms = eff_clear;
+            }
+        }
+
+        // Helper: apply `(fg, fg_ms, demotion_clr)` tombstones to ONE side's RAW tables using bound timestamps (`R26-18`)!
+        let apply_fg_to_raw_side = |s: &mut SideState,
+                                    fg: &std::collections::BTreeMap<String, u32>,
+                                    fg_ms: &std::collections::BTreeMap<String, i64>,
+                                    dclr: &std::collections::BTreeMap<
+                                        String,
+                                        std::collections::BTreeMap<String, i64>,
+                                    >| {
+            if fg.is_empty() && dclr.is_empty() {
+                return;
+            }
+            let fg_for = |w: &str| -> (u32, i64) {
+                let Some(&d) = fg.get(w) else {
+                    return (0, 0);
+                };
+                let ms = fg_ms
+                    .get(w)
+                    .copied()
+                    .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                    .unwrap_or(0);
+                (d, ms)
+            };
+            if !fg.is_empty() {
+                s.raw_bg.retain(|k, &mut (_, ts, prev_ts)| {
+                    let ord = crate::evolution::effective_record_order_key(ts, 0, prev_ts);
+                    let mut it = k.split('\t');
+                    match (it.next(), it.next(), it.next()) {
+                        (Some(_ns), Some(prev), Some(next)) => {
+                            let (pd, pm) = fg_for(prev);
+                            let (nd, nm) = fg_for(next);
+                            crate::evolution::survives_tombstone_order(ord, pd, pm)
+                                && crate::evolution::survives_tombstone_order(ord, nd, nm)
+                        }
+                        (Some(prev), Some(next), None) => {
+                            let (pd, pm) = fg_for(prev);
+                            let (nd, nm) = fg_for(next);
+                            crate::evolution::survives_tombstone_order(ord, pd, pm)
+                                && crate::evolution::survives_tombstone_order(ord, nd, nm)
+                        }
+                        _ => true,
+                    }
+                });
+            }
+            s.evo
+                .apply_external_tombstones_to_side_without_bigrams_full(fg, fg_ms, dclr, &mut s.freq);
+        };
+
+        let collect_merged_dclr = |sides_slice: &[SideState]| -> std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, i64>,
+        > {
+            let mut out: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, i64>,
+            > = std::collections::BTreeMap::new();
+            for s in sides_slice {
+                for (py, words) in &s.evo.demotion_cleared_ms {
+                    let dst = out.entry(py.clone()).or_default();
+                    for (w, &ts) in words {
+                        let slot = dst.entry(w.clone()).or_insert(0);
+                        if ts > *slot {
+                            *slot = ts;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // Helper (`R26-24` + `R27-16`): Per-Word & Per-Demotion Epoch-Reset — if side `s` had NOT observed
+        // a newer forget tombstone (`own_fg < eff_fg`) OR demotion-clear tombstone (`own_dclr < eff_dclr`),
+        // reset `s`'s surviving counts/penalties to `1` so pre-tombstone cumulative values NEVER leak!
+        let reset_unobserved_fg_counts = |s: &mut SideState,
+                                          fg: &std::collections::BTreeMap<String, u32>,
+                                          fg_ms: &std::collections::BTreeMap<String, i64>,
+                                          dclr: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, i64>,
+        >| {
+            if !fg.is_empty() {
+                let mut crossed_words: HashSet<&str> = HashSet::new();
+                for (w, &d) in fg {
+                    let fms = fg_ms
+                        .get(w)
+                        .copied()
+                        .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= d)
+                        .unwrap_or(0);
+                    let eff_ord = crate::evolution::tombstone_order_key(d, fms);
+                    let own_d = s.evo.forgotten_words.get(w).copied().unwrap_or(0);
+                    let own_ms = if own_d > 0 {
+                        s.evo
+                            .forgotten_at_ms
+                            .get(w)
+                            .copied()
+                            .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= own_d)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if crate::evolution::tombstone_order_key(own_d, own_ms) < eff_ord {
+                        crossed_words.insert(w.as_str());
+                    }
+                }
+                if !crossed_words.is_empty() {
+                    for &w in &crossed_words {
+                        if let Some(v) = s.freq.get_mut(w) {
+                            *v = 1;
+                        }
+                        for ws in s.evo.app_words.values_mut() {
+                            if let Some(v) = ws.get_mut(w) {
+                                *v = 1;
+                            }
+                        }
+                    }
+                    for list in s.evo.phrases.values_mut() {
+                        for it in list.iter_mut() {
+                            if crossed_words.contains(it.word.as_str()) {
+                                it.count = 1;
+                            }
+                        }
+                    }
+                    for list in s.evo.demotions.values_mut() {
+                        for it in list.iter_mut() {
+                            if crossed_words.contains(it.word.as_str()) {
+                                it.penalty = 1;
+                            }
+                        }
+                    }
+                    for (k, (c, _, _)) in s.raw_bg.iter_mut() {
+                        let mut it = k.split('\t');
+                        let touches = match (it.next(), it.next(), it.next()) {
+                            (Some(_ns), Some(prev), Some(next)) => {
+                                crossed_words.contains(prev) || crossed_words.contains(next)
+                            }
+                            (Some(prev), Some(next), None) => {
+                                crossed_words.contains(prev) || crossed_words.contains(next)
+                            }
+                            _ => false,
+                        };
+                        if touches {
+                            *c = 1;
+                        }
+                    }
+                }
+            }
+            if !dclr.is_empty() {
+                for (py, list) in s.evo.demotions.iter_mut() {
+                    let Some(eff_words) = dclr.get(py) else {
+                        continue;
+                    };
+                    let own_words = s.evo.demotion_cleared_ms.get(py);
+                    for it in list.iter_mut() {
+                        let eff_ts = eff_words.get(&it.word).copied().unwrap_or(0);
+                        if eff_ts <= 0 {
+                            continue;
+                        }
+                        let own_ts = own_words
+                            .and_then(|m| m.get(&it.word))
+                            .copied()
+                            .unwrap_or(0);
+                        if own_ts < eff_ts {
+                            it.penalty = 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Step 3: Per-side tombstone application BEFORE collapsing/deduping/merging counts
+        let mut manual_bumped_words: HashSet<String> = HashSet::new();
+        if let Some(inc_idx) = manual_restore_from_idx.filter(|&i| i < sides.len() && sides.len() > 1) {
+            let mut local_fg: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            let mut local_fg_ms: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            let mut local_dclr: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, i64>,
+            > = std::collections::BTreeMap::new();
+            for (idx, s) in sides.iter().enumerate() {
+                if idx == inc_idx {
+                    continue;
+                }
+                for (w, &d) in &s.evo.forgotten_words {
+                    let ms_opt = s.evo.forgotten_at_ms.get(w).copied();
+                    crate::evolution::merge_tombstone_entry(
+                        &mut local_fg,
+                        &mut local_fg_ms,
+                        w,
+                        d,
+                        ms_opt,
+                    );
+                }
+                for (py, words) in &s.evo.demotion_cleared_ms {
+                    let dst = local_dclr.entry(py.clone()).or_default();
+                    for (w, &ts) in words {
+                        let slot = dst.entry(w.clone()).or_insert(0);
+                        if ts > *slot {
+                            *slot = ts;
+                        }
+                    }
+                }
+            }
+            // R19-07: Apply `local_fg` to ALL local sides (`idx != inc_idx`) FIRST so stale forgotten local
+            // counts/bigrams are purged BEFORE restoring backup records!
+            if !local_fg.is_empty() || !local_dclr.is_empty() {
+                for (idx, s) in sides.iter_mut().enumerate() {
+                    if idx != inc_idx {
+                        apply_fg_to_raw_side(s, &local_fg, &local_fg_ms, &local_dclr);
+                    }
+                }
+            }
+            let inc_fg = sides[inc_idx].evo.forgotten_words.clone();
+            let inc_fg_ms = sides[inc_idx].evo.forgotten_at_ms.clone();
+            let inc_dclr = sides[inc_idx].evo.demotion_cleared_ms.clone();
+            if !inc_fg.is_empty() || !inc_dclr.is_empty() {
+                for s in &mut sides {
+                    apply_fg_to_raw_side(s, &inc_fg, &inc_fg_ms, &inc_dclr);
+                }
+            }
+            let restored_words: HashSet<String> = sides[inc_idx]
+                .freq
+                .keys()
+                .cloned()
+                .chain(
+                    sides[inc_idx]
+                        .evo
+                        .phrases
+                        .values()
+                        .flatten()
+                        .map(|it| it.word.clone()),
+                )
+                .collect();
+            // R27-12: BEFORE advancing restored words' bigram timestamps, filter `inc.raw_bg` against
+            // `local_fg` for ANY endpoint NOT explicitly present in `restored_words` using the bigram's
+            // ORIGINAL effective order, so restoring `甲` can NEVER revive a forgotten `乙` in `甲->乙`!
+            if !local_fg.is_empty() {
+                sides[inc_idx].raw_bg.retain(|bk, &mut (_, ts, prev_ts)| {
+                    let ord = crate::evolution::effective_record_order_key(ts, 0, prev_ts);
+                    let mut it = bk.split('\t');
+                    let (w1, w2) = match (it.next(), it.next(), it.next()) {
+                        (Some(_ns), Some(p), Some(n)) => (p, n),
+                        (Some(p), Some(n), None) => (p, n),
+                        _ => return true,
+                    };
+                    for ep in [w1, w2] {
+                        if !restored_words.contains(ep) {
+                            if let Some(&fd) = local_fg.get(ep) {
+                                let fms = local_fg_ms
+                                    .get(ep)
+                                    .copied()
+                                    .filter(|&t| t > 0 && ((t / 86_400_000) as u32) >= fd)
+                                    .unwrap_or(0);
+                                if !crate::evolution::survives_tombstone_order(ord, fd, fms) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                });
+            }
+            // R26-14: KEEP `local_fg` tombstones intact (so stale pre-forget copies on offline peers stay
+            // blocked forever!) while advancing every explicitly restored backup record strictly past
+            // `local_fg` AND recording `local_fg` as observed on `inc_idx` so restored counts stay intact!
+            for w in &restored_words {
+                if let Some(&fd) = local_fg.get(w) {
+                    let fms = local_fg_ms
+                        .get(w)
+                        .copied()
+                        .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= fd)
+                        .unwrap_or(0);
+                    let min_ts = crate::evolution::tombstone_order_key(fd, fms)
+                        .0
+                        .checked_add(1)
+                        .filter(|&v| v <= crate::evolution::MAX_VALID_EPOCH_MS)
+                        .ok_or_else(|| {
+                            "手动恢复词库时间戳已达上限，无法推进至原遗忘墓碑之后".to_string()
+                        })?;
+                    let min_day = ((min_ts / 86_400_000) as u32)
+                        .max(1)
+                        .min(crate::evolution::MAX_VALID_EPOCH_DAY);
+                    manual_bumped_words.insert(w.clone());
+                    let inc = &mut sides[inc_idx];
+                    crate::evolution::merge_tombstone_entry(
+                        &mut inc.evo.forgotten_words,
+                        &mut inc.evo.forgotten_at_ms,
+                        w,
+                        fd,
+                        if fms > 0 { Some(fms) } else { None },
+                    );
+                    if inc.freq.contains_key(w) {
+                        let slot = inc.evo.word_updated_ms.entry(w.clone()).or_insert(0);
+                        if min_ts > *slot {
+                            *slot = min_ts;
+                        }
+                        if crate::evolution::is_safe_cjk_word(w) {
+                            let dslot = inc.evo.word_days.entry(w.clone()).or_insert(0);
+                            if min_day > *dslot {
+                                *dslot = min_day;
+                            }
+                        }
+                    }
+                    for (app, ws) in &inc.evo.app_words {
+                        if ws.contains_key(w) {
+                            let slot = inc
+                                .evo
+                                .app_word_updated_ms
+                                .entry(app.clone())
+                                .or_default()
+                                .entry(w.clone())
+                                .or_insert(0);
+                            if min_ts > *slot {
+                                *slot = min_ts;
+                            }
+                        }
+                    }
+                    for list in inc.evo.phrases.values_mut() {
+                        for it in list.iter_mut() {
+                            if it.word == *w {
+                                if min_ts > it.updated_at_ms {
+                                    it.updated_at_ms = min_ts;
+                                }
+                                if min_day > it.last_day {
+                                    it.last_day = min_day;
+                                }
+                                if it.origin_ts_ms > 0 && min_ts > it.origin_ts_ms {
+                                    it.origin_ts_ms = min_ts;
+                                }
+                            }
+                        }
+                    }
+                    for list in inc.evo.demotions.values_mut() {
+                        for it in list.iter_mut() {
+                            if it.word == *w {
+                                if min_ts > it.updated_at_ms {
+                                    it.updated_at_ms = min_ts;
+                                }
+                                if min_day > it.last_day {
+                                    it.last_day = min_day;
+                                }
+                            }
+                        }
+                    }
+                    for (bk, (_, ts, prev_ts)) in inc.raw_bg.iter_mut() {
+                        let mut it = bk.split('\t');
+                        let touches = match (it.next(), it.next(), it.next()) {
+                            (Some(_ns), Some(prev), Some(next)) => prev == w || next == w,
+                            (Some(prev), Some(next), None) => prev == w || next == w,
+                            _ => false,
+                        };
+                        if touches {
+                            if min_ts > *ts {
+                                *ts = min_ts;
+                            }
+                            if *prev_ts > 0 && min_ts > *prev_ts {
+                                *prev_ts = min_ts;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rem_fg: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            let mut rem_fg_ms: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            for s in &sides {
+                for (w, &d) in &s.evo.forgotten_words {
+                    let ms_opt = s.evo.forgotten_at_ms.get(w).copied();
+                    crate::evolution::merge_tombstone_entry(
+                        &mut rem_fg,
+                        &mut rem_fg_ms,
+                        w,
+                        d,
+                        ms_opt,
+                    );
+                }
+            }
+            let mut merged_dclr = collect_merged_dclr(&sides);
+            // R28-15: Prune `merged_dclr` against final `rem_fg` BEFORE `reset_unobserved_fg_counts`
+            // so a dead demotion-clear killed by a newer forget tombstone NEVER triggers penalty reset!
+            if !rem_fg.is_empty() && !merged_dclr.is_empty() {
+                merged_dclr.retain(|_, words| {
+                    words.retain(|w, &mut ts| {
+                        let Some(&fd) = rem_fg.get(w) else {
+                            return true;
+                        };
+                        let fms = rem_fg_ms
+                            .get(w)
+                            .copied()
+                            .filter(|&t| t > 0 && ((t / 86_400_000) as u32) >= fd)
+                            .unwrap_or(0);
+                        crate::evolution::survives_tombstone_order((ts, 1u8), fd, fms)
+                    });
+                    !words.is_empty()
+                });
+            }
+            if !rem_fg.is_empty() || !merged_dclr.is_empty() {
+                for s in &mut sides {
+                    apply_fg_to_raw_side(s, &rem_fg, &rem_fg_ms, &merged_dclr);
+                    reset_unobserved_fg_counts(s, &rem_fg, &rem_fg_ms, &merged_dclr);
+                }
+            }
+        } else {
+            let mut merged_fg: std::collections::BTreeMap<String, u32> =
+                std::collections::BTreeMap::new();
+            let mut merged_fg_ms: std::collections::BTreeMap<String, i64> =
+                std::collections::BTreeMap::new();
+            for s in &sides {
+                for (w, &d) in &s.evo.forgotten_words {
+                    let ms_opt = s.evo.forgotten_at_ms.get(w).copied();
+                    crate::evolution::merge_tombstone_entry(
+                        &mut merged_fg,
+                        &mut merged_fg_ms,
+                        w,
+                        d,
+                        ms_opt,
+                    );
+                }
+            }
+            let mut merged_dclr = collect_merged_dclr(&sides);
+            // R28-15: Prune `merged_dclr` against final `merged_fg` BEFORE `reset_unobserved_fg_counts`!
+            if !merged_fg.is_empty() && !merged_dclr.is_empty() {
+                merged_dclr.retain(|_, words| {
+                    words.retain(|w, &mut ts| {
+                        let Some(&fd) = merged_fg.get(w) else {
+                            return true;
+                        };
+                        let fms = merged_fg_ms
+                            .get(w)
+                            .copied()
+                            .filter(|&t| t > 0 && ((t / 86_400_000) as u32) >= fd)
+                            .unwrap_or(0);
+                        crate::evolution::survives_tombstone_order((ts, 1u8), fd, fms)
+                    });
+                    !words.is_empty()
+                });
+            }
+            if !merged_fg.is_empty() || !merged_dclr.is_empty() {
+                for s in &mut sides {
+                    apply_fg_to_raw_side(s, &merged_fg, &merged_fg_ms, &merged_dclr);
+                    reset_unobserved_fg_counts(s, &merged_fg, &merged_fg_ms, &merged_dclr);
+                }
+            }
+        }
+
+        // Step 3b (R25-04/07/08/09 + R26-16/18): Epoch-reset-invariant Whole-Record LWW merge across ALL surviving sides!
+        // Always compare timestamp/order/origin fields BEFORE `count` so Epoch-Reset NEVER flips winners!
+        let mut out_f_rec: HashMap<String, (u32, i64, u32)> = HashMap::new();
+        let mut out_b_rec: HashMap<String, (u32, i64, i64)> = HashMap::new();
+        let mut out_e = crate::evolution::UserEvolutionData::new();
+        out_e.cleared_at_ms = eff_clear;
+        let mut raw_surviving_phrases: Vec<(String, crate::evolution::LearnedPhrase)> = Vec::new();
+
+        for mut s in sides {
+            for (py, list) in std::mem::take(&mut s.evo.phrases) {
+                for it in list {
+                    raw_surviving_phrases.push((py.clone(), it));
+                }
+            }
+            // Collapse surviving raw bigram aliases within side `s` using bound `(c, ts, prev_ts)` (`R26-18`)!
+            let mut side_bg_rec: HashMap<String, (u32, i64, i64)> = HashMap::new();
+            for (raw_k, &(raw_v, ts, prev_ts)) in &s.raw_bg {
+                if raw_v == 0 {
+                    continue;
+                }
+                if let Some(nk) = crate::evolution::normalize_bigram_key(raw_k) {
+                    let c = raw_v.min(50_000);
+                    let cand_key = (
+                        crate::evolution::effective_record_order_key(ts, 0, prev_ts),
+                        ts,
+                        crate::evolution::rank_origin_ts(prev_ts),
+                        c,
+                    );
+                    match side_bg_rec.get_mut(&nk) {
+                        Some(cur) => {
+                            let cur_key = (
+                                crate::evolution::effective_record_order_key(cur.1, 0, cur.2),
+                                cur.1,
+                                crate::evolution::rank_origin_ts(cur.2),
+                                cur.0,
+                            );
+                            if cand_key > cur_key {
+                                *cur = (c, ts, prev_ts);
+                            }
+                        }
+                        None => {
+                            side_bg_rec.insert(nk, (c, ts, prev_ts));
+                        }
+                    }
+                }
+            }
+            for (nk, (c, ts, prev_ts)) in side_bg_rec {
+                let cand_key = (
+                    crate::evolution::effective_record_order_key(ts, 0, prev_ts),
+                    ts,
+                    crate::evolution::rank_origin_ts(prev_ts),
+                    c,
+                );
+                match out_b_rec.get_mut(&nk) {
+                    Some(cur) => {
+                        let cur_key = (
+                            crate::evolution::effective_record_order_key(cur.1, 0, cur.2),
+                            cur.1,
+                            crate::evolution::rank_origin_ts(cur.2),
+                            cur.0,
+                        );
+                        if cand_key > cur_key {
+                            *cur = (c, ts, prev_ts);
+                        }
+                    }
+                    None => {
+                        out_b_rec.insert(nk, (c, ts, prev_ts));
+                    }
+                }
+            }
+            for (k, v) in &s.freq {
+                if *v == 0 || !crate::evolution::is_safe_user_freq_key(k) {
+                    continue;
+                }
+                let c = (*v).min(50_000);
+                let ts = s.evo.word_updated_ms.get(k).copied().unwrap_or(0).max(0);
+                let day = s.evo.word_days.get(k).copied().unwrap_or(0);
+                let cand_key = (crate::evolution::record_order_key(ts, day), ts, day, c);
+                match out_f_rec.get_mut(k) {
+                    Some(cur) => {
+                        let cur_key = (
+                            crate::evolution::record_order_key(cur.1, cur.2),
+                            cur.1,
+                            cur.2,
+                            cur.0,
+                        );
+                        if cand_key > cur_key {
+                            *cur = (c, ts, day);
+                        }
+                    }
+                    None => {
+                        out_f_rec.insert(k.clone(), (c, ts, day));
+                    }
+                }
+            }
+            // Clear word/bigram timestamp maps before merging remaining evolution tables
+            // (`demotions`, `demotion_cleared_ms`, `app_words`+`app_word_updated_ms`, `forgotten_*`)
+            // so `out_f_rec` & `out_b_rec` remain the sole Whole-Record LWW authority for words/bigrams!
+            s.evo.word_updated_ms.clear();
+            s.evo.word_days.clear();
+            s.evo.bigram_updated_ms.clear();
+            s.evo.bigram_prev_ts_ms.clear();
+            s.evo.dedup_and_normalize_keys_unbounded();
+            let _ = out_e.merge_from_unbounded(&s.evo);
+        }
+
+        let mut out_f: HashMap<String, u32> = HashMap::with_capacity(out_f_rec.len());
+        for (k, (c, ts, day)) in out_f_rec {
+            out_f.insert(k.clone(), c);
+            if ts > 0 {
+                out_e.word_updated_ms.insert(k.clone(), ts);
+            }
+            if day > 0 && crate::evolution::is_safe_cjk_word(&k) {
+                out_e.word_days.insert(k, day);
+            }
+        }
+        let mut out_b: HashMap<String, u32> = HashMap::with_capacity(out_b_rec.len());
+        for (nk, (c, ts, prev_ts)) in out_b_rec {
+            out_b.insert(nk.clone(), c);
+            if ts > 0 {
+                out_e.bigram_updated_ms.insert(nk.clone(), ts);
+            }
+            if prev_ts > 0 {
+                out_e.bigram_prev_ts_ms.insert(nk, prev_ts);
+            }
+        }
+
+        // Step 4 (`R18-04..R18-09` + `R19-03..R19-05` + `R24-06/08` + `R25-05/08/09` + `R26-19`): Fixed-point convergence loop!
+        let rebuild_phrases_from_raw = |raw: &[(String, crate::evolution::LearnedPhrase)],
+                                        e: &mut crate::evolution::UserEvolutionData| {
+            let mut grouped: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, crate::evolution::LearnedPhrase>,
+            > = std::collections::BTreeMap::new();
+            for (py, it) in raw {
+                let ord = crate::evolution::effective_record_order_key(
+                    it.updated_at_ms,
+                    it.last_day,
+                    it.origin_ts_ms,
+                );
+                if eff_clear > 0 && !crate::evolution::survives_clear_order(ord, eff_clear) {
+                    continue;
+                }
+                if let Some(&fd) = e.forgotten_words.get(&it.word) {
+                    let fms = e
+                        .forgotten_at_ms
+                        .get(&it.word)
+                        .copied()
+                        .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= fd)
+                        .unwrap_or(0);
+                    if !crate::evolution::survives_tombstone_order(ord, fd, fms) {
+                        continue;
+                    }
+                }
+                let mut cand = it.clone();
+                cand.count = cand.count.min(50_000);
+                cand.updated_at_ms = cand.updated_at_ms.max(0);
+                cand.origin_ts_ms = cand.origin_ts_ms.max(0);
+                let by_word = grouped.entry(py.clone()).or_default();
+                match by_word.get_mut(&cand.word) {
+                    Some(cur) => {
+                        if crate::evolution::phrase_lww_key(&cand)
+                            > crate::evolution::phrase_lww_key(cur)
+                        {
+                            *cur = cand;
+                        }
+                    }
+                    None => {
+                        by_word.insert(cand.word.clone(), cand);
+                    }
+                }
+            }
+            e.phrases.clear();
+            for (py, by_word) in grouped {
+                let mut list: Vec<crate::evolution::LearnedPhrase> =
+                    by_word.into_values().collect();
+                list.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| b.last_day.cmp(&a.last_day))
+                        .then_with(|| a.word.cmp(&b.word))
+                });
+                // R26-19: Keep all surviving candidates in CRDT state (Top-4 applied at candidate query!)
+                if !list.is_empty() {
+                    e.phrases.insert(py, list);
+                }
+            }
+        };
+
+        let prune_dependents = |e: &mut crate::evolution::UserEvolutionData,
+                                f: &HashMap<String, u32>,
+                                b: &HashMap<String, u32>| {
+            e.word_updated_ms.retain(|k, _| f.contains_key(k));
+            e.bigram_updated_ms.retain(|k, _| b.contains_key(k));
+            e.bigram_prev_ts_ms.retain(|k, _| b.contains_key(k));
+            // R20-06 + R21-11 + R24-04 + R25-09: Prune orphan `word_days`, `app_words`, and
+            // `app_word_updated_ms` strictly against surviving `f` (preserving legacy day-only `word_days`!).
+            e.word_days.retain(|w, _| f.contains_key(w));
+            e.app_words.retain(|_, ws| {
+                ws.retain(|w, _| f.contains_key(w));
+                !ws.is_empty()
+            });
+            let apps_ref = &e.app_words;
+            e.app_word_updated_ms.retain(|app, ws| {
+                let Some(live_ws) = apps_ref.get(app) else {
+                    return false;
+                };
+                ws.retain(|w, _| live_ws.contains_key(w));
+                !ws.is_empty()
+            });
+            rebuild_phrases_from_raw(&raw_surviving_phrases, e);
+        };
+
+        let build_protected_wd = |f: &HashMap<String, u32>,
+                                  e: &crate::evolution::UserEvolutionData|
+         -> HashSet<String> {
+            // R19-04: Protect EVERY surviving word's `word_days` whenever `word_days[w]` is strictly newer
+            // than `word_updated_ms[w] / 86_400_000` (whether `word_updated_ms` is 0 or an older day!), so
+            // 512 KiB trimming can NEVER strip a tombstone-shielding `word_days` entry and break idempotency!
+            f.keys()
+                .filter(|w| {
+                    let ms_day = (e.word_updated_ms.get(*w).copied().unwrap_or(0).max(0)
+                        / 86_400_000) as u32;
+                    e.word_days.get(*w).copied().is_some_and(|wd| wd > ms_day)
+                })
+                .cloned()
+                .collect()
+        };
+
+        for _fp_iter in 0..16 {
+            let _ = Self::bound_user_freq_and_bigrams(&mut out_f, &mut out_b)
+                .map_err(|e| format!("裁剪同步词频/二元组数据失败: {e}"))?;
+            out_e.cleared_at_ms = eff_clear;
+            out_e.apply_tombstones_to_maps(&mut out_f, &mut out_b);
+            prune_dependents(&mut out_e, &out_f, &out_b);
+            out_e.bound_limits();
+
+            let mut protected_wd = build_protected_wd(&out_f, &out_e);
+            let mut evo_bytes_opt = out_e
+                .try_bound_json_preserving_timestamps_ex(&protected_wd)
+                .map_err(|e| format!("裁剪自进化数据失败: {e}"))?;
+            // R19-05: Monotonic shrink until 512 KiB budget fits OR both maps reach 0 (always <= 32 steps!).
+            while evo_bytes_opt.is_none() && (!out_f.is_empty() || !out_b.is_empty()) {
+                if !out_f.is_empty() {
+                    let target = ((out_f.len() * 3) / 4).min(out_f.len().saturating_sub(1));
+                    let mut pairs: Vec<(String, u32)> = out_f.drain().collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    pairs.truncate(target);
+                    out_f = pairs.into_iter().collect();
+                }
+                if !out_b.is_empty() {
+                    let target = ((out_b.len() * 3) / 4).min(out_b.len().saturating_sub(1));
+                    let mut pairs: Vec<(String, u32)> = out_b.drain().collect();
+                    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    pairs.truncate(target);
+                    out_b = pairs.into_iter().collect();
+                }
+                out_e.word_days.retain(|w, _| out_f.contains_key(w));
+                prune_dependents(&mut out_e, &out_f, &out_b);
+                protected_wd = build_protected_wd(&out_f, &out_e);
+                evo_bytes_opt = out_e
+                    .try_bound_json_preserving_timestamps_ex(&protected_wd)
+                    .map_err(|e| format!("裁剪自进化数据失败: {e}"))?;
+            }
+            let Some(eb) = evo_bytes_opt else {
+                return Err(format!(
+                    "自进化遗忘墓碑（forgotten_words={}）超过 512 KiB 上限，已中止提交以防丢弃墓碑",
+                    out_e.forgotten_words.len()
+                ));
+            };
+            // R20-05 + R26-14: If a backup-restored word whose timestamp was artificially bumped past
+            // `local_fg` was evicted by capacity/512 KiB caps, purge its artificially bumped dependent
+            // records (`out_b`, `app_words`, `demotions`) so an un-restored forgotten word leaves no orphan!
+            if !manual_bumped_words.is_empty() {
+                let mut evicted_bumped: HashSet<String> = HashSet::new();
+                for w in &manual_bumped_words {
+                    let survived_in_freq = out_f.contains_key(w);
+                    let survived_in_phrases = out_e
+                        .phrases
+                        .values()
+                        .any(|list| list.iter().any(|p| p.word == *w));
+                    if !survived_in_freq && !survived_in_phrases {
+                        evicted_bumped.insert(w.clone());
+                    }
+                }
+                if !evicted_bumped.is_empty() {
+                    for w in &evicted_bumped {
+                        manual_bumped_words.remove(w);
+                    }
+                    let mut dropped_any = false;
+                    let b_before = out_b.len();
+                    out_b.retain(|k, _| {
+                        let mut it = k.split('\t');
+                        let touches = match (it.next(), it.next(), it.next()) {
+                            (Some(_ns), Some(prev), Some(next)) => {
+                                evicted_bumped.contains(prev) || evicted_bumped.contains(next)
+                            }
+                            (Some(prev), Some(next), None) => {
+                                evicted_bumped.contains(prev) || evicted_bumped.contains(next)
+                            }
+                            _ => false,
+                        };
+                        !touches
+                    });
+                    if out_b.len() != b_before {
+                        out_e.bigram_updated_ms.retain(|k, _| out_b.contains_key(k));
+                        out_e.bigram_prev_ts_ms.retain(|k, _| out_b.contains_key(k));
+                        dropped_any = true;
+                    }
+                    for ws in out_e.app_words.values_mut() {
+                        let before = ws.len();
+                        ws.retain(|w, _| !evicted_bumped.contains(w));
+                        if ws.len() != before {
+                            dropped_any = true;
+                        }
+                    }
+                    out_e.app_words.retain(|_, ws| !ws.is_empty());
+                    let apps_ref = &out_e.app_words;
+                    out_e.app_word_updated_ms.retain(|app, ws| {
+                        let Some(live_ws) = apps_ref.get(app) else {
+                            return false;
+                        };
+                        ws.retain(|w, _| live_ws.contains_key(w));
+                        !ws.is_empty()
+                    });
+                    for list in out_e.demotions.values_mut() {
+                        let before = list.len();
+                        list.retain(|d| !evicted_bumped.contains(&d.word));
+                        if list.len() != before {
+                            dropped_any = true;
+                        }
+                    }
+                    out_e.demotions.retain(|_, list| !list.is_empty());
+                    if dropped_any {
+                        continue;
+                    }
+                }
+            }
+            // R19-04: Verify post-trim tombstone idempotency before returning!
+            if !out_e.forgotten_words.is_empty() {
+                let mut check_f = out_f.clone();
+                let mut check_b = out_b.clone();
+                let mut check_e = out_e.clone();
+                check_e.apply_tombstones_to_maps(&mut check_f, &mut check_b);
+                if check_f != out_f || check_b != out_b || check_e != out_e {
+                    out_f = check_f;
+                    out_b = check_b;
+                    out_e = check_e;
+                    continue;
+                }
+            }
+            // R20-05: ALWAYS serialize final `(fb, bb)` AFTER tombstone filtering & budget shrink so returned
+            // bytes NEVER contain tombstoned words or bigrams!
+            let (fb, bb) = Self::bound_user_freq_and_bigrams(&mut out_f, &mut out_b)
+                .map_err(|e| format!("序列化最终词频/二元组失败: {e}"))?;
+            return Ok((out_f, out_b, out_e, fb, bb, eb));
+        }
+
+        Err("三表联合裁剪与墓碑固定点收敛超限，已中止提交".into())
+    }
+
+    pub fn reconcile_userdb_triplets_many(
+        raw_sides: Vec<(
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        )>,
+        manual_restore_from_idx: Option<usize>,
+    ) -> (HashMap<String, u32>, HashMap<String, u32>, crate::evolution::UserEvolutionData) {
+        match Self::reconcile_and_prepare_userdb_triplets_many(raw_sides, manual_restore_from_idx) {
+            Ok((f, b, e, _, _, _)) => (f, b, e),
+            Err(_) => (HashMap::new(), HashMap::new(), crate::evolution::UserEvolutionData::new()),
+        }
+    }
+
+    pub fn reconcile_userdb_triplets(
+        af_raw: HashMap<String, u32>,
+        ab_raw: HashMap<String, u32>,
+        ae: crate::evolution::UserEvolutionData,
+        bf_raw: HashMap<String, u32>,
+        bb_raw: HashMap<String, u32>,
+        be: crate::evolution::UserEvolutionData,
+        is_manual_restore: bool,
+    ) -> (HashMap<String, u32>, HashMap<String, u32>, crate::evolution::UserEvolutionData) {
+        Self::reconcile_userdb_triplets_many(
+            vec![(af_raw, ab_raw, ae), (bf_raw, bb_raw, be)],
+            if is_manual_restore { Some(1) } else { None },
+        )
+    }
+
+    /// R16-19 + R17-02..05 + R18-15: Reconcile legacy server-sync `user_freq` snapshot strictly INSIDE
+    /// `with_settings_lock`, pruning dependent `evolution` timestamps/metadata on capacity eviction and returning
+    /// ALL 3 reconciled tables + serialized bytes + per-file change flags for transactional persistence!
+    pub fn reconcile_legacy_sync_user_freq_in_lock(
+        &mut self,
+        data_dir: &Path,
+        profile_dir: &Path,
+        preflight_cleared_ms: i64,
+        remote_b64: &str,
+        remote_ts_ms: i64,
+    ) -> Result<
+        (
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            bool,
+            bool,
+            bool,
+        ),
+        String,
+    > {
+        crate::recover_e2ee_tx_journal_in_lock(data_dir)?;
+        self.drain_and_flush_userdb_for_tx()
+            .map_err(|e| format!("提交前同步本地增量词库失败: {e}"))?;
+
+        let (raw_df, raw_db, raw_de, disk_mtime, _disk_fp) =
+            Self::load_userdb_triplet_strict_raw(profile_dir)
+                .map_err(|e| format!("读取本地最新词库失败: {e}"))?;
+        let (_, _, disk_evo) =
+            Self::try_sanitize_standalone_disk_triplet(raw_df.clone(), raw_db.clone(), raw_de.clone())?;
+        if disk_evo.cleared_at_ms > preflight_cleared_ms {
+            return Err("CANCELLED:同步期间本地词库已被清空，已取消旧词频提交".into());
+        }
+
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(remote_b64.trim())
+            .map_err(|e| format!("解码同步词频失败: {e}"))?;
+        if raw.len() as u64 > MAX_USER_FREQ_FILE_BYTES {
+            return Err("同步词频体积超过 512 KiB 上限".into());
+        }
+        let raw_str = std::str::from_utf8(&raw)
+            .map_err(|e| format!("解析同步词频 UTF-8 失败: {e}"))?;
+        crate::evolution::validate_json_root_object_no_dup_keys(raw_str)
+            .map_err(|e| format!("同步词频 JSON 结构非法或存在重复键: {e}"))?;
+        let remote: HashMap<String, u32> =
+            serde_json::from_str(raw_str).map_err(|e| format!("解析同步词频 JSON 失败: {e}"))?;
+
+        // R20-07: Pass remote legacy `user_freq` as an INDEPENDENT untimestamped second side into
+        // `reconcile_and_prepare_userdb_triplets_many` so remote words NEVER borrow local orphan timestamps
+        // or `word_days` across `cleared_at_ms` or `forgotten_words`!
+        let allow_remote_merge = disk_evo.cleared_at_ms <= 0;
+        let sides = if allow_remote_merge {
+            vec![
+                (raw_df.clone(), raw_db.clone(), raw_de.clone()),
+                (remote, HashMap::new(), crate::evolution::UserEvolutionData::new()),
+            ]
+        } else {
+            vec![(raw_df.clone(), raw_db.clone(), raw_de.clone())]
+        };
+        let (final_f, final_b, final_e, f_bytes, b_bytes, e_bytes) =
+            Self::reconcile_and_prepare_userdb_triplets_many(sides, None)?;
+        // R19-12: Compare final reconciled tables against RAW on-disk files so cleaning any
+        // on-disk orphan timestamp or unnormalized entry marks `*_changed = true` and persists!
+        let f_changed = final_f != raw_df;
+        let b_changed = final_b != raw_db;
+        let e_changed = final_e != raw_de;
+        let next_ts = disk_mtime.max(final_e.cleared_at_ms).max(if allow_remote_merge {
+            remote_ts_ms.clamp(0, crate::evolution::MAX_VALID_EPOCH_MS)
+        } else {
+            0
+        });
+        Ok((
+            final_f, final_b, final_e, next_ts, f_bytes, b_bytes, e_bytes, f_changed, b_changed,
+            e_changed,
+        ))
+    }
+
+    /// R2-21: Strictly verify that all 3 persisted userdb JSON files are either NotFound or valid <= 512 KiB JSON
+    /// so E2EE sync NEVER overwrites a corrupted file on disk using lenient empty in-memory maps!
+    pub fn verify_userdb_files_strict(&self) -> Result<(), String> {
+        let check_map = |path: &Path, label: &str| -> Result<(), String> {
+            match std::fs::metadata(path) {
+                Ok(meta) => {
+                    if meta.len() > MAX_USER_FREQ_FILE_BYTES {
+                        return Err(format!("{label} 超过 512 KiB 上限，已中止同步以保护原文件"));
+                    }
+                    let raw = std::fs::read_to_string(path)
+                        .map_err(|e| format!("读取 {label} 失败: {e}"))?;
+                    crate::evolution::validate_json_root_object_no_dup_keys(&raw)
+                        .map_err(|e| format!("{label} 格式异常或存在重复键，已中止同步以保护原文件: {e}"))?;
+                    let _: HashMap<String, u32> = serde_json::from_str(&raw)
+                        .map_err(|e| format!("{label} 格式损坏，已中止同步以保护原文件: {e}"))?;
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("访问 {label} 失败: {e}")),
+            }
+        };
+        check_map(&self.user_freq_path, "builtin_user_freq.json")?;
+        check_map(&self.user_bigrams_path, "builtin_user_bigrams.json")?;
+        crate::evolution::UserEvolutionData::load_strict(&self.evolution_path)
+            .map_err(|e| format!("builtin_user_evolution.json 校验失败，已中止同步以保护原文件: {e}"))?;
+        Ok(())
+    }
+
+    /// PERF01: Enforce entry caps (4000 freq / 1500 bigrams) AND 512 KiB serialized JSON byte cap
+    /// deterministically before encrypting or writing to disk so persisted files NEVER exceed loader limits.
+    pub fn bound_user_freq_and_bigrams(
+        user_freq: &mut HashMap<String, u32>,
+        user_bigrams: &mut HashMap<String, u32>,
+    ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        let to_io = |e: serde_json::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        // R13-04: Enforce `is_valid_learnable_key` (rejecting ALL control characters including `\u{0001}`!)
+        // alongside `!is_sensitive_forget_input` across every user_freq sanitization & bounding entry point!
+        user_freq.retain(|k, v| {
+            crate::evolution::is_valid_learnable_key(k)
+                && *v > 0
+                && !crate::evolution::is_sensitive_forget_input(k)
+        });
+        for v in user_freq.values_mut() {
+            if *v > 50_000 {
+                *v = 50_000;
+            }
+        }
+        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = user_freq.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_FREQ_ENTRIES);
+            *user_freq = pairs.into_iter().collect();
+        }
+
+        *user_bigrams = Self::normalize_user_bigrams_map(std::mem::take(user_bigrams));
+        for v in user_bigrams.values_mut() {
+            if *v > 50_000 {
+                *v = 50_000;
+            }
+        }
+        if user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
+            let mut pairs: Vec<(String, u32)> = user_bigrams.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(MAX_USER_BIGRAM_ENTRIES);
+            *user_bigrams = pairs.into_iter().collect();
+        }
+
+        // R11-11: Always serialize via sorted `BTreeMap` so identical userdb maps produce 100% deterministic
+        // byte sequences across invocations (preventing false byte-diff writes in Swift/iOS sync!).
+        let to_deterministic_json = |map: &HashMap<String, u32>| -> std::io::Result<Vec<u8>> {
+            let ordered: std::collections::BTreeMap<&str, u32> =
+                map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            serde_json::to_vec(&ordered).map_err(to_io)
+        };
+
+        let limit = MAX_USER_FREQ_FILE_BYTES as usize;
+        let mut freq_bytes = to_deterministic_json(user_freq)?;
+        for _ in 0..16 {
+            if freq_bytes.len() <= limit || user_freq.is_empty() {
+                break;
+            }
+            let target = ((user_freq.len() * 3) / 4).min(user_freq.len().saturating_sub(1));
+            let mut pairs: Vec<(String, u32)> = user_freq.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(target);
+            *user_freq = pairs.into_iter().collect();
+            freq_bytes = to_deterministic_json(user_freq)?;
+        }
+        if freq_bytes.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("user_freq JSON ({} B) exceeds {} B limit", freq_bytes.len(), limit),
+            ));
+        }
+
+        let mut bg_bytes = to_deterministic_json(user_bigrams)?;
+        for _ in 0..16 {
+            if bg_bytes.len() <= limit || user_bigrams.is_empty() {
+                break;
+            }
+            let target = ((user_bigrams.len() * 3) / 4).min(user_bigrams.len().saturating_sub(1));
+            let mut pairs: Vec<(String, u32)> = user_bigrams.drain().collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(target);
+            *user_bigrams = pairs.into_iter().collect();
+            bg_bytes = to_deterministic_json(user_bigrams)?;
+        }
+        if bg_bytes.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("user_bigrams JSON ({} B) exceeds {} B limit", bg_bytes.len(), limit),
+            ));
+        }
+        Ok((freq_bytes, bg_bytes))
+    }
+
+    /// SYNC05 + PERF01 + R17-08: Prepare sanitized, jointly-bounded 3-table userdb maps and serialized
+    /// payloads WITHOUT mutating `self` — NEVER dropping timestamps of surviving `freq`/`bigrams` entries!
+    /// If `evolution` still exceeds 512 KiB after clearing non-timestamp tables, jointly shrinks lowest-count
+    /// `freq`/`bigrams` alongside their timestamps so 100% of serialized counts retain their timestamps on reload!
+    pub fn prepare_e2ee_userdb_commit(
+        freq: HashMap<String, u32>,
+        bigrams: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) -> Result<
+        (
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        String,
+    > {
+        Self::reconcile_and_prepare_userdb_triplets_many(vec![(freq, bigrams, evo)], None)
+    }
+
+    /// SYNC05 + R3-10: Commit already-persisted userdb state into in-memory engine tables.
+    /// When remote clear watermark advances, ALSO reset volatile learning/context session state so
+    /// pre-clear committed words cannot form new post-clear bigrams!
+    /// R5-12 + R6-18: If any newly received tombstone forgets `last_committed_word`, `prev_commit_word`,
+    /// `partial_text`, `last_commit_trace`, `pending_retype`, or a word appearing in `recent_context` /
+    /// `editor_context`, clear ALL active learning context & volatile evolution state so the next commit
+    /// can NEVER synthesize a phrase or bigram containing a remotely forgotten word!
+    /// R5-12 + R6-18 + R26-25: Compare full `(forgotten_words, forgotten_at_ms)` via `tombstone_order_key`
+    /// so a same-day second forget with a newer `forgotten_at_ms` ALWAYS resets volatile context!
+    fn clear_learning_context_if_forgotten(
+        &mut self,
+        prev_forgotten: &std::collections::BTreeMap<String, u32>,
+        prev_forgotten_ms: &std::collections::BTreeMap<String, i64>,
+    ) {
+        let mut new_or_updated = false;
+        let last_simp = to_simplified_lookup_key(&self.last_committed_word);
+        let prev_cw_simp = to_simplified_lookup_key(&self.prev_commit_word);
+        let partial_simp = to_simplified_lookup_key(&self.partial_text);
+        let recent_simp = to_simplified_lookup_key(&self.recent_context);
+        let editor_simp = to_simplified_lookup_key(&self.editor_context);
+        for (w, &day) in &self.evolution.forgotten_words {
+            let new_ms = self
+                .evolution
+                .forgotten_at_ms
+                .get(w)
+                .copied()
+                .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= day)
+                .unwrap_or(0);
+            let old_day = prev_forgotten.get(w).copied().unwrap_or(0);
+            let old_ms = if old_day > 0 {
+                prev_forgotten_ms
+                    .get(w)
+                    .copied()
+                    .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= old_day)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if crate::evolution::tombstone_order_key(day, new_ms)
+                <= crate::evolution::tombstone_order_key(old_day, old_ms)
+            {
+                continue;
+            }
+            let ws = w.as_str();
+            if (!self.last_committed_word.is_empty()
+                && (self.last_committed_word == ws || last_simp == ws))
+                || (!self.prev_commit_word.is_empty()
+                    && (self.prev_commit_word == ws || prev_cw_simp == ws))
+                || (!self.partial_text.is_empty()
+                    && (self.partial_text.contains(ws) || partial_simp.contains(ws)))
+                || (!self.recent_context.is_empty()
+                    && (self.recent_context.contains(ws) || recent_simp.contains(ws)))
+                || (!self.editor_context.is_empty()
+                    && (self.editor_context.contains(ws) || editor_simp.contains(ws)))
+                || self.last_commit_trace.as_ref().is_some_and(|t| {
+                    t.word_simp == ws || to_simplified_lookup_key(&t.word_simp) == ws
+                })
+                || self.pending_retype.as_ref().is_some_and(|(_, pw, _)| {
+                    pw == ws || to_simplified_lookup_key(pw) == ws
+                })
+            {
+                new_or_updated = true;
+                break;
+            }
+        }
+        if new_or_updated {
+            self.last_committed_word.clear();
+            self.last_committed_ms = 0;
+            self.recent_context.clear();
+            self.editor_context.clear();
+            self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
+        }
+    }
+
+    fn reset_clean_userdb_tracking(&mut self) {
+        self.base_cleared_at_ms = self.evolution.cleared_at_ms;
+        self.clear_pending_ops_clean();
+        self.dirty_freq = false;
+        self.pending_freq_writes = 0;
+        self.dirty_bigrams = false;
+        self.async_bigrams_pending = false;
         self.async_bigrams_seq = 0;
-        self.dirty_evolution = true;
-        self.async_evolution_pending = true;
+        self.dirty_evolution = false;
+        self.async_evolution_pending = false;
         self.async_evolution_seq = 0;
-        self.last_committed_word.clear();
-        self.recent_context.clear();
-        self.editor_context.clear();
-        self.last_committed_learnable = false;
-        self.reset_volatile_evolution_session();
-        self.flush_user_freq()
+    }
+
+    pub fn commit_e2ee_userdb_memory(
+        &mut self,
+        freq: HashMap<String, u32>,
+        bigrams: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) {
+        let clear_advanced = evo.cleared_at_ms > self.evolution.cleared_at_ms;
+        let prev_forgotten = self.evolution.forgotten_words.clone();
+        let prev_forgotten_ms = self.evolution.forgotten_at_ms.clone();
+        self.user_freq = freq;
+        self.user_bigrams = bigrams;
+        self.evolution = evo;
+        self.reset_clean_userdb_tracking();
+        if clear_advanced {
+            self.last_committed_word.clear();
+            self.last_committed_ms = 0;
+            self.recent_context.clear();
+            self.editor_context.clear();
+            self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
+        } else {
+            self.clear_learning_context_if_forgotten(&prev_forgotten, &prev_forgotten_ms);
+        }
+    }
+
+    pub(crate) fn drain_async_userdb_flushes_in_lock(&self) -> Result<(), String> {
+        drain_async_user_freq_flushes_for_paths(&[
+            self.user_freq_path.as_path(),
+            self.user_bigrams_path.as_path(),
+            self.evolution_path.as_path(),
+        ])
+        .map_err(|e| format!("排空异步词频刷盘队列失败: {e}"))
+    }
+
+    pub(crate) fn refresh_disk_userdb_fp_in_lock(&mut self) {
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let fp = compute_userdb_disk_fingerprint_for_dir(&pdir).ok();
+        let mut state = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+        state.barrier_gen.insert(self.user_freq_path.clone(), seq);
+        state.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+        state.barrier_gen.insert(self.evolution_path.clone(), seq);
+        state.persisted_gen.remove(&self.user_freq_path);
+        state.persisted_gen.remove(&self.user_bigrams_path);
+        state.persisted_gen.remove(&self.evolution_path);
+        state.persisted_profile_fp.remove(&pdir);
+        state.cas_conflict_engine.remove(&(pdir, self.engine_id));
+        drop(state);
+        self.last_disk_userdb_fp = fp;
+        self.async_batch_seq = 0;
+    }
+
+    /// SYNC05 + R6-13 + R6-14 + R28-07 + R29-08 + R29-10 + R30-09 + R30-10: Public `apply_e2ee_merged_user_data`
+    /// acquires `settings.lock`, verifies live `profile_marker` & absence of `profile_switch.journal`,
+    /// recovers any journal, drains queued async flushes FIRST, reads live raw disk userdb, folds ANY
+    /// un-flushed local dirty memory (with tombstone/clear-filtered pending_ops replay!) together with
+    /// `(live_disk, incoming)`, and commits journaled!
+    pub fn apply_e2ee_merged_user_data(
+        &mut self,
+        freq: HashMap<String, u32>,
+        bigrams: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) -> Result<(usize, usize), String> {
+        let j_dir = self.journal_data_dir();
+        crate::settings::with_settings_lock(&j_dir, || {
+            if has_profile_switch_journal_for_dir(&j_dir) {
+                return Err("检测到未完成的账号配置切换事务，已中止旧词库同步写入".into());
+            }
+            let live_marker = crate::read_active_profile_marker(&j_dir)?;
+            if live_marker != self.profile_marker {
+                return Err("磁盘账号配置标记已切换，已中止旧词库同步写入".into());
+            }
+            crate::recover_e2ee_tx_journal_in_lock(&j_dir)?;
+            let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+            // R30-10 + R31-14: Drain queued async batches BEFORE reading disk, reconcile `(live_disk,
+            // incoming, local_dirty)`, then re-drain & verify disk fingerprint BEFORE journaled commit
+            // (re-merging cleanly if another in-process engine landed a batch during reconciliation!).
+            for _attempt in 0..8 {
+                drain_async_user_freq_flushes_for_paths(&[
+                    self.user_freq_path.as_path(),
+                    self.user_bigrams_path.as_path(),
+                    self.evolution_path.as_path(),
+                ])
+                .map_err(|e| format!("合并前排空异步词频刷盘队列失败: {e}"))?;
+                let (raw_df, raw_db, raw_de, fp_before) = self
+                    .read_userdb_triplet_strict_raw_in_lock()
+                    .map_err(|e| format!("合并前读取最新磁盘词库失败: {e}"))?;
+                let mut sides = vec![
+                    (raw_df.clone(), raw_db.clone(), raw_de.clone()),
+                    (freq.clone(), bigrams.clone(), evo.clone()),
+                ];
+                if self.dirty_freq
+                    || self.dirty_bigrams
+                    || self.dirty_evolution
+                    || !self.pending_ops.is_empty()
+                {
+                    let eff_clear = raw_de
+                        .cleared_at_ms
+                        .max(evo.cleared_at_ms)
+                        .max(self.evolution.cleared_at_ms);
+                    let mut ext_fg: std::collections::BTreeMap<String, u32> =
+                        std::collections::BTreeMap::new();
+                    let mut ext_fg_ms: std::collections::BTreeMap<String, i64> =
+                        std::collections::BTreeMap::new();
+                    let mut ext_dclr: std::collections::BTreeMap<
+                        String,
+                        std::collections::BTreeMap<String, i64>,
+                    > = std::collections::BTreeMap::new();
+                    for ext_e in [&raw_de, &evo] {
+                        for (w, &d) in &ext_e.forgotten_words {
+                            let ms_opt = ext_e.forgotten_at_ms.get(w).copied();
+                            crate::evolution::merge_tombstone_entry(
+                                &mut ext_fg,
+                                &mut ext_fg_ms,
+                                w,
+                                d,
+                                ms_opt,
+                            );
+                        }
+                        for (py, words) in &ext_e.demotion_cleared_ms {
+                            let dst = ext_dclr.entry(py.clone()).or_default();
+                            for (w, &ts) in words {
+                                let slot = dst.entry(w.clone()).or_insert(0);
+                                if ts > *slot {
+                                    *slot = ts;
+                                }
+                            }
+                        }
+                    }
+                    self.collect_mem_reconcile_sides(
+                        eff_clear,
+                        &ext_fg,
+                        &ext_fg_ms,
+                        &ext_dclr,
+                        &mut sides,
+                    );
+                }
+                let (mf, mb, me, freq_bytes, bg_bytes, evo_bytes) =
+                    Self::reconcile_and_prepare_userdb_triplets_many(sides, None)?;
+                drain_async_user_freq_flushes_for_paths(&[
+                    self.user_freq_path.as_path(),
+                    self.user_bigrams_path.as_path(),
+                    self.evolution_path.as_path(),
+                ])
+                .map_err(|e| format!("提交前复检排空异步词频刷盘队列失败: {e}"))?;
+                let fp_after = compute_userdb_disk_fingerprint_for_dir(&pdir)
+                    .map_err(|e| format!("提交前校验磁盘词库指纹失败: {e}"))?;
+                if fp_after != fp_before {
+                    continue;
+                }
+                return self.commit_prepared_userdb_journaled_in_lock(
+                    mf, mb, me, freq_bytes, bg_bytes, evo_bytes,
+                );
+            }
+            Err("并发异步刷盘持续修改磁盘词库，多次重合仍未收敛，请稍后重试".into())
+        })
+    }
+
+    pub(crate) fn apply_e2ee_merged_user_data_in_lock(
+        &mut self,
+        freq: HashMap<String, u32>,
+        bigrams: HashMap<String, u32>,
+        evo: crate::evolution::UserEvolutionData,
+    ) -> Result<(usize, usize), String> {
+        let j_dir = self.journal_data_dir();
+        crate::recover_e2ee_tx_journal_in_lock(&j_dir)?;
+        let (next_freq, next_bg, next_evo, freq_bytes, bg_bytes, evo_bytes) =
+            Self::prepare_e2ee_userdb_commit(freq, bigrams, evo)?;
+        self.commit_prepared_userdb_journaled_in_lock(
+            next_freq, next_bg, next_evo, freq_bytes, bg_bytes, evo_bytes,
+        )
+    }
+
+    fn commit_prepared_userdb_journaled_in_lock(
+        &mut self,
+        next_freq: HashMap<String, u32>,
+        next_bg: HashMap<String, u32>,
+        next_evo: crate::evolution::UserEvolutionData,
+        freq_bytes: Vec<u8>,
+        bg_bytes: Vec<u8>,
+        evo_bytes: Vec<u8>,
+    ) -> Result<(usize, usize), String> {
+        let j_dir = self.journal_data_dir();
+        let read_opt = |p: &Path| -> Result<Option<Vec<u8>>, String> {
+            match std::fs::read(p) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("备份读取 {} 失败: {e}", p.display())),
+            }
+        };
+
+        let bak_freq = read_opt(&self.user_freq_path)?;
+        let bak_bg = read_opt(&self.user_bigrams_path)?;
+        let bak_evo = read_opt(&self.evolution_path)?;
+
+        let tx_id = format!(
+            "userdb-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let journal = crate::E2eeTxJournal {
+            tx_id: tx_id.clone(),
+            committed: false,
+            entries: vec![
+                crate::E2eeTxJournalEntry {
+                    path: self.user_freq_path.clone(),
+                    orig_bytes: bak_freq,
+                    is_userdb: true,
+                },
+                crate::E2eeTxJournalEntry {
+                    path: self.user_bigrams_path.clone(),
+                    orig_bytes: bak_bg,
+                    is_userdb: true,
+                },
+                crate::E2eeTxJournalEntry {
+                    path: self.evolution_path.clone(),
+                    orig_bytes: bak_evo,
+                    is_userdb: true,
+                },
+            ],
+        };
+        let journal_path = j_dir.join(".xy_e2ee_tx.journal");
+        let journal_bytes = serde_json::to_vec(&journal)
+            .map_err(|e| format!("序列化词库事务日志失败: {e}"))?;
+        crate::settings::atomic_write_bytes(&journal_path, &journal_bytes)
+            .map_err(|e| format!("写入词库事务日志失败: {e}"))?;
+
+        let write_res: Result<(), String> = (|| {
+            write_user_freq_atomic_serialized(&self.user_freq_path, &freq_bytes)
+                .map_err(|e| format!("写入词频文件失败: {e}"))?;
+            write_user_freq_atomic_serialized(&self.user_bigrams_path, &bg_bytes)
+                .map_err(|e| format!("写入二元组文件失败: {e}"))?;
+            write_user_freq_atomic_serialized(&self.evolution_path, &evo_bytes)
+                .map_err(|e| format!("写入自进化文件失败: {e}"))?;
+            let committed_journal = crate::E2eeTxJournal {
+                tx_id,
+                committed: true,
+                entries: Vec::new(),
+            };
+            let committed_bytes = serde_json::to_vec(&committed_journal)
+                .map_err(|e| format!("序列化词库提交标记失败: {e}"))?;
+            crate::settings::atomic_write_bytes(&journal_path, &committed_bytes)
+                .map_err(|e| format!("写入词库提交标记失败: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let rb = crate::recover_e2ee_tx_journal_in_lock(&j_dir);
+            // R7-15: Rollback writes advance disk sequence numbers; always invalidate cached async
+            // flush seqs and re-enqueue dirty live memory so final `flush_user_freq()` never skips it!
+            self.mark_userdb_dirty_after_rollback();
+            if rb.is_ok() && (self.dirty_freq || self.dirty_bigrams || self.dirty_evolution) {
+                self.enqueue_async_flush_now(true);
+            }
+            return match rb {
+                Ok(()) => Err(format!("事务写入同步词频/进化数据失败: {err}（已完整回滚并校验恢复）")),
+                Err(rb_err) => Err(format!("事务写入同步词频/进化数据失败: {err}；且{rb_err}")),
+            };
+        }
+
+        let _ = std::fs::remove_file(&journal_path);
+        let res = (next_freq.len(), next_bg.len());
+        self.commit_e2ee_userdb_memory(next_freq, next_bg, next_evo);
+        self.refresh_disk_userdb_fingerprint();
+        Ok(res)
     }
 
     /// Track idle Backspace presses right after a commit so erasing a mistyped commit and retyping
@@ -2244,15 +5665,16 @@ impl BuiltinEngine {
         if self.ephemeral_no_learn || !self.raw_buffer.is_empty() {
             return;
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        // R26-26: Interactive 15s undo window uses unclamped wall clock (immune to future `cleared_at_ms`!).
+        let wall_ms = chrono::Utc::now().timestamp_millis();
         if let Some(ref mut trace) = self.last_commit_trace {
-            if now_ms.saturating_sub(trace.at_ms) <= 15_000 {
+            if wall_ms.saturating_sub(trace.at_wall_ms) <= 15_000 {
                 trace.backspaces_seen = trace.backspaces_seen.saturating_add(1);
                 if trace.backspaces_seen >= trace.char_len {
                     self.pending_retype = Some((
                         trace.full_py.clone(),
                         trace.word_simp.clone(),
-                        now_ms,
+                        wall_ms,
                     ));
                     self.last_commit_trace = None;
                 }
@@ -2292,19 +5714,16 @@ impl BuiltinEngine {
         }
         let py_key = syls.join(" ");
         let day = crate::evolution::today_epoch_day();
-        if self.evolution.record_phrase(&py_key, &simp, 2, day) {
-            self.dirty_evolution = true;
-            self.async_evolution_pending = true;
-            self.async_evolution_seq = 0;
-        }
+        let _ = self.record_learned_phrase(&py_key, &simp, 2, day);
     }
 
-    /// MIG02 + D13: Strictly validate existing on-disk user_freq, user_bigrams, and user_evolution files before flushing
+    /// MIG02 + D13 + R19-18: Strictly validate existing on-disk user_freq, user_bigrams, and user_evolution files before flushing
     /// so migration NEVER overwrites a corrupt source file with an empty fallback map!
     pub fn validate_current_user_files_strict(&self) -> std::io::Result<()> {
         for p in [&self.user_freq_path, &self.user_bigrams_path] {
             match std::fs::read_to_string(p) {
                 Ok(raw) => {
+                    crate::evolution::validate_json_root_object_no_dup_keys(&raw)?;
                     serde_json::from_str::<HashMap<String, u32>>(&raw).map_err(|e| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -2320,226 +5739,410 @@ impl BuiltinEngine {
         Ok(())
     }
 
-    /// MIG03 + MIG12 + D13: Commit strictly-validated profile maps directly using unified bigram & evolution normalization!
+    /// MIG03 + MIG12 + D13 + R16-13 + R19-06: Commit strictly-validated profile maps directly using unified
+    /// standalone triplet watermark/tombstone sanitization!
     pub fn commit_switched_profile_maps(
         &mut self,
         profile_dir: &Path,
-        mut user_freq: HashMap<String, u32>,
+        user_freq: HashMap<String, u32>,
         user_bigrams: HashMap<String, u32>,
-        mut evolution: crate::evolution::UserEvolutionData,
+        evolution: crate::evolution::UserEvolutionData,
     ) {
-        let target = profile_dir.join("builtin_user_freq.json");
-        let bg_target = profile_dir.join("builtin_user_bigrams.json");
-        user_freq.retain(|k, v| !k.is_empty() && k.len() <= MAX_USER_FREQ_KEY_BYTES && *v > 0);
-        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
-            let mut pairs: Vec<(String, u32)> = user_freq.into_iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            pairs.truncate(MAX_USER_FREQ_ENTRIES);
-            user_freq = pairs.into_iter().collect();
-        }
-        let user_bigrams = Self::normalize_user_bigrams_map(user_bigrams);
-        let updated_at_ms = std::fs::metadata(&target)
+        let updated_at_ms = std::fs::metadata(profile_dir.join("builtin_user_freq.json"))
             .ok()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        self.user_freq = user_freq;
-        self.user_freq_path = target;
-        self.user_freq_updated_at_ms = updated_at_ms;
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
-        self.user_bigrams = user_bigrams;
-        self.user_bigrams_path = bg_target;
-        self.dirty_bigrams = false;
-        self.async_bigrams_pending = false;
-        self.async_bigrams_seq = 0;
-        let evo_target = profile_dir.join("builtin_user_evolution.json");
-        evolution.sanitize_and_bound();
-        self.evolution = evolution;
-        self.evolution_path = evo_target;
-        self.dirty_evolution = false;
-        self.async_evolution_pending = false;
-        self.async_evolution_seq = 0;
-        self.reset_volatile_evolution_session();
-        self.last_committed_word.clear();
-        self.recent_context.clear();
-        self.editor_context.clear();
-        self.last_committed_learnable = false;
+        let (clean_f, clean_b, clean_e, fp) =
+            match Self::try_sanitize_standalone_disk_triplet(user_freq, user_bigrams, evolution) {
+                Ok((f, b, e)) => (f, b, e, compute_userdb_disk_fingerprint_for_dir(profile_dir).ok()),
+                Err(_) => (
+                    HashMap::new(),
+                    HashMap::new(),
+                    crate::evolution::UserEvolutionData::new(),
+                    None,
+                ),
+            };
+        self.install_loaded_profile_dir(profile_dir, clean_f, clean_b, clean_e, updated_at_ms, fp);
     }
 
-    /// PRIV01 / MIG02: Switch active personal word-frequency profile directory cleanly on login/logout/account switch.
-    /// Propagates flush error BEFORE mutating in-memory maps or clearing dirty flags so unsaved learning is NEVER lost!
+    /// PRIV01 / MIG02 + R8-12: Switch active personal word-frequency profile directory cleanly on login/logout/account switch.
     pub fn switch_user_freq_dir(&mut self, profile_dir: &Path) -> std::io::Result<()> {
         let target = profile_dir.join("builtin_user_freq.json");
         if target == self.user_freq_path {
             return Ok(());
         }
         self.flush_user_freq()?;
-        let (user_freq, updated_at_ms) = Self::load_user_freq_map(&target);
-        let bg_target = profile_dir.join("builtin_user_bigrams.json");
-        let user_bigrams = Self::load_user_bigrams_map(&bg_target);
-        let evo_target = profile_dir.join("builtin_user_evolution.json");
-        let evolution = crate::evolution::UserEvolutionData::load_lenient(&evo_target);
+        self.switch_user_freq_dir_after_flush(profile_dir)
+    }
+
+    /// R8-12: Variant for callers ALREADY holding `with_settings_lock`!
+    pub fn switch_user_freq_dir_in_lock(&mut self, profile_dir: &Path) -> std::io::Result<()> {
+        let target = profile_dir.join("builtin_user_freq.json");
+        if target == self.user_freq_path {
+            return Ok(());
+        }
+        self.flush_user_freq_in_lock()?;
+        self.switch_user_freq_dir_after_flush(profile_dir)
+    }
+
+    /// R18-19: Install an already-loaded (inside `with_settings_lock`) profile triplet + exact disk fingerprint!
+    pub(crate) fn install_loaded_profile_dir(
+        &mut self,
+        profile_dir: &Path,
+        user_freq: HashMap<String, u32>,
+        user_bigrams: HashMap<String, u32>,
+        evolution: crate::evolution::UserEvolutionData,
+        updated_at_ms: i64,
+        fp: Option<[u8; 32]>,
+    ) {
         self.user_freq = user_freq;
-        self.user_freq_path = target;
+        self.user_freq_path = profile_dir.join("builtin_user_freq.json");
         self.user_freq_updated_at_ms = updated_at_ms;
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
         self.user_bigrams = user_bigrams;
-        self.user_bigrams_path = bg_target;
-        self.dirty_bigrams = false;
-        self.async_bigrams_pending = false;
-        self.async_bigrams_seq = 0;
+        self.user_bigrams_path = profile_dir.join("builtin_user_bigrams.json");
         self.evolution = evolution;
-        self.evolution_path = evo_target;
-        self.dirty_evolution = false;
-        self.async_evolution_pending = false;
-        self.async_evolution_seq = 0;
+        self.evolution_path = profile_dir.join("builtin_user_evolution.json");
+        let j_dir = self.journal_data_dir();
+        self.profile_marker = crate::read_active_profile_marker(&j_dir).unwrap_or_default();
+        self.reset_clean_userdb_tracking();
+        self.last_disk_userdb_fp = fp;
+        self.async_batch_seq = 0;
         self.reset_volatile_evolution_session();
         self.last_committed_word.clear();
+        self.last_committed_ms = 0;
         self.recent_context.clear();
         self.editor_context.clear();
         self.last_committed_learnable = false;
+    }
+
+    pub(crate) fn switch_user_freq_dir_after_flush(&mut self, profile_dir: &Path) -> std::io::Result<()> {
+        let (user_freq, user_bigrams, evolution, updated_at_ms, fp) =
+            Self::load_userdb_triplet_lenient(profile_dir);
+        self.install_loaded_profile_dir(profile_dir, user_freq, user_bigrams, evolution, updated_at_ms, fp);
         Ok(())
     }
 
-    /// AP02 + IC07E: Replace in-memory `user_freq` cleanly from disk under `user_freq_disk_lock` while cancelling
-    /// any stale queued async writes so older background snapshots can NEVER overwrite the replaced files!
-    pub fn replace_user_freq_from_disk(&mut self) {
-        let mut flushed = user_freq_disk_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        #[cfg(not(target_os = "ios"))]
-        if let Some(q) = USER_FREQ_ASYNC_Q.get() {
-            if let Ok(mut pending) = q.state.lock() {
-                for p in [&self.user_freq_path, &self.user_bigrams_path, &self.evolution_path] {
-                    if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
-                        pending.remove(p);
+    /// Pillar 3: Fast (< 0.05ms) schema-aware next-key probability vector `[f32; 26]` for `a`..`z`,
+    /// normalized into `[0.05, 1.0]` so mobile keyboards can invisibly adapt touch Voronoi hitboxes
+    /// without shifting visual keycaps or blocking explicit centered taps on any key.
+    pub fn next_key_weights(&self, settings: &XingYuSettings) -> [f32; 26] {
+        let mut weights = [0.05f32; 26];
+        let lex = lexicon();
+        let lm = crate::lm_store::LmStore::global();
+        let inp = &settings.input;
+
+        // 1. ASCII / English mode (or active English/URL/email buffer)
+        let raw = self.raw_buffer.as_str();
+        let raw_low = raw.to_ascii_lowercase();
+        // IME03: Raw URLs, emails, paths, and ASCII identifiers MUST keep strictly neutral 0.5 weights!
+        if !raw.is_empty()
+            && (crate::is_active_url_email_or_ident(&raw_low, self.is_ja_mode)
+                || raw.contains('@')
+                || raw.contains("://")
+                || raw.contains('.')
+                || raw.contains('/'))
+        {
+            return [0.5f32; 26];
+        }
+        if self.is_ascii_mode
+            || (!raw.is_empty() && raw.bytes().next().is_some_and(|b| b.is_ascii_uppercase()))
+        {
+            if raw_low.is_empty() {
+                // D12: Mobile English mode commits letters directly without filling `raw_buffer`.
+                // Returning neutral weights avoids biasing mid-word taps toward word-initial letters.
+                return [0.5f32; 26];
+            }
+            // Extract trailing alpha stem
+            let stem = raw_low
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .unwrap_or("");
+            if !stem.is_empty() {
+                if let Some(store) = lm {
+                    let hits = store.lookup_en_prefix(stem, 32);
+                    for (disp, _, freq) in hits {
+                        if let Some(&next_b) = disp.as_bytes().get(stem.len()) {
+                            let lb = next_b.to_ascii_lowercase();
+                            if lb.is_ascii_lowercase() {
+                                let idx = (lb - b'a') as usize;
+                                weights[idx] += ((freq.max(1) as f32).ln() + 1.0).max(0.5);
+                            }
+                        }
                     }
                 }
             }
+            return Self::normalize_key_weights(weights);
         }
-        flushed.insert(self.user_freq_path.clone(), seq);
-        flushed.insert(self.user_bigrams_path.clone(), seq);
-        flushed.insert(self.evolution_path.clone(), seq);
-        let (user_freq, updated_at_ms) = Self::load_user_freq_map(&self.user_freq_path);
-        let user_bigrams = Self::load_user_bigrams_map(&self.user_bigrams_path);
-        let evolution = crate::evolution::UserEvolutionData::load_lenient(&self.evolution_path);
-        drop(flushed);
-        self.user_freq = user_freq;
-        self.user_freq_updated_at_ms = updated_at_ms;
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
-        self.user_bigrams = user_bigrams;
-        self.dirty_bigrams = false;
-        self.async_bigrams_pending = false;
-        self.async_bigrams_seq = 0;
-        self.evolution = evolution;
-        self.dirty_evolution = false;
-        self.async_evolution_pending = false;
-        self.async_evolution_seq = 0;
-        self.reset_volatile_evolution_session();
-        self.last_committed_word.clear();
-        self.recent_context.clear();
-        self.editor_context.clear();
-        self.last_committed_learnable = false;
+
+        // 2. Japanese Romaji mode
+        if self.is_ja_mode {
+            const JA_INIT: [f32; 26] = [
+                0.90, 0.40, 0.35, 0.55, 0.60, 0.25, 0.45, 0.70, 0.85, 0.30, 1.00, 0.10, 0.72,
+                0.78, 0.82, 0.28, 0.05, 0.58, 0.92, 0.88, 0.70, 0.08, 0.50, 0.12, 0.52, 0.32,
+            ];
+            let last_b = raw_low.as_bytes().last().copied();
+            match last_b {
+                None | Some(b'a' | b'e' | b'i' | b'o' | b'u') => return JA_INIT,
+                Some(b'n') => {
+                    for &c in b"aiueoyn" {
+                        weights[(c - b'a') as usize] = 0.95;
+                    }
+                    for i in 0..26 {
+                        weights[i] = weights[i].max(JA_INIT[i] * 0.55);
+                    }
+                    return Self::normalize_key_weights(weights);
+                }
+                Some(b'c') => {
+                    weights[(b'h' - b'a') as usize] = 1.0;
+                    weights[(b'c' - b'a') as usize] = 0.25;
+                    return Self::normalize_key_weights(weights);
+                }
+                Some(b's' | b't') => {
+                    for &c in b"aiueohsy" {
+                        weights[(c - b'a') as usize] = 0.90;
+                    }
+                    if let Some(lb) = last_b {
+                        weights[(lb - b'a') as usize] = 0.65; // geminate sokuon
+                    }
+                    return Self::normalize_key_weights(weights);
+                }
+                Some(b) if b.is_ascii_lowercase() => {
+                    for &c in b"aiueoy" {
+                        weights[(c - b'a') as usize] = 1.0;
+                    }
+                    weights[(b - b'a') as usize] = 0.50;
+                    return Self::normalize_key_weights(weights);
+                }
+                _ => return JA_INIT,
+            }
+        }
+
+        // 3. Chinese Shuangpin (all 8 schemes: xiaohe, ziranma, sogou, ms, abc, ziguang, pyjj, gb)
+        if inp.input_mode == "shuangpin" {
+            let scheme = inp.shuangpin_scheme.as_str();
+            // IME02: Preserve legal `;` final key when supported by the active scheme (e.g. MS/Sogou/Ziguang/PYJJ `ing`),
+            // and mirror `decode_shuangpin`'s exact pair-stepping slot rule so `j;` is recognized as a complete syllable!
+            let allow_semi = !shuangpin_finals(scheme, ';').is_empty();
+            let sp_tail: Vec<char> = raw_low
+                .rsplit('\'')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|&c| c.is_ascii_lowercase() || (allow_semi && c == ';'))
+                .collect();
+            let mut prev_syls: Vec<String> = Vec::new();
+            let mut idx = 0usize;
+            while idx + 1 < sp_tail.len() {
+                let c1 = sp_tail[idx];
+                let c2 = sp_tail[idx + 1];
+                if let Some(syl) = decode_shuangpin_pair(scheme, c1, c2) {
+                    prev_syls.push(syl);
+                    idx += 2;
+                } else {
+                    prev_syls.push(c1.to_string());
+                    idx += 1;
+                }
+            }
+            let pending_initial = if idx < sp_tail.len() {
+                let last = sp_tail[idx];
+                if last.is_ascii_lowercase() {
+                    Some(last)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(k0) = pending_initial {
+                // ODD slot: user just typed initial key `k0` -> ONLY valid final keys `k1` are legal!
+                let prev_prefix = if !prev_syls.is_empty() && prev_syls.len() <= 3 {
+                    Some(prev_syls.join(" "))
+                } else {
+                    None
+                };
+                for k1_b in b'a'..=b'z' {
+                    let k1 = k1_b as char;
+                    if let Some(syl) = decode_shuangpin_pair(scheme, k0, k1) {
+                        if lex.valid_syllables.contains(syl.as_str()) {
+                            let idx = (k1_b - b'a') as usize;
+                            // Base weight from single-syllable frequency
+                            let base_f = lex
+                                .by_full_py
+                                .get(syl.as_str())
+                                .and_then(|v| v.first())
+                                .map(|&(_, wt)| ((wt.max(1) as f32).ln()).max(1.0))
+                                .unwrap_or(1.5);
+                            let mut score = base_f;
+                            // Phrase-continuation boost if `prev_prefix + syl` forms a real dictionary word!
+                            if let Some(ref pp) = prev_prefix {
+                                let cand_py = format!("{pp} {syl}");
+                                if lex.by_full_py.contains_key(cand_py.as_str())
+                                    || lm.is_some_and(|s| {
+                                        !s.lookup_py(cand_py.as_str(), (prev_syls.len() + 1) as u8, 1)
+                                            .is_empty()
+                                    })
+                                {
+                                    score += 6.5;
+                                }
+                            }
+                            weights[idx] = weights[idx].max(score);
+                        }
+                    }
+                }
+                return Self::normalize_key_weights(weights);
+            } else {
+                // EVEN slot: starting a new Shuangpin syllable -> weight by Mandarin initial frequencies
+                // + phrase-continuation next-initial lookup!
+                const SP_INIT: [f32; 26] = [
+                    0.35, 0.78, 0.50, 0.92, 0.30, 0.58, 0.72, 0.80, 0.88, 0.95, 0.62, 0.84, 0.68,
+                    0.65, 0.28, 0.45, 0.70, 0.42, 0.62, 0.76, 0.96, 0.86, 0.82, 0.85, 0.94, 0.74,
+                ];
+                weights = SP_INIT;
+                if !prev_syls.is_empty() && prev_syls.len() <= 3 {
+                    let pp = prev_syls.join(" ");
+                    if let Some(store) = lm {
+                        for init_b in b'a'..=b'z' {
+                            let probe = format!("{pp} {}", init_b as char);
+                            if !store
+                                .lookup_tail_init(&probe, (prev_syls.len() + 1) as u8, 1)
+                                .is_empty()
+                            {
+                                weights[(init_b - b'a') as usize] += 0.55;
+                            }
+                        }
+                    }
+                }
+                return Self::normalize_key_weights(weights);
+            }
+        }
+
+        // Extract active pure-lowercase tail after any apostrophe separator for Quanpin
+        let clean_tail: String = raw_low
+            .rsplit('\'')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_lowercase())
+            .collect();
+
+        // 4. Chinese Quanpin mode: valid syllable continuation + new-syllable initial probability
+        const QP_INIT: [f32; 26] = [
+            0.30, 0.78, 0.25, 0.92, 0.22, 0.58, 0.74, 0.82, 0.05, 0.95, 0.60, 0.84, 0.68, 0.64,
+            0.18, 0.46, 0.70, 0.44, 0.94, 0.76, 0.05, 0.05, 0.82, 0.85, 0.94, 0.96,
+        ];
+        if clean_tail.is_empty() {
+            return QP_INIT;
+        }
+        let syls = segment_quanpin(&clean_tail);
+        let tail = syls.last().map(|s| s.as_str()).unwrap_or("");
+        let tail_is_complete = lex.valid_syllables.contains(tail);
+        let mut any_cont = false;
+        if !tail.is_empty() && tail.len() < 6 {
+            let mut probe = String::with_capacity(tail.len() + 1);
+            probe.push_str(tail);
+            for next_b in b'a'..=b'z' {
+                probe.truncate(tail.len());
+                probe.push(next_b as char);
+                let mut cont_score = 0.0f32;
+                for &vs in &lex.valid_syllables {
+                    if vs == probe.as_str() {
+                        cont_score += 4.5;
+                    } else if vs.starts_with(probe.as_str()) {
+                        cont_score += 1.2;
+                    }
+                }
+                if cont_score > 0.0 {
+                    any_cont = true;
+                    weights[(next_b - b'a') as usize] += cont_score.min(12.0);
+                }
+            }
+        }
+        // If `tail` is already a complete syllable (e.g. "ni", "wo") or no continuation exists,
+        // also allow starting a new syllable!
+        if tail_is_complete || !any_cont {
+            let init_scale = if any_cont { 3.2 } else { 6.0 };
+            for i in 0..26 {
+                weights[i] += QP_INIT[i] * init_scale;
+            }
+        }
+        Self::normalize_key_weights(weights)
     }
 
-    /// IC07D + IC07E: Strictly replace in-memory `user_freq` and `user_bigrams` from disk under `user_freq_disk_lock`
-    /// while cancelling previously queued async writes & advancing write generation (returning Err on unreadable,
-    /// oversized, or corrupt JSON; treating missing files as empty) so same-profile rollback never leaves pulled
-    /// entries in memory or gets clobbered by a queued background flush!
-    pub fn replace_user_freq_from_disk_strict(&mut self) -> std::io::Result<()> {
+    #[inline]
+    fn normalize_key_weights(mut w: [f32; 26]) -> [f32; 26] {
+        let mut max_v = 0.0f32;
+        for &v in &w {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        if max_v <= 1e-6 {
+            return [0.5; 26];
+        }
+        for v in &mut w {
+            *v = (*v / max_v).clamp(0.05, 1.0);
+        }
+        w
+    }
+
+    /// AP02 + IC07E + R16-13 + R31-09: Crate-internal disk triplet replacement (external callers MUST go
+    /// through `XingYuCore::builtin_replace_user_freq_from_disk` which locks, verifies identity, and preserves marker!).
+    pub(crate) fn replace_user_freq_from_disk(&mut self) {
         let mut flushed = user_freq_disk_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        drop_and_record_async_batches(&mut flushed, &pdir, seq, Some(self.engine_id));
+        flushed.barrier_gen.insert(self.user_freq_path.clone(), seq);
+        flushed.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+        flushed.barrier_gen.insert(self.evolution_path.clone(), seq);
+        flushed.persisted_gen.remove(&self.user_freq_path);
+        flushed.persisted_gen.remove(&self.user_bigrams_path);
+        flushed.persisted_gen.remove(&self.evolution_path);
+        flushed.persisted_profile_fp.remove(&pdir);
+        flushed.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+        let (user_freq, user_bigrams, evolution, updated_at_ms, fp) =
+            Self::load_userdb_triplet_lenient(&pdir);
+        drop(flushed);
+        self.install_loaded_profile_dir(&pdir, user_freq, user_bigrams, evolution, updated_at_ms, fp);
+    }
 
-        // IC07E: Strictly read & validate BOTH files BEFORE advancing USER_FREQ_FLUSH_GEN or cancelling queued
-        // async writes so a failed reload never silently discards in-flight local learning writes!
-        let mut user_freq: HashMap<String, u32> = match std::fs::metadata(&self.user_freq_path) {
-            Ok(meta) => {
-                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "builtin_user_freq.json exceeds size limit",
-                    ));
-                }
-                let raw = std::fs::read_to_string(&self.user_freq_path)?;
-                serde_json::from_str(&raw).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid user_freq JSON: {e}"))
-                })?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(e),
-        };
-        user_freq.retain(|k, v| !k.is_empty() && k.len() <= MAX_USER_FREQ_KEY_BYTES && *v > 0);
-        if user_freq.len() > MAX_USER_FREQ_ENTRIES {
-            let mut pairs: Vec<(String, u32)> = user_freq.into_iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            pairs.truncate(MAX_USER_FREQ_ENTRIES);
-            user_freq = pairs.into_iter().collect();
-        }
+    /// IC07D + IC07E + R16-13 + R30-08: Strictly replace in-memory triplet from disk while preserving
+    /// `self.profile_marker` (never silently rebinding a stale handle to another account's marker!).
+    pub(crate) fn replace_user_freq_from_disk_strict_preserving_marker(&mut self) -> std::io::Result<()> {
+        let keep_marker = self.profile_marker.clone();
+        let res = self.replace_user_freq_from_disk_strict();
+        self.profile_marker = keep_marker;
+        res
+    }
 
-        let raw_bigrams: HashMap<String, u32> = match std::fs::metadata(&self.user_bigrams_path) {
-            Ok(meta) => {
-                if meta.len() > MAX_USER_FREQ_FILE_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "builtin_user_bigrams.json exceeds size limit",
-                    ));
-                }
-                let raw = std::fs::read_to_string(&self.user_bigrams_path)?;
-                serde_json::from_str(&raw).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid user_bigrams JSON: {e}"))
-                })?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(e),
-        };
-        let user_bigrams = Self::normalize_user_bigrams_map(raw_bigrams);
-        let evolution = crate::evolution::UserEvolutionData::load_strict(&self.evolution_path)?;
-        let updated_at_ms = std::fs::metadata(&self.user_freq_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+    /// IC07D + IC07E + R16-13 + R31-09: Crate-internal strict disk triplet replacement (external callers MUST
+    /// go through `XingYuCore::builtin_replace_user_freq_from_disk` so stale handles can never rebind `profile_marker`!).
+    pub(crate) fn replace_user_freq_from_disk_strict(&mut self) -> std::io::Result<()> {
+        let mut flushed = user_freq_disk_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let (user_freq, user_bigrams, evolution, updated_at_ms, fp) =
+            Self::load_userdb_triplet_strict(&pdir)?;
 
         let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        #[cfg(not(target_os = "ios"))]
-        if let Some(q) = USER_FREQ_ASYNC_Q.get() {
-            if let Ok(mut pending) = q.state.lock() {
-                for p in [&self.user_freq_path, &self.user_bigrams_path, &self.evolution_path] {
-                    if pending.get(p).map(|(g, _)| *g < seq).unwrap_or(false) {
-                        pending.remove(p);
-                    }
-                }
-            }
-        }
-        flushed.insert(self.user_freq_path.clone(), seq);
-        flushed.insert(self.user_bigrams_path.clone(), seq);
-        flushed.insert(self.evolution_path.clone(), seq);
+        drop_and_record_async_batches(&mut flushed, &pdir, seq, Some(self.engine_id));
+        flushed.barrier_gen.insert(self.user_freq_path.clone(), seq);
+        flushed.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+        flushed.barrier_gen.insert(self.evolution_path.clone(), seq);
+        flushed.persisted_gen.remove(&self.user_freq_path);
+        flushed.persisted_gen.remove(&self.user_bigrams_path);
+        flushed.persisted_gen.remove(&self.evolution_path);
+        flushed.persisted_profile_fp.remove(&pdir);
+        flushed.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
         drop(flushed);
 
-        self.user_freq = user_freq;
-        self.user_freq_updated_at_ms = updated_at_ms;
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
-        self.user_bigrams = user_bigrams;
-        self.dirty_bigrams = false;
-        self.async_bigrams_pending = false;
-        self.async_bigrams_seq = 0;
-        self.evolution = evolution;
-        self.dirty_evolution = false;
-        self.async_evolution_pending = false;
-        self.async_evolution_seq = 0;
-        self.reset_volatile_evolution_session();
-        self.last_committed_word.clear();
-        self.recent_context.clear();
-        self.editor_context.clear();
-        self.last_committed_learnable = false;
+        self.install_loaded_profile_dir(&pdir, user_freq, user_bigrams, evolution, updated_at_ms, Some(fp));
         Ok(())
     }
 
@@ -2836,6 +6439,7 @@ impl BuiltinEngine {
         // BG02 / BG07 / D06: Never carry context or volatile evolution state across ephemeral/password-field boundaries.
         if no_learn || self.ephemeral_no_learn != no_learn {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
             self.editor_context.clear();
             self.last_committed_learnable = false;
@@ -2884,19 +6488,26 @@ impl BuiltinEngine {
     pub(crate) fn export_user_freq_and_bigrams(
         &self,
     ) -> (std::collections::BTreeMap<String, u32>, std::collections::BTreeMap<String, u32>) {
+        // R8-18 + R14-01: Strictly enforce single-source-of-truth `is_safe_user_freq_key` & `normalize_bigram_key`!
         let freq = self
             .user_freq
             .iter()
-            .map(|(k, &v)| (k.clone(), v))
+            .filter(|(k, v)| **v > 0 && crate::evolution::is_safe_user_freq_key(k))
+            .map(|(k, &v)| (k.clone(), v.min(50_000)))
             .collect();
-        let bigrams = self
-            .user_bigrams
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
+        let mut bigrams = std::collections::BTreeMap::new();
+        for (k, &v) in &self.user_bigrams {
+            if v > 0 {
+                if let Some(norm) = crate::evolution::normalize_bigram_key(k) {
+                    let slot = bigrams.entry(norm).or_insert(0);
+                    *slot = (*slot).max(v.min(50_000));
+                }
+            }
+        }
         (freq, bigrams)
     }
 
+    #[cfg(test)]
     pub(crate) fn merge_user_freq_and_bigrams(
         &mut self,
         freq: &std::collections::BTreeMap<String, u32>,
@@ -2965,6 +6576,7 @@ impl BuiltinEngine {
         self.chaifen_on = settings.input.chaifen_default_on;
         if self.is_ja_mode != prev_ja {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
             self.editor_context.clear();
             self.last_committed_learnable = false;
@@ -3007,6 +6619,7 @@ impl BuiltinEngine {
             self.is_ja_mode = next.input.schema_id == "jaroomaji";
             if self.is_ja_mode != prev_ja {
                 self.last_committed_word.clear();
+                self.last_committed_ms = 0;
                 self.recent_context.clear();
         self.editor_context.clear();
                 self.last_committed_learnable = false;
@@ -3052,6 +6665,7 @@ impl BuiltinEngine {
             return false;
         }
         self.last_committed_word.clear();
+        self.last_committed_ms = 0;
         self.recent_context.clear();
         self.editor_context.clear();
         true
@@ -3105,6 +6719,7 @@ impl BuiltinEngine {
         // Only invalidate bigram learning chain if editor text diverged from our own committed suffix
         if next_ctx.is_empty() || !next_ctx.ends_with(self.last_committed_word.as_str()) {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
         self.editor_context.clear();
             self.last_committed_learnable = false;
@@ -3173,6 +6788,7 @@ impl BuiltinEngine {
         }
         if self.is_ja_mode != prev_ja {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
             self.editor_context.clear();
             self.last_committed_learnable = false;
@@ -3219,23 +6835,28 @@ impl BuiltinEngine {
         self.exit_accent_mode();
     }
 
-    fn record_freq_delta(&mut self, word: &str, delta: u32, learn_freq: bool) {
+    fn record_freq_delta(&mut self, word: &str, delta: u32, learn_freq: bool) -> Option<i64> {
         if !learn_freq || self.ephemeral_no_learn || word.is_empty() || word.len() > MAX_USER_FREQ_KEY_BYTES || delta == 0 {
-            return;
+            return None;
         }
-        // A10: Canonicalize Chinese keys via Simplified lookup so Taiwan Traditional commits learn and boost Viterbi DP!
+        // A10 + R14-04: Canonicalize Chinese keys via Simplified lookup and strictly verify
+        // `is_safe_user_freq_key` (rejecting control chars like `\u{0001}` & sensitive inputs) BEFORE
+        // inserting or triggering LRU/min-count eviction!
         let key = if self.is_ja_mode {
             word.to_string()
         } else {
             to_simplified_lookup_key(word)
         };
-        if key.is_empty() || key.len() > MAX_USER_FREQ_KEY_BYTES {
-            return;
+        if !crate::evolution::is_safe_user_freq_key(&key) {
+            return None;
         }
+        // R26-23 + R29-18: Advance strictly past both `cleared_at_ms` AND any existing forget tombstone
+        // on `key`, aborting cleanly BEFORE mutating maps if the tombstone is already at `MAX_VALID_EPOCH_MS`!
+        let now_ms = self.evolution.try_next_mutation_ts_for_words(&[&key])?;
         let count = self.user_freq.entry(key.clone()).or_insert(0);
         *count = count.saturating_add(delta).min(50_000);
         while self.user_freq.len() > MAX_USER_FREQ_ENTRIES {
-            // Bounded eviction keeps mobile memory flat (<200KB)
+            // R17-09 + R19-10: Bounded eviction ALSO cleans up evicted key's timestamps/metadata & pending ops!
             if let Some(min_k) = self
                 .user_freq
                 .iter()
@@ -3243,57 +6864,169 @@ impl BuiltinEngine {
                 .map(|(k, _)| k.clone())
             {
                 self.user_freq.remove(&min_k);
+                self.evolution.word_updated_ms.remove(&min_k);
+                self.evolution.word_days.remove(&min_k);
+                self.evolution.app_words.retain(|_, ws| {
+                    ws.remove(&min_k);
+                    !ws.is_empty()
+                });
+                self.evolution.app_word_updated_ms.retain(|_, ws| {
+                    ws.remove(&min_k);
+                    !ws.is_empty()
+                });
+                self.pending_ops
+                    .retain(|op| !matches!(&op.kind, PendingLearnOpKind::Freq { key: k, .. } if k == &min_k));
             } else {
                 break;
             }
         }
-        let day = crate::evolution::today_epoch_day();
-        if crate::evolution::is_safe_cjk_word(&key) {
-            self.evolution.record_word_day(&key, day);
-            if !self.is_ja_mode && !self.active_app_key.is_empty() {
-                let app = self.active_app_key.clone();
-                let _ = self.evolution.record_app_word(&app, &key);
+        let day = crate::evolution::epoch_day_from_ms(now_ms).max(1);
+        // R17-09 + R19-08 + R19-10: Only record metadata & pending op if `key` actually survived eviction!
+        if self.user_freq.contains_key(&key) {
+            self.evolution.record_word_updated_ms(&key, now_ms);
+            let mut app_rec: Option<String> = None;
+            if crate::evolution::is_safe_cjk_word(&key) {
+                self.evolution.record_word_day(&key, day);
+                if !self.is_ja_mode && !self.active_app_key.is_empty() {
+                    let app = self.active_app_key.clone();
+                    if self.evolution.record_app_word_at(&app, &key, now_ms) {
+                        app_rec = Some(app);
+                    }
+                }
             }
-            self.dirty_evolution = true;
-            self.async_evolution_pending = true;
-            self.async_evolution_seq = 0;
+            self.push_pending_op(
+                now_ms,
+                PendingLearnOpKind::Freq {
+                    key: key.clone(),
+                    delta,
+                    day,
+                    app: app_rec,
+                },
+            );
         }
+        self.dirty_evolution = true;
+        self.async_evolution_pending = true;
+        self.async_evolution_seq = 0;
         self.dirty_freq = true;
-        self.user_freq_updated_at_ms = chrono::Utc::now().timestamp_millis();
+        self.user_freq_updated_at_ms = now_ms;
         self.pending_freq_writes = self.pending_freq_writes.saturating_add(1);
+        Some(now_ms)
     }
 
-    fn record_freq(&mut self, word: &str, learn_freq: bool) {
-        self.record_freq_delta(word, 1, learn_freq);
+    fn record_freq(&mut self, word: &str, learn_freq: bool) -> Option<i64> {
+        self.record_freq_delta(word, 1, learn_freq)
     }
 
     fn maybe_enqueue_async_flush(&mut self) {
-        // DATA01 + AND-P0-02 + BG03 + BG06: Coalesced non-blocking background flush every 8 commits
-        // AFTER user_freq, user_bigrams, and user_evolution for the current commit have been updated!
+        if self.pending_ops.len() >= 4096 {
+            let _ = self.flush_user_freq();
+            return;
+        }
+        self.enqueue_async_flush_now(false);
+    }
+
+    /// R6-16 + R17-07 + R17-09 + R17-22 + R19-10: When `force == true`, bypass the 8-commit batch threshold.
+    /// Drains confirmed `pending_ops` whenever an async batch receipt completes, refuses blind async writes
+    /// when `last_disk_userdb_fp` is `None`, and reconciles synchronously on external CAS conflict!
+    fn enqueue_async_flush_now(&mut self, force: bool) {
         #[cfg(not(target_os = "ios"))]
-        if self.pending_freq_writes >= 8 {
-            if let Ok(bytes) = serde_json::to_vec(&self.user_freq) {
-                let _ = enqueue_async_user_freq_flush(self.user_freq_path.clone(), bytes);
-                self.pending_freq_writes = 0;
-            }
-            if self.dirty_bigrams && self.async_bigrams_pending {
-                if let Ok(bg_bytes) = serde_json::to_vec(&self.user_bigrams) {
-                    let seq = enqueue_async_user_freq_flush(self.user_bigrams_path.clone(), bg_bytes);
-                    self.async_bigrams_seq = seq;
-                    self.async_bigrams_pending = false;
+        if force || self.pending_freq_writes >= 8 {
+            let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+            let mut needs_sync_reconcile = false;
+            let mut confirmed_done_seq: Option<u64> = None;
+            if self.async_batch_seq != 0 {
+                let mut state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let conflict_key = (pdir.clone(), self.engine_id);
+                if let Some(&conflict_seq) = state.cas_conflict_engine.get(&conflict_key) {
+                    if conflict_seq <= self.async_batch_seq {
+                        state.cas_conflict_engine.remove(&conflict_key);
+                        needs_sync_reconcile = true;
+                    }
+                }
+                if !needs_sync_reconcile {
+                    if let Some(&(owner, done_seq, new_fp)) = state.persisted_profile_fp.get(&pdir) {
+                        if owner == self.engine_id && done_seq <= self.async_batch_seq {
+                            self.last_disk_userdb_fp = Some(new_fp);
+                            confirmed_done_seq = Some(done_seq);
+                        }
+                    }
                 }
             }
-            if self.dirty_evolution && self.async_evolution_pending {
-                if let Ok(evo_bytes) = self.evolution.to_bounded_json_vec() {
-                    let seq = enqueue_async_user_freq_flush(self.evolution_path.clone(), evo_bytes);
-                    self.async_evolution_seq = seq;
-                    self.async_evolution_pending = false;
-                }
+            if let Some(done_seq) = confirmed_done_seq {
+                self.drain_confirmed_async_ops(done_seq);
             }
+            if needs_sync_reconcile {
+                self.async_op_watermarks.clear();
+                // R17-07: Prior async batch hit external CAS conflict — reconcile cleanly under settings lock
+                // now so subsequent typing batches receive a fresh disk baseline and never stall!
+                let _ = self.flush_user_freq();
+                return;
+            }
+            let Some(expected_fp) = self.last_disk_userdb_fp else {
+                // R17-22: Corrupt/unverified disk baseline -> NEVER enqueue blind async overwrite!
+                return;
+            };
+            let clr = self.evolution.cleared_at_ms;
+            let want_freq = self.dirty_freq || self.pending_freq_writes > 0;
+            let want_bg = self.dirty_bigrams && (force || self.async_bigrams_pending);
+            let want_evo = self.dirty_evolution && (force || self.async_evolution_pending);
+            if !(want_freq || want_bg || want_evo) {
+                return;
+            }
+            // R18-12: ALWAYS route async serialization through unified `prepare_e2ee_userdb_commit` so tombstones
+            // (including same-day forgotten words), orphan pruning, and joint 512 KiB budget are strictly enforced!
+            let Ok((bf, bb, be, freq_bytes, bg_bytes, evo_bytes)) = Self::prepare_e2ee_userdb_commit(
+                self.user_freq.clone(),
+                self.user_bigrams.clone(),
+                self.evolution.clone(),
+            ) else {
+                return;
+            };
+            self.user_freq = bf;
+            self.user_bigrams = bb;
+            self.evolution = be;
+            self.pending_freq_writes = 0;
+            let freq_item = Some((self.user_freq_path.clone(), freq_bytes));
+            let bg_item = Some((self.user_bigrams_path.clone(), bg_bytes));
+            let evo_item = Some((self.evolution_path.clone(), evo_bytes));
+            let seq = enqueue_async_profile_flush(
+                self.engine_id,
+                pdir,
+                clr,
+                expected_fp,
+                self.profile_marker.clone(),
+                freq_item,
+                bg_item,
+                evo_item,
+            );
+            self.async_op_watermarks
+                .push_back((seq, self.pending_ops_next_id));
+            if self.async_op_watermarks.len() > 64 {
+                self.async_op_watermarks.pop_front();
+            }
+            self.async_batch_seq = seq;
+            self.async_bigrams_seq = seq;
+            self.async_bigrams_pending = false;
+            self.async_evolution_seq = seq;
+            self.async_evolution_pending = false;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = force;
         }
     }
 
-    fn record_bigram(&mut self, prev: &str, next: &str, learn_freq: bool, learn_new_word: bool) {
+    fn record_bigram(
+        &mut self,
+        prev: &str,
+        next: &str,
+        learn_freq: bool,
+        learn_new_word: bool,
+        prev_ts_ms: i64,
+        curr_ts_ms: i64,
+    ) {
         if !learn_freq
             || !learn_new_word
             || self.ephemeral_no_learn
@@ -3306,17 +7039,56 @@ impl BuiltinEngine {
             return;
         }
         let lang = if self.is_ja_mode { "ja" } else { "cn" };
-        // PR02: Canonicalize Chinese bigrams to Simplified lookup keys so Traditional & Simplified share learning seamlessly.
-        let key = if self.is_ja_mode {
-            format!("{lang}\t{prev}\t{next}")
+        let prev_key = if self.is_ja_mode {
+            prev.to_string()
         } else {
-            format!(
-                "{lang}\t{}\t{}",
-                to_simplified_lookup_key(prev),
-                to_simplified_lookup_key(next)
-            )
+            to_simplified_lookup_key(prev)
         };
-        let count = self.user_bigrams.entry(key).or_insert(0);
+        let next_key = if self.is_ja_mode {
+            next.to_string()
+        } else {
+            to_simplified_lookup_key(next)
+        };
+        // R29-14 + R29-18: Refuse if either word's forget tombstone is already at MAX_VALID_EPOCH_MS,
+        // and bind the bigram's causal origin strictly to the EARLIEST of `(prev_ts_ms, curr_ts_ms)`
+        // so a future-dated forget on word 1 can NEVER keep a bigram alive past a clear that kills word 2!
+        let Some(bg_now_ms) = self
+            .evolution
+            .try_next_mutation_ts_for_words(&[&prev_key, &next_key])
+        else {
+            return;
+        };
+        let eff_origin_ts = match (prev_ts_ms > 0, curr_ts_ms > 0) {
+            (true, true) => prev_ts_ms.min(curr_ts_ms),
+            (true, false) => prev_ts_ms,
+            (false, true) => curr_ts_ms,
+            (false, false) => 0,
+        };
+        // R30-12: Before incrementing `user_bigrams`, verify `eff_origin_ts` survives BOTH
+        // `cleared_at_ms` AND BOTH constituent words' forget tombstones so dead pre-forget/pre-clear
+        // bigrams never inflate counts when followed by a valid post-tombstone repetition!
+        if eff_origin_ts > 0 {
+            if eff_origin_ts < self.evolution.cleared_at_ms {
+                return;
+            }
+            for w in [&prev_key, &next_key] {
+                if let Some(&fd) = self.evolution.forgotten_words.get(w.as_str()) {
+                    let fms = self
+                        .evolution
+                        .forgotten_at_ms
+                        .get(w.as_str())
+                        .copied()
+                        .filter(|&ts| ts > 0 && ((ts / 86_400_000) as u32) >= fd)
+                        .unwrap_or(0);
+                    if !crate::evolution::survives_tombstone_order((eff_origin_ts, 1u8), fd, fms) {
+                        return;
+                    }
+                }
+            }
+        }
+        // PR02: Canonicalize Chinese bigrams to Simplified lookup keys so Traditional & Simplified share learning seamlessly.
+        let key = format!("{lang}\t{prev_key}\t{next_key}");
+        let count = self.user_bigrams.entry(key.clone()).or_insert(0);
         *count = count.saturating_add(1);
         while self.user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
             if let Some(min_k) = self
@@ -3326,10 +7098,28 @@ impl BuiltinEngine {
                 .map(|(k, _)| k.clone())
             {
                 self.user_bigrams.remove(&min_k);
+                self.evolution.bigram_updated_ms.remove(&min_k);
+                self.evolution.bigram_prev_ts_ms.remove(&min_k);
+                self.pending_ops
+                    .retain(|op| !matches!(&op.kind, PendingLearnOpKind::Bigram { key: k, .. } if k == &min_k));
             } else {
                 break;
             }
         }
+        if self.user_bigrams.contains_key(&key) {
+            self.evolution.record_bigram_updated_ms(&key, bg_now_ms);
+            self.evolution.record_bigram_prev_ts_ms(&key, eff_origin_ts);
+            self.push_pending_op(
+                bg_now_ms,
+                PendingLearnOpKind::Bigram {
+                    key,
+                    prev_ts_ms: eff_origin_ts,
+                },
+            );
+        }
+        self.dirty_evolution = true;
+        self.async_evolution_pending = true;
+        self.async_evolution_seq = 0;
         self.dirty_bigrams = true;
         self.async_bigrams_pending = true;
         self.async_bigrams_seq = 0;
@@ -3639,14 +7429,50 @@ impl BuiltinEngine {
         learn_new_word: bool,
         flush_now: bool,
     ) {
-        // BG02 / BG07: Never record or retain commit context during ephemeral/password-field sessions,
-        // and only allow bigram learning when BOTH previous and current words were committed with learning enabled!
-        if self.ephemeral_no_learn
-            || word.is_empty()
-            || word.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
-            || crate::is_active_url_email_or_ident(&word.to_ascii_lowercase(), self.is_ja_mode)
-        {
+        // BG02 / BG07 / R4-07: Never learn or retain commit context for ephemeral/password sessions,
+        // punctuation, URLs/emails/identifiers, pure digit/phone/card strings, or ASCII credential tokens!
+        let is_sensitive_or_non_learnable = |s: &str| -> bool {
+            let t = s.trim();
+            if t.is_empty()
+                || t.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+                || t.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+            {
+                return true;
+            }
+            // Reject embedded phone/ID/bank-card digit runs (>= 7 consecutive ASCII digits)
+            let mut digit_run = 0usize;
+            for ch in t.chars() {
+                if ch.is_ascii_digit() {
+                    digit_run += 1;
+                    if digit_run >= 7 {
+                        return true;
+                    }
+                } else {
+                    digit_run = 0;
+                }
+            }
+            // R5-14: Reuse unified `ai_client::contains_sensitive_secret` to block credential assignments
+            // (`password=...`, `token=...`, `secret=...`, `api_key=...`, JWTs, PEM blocks, etc.) too!
+            if crate::ai_client::contains_sensitive_secret(t) {
+                return true;
+            }
+            // Reject email / URL / token markers anywhere inside committed string
+            let low = t.to_ascii_lowercase();
+            if low.contains('@')
+                || low.contains("://")
+                || low.starts_with("www.")
+                || low.starts_with("sk-")
+                || low.starts_with("ghp_")
+                || low.starts_with("bearer ")
+                || crate::is_active_url_email_or_ident(&low, self.is_ja_mode)
+            {
+                return true;
+            }
+            false
+        };
+        if self.ephemeral_no_learn || is_sensitive_or_non_learnable(word) {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
             self.editor_context.clear();
             self.last_committed_learnable = false;
@@ -3654,16 +7480,26 @@ impl BuiltinEngine {
             return;
         }
         let curr_learnable = learn_freq && learn_new_word && !self.ephemeral_no_learn;
-        self.record_freq(word, learn_freq);
+        let prev_ms = self.last_committed_ms;
+        // R28-13: Use the exact timestamp recorded by `record_freq` for `last_committed_ms`
+        // (NEVER calling `Utc::now()` a second time after `record_freq`, which could push a
+        // pre-clear commit's `prev_ts` across a concurrent clear watermark!).
+        let curr_ms = self.record_freq(word, learn_freq).unwrap_or_else(|| {
+            chrono::Utc::now()
+                .timestamp_millis()
+                .max(self.evolution.cleared_at_ms)
+                .clamp(1, crate::evolution::MAX_VALID_EPOCH_MS)
+        });
         if self.last_committed_learnable && !self.last_committed_word.is_empty() {
             let prev = self.last_committed_word.clone();
-            self.record_bigram(&prev, word, learn_freq, learn_new_word);
+            self.record_bigram(&prev, word, learn_freq, learn_new_word, prev_ms, curr_ms);
         }
-        if flush_now {
-            self.maybe_enqueue_async_flush();
-        }
+        // R29-15: Update rolling commit context BEFORE `maybe_enqueue_async_flush` so if a CAS
+        // conflict triggers a synchronous reconcile that discovers a newer disk clear watermark and
+        // clears context, the cleared context is NEVER overwritten right after by stale `word`!
         if word.len() <= MAX_USER_FREQ_KEY_BYTES {
             self.last_committed_word = word.to_string();
+            self.last_committed_ms = curr_ms;
             self.last_committed_learnable = curr_learnable;
             self.editor_context.clear();
             self.recent_context.push_str(word);
@@ -3673,9 +7509,13 @@ impl BuiltinEngine {
             }
         } else {
             self.last_committed_word.clear();
+            self.last_committed_ms = 0;
             self.recent_context.clear();
-        self.editor_context.clear();
+            self.editor_context.clear();
             self.last_committed_learnable = false;
+        }
+        if flush_now {
+            self.maybe_enqueue_async_flush();
         }
     }
 
@@ -4061,170 +7901,381 @@ impl BuiltinEngine {
         self.pending_freq_writes
     }
 
-    /// MEM03 / MEM03B / DATA01 / BG03: Synchronously flush unsaved user frequency & bigram updates cleanly and
-    /// supersede any older queued background write; retry bigrams whenever background flush was not confirmed!
+    /// MEM03 / MEM03B / DATA01 / BG03 + R8-12/13/14 + R12-01: Acquire cross-process `settings.lock`,
+    /// ALWAYS check for interrupted journals & newer cross-process disk clear watermarks (even when this engine
+    /// has zero dirty flags!), and synchronously persist all dirty userdb files!
     pub fn flush_user_freq(&mut self) -> std::io::Result<()> {
-        if self.dirty_freq {
-            let bytes = serde_json::to_vec(&self.user_freq)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
-            self.dirty_freq = false;
-            self.pending_freq_writes = 0;
+        let j_dir = self.journal_data_dir();
+        crate::settings::with_settings_lock(&j_dir, || {
+            self.flush_user_freq_in_lock().map_err(|e| e.to_string())
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    /// R8-12 + R8-13 + R8-14 + R12-01 + R16-14: Variant for callers ALREADY holding `with_settings_lock(&data_dir)`.
+    /// Checks journal, live on-disk `cleared_at_ms`, AND exact 3-file disk fingerprint CAS BEFORE returning early
+    /// or writing so ANY concurrent clear, external forget tombstone, or external learn is strictly reconciled!
+    pub fn flush_user_freq_in_lock(&mut self) -> std::io::Result<()> {
+        let j_dir = self.journal_data_dir();
+        // R29-08 + R30-09: Verify absence of `profile_switch.journal` AND live active profile marker
+        // inside `settings.lock` BEFORE reading or merging so stale handles NEVER flush into profile B!
+        if has_profile_switch_journal_for_dir(&j_dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "检测到未完成的账号配置切换事务，已中止旧句柄词库刷盘",
+            ));
         }
-        if self.dirty_bigrams {
-            let already_flushed = !self.async_bigrams_pending
-                && is_user_freq_path_flushed_at(&self.user_bigrams_path, self.async_bigrams_seq);
-            if !already_flushed {
-                let bg_bytes = serde_json::to_vec(&self.user_bigrams)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                write_user_freq_atomic_serialized(&self.user_bigrams_path, &bg_bytes)?;
-            }
-            self.dirty_bigrams = false;
-            self.async_bigrams_pending = false;
+        let live_marker = crate::read_active_profile_marker(&j_dir)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if live_marker != self.profile_marker {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "磁盘账号配置标记已切换，已中止旧句柄词库刷盘",
+            ));
+        }
+        if has_uncommitted_tx_journal_for_path(&self.user_freq_path) {
+            crate::recover_e2ee_tx_journal_in_lock(&j_dir)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            // R8-14: After recovering a journal, invalidate cached async receipts so all dirty memory is written!
             self.async_bigrams_seq = 0;
-        }
-        if self.dirty_evolution {
-            let already_flushed = !self.async_evolution_pending
-                && is_user_freq_path_flushed_at(&self.evolution_path, self.async_evolution_seq);
-            if !already_flushed {
-                let evo_bytes = self
-                    .evolution
-                    .to_bounded_json_vec()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                write_user_freq_atomic_serialized(&self.evolution_path, &evo_bytes)?;
-            }
-            self.dirty_evolution = false;
-            self.async_evolution_pending = false;
             self.async_evolution_seq = 0;
+            self.async_batch_seq = 0;
         }
+        // R8-13 + R9-07 + R10-06 + R12-01 + R16-14 + R17-07 + R17-11 + R17-22: Strictly verify live disk
+        // watermark AND 3-file fingerprint! (`last_disk_userdb_fp == None` ALWAYS triggers strict check!)
+        let disk_clear = read_disk_cleared_at_ms_for_path(&self.user_freq_path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let live_fp = compute_userdb_disk_fingerprint_for_dir(&pdir)?;
+        if self.async_batch_seq != 0 && self.last_disk_userdb_fp != Some(live_fp) {
+            let done_seq_opt = {
+                let state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match state.persisted_profile_fp.get(&pdir) {
+                    Some(&(owner, done_seq, done_fp))
+                        if owner == self.engine_id
+                            && done_seq <= self.async_batch_seq
+                            && done_fp == live_fp =>
+                    {
+                        Some(done_seq)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(done_seq) = done_seq_opt {
+                self.last_disk_userdb_fp = Some(live_fp);
+                self.drain_confirmed_async_ops(done_seq);
+            }
+        }
+        if disk_clear > self.evolution.cleared_at_ms || self.last_disk_userdb_fp != Some(live_fp) {
+            let (raw_df, raw_db, raw_de, disk_fp) =
+                self.read_userdb_triplet_strict_raw_in_lock()?;
+            let (disk_freq, disk_bg, disk_evo) =
+                Self::try_sanitize_standalone_disk_triplet(raw_df.clone(), raw_db.clone(), raw_de.clone())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let has_local_dirty = self.dirty_freq || self.dirty_bigrams || self.dirty_evolution;
+            {
+                let mut state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+                state.barrier_gen.insert(self.user_freq_path.clone(), seq);
+                state.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+                state.barrier_gen.insert(self.evolution_path.clone(), seq);
+                state.persisted_gen.remove(&self.user_freq_path);
+                state.persisted_gen.remove(&self.user_bigrams_path);
+                state.persisted_gen.remove(&self.evolution_path);
+                state.persisted_profile_fp.remove(&pdir);
+                state.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+            }
+            if !has_local_dirty {
+                // R13-01 + R16-14: Clean Engine B has ZERO unsaved local mutations — adopt sanitized disk
+                // triplet directly via `commit_e2ee_userdb_memory` WITHOUT consulting stale memory tombstones!
+                self.commit_e2ee_userdb_memory(disk_freq, disk_bg, disk_evo);
+                self.last_disk_userdb_fp = Some(disk_fp);
+                self.async_batch_seq = 0;
+                return Ok(());
+            }
+            // R18-09 + R18-10 + R19-11 + R19-12: Reconcile & validate 512 KiB budget on CLONED tables FIRST
+            // BEFORE mutating live memory, compare against RAW disk files, and commit via durable journal!
+            let mut sides = Vec::with_capacity(3);
+            self.collect_mem_reconcile_sides(
+                raw_de.cleared_at_ms,
+                &raw_de.forgotten_words,
+                &raw_de.forgotten_at_ms,
+                &raw_de.demotion_cleared_ms,
+                &mut sides,
+            );
+            sides.push((raw_df.clone(), raw_db.clone(), raw_de.clone()));
+            let (merged_f, merged_b, merged_e, freq_bytes, bg_bytes, evo_bytes) =
+                Self::reconcile_and_prepare_userdb_triplets_many(sides, None)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let need_f = merged_f != raw_df;
+            let need_b = merged_b != raw_db;
+            let need_e = merged_e != raw_de;
+            let mut items_owned: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            if need_f {
+                items_owned.push((self.user_freq_path.clone(), freq_bytes));
+            }
+            if need_b {
+                items_owned.push((self.user_bigrams_path.clone(), bg_bytes));
+            }
+            if need_e {
+                items_owned.push((self.evolution_path.clone(), evo_bytes));
+            }
+            if !items_owned.is_empty() {
+                let refs: Vec<&(PathBuf, Vec<u8>)> = items_owned.iter().collect();
+                let mut state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+                let wr = write_userdb_batch_journaled(&j_dir, &refs);
+                for (p, _) in &items_owned {
+                    state.barrier_gen.insert(p.clone(), seq);
+                    state.persisted_gen.remove(p);
+                }
+                state.persisted_profile_fp.remove(&pdir);
+                state.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+                wr?;
+            }
+            self.commit_e2ee_userdb_memory(merged_f, merged_b, merged_e);
+            self.last_disk_userdb_fp = Some(compute_userdb_disk_fingerprint_for_dir(&pdir)?);
+            self.async_batch_seq = 0;
+            return Ok(());
+        }
+        if !(self.dirty_freq || self.dirty_bigrams || self.dirty_evolution) {
+            return Ok(());
+        }
+        // R18-09 + R18-12 + R18-13 + R19-11: Validate joint 512 KiB budget & tombstones on CLONED tables FIRST,
+        // write all needed files via durable journal, and commit live memory ONLY after disk write succeeds!
+        let (bf, bb, be, freq_bytes, bg_bytes, evo_bytes) = Self::prepare_e2ee_userdb_commit(
+            self.user_freq.clone(),
+            self.user_bigrams.clone(),
+            self.evolution.clone(),
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let shrunk_f = bf != self.user_freq;
+        let shrunk_b = bb != self.user_bigrams;
+        let shrunk_e = be != self.evolution;
+        let need_f = self.dirty_freq || shrunk_f;
+        let need_b = shrunk_b
+            || (self.dirty_bigrams
+                && (self.async_bigrams_pending
+                    || !is_user_freq_path_flushed_at(&self.user_bigrams_path, self.async_bigrams_seq)));
+        let need_e = shrunk_e
+            || (self.dirty_evolution
+                && (self.async_evolution_pending
+                    || !is_user_freq_path_flushed_at(&self.evolution_path, self.async_evolution_seq)));
+        let mut items_owned: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        if need_f {
+            items_owned.push((self.user_freq_path.clone(), freq_bytes));
+        }
+        if need_b {
+            items_owned.push((self.user_bigrams_path.clone(), bg_bytes));
+        }
+        if need_e {
+            items_owned.push((self.evolution_path.clone(), evo_bytes));
+        }
+        if !items_owned.is_empty() {
+            let refs: Vec<&(PathBuf, Vec<u8>)> = items_owned.iter().collect();
+            let mut state = user_freq_disk_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+            let wr = write_userdb_batch_journaled(&j_dir, &refs);
+            for (p, _) in &items_owned {
+                state.barrier_gen.insert(p.clone(), seq);
+                state.persisted_gen.remove(p);
+            }
+            state.persisted_profile_fp.remove(&pdir);
+            state.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+            wr?;
+        }
+        self.commit_e2ee_userdb_memory(bf, bb, be);
+        self.last_disk_userdb_fp = Some(compute_userdb_disk_fingerprint_for_dir(&pdir)?);
+        self.async_batch_seq = 0;
         Ok(())
     }
 
-    /// NEW-SYNC01: Reload and max-merge `builtin_user_freq.json`, `builtin_user_bigrams.json`, and
-    /// `builtin_user_evolution.json` from disk (e.g. after iOS App Group exchange).
-    pub fn reload_user_freq_from_disk(&mut self) {
-        if let Ok(bg_meta) = std::fs::metadata(&self.user_bigrams_path) {
-            if bg_meta.len() <= MAX_USER_FREQ_FILE_BYTES {
-                if let Ok(raw) = std::fs::read(&self.user_bigrams_path) {
-                    if let Ok(disk_bg) = serde_json::from_slice::<HashMap<String, u32>>(&raw) {
-                        let norm = Self::normalize_user_bigrams_map(disk_bg);
-                        for (k, v) in norm {
-                            let cur = self.user_bigrams.entry(k).or_insert(0);
-                            if v > *cur {
-                                *cur = v;
-                            }
-                        }
-                        if self.user_bigrams.len() > MAX_USER_BIGRAM_ENTRIES {
-                            self.user_bigrams =
-                                Self::normalize_user_bigrams_map(std::mem::take(&mut self.user_bigrams));
-                        }
-                    }
-                }
-            }
+    /// R4-10 + R8-12: Drain queued async userdb flushes and persist any dirty in-memory userdb changes BEFORE
+    /// taking pre-commit backups (caller MUST already hold `with_settings_lock`!).
+    pub fn drain_and_flush_userdb_for_tx(&mut self) -> std::io::Result<()> {
+        drain_async_user_freq_flushes_for_paths(&[
+            &self.user_freq_path,
+            &self.user_bigrams_path,
+            &self.evolution_path,
+        ])?;
+        self.flush_user_freq_in_lock()
+    }
+
+    /// R4-10: After a failed E2EE commit rolls back disk userdb files using a newer sequence number,
+    /// invalidate cached async flush sequence numbers and mark in-memory maps dirty so subsequent
+    /// `flush_user_freq()` never falsely skips persisting live in-memory learning!
+    pub fn mark_userdb_dirty_after_rollback(&mut self) {
+        self.async_bigrams_seq = 0;
+        self.async_evolution_seq = 0;
+        self.async_batch_seq = 0;
+        self.async_op_watermarks.clear();
+        self.async_bigrams_pending = true;
+        self.async_evolution_pending = true;
+        if !self.user_freq.is_empty() {
+            self.dirty_freq = true;
         }
-        let disk_evo = crate::evolution::UserEvolutionData::load_lenient(&self.evolution_path);
-        if !disk_evo.is_empty() {
-            let _ = self.evolution.merge_from(&disk_evo);
+        if !self.user_bigrams.is_empty() {
+            self.dirty_bigrams = true;
         }
-        let Ok(meta) = std::fs::metadata(&self.user_freq_path) else {
-            return;
-        };
-        if meta.len() > MAX_USER_FREQ_FILE_BYTES {
-            return;
-        }
-        let Ok(raw) = std::fs::read(&self.user_freq_path) else {
-            return;
-        };
-        let Ok(disk_map) = serde_json::from_slice::<HashMap<String, u32>>(&raw) else {
-            return;
-        };
-        let mut changed = false;
-        for (k, v) in disk_map {
-            if k.is_empty() || k.len() > MAX_USER_FREQ_KEY_BYTES || v == 0 {
-                continue;
-            }
-            let entry = self.user_freq.entry(k).or_insert(0);
-            if v > *entry {
-                *entry = v;
-                changed = true;
-            }
-        }
-        if self.user_freq.len() > MAX_USER_FREQ_ENTRIES {
-            let mut pairs: Vec<(String, u32)> = self.user_freq.drain().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            pairs.truncate(MAX_USER_FREQ_ENTRIES);
-            self.user_freq = pairs.into_iter().collect();
-        }
-        let disk_mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        if changed || disk_mtime > self.user_freq_updated_at_ms {
-            self.user_freq_updated_at_ms = self
-                .user_freq_updated_at_ms
-                .max(disk_mtime)
-                .max(if changed { chrono::Utc::now().timestamp_millis() } else { 0 });
+        if !self.evolution.is_empty() {
+            self.dirty_evolution = true;
         }
     }
 
-    /// SYNC04: Export bounded local learned frequency table as base64 JSON for cloud sync.
+    /// NEW-SYNC01 + R4-20 + R6-16 + R6-17 + R16-14/15 + R17-11 + R17-22 + R19-06: Reload and CRDT-merge all 3 userdb
+    /// files under `USER_FREQ_DISK_LOCK` using RAW unbounded disk inputs BEFORE reconciliation, setting
+    /// `last_disk_userdb_fp = None` whenever any disk file was corrupt/oversized OR standalone sanitization fails!
+    pub fn reload_user_freq_from_disk(&mut self) {
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let (raw_disk_freq, raw_disk_bg, raw_disk_evo, disk_mtime, live_fp) = {
+            let mut state = user_freq_disk_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            // R37-03: Preserve CAS conflicts for any OTHER engine's queued batch dropped during reload!
+            drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+            let fp_res = compute_userdb_disk_fingerprint_for_dir(&pdir).ok();
+            let (rf, mtime, ok_f) = Self::read_raw_u32_map_lenient_checked(&self.user_freq_path);
+            let (rb, _, ok_b) = Self::read_raw_u32_map_lenient_checked(&self.user_bigrams_path);
+            let (re, ok_e) =
+                crate::evolution::UserEvolutionData::load_lenient_unbounded_checked(&self.evolution_path);
+            let fp = if ok_f && ok_b && ok_e { fp_res } else { None };
+            state.barrier_gen.insert(self.user_freq_path.clone(), seq);
+            state.barrier_gen.insert(self.user_bigrams_path.clone(), seq);
+            state.barrier_gen.insert(self.evolution_path.clone(), seq);
+            state.persisted_gen.remove(&self.user_freq_path);
+            state.persisted_gen.remove(&self.user_bigrams_path);
+            state.persisted_gen.remove(&self.evolution_path);
+            state.persisted_profile_fp.remove(&pdir);
+            state.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+            (rf, rb, re, mtime, fp)
+        };
+
+        let Ok((clean_df, clean_db, clean_de)) = Self::try_sanitize_standalone_disk_triplet(
+            raw_disk_freq.clone(),
+            raw_disk_bg.clone(),
+            raw_disk_evo.clone(),
+        ) else {
+            // R19-06: Disk standalone sanitization failed (e.g. >512 KiB tombstones) -> mark baseline unverified!
+            self.last_disk_userdb_fp = None;
+            self.async_batch_seq = 0;
+            self.async_op_watermarks.clear();
+            return;
+        };
+        let has_local_dirty = self.dirty_freq || self.dirty_bigrams || self.dirty_evolution;
+        if !has_local_dirty {
+            // R14-05 + R15-03 + R16-14: Clean engine adopts sanitized disk triplet directly WITHOUT
+            // consulting stale memory tombstones!
+            let next_ts = self
+                .user_freq_updated_at_ms
+                .max(disk_mtime)
+                .max(clean_de.cleared_at_ms);
+            self.commit_e2ee_userdb_memory(clean_df, clean_db, clean_de);
+            self.last_disk_userdb_fp = live_fp;
+            self.async_batch_seq = 0;
+            self.user_freq_updated_at_ms = next_ts;
+            return;
+        }
+
+        let old_mem_clear = self.evolution.cleared_at_ms;
+        let prev_forgotten = self.evolution.forgotten_words.clone();
+        let prev_forgotten_ms = self.evolution.forgotten_at_ms.clone();
+        // R17-11 + R18-09 + R18-10: Build memory side (replaying post-clear ops only across clear), reconcile &
+        // verify 512 KiB budget BEFORE overwriting live memory!
+        let mut sides = Vec::with_capacity(3);
+        self.collect_mem_reconcile_sides(
+            raw_disk_evo.cleared_at_ms,
+            &raw_disk_evo.forgotten_words,
+            &raw_disk_evo.forgotten_at_ms,
+            &raw_disk_evo.demotion_cleared_ms,
+            &mut sides,
+        );
+        sides.push((
+            raw_disk_freq.clone(),
+            raw_disk_bg.clone(),
+            raw_disk_evo.clone(),
+        ));
+        let Ok((merged_f, merged_b, merged_e, _, _, _)) =
+            Self::reconcile_and_prepare_userdb_triplets_many(sides, None)
+        else {
+            self.last_disk_userdb_fp = None;
+            return;
+        };
+        let effective_clear = merged_e.cleared_at_ms;
+        let freq_differs = merged_f != raw_disk_freq;
+        let bg_differs = merged_b != raw_disk_bg;
+        let evo_differs = merged_e != raw_disk_evo;
+
+        self.user_freq = merged_f;
+        self.user_bigrams = merged_b;
+        self.evolution = merged_e;
+        self.base_cleared_at_ms = effective_clear;
+        if !(freq_differs || bg_differs || evo_differs) {
+            self.clear_pending_ops_clean();
+        } else {
+            self.pending_ops.retain(|op| op.ts_ms >= effective_clear);
+            self.async_op_watermarks.clear();
+        }
+        self.last_disk_userdb_fp = live_fp;
+        self.async_batch_seq = 0;
+        self.dirty_freq = freq_differs;
+        self.dirty_bigrams = bg_differs;
+        self.dirty_evolution = evo_differs;
+        self.async_bigrams_pending = bg_differs;
+        self.async_evolution_pending = evo_differs;
+        self.async_bigrams_seq = 0;
+        self.async_evolution_seq = 0;
+        self.pending_freq_writes = if freq_differs { 1 } else { 0 };
+
+        if effective_clear > old_mem_clear {
+            self.last_committed_word.clear();
+            self.last_committed_ms = 0;
+            self.recent_context.clear();
+            self.editor_context.clear();
+            self.last_committed_learnable = false;
+            self.reset_volatile_evolution_session();
+        } else {
+            self.clear_learning_context_if_forgotten(&prev_forgotten, &prev_forgotten_ms);
+        }
+        if freq_differs || bg_differs || evo_differs {
+            self.enqueue_async_flush_now(true);
+        }
+        self.user_freq_updated_at_ms = self
+            .user_freq_updated_at_ms
+            .max(disk_mtime)
+            .max(effective_clear);
+    }
+
+    /// SYNC04 + R14-04: Export bounded, sanitized local learned frequency table as deterministic base64 JSON.
     pub fn export_user_freq_b64(&self) -> (Option<String>, i64) {
-        if self.user_freq.is_empty() {
+        let mut clean_f = self.user_freq.clone();
+        let mut empty_b = HashMap::new();
+        let Ok((bytes, _)) = Self::bound_user_freq_and_bigrams(&mut clean_f, &mut empty_b) else {
+            return (None, self.user_freq_updated_at_ms);
+        };
+        if clean_f.is_empty() {
             return (None, self.user_freq_updated_at_ms);
         }
         use base64::Engine as _;
-        match serde_json::to_vec(&self.user_freq) {
-            Ok(bytes) if (bytes.len() as u64) <= MAX_USER_FREQ_FILE_BYTES => (
+        if (bytes.len() as u64) <= MAX_USER_FREQ_FILE_BYTES {
+            (
                 Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
                 self.user_freq_updated_at_ms.max(1),
-            ),
-            _ => (None, self.user_freq_updated_at_ms),
+            )
+        } else {
+            (None, self.user_freq_updated_at_ms)
         }
-    }
-
-    /// A13 / A14: Pre-validates and merges remote user frequency snapshot into a staged copy
-    /// WITHOUT touching in-memory state or disk yet, returning `(merged_map, new_ts, json_bytes, changed)`.
-    pub fn stage_user_freq_import(
-        &self,
-        b64: &str,
-        updated_at_ms: i64,
-    ) -> std::io::Result<(HashMap<String, u32>, i64, Vec<u8>, bool)> {
-        use base64::Engine as _;
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if raw.len() as u64 > MAX_USER_FREQ_FILE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "userdb snapshot exceeds size cap",
-            ));
-        }
-        let remote: HashMap<String, u32> = serde_json::from_slice(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut next = self.user_freq.clone();
-        let mut changed = false;
-        for (k, v) in remote {
-            if k.is_empty() || k.len() > MAX_USER_FREQ_KEY_BYTES || v == 0 {
-                continue;
-            }
-            let entry = next.entry(k).or_insert(0);
-            if v > *entry {
-                *entry = v;
-                changed = true;
-            }
-        }
-        if next.len() > MAX_USER_FREQ_ENTRIES {
-            let mut pairs: Vec<(String, u32)> = next.into_iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            pairs.truncate(MAX_USER_FREQ_ENTRIES);
-            next = pairs.into_iter().collect();
-        }
-        let next_ts = self.user_freq_updated_at_ms.max(updated_at_ms);
-        let bytes = serde_json::to_vec(&next)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Ok((next, next_ts, bytes, changed))
     }
 
     pub fn user_freq_path(&self) -> &Path {
@@ -4235,228 +8286,145 @@ impl BuiltinEngine {
         &self.user_bigrams_path
     }
 
-    pub(crate) fn snapshot_user_freq_state(&self) -> UserFreqStateSnapshot {
-        UserFreqStateSnapshot {
-            user_freq: self.user_freq.clone(),
-            user_freq_updated_at_ms: self.user_freq_updated_at_ms,
-            dirty_freq: self.dirty_freq,
-            pending_freq_writes: self.pending_freq_writes,
-            user_bigrams: self.user_bigrams.clone(),
-            dirty_bigrams: self.dirty_bigrams,
-            async_bigrams_pending: self.async_bigrams_pending,
-            async_bigrams_seq: self.async_bigrams_seq,
-            evolution: self.evolution.clone(),
-            dirty_evolution: self.dirty_evolution,
-            async_evolution_pending: self.async_evolution_pending,
-            async_evolution_seq: self.async_evolution_seq,
-        }
+    /// Codex R3 B03b + R7-18 + R16-17 + R17-11 + R18-10 + R18-14: Single-pass N-way CRDT reconciliation of
+    /// `(raw_memory, raw_disk, raw_backup)` strictly enforcing 512 KiB budget BEFORE truncation!
+    /// R27-21: Pure preparation stage for backup import — reads raw disk userdb, reconciles with
+    /// memory + backup, and enforces 512 KiB budget WITHOUT writing any file yet so the caller can
+    /// commit ALL imported files (prefs + phrases + settings + userdb) under ONE single durable journal!
+    pub(crate) fn prepare_merge_user_freq_tx(
+        &self,
+        freq: &std::collections::BTreeMap<String, u32>,
+        bigrams: &std::collections::BTreeMap<String, u32>,
+        evolution: Option<&crate::evolution::UserEvolutionData>,
+    ) -> Result<
+        (
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        String,
+    > {
+        let (raw_df, raw_db, raw_de, disk_fp) = self
+            .read_userdb_triplet_strict_raw_in_lock()
+            .map_err(|e| format!("读取本地词库失败，已中止导入: {e}"))?;
+
+        let inc_f: HashMap<String, u32> = freq.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let inc_b: HashMap<String, u32> = bigrams.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let inc_e = evolution.cloned().unwrap_or_default();
+
+        let has_local_dirty = self.dirty_freq || self.dirty_bigrams || self.dirty_evolution;
+        let mut sides: Vec<(
+            HashMap<String, u32>,
+            HashMap<String, u32>,
+            crate::evolution::UserEvolutionData,
+        )> = Vec::with_capacity(4);
+        let backup_idx = if !has_local_dirty
+            && (raw_de.cleared_at_ms > self.evolution.cleared_at_ms
+                || self.last_disk_userdb_fp != Some(disk_fp))
+        {
+            sides.push((raw_df, raw_db, raw_de));
+            sides.push((inc_f, inc_b, inc_e));
+            1usize
+        } else {
+            let mut ext_fg = raw_de.forgotten_words.clone();
+            let mut ext_fg_ms = raw_de.forgotten_at_ms.clone();
+            let mut ext_dclr = raw_de.demotion_cleared_ms.clone();
+            for (w, &d) in &inc_e.forgotten_words {
+                crate::evolution::merge_tombstone_entry(
+                    &mut ext_fg,
+                    &mut ext_fg_ms,
+                    w,
+                    d,
+                    inc_e.forgotten_at_ms.get(w).copied(),
+                );
+            }
+            for (py, words) in &inc_e.demotion_cleared_ms {
+                let dst = ext_dclr.entry(py.clone()).or_default();
+                for (w, &ts) in words {
+                    let slot = dst.entry(w.clone()).or_insert(0);
+                    if ts > *slot {
+                        *slot = ts;
+                    }
+                }
+            }
+            self.collect_mem_reconcile_sides(
+                raw_de.cleared_at_ms.max(inc_e.cleared_at_ms),
+                &ext_fg,
+                &ext_fg_ms,
+                &ext_dclr,
+                &mut sides,
+            );
+            sides.push((raw_df, raw_db, raw_de));
+            sides.push((inc_f, inc_b, inc_e));
+            sides.len() - 1
+        };
+        Self::reconcile_and_prepare_userdb_triplets_many(sides, Some(backup_idx))
     }
 
-    pub(crate) fn restore_user_freq_state(&mut self, snap: UserFreqStateSnapshot) {
-        self.user_freq = snap.user_freq;
-        self.user_freq_updated_at_ms = snap.user_freq_updated_at_ms;
-        self.dirty_freq = snap.dirty_freq;
-        self.pending_freq_writes = snap.pending_freq_writes;
-        self.user_bigrams = snap.user_bigrams;
-        self.dirty_bigrams = snap.dirty_bigrams;
-        self.async_bigrams_pending = snap.async_bigrams_pending;
-        self.async_bigrams_seq = snap.async_bigrams_seq;
-        self.evolution = snap.evolution;
-        self.dirty_evolution = snap.dirty_evolution;
-        self.async_evolution_pending = snap.async_evolution_pending;
-        self.async_evolution_seq = snap.async_evolution_seq;
-    }
-
-    /// Codex R3 B03b: Snapshot, strictly validate, merge, and flush `builtin_user_freq.json`,
-    /// `builtin_user_bigrams.json`, and `builtin_user_evolution.json` under a single `user_freq_disk_lock` hold,
-    /// rolling back ONLY files actually written by this transaction (plus in-memory state) on any error.
+    #[cfg(test)]
     pub(crate) fn merge_and_flush_user_freq_tx(
         &mut self,
         freq: &std::collections::BTreeMap<String, u32>,
         bigrams: &std::collections::BTreeMap<String, u32>,
         evolution: Option<&crate::evolution::UserEvolutionData>,
     ) -> Result<(usize, usize), String> {
-        let mut flushed = user_freq_disk_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let read_opt = |p: &Path| -> Result<Option<Vec<u8>>, String> {
-            match std::fs::read(p) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("读取 {} 失败，已中止导入: {e}", p.display())),
-            }
-        };
-        let bak_freq = read_opt(&self.user_freq_path)?;
-        let bak_bigrams = read_opt(&self.user_bigrams_path)?;
-        let bak_evo = read_opt(&self.evolution_path)?;
-        let disk_freq: std::collections::BTreeMap<String, u32> = match &bak_freq {
-            Some(b) => serde_json::from_slice(b)
-                .map_err(|e| format!("本地 builtin_user_freq.json 损坏，已中止导入: {e}"))?,
-            None => std::collections::BTreeMap::new(),
-        };
-        let disk_bigrams: std::collections::BTreeMap<String, u32> = match &bak_bigrams {
-            Some(b) => serde_json::from_slice(b)
-                .map_err(|e| format!("本地 builtin_user_bigrams.json 损坏，已中止导入: {e}"))?,
-            None => std::collections::BTreeMap::new(),
-        };
-        let disk_evo: crate::evolution::UserEvolutionData = match &bak_evo {
-            Some(b) => serde_json::from_slice(b)
-                .map_err(|e| format!("本地 builtin_user_evolution.json 损坏，已中止导入: {e}"))?,
-            None => crate::evolution::UserEvolutionData::new(),
-        };
-
-        let prev_state = self.snapshot_user_freq_state();
-        if !disk_freq.is_empty() || !disk_bigrams.is_empty() {
-            let _ = self.merge_user_freq_and_bigrams(&disk_freq, &disk_bigrams);
-        }
-        let (f_cnt, b_cnt) = self.merge_user_freq_and_bigrams(freq, bigrams);
-        if !disk_evo.is_empty() {
-            let _ = self.evolution.merge_from(&disk_evo);
-        }
-        if let Some(inc_evo) = evolution {
-            if !inc_evo.is_empty() && self.evolution.merge_from(inc_evo) > 0 {
-                self.dirty_evolution = true;
-            }
-        }
-
-        let clear_pending = |path: &Path, seq: u64| {
-            #[cfg(not(target_os = "ios"))]
-            if let Some(q) = USER_FREQ_ASYNC_Q.get() {
-                if let Ok(mut pending) = q.state.lock() {
-                    if pending.get(path).map(|(g, _)| *g < seq).unwrap_or(false) {
-                        pending.remove(path);
-                    }
-                }
-            }
-            #[cfg(target_os = "ios")]
-            let _ = (path, seq);
-        };
-        let write_locked = |flushed: &mut HashMap<PathBuf, u64>, path: &Path, bytes: &[u8]| -> std::io::Result<()> {
-            let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            clear_pending(path, seq);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            crate::settings::atomic_write_bytes(path, bytes)?;
-            flushed.insert(path.to_path_buf(), seq);
-            Ok(())
-        };
-        let restore_locked =
-            |flushed: &mut HashMap<PathBuf, u64>, path: &Path, bak: &Option<Vec<u8>>| -> std::io::Result<()> {
-                match bak {
-                    Some(bytes) => write_locked(flushed, path, bytes),
-                    None => {
-                        let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                        clear_pending(path, seq);
-                        match std::fs::remove_file(path) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                        }
-                        flushed.insert(path.to_path_buf(), seq);
-                        Ok(())
-                    }
-                }
-            };
-
-        let mut wrote_freq = false;
-        if self.dirty_freq {
-            let bytes = match serde_json::to_vec(&self.user_freq) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.restore_user_freq_state(prev_state);
-                    return Err(format!("序列化个人词频失败: {e}"));
-                }
-            };
-            if let Err(e) = write_locked(&mut flushed, &self.user_freq_path, &bytes) {
-                self.restore_user_freq_state(prev_state);
-                return Err(format!("保存个人词频失败: {e}"));
-            }
-            wrote_freq = true;
-            self.dirty_freq = false;
-            self.pending_freq_writes = 0;
-        }
-        let mut wrote_bg = false;
-        if self.dirty_bigrams {
-            let bg_bytes = match serde_json::to_vec(&self.user_bigrams) {
-                Ok(b) => b,
-                Err(e) => {
-                    let rb_err = if wrote_freq {
-                        restore_locked(&mut flushed, &self.user_freq_path, &bak_freq).err()
-                    } else {
-                        None
-                    };
-                    self.restore_user_freq_state(prev_state);
-                    return Err(match rb_err {
-                        Some(re) => format!("序列化二元联想失败: {e}（回滚词频失败: {re}）"),
-                        None => format!("序列化二元联想失败: {e}"),
-                    });
-                }
-            };
-            if let Err(e) = write_locked(&mut flushed, &self.user_bigrams_path, &bg_bytes) {
-                let rb_err = if wrote_freq {
-                    restore_locked(&mut flushed, &self.user_freq_path, &bak_freq).err()
-                } else {
-                    None
-                };
-                self.restore_user_freq_state(prev_state);
-                return Err(match rb_err {
-                    Some(re) => format!("保存二元联想失败: {e}（回滚词频失败: {re}）"),
-                    None => format!("保存二元联想失败: {e}"),
-                });
-            }
-            wrote_bg = true;
-            self.dirty_bigrams = false;
-            self.async_bigrams_pending = false;
-            self.async_bigrams_seq = 0;
-        }
-        if self.dirty_evolution {
-            let evo_bytes = match self.evolution.to_bounded_json_vec() {
-                Ok(b) => b,
-                Err(e) => {
-                    if wrote_freq {
-                        let _ = restore_locked(&mut flushed, &self.user_freq_path, &bak_freq);
-                    }
-                    if wrote_bg {
-                        let _ = restore_locked(&mut flushed, &self.user_bigrams_path, &bak_bigrams);
-                    }
-                    self.restore_user_freq_state(prev_state);
-                    return Err(format!("序列化自进化词库失败: {e}"));
-                }
-            };
-            if let Err(e) = write_locked(&mut flushed, &self.evolution_path, &evo_bytes) {
-                if wrote_freq {
-                    let _ = restore_locked(&mut flushed, &self.user_freq_path, &bak_freq);
-                }
-                if wrote_bg {
-                    let _ = restore_locked(&mut flushed, &self.user_bigrams_path, &bak_bigrams);
-                }
-                self.restore_user_freq_state(prev_state);
-                return Err(format!("保存自进化词库失败: {e}"));
-            }
-            self.dirty_evolution = false;
-            self.async_evolution_pending = false;
-            self.async_evolution_seq = 0;
-        }
-        Ok((f_cnt, b_cnt))
+        let (final_f, final_b, final_e, _, _, _) =
+            self.prepare_merge_user_freq_tx(freq, bigrams, evolution)?;
+        self.apply_e2ee_merged_user_data_in_lock(final_f, final_b, final_e)
     }
 
-    pub fn commit_staged_user_freq(&mut self, next: HashMap<String, u32>, next_ts: i64) {
-        self.user_freq = next;
-        self.user_freq_updated_at_ms = self.user_freq_updated_at_ms.max(next_ts);
-        self.dirty_freq = false;
-        self.pending_freq_writes = 0;
-    }
-
-    /// SYNC04 + DATA01: Merge remote base64 JSON frequency snapshot non-destructively (max count per word)
-    /// and persist via unified serialized writer so queued async flushes can never overwrite it.
+    /// SYNC04 + DATA01 + R17-21 + R18-15 + R18-16: Merge remote base64 JSON frequency snapshot strictly under
+    /// cross-process `settings.lock` via unified `reconcile_legacy_sync_user_freq_in_lock`, writing ALL changed
+    /// userdb files transactionally so capacity-evicted words never leave orphan evolution timestamps!
     pub fn import_user_freq_b64(&mut self, b64: &str, updated_at_ms: i64) -> std::io::Result<bool> {
-        let (next, next_ts, bytes, changed) = self.stage_user_freq_import(b64, updated_at_ms)?;
-        if changed || updated_at_ms > self.user_freq_updated_at_ms {
-            write_user_freq_atomic_serialized(&self.user_freq_path, &bytes)?;
-            self.commit_staged_user_freq(next, next_ts);
-        }
-        Ok(changed)
+        let j_dir = self.journal_data_dir();
+        let pdir = profile_dir_for_userdb_path(&self.user_freq_path);
+        let preflight_clear = self.evolution.cleared_at_ms;
+        crate::settings::with_settings_lock(&j_dir, || -> Result<bool, String> {
+            let (next_f, next_b, next_e, next_ts, f_bytes, b_bytes, e_bytes, f_ch, b_ch, e_ch) =
+                self.reconcile_legacy_sync_user_freq_in_lock(
+                    &j_dir,
+                    &pdir,
+                    preflight_clear,
+                    b64,
+                    updated_at_ms,
+                )?;
+            let mut items: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            if f_ch {
+                items.push((self.user_freq_path.clone(), f_bytes));
+            }
+            if b_ch {
+                items.push((self.user_bigrams_path.clone(), b_bytes));
+            }
+            if e_ch {
+                items.push((self.evolution_path.clone(), e_bytes));
+            }
+            if !items.is_empty() {
+                let refs: Vec<&(PathBuf, Vec<u8>)> = items.iter().collect();
+                let mut state = user_freq_disk_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let seq = USER_FREQ_FLUSH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                drop_and_record_async_batches(&mut state, &pdir, seq, Some(self.engine_id));
+                let wr = write_userdb_batch_journaled(&j_dir, &refs)
+                    .map_err(|e| format!("保存导入词库失败: {e}"));
+                for (p, _) in &items {
+                    state.barrier_gen.insert(p.clone(), seq);
+                    state.persisted_gen.remove(p);
+                }
+                state.persisted_profile_fp.remove(&pdir);
+                state.cas_conflict_engine.remove(&(pdir.clone(), self.engine_id));
+                wr?;
+            }
+            let final_fp = compute_userdb_disk_fingerprint_for_dir(&pdir)
+                .map_err(|e| format!("计算词库指纹失败: {e}"))?;
+            self.commit_reconciled_userdb_with_fp(next_f, next_b, next_e, next_ts, final_fp);
+            Ok(f_ch || b_ch || e_ch)
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
 
     /// Offline beam-4 Viterbi DP Chinese sentence decoder with unigram log-probability + bigram LM.
@@ -4545,7 +8513,7 @@ impl BuiltinEngine {
 
         // dp[i] = top-12 paths (score_centinats, output_text, last_word_simplified)
         let mut dp: Vec<Vec<(i64, String, String)>> = vec![Vec::new(); n + 1];
-        dp[0].push((0, String::new(), seed_last));
+        dp[0].push((0, String::new(), seed_last.clone()));
 
         for i in 0..n {
             if dp[i].is_empty() {
@@ -4802,9 +8770,10 @@ impl BuiltinEngine {
                     }
                 }
                 let bucket = &mut dp[next_i];
-                if bucket.len() > 12 {
+                let beam_lim = if n >= 3 { 16 } else { 12 };
+                if bucket.len() > beam_lim {
                     bucket.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                    bucket.truncate(12);
+                    bucket.truncate(beam_lim);
                 }
             }
         }
@@ -4816,8 +8785,118 @@ impl BuiltinEngine {
             3 | 4 => 3,
             _ => 2,
         });
+
+        // Deduplicate diverse K-best full-sentence hypotheses (up to 10) BEFORE neural reranking
+        let mut pool: Vec<(i64, String, bool)> = Vec::with_capacity(12);
+        for (sc, simp_text, _) in finals {
+            if simp_text.is_empty() {
+                continue;
+            }
+            if !pool.iter().any(|(_, t, _)| *t == simp_text) {
+                pool.push((sc, simp_text, false));
+                if pool.len() >= 10 {
+                    break;
+                }
+            }
+        }
+
+        let full_key = if n <= 4 { syllables.join(" ") } else { String::new() };
+        let has_exact_word = n <= 4
+            && !last_is_initial
+            && (lex.by_full_py.contains_key(full_key.as_str())
+                || lm.is_some_and(|s| !s.lookup_py(full_key.as_str(), n as u8, 1).is_empty())
+                || self.extra_dicts.lookup_full_py(full_key.as_str()).is_some()
+                || self.evolution.phrases.contains_key(full_key.as_str()));
+
+        // Inject top passive Chinese name hypotheses into the rerank pool ONLY when 2..=4 complete
+        // syllables have no exact dictionary hit and Viterbi produced a low-cohesion or single-char-lead
+        // combination (e.g. `等湿寒` vs `邓诗涵`, `样文博` vs `杨文博`, `上官民` vs `上官敏`, `慕容加号` vs `慕容嘉豪`).
+        if !self.is_ja_mode
+            && !last_is_initial
+            && !has_exact_word
+            && (2..=4).contains(&n)
+            && !pool.is_empty()
+            && syllables.iter().all(|s| lex.valid_syllables.contains(s.as_str()))
+        {
+            let is_comp_sur = crate::special_modes::is_compound_surname_pair(&syllables[0], &syllables[1]);
+            let is_single_sur = n <= 3 && crate::special_modes::is_common_surname_syllable(&syllables[0]);
+            let lead2_common = n == 3 && !is_comp_sur && {
+                let lead2 = format!("{} {}", syllables[0], syllables[1]);
+                lex.by_full_py
+                    .get(lead2.as_str())
+                    .and_then(|l| l.first())
+                    .map(|&(_, wt)| wt >= 15_000)
+                    .unwrap_or(false)
+            };
+            let top_per_syl = pool[0].0 / (n as i64);
+            // Trigger on unattested 3-char/4-char name patterns unless Viterbi already has ultra-high cohesion
+            let name_plausible = is_comp_sur || (is_single_sur && !lead2_common && top_per_syl < -340);
+            if name_plausible {
+                let base_prior = pool[0].0 - if is_comp_sur { 25 } else { 55 };
+                let passive = crate::special_modes::generate_ranked_names(syllables, self, false, 3);
+                for (ni, name_simp) in passive.into_iter().enumerate() {
+                    if !name_simp.is_empty() && !pool.iter().any(|(_, t, _)| *t == name_simp) {
+                        pool.push((base_prior - (ni as i64) * 30, name_simp, true));
+                    }
+                }
+            }
+        }
+
+        // Pure-Rust INT8 Bidirectional Neural LM Reranking over competitive K-best pool (<= 6 candidates within 480 centinats).
+        // Skip entirely when a Tier-6 exact word already exists for n<=3 (keeps common words at ~0.2ms!).
+        if pool.len() >= 2 && !last_is_initial && !(has_exact_word && n <= 3) {
+            if let Some(reranker) = crate::neural_reranker::NeuralReranker::global() {
+                let top_v = pool[0].0;
+                // Keep top competitive Viterbi candidates (within 480 centinats of #1, up to 5)
+                // PLUS ALL injected passive Chinese name hypotheses (so names at pool tail are never truncated!).
+                let mut active_indices: Vec<usize> = Vec::with_capacity(8);
+                let mut viterbi_added = 0usize;
+                for (idx, (v_sc, _, is_name)) in pool.iter().enumerate() {
+                    if *is_name {
+                        active_indices.push(idx);
+                    } else if idx == 0 || (viterbi_added < 5 && top_v - *v_sc <= 480) {
+                        active_indices.push(idx);
+                        viterbi_added += 1;
+                    }
+                }
+                if active_indices.len() >= 2 {
+                    let refs: Vec<&str> = active_indices
+                        .iter()
+                        .map(|&idx| pool[idx].1.as_str())
+                        .collect();
+                    let nn_nats = reranker.score_candidates(&refs, &seed_last);
+                    // Calibrated fusion: Viterbi centinats + scaled Bidirectional Neural PLL.
+                    // General sentences use NN_ALPHA = 20.0 so Viterbi word-frequency priors & neural
+                    // bidirectional fluency work in balance; unattested 2..=4-syllable surname patterns
+                    // use NN_ALPHA = 42.0 so real Chinese names decisively beat char-by-char gibberish!
+                    let has_injected_name = active_indices.iter().any(|&idx| pool[idx].2);
+                    let nn_alpha: f32 = if has_injected_name { 42.0 } else { 20.0 };
+                    let mut fused: Vec<(f32, usize)> = active_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &idx)| {
+                            let (v_sc, _, is_name) = &pool[idx];
+                            let name_bonus = if *is_name { 85.0 } else { 0.0 };
+                            ((*v_sc as f32) + nn_alpha * nn_nats[k] + name_bonus, idx)
+                        })
+                        .collect();
+                    fused.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                    let mut reordered: Vec<(i64, String, bool)> = Vec::with_capacity(pool.len());
+                    for (_, idx) in fused {
+                        reordered.push(pool[idx].clone());
+                    }
+                    for (idx, item) in pool.into_iter().enumerate() {
+                        if !active_indices.contains(&idx) {
+                            reordered.push(item);
+                        }
+                    }
+                    pool = reordered;
+                }
+            }
+        }
+
         let mut out = Vec::with_capacity(max_full);
-        for (_, simp_text, _) in finals {
+        for (_, simp_text, _) in pool {
             if simp_text.is_empty() {
                 continue;
             }
@@ -5298,13 +9377,22 @@ impl BuiltinEngine {
                 while u_end < full_len && bytes[u_end].is_ascii_uppercase() {
                     u_end += 1;
                 }
-                // Check if digits/symbols directly follow an uppercase acronym (e.g. `RTX5080`, `HTTP/2`, `UTF-8`, `SHA-256`, `C++`, `C#`, `K8s`)
+                // Check if digits/symbols directly follow an uppercase acronym (e.g. `RTX5080`, `HTTP/2`, `UTF-8`,
+                // `SHA-256`, `C++`, `C#`, `K8s`, `A-A`, `B-2`). Also allow hyphenated uppercase tokens like `A-A`
+                // while stopping right before any lowercase Chinese pinyin (`A-A` + `vjxm` -> `A-A战线`)!
                 let mut sym_end = u_end;
-                while sym_end < full_len
-                    && (bytes[sym_end].is_ascii_digit()
-                        || matches!(bytes[sym_end], b'+' | b'#' | b'-' | b'_'))
-                {
-                    sym_end += 1;
+                while sym_end < full_len {
+                    let sb = bytes[sym_end];
+                    if sb.is_ascii_digit() || matches!(sb, b'+' | b'#' | b'-' | b'_') {
+                        sym_end += 1;
+                    } else if sb.is_ascii_uppercase()
+                        && sym_end > u_end
+                        && matches!(bytes[sym_end - 1], b'-' | b'_' | b'+')
+                    {
+                        sym_end += 1;
+                    } else {
+                        break;
+                    }
                 }
                 // Try longest dictionary/brand match starting at `i` (covers `TestFlight`, `Docker`, `MacBook`, `Mac`,
                 // `GitHub`, `VSCode`, `PowerShell`, `TypeScript`, `Windows`, `Android`, `Control`, `README`, `AppStore`).
@@ -5358,33 +9446,104 @@ impl BuiltinEngine {
                 let mut en_end = if let Some(dm) = dict_match_end {
                     // If an uppercase acronym + digits/symbols was longer (e.g. `RTX5080`, `UTF-8`, `SHA-256`, `C++`, `Control+c`), extend!
                     let mut e = dm.max(sym_end);
-                    // Handle `Control+c` / `Ctrl+v` single-letter shortcut tail right after `+`
+                    // Handle `Control+c` / `Ctrl+v` / `Control+akdqi` (`Control+a` + `开启`) single-letter shortcut tail right after `+`
                     // (NEVER eat multi-letter Chinese pinyin like `Shift+uuzi` -> `Shift+数字`!)
                     if e < full_len
                         && bytes[e] == b'+'
                         && e + 1 < full_len
                         && bytes[e + 1].is_ascii_alphanumeric()
-                        && (e + 2 == full_len || !bytes[e + 2].is_ascii_alphabetic())
                     {
-                        e += 2;
+                        let end_or_nonalpha =
+                            e + 2 == full_len || !bytes[e + 2].is_ascii_alphabetic();
+                        let mod_key = matches!(
+                            raw[i..e].to_ascii_lowercase().as_str(),
+                            "control" | "ctrl" | "alt" | "shift" | "cmd" | "command" | "win" | "meta" | "super"
+                        );
+                        let tail_is_cn_after_key = mod_key && e + 2 < full_len && {
+                            let mut t_end = e + 2;
+                            while t_end < full_len && bytes[t_end].is_ascii_lowercase() {
+                                t_end += 1;
+                            }
+                            let tail_after = &raw[e + 2..t_end];
+                            let tail_with = &raw[e + 1..t_end];
+                            if is_shuangpin {
+                                // In Shuangpin, `Control+a` + `kdqi...` has odd tail_with and even valid tail_after!
+                                tail_after.len() >= 2
+                                    && tail_after.len() % 2 == 0
+                                    && tail_with.len() % 2 == 1
+                                    && decode_shuangpin(&inp.shuangpin_scheme, tail_after, false)
+                                        .0
+                                        .iter()
+                                        .all(|s| lex.valid_syllables.contains(s.as_str()))
+                            } else {
+                                tail_after.len() >= 2
+                                    && is_pure_valid_quanpin(tail_after)
+                                    && !is_pure_valid_quanpin(tail_with)
+                            }
+                        };
+                        if end_or_nonalpha || tail_is_cn_after_key {
+                            e += 2;
+                        }
                     }
                     e
                 } else if u_end - i >= 2 {
                     // Multi-letter uppercase acronym (`DMG`, `UI`, `APK`, `PDF`, `AI`, `API`, `SDK`, `PR`, `CI`) + trailing digits (`MP4`, `RTX5080`)
                     sym_end
                 } else if sym_end > u_end {
-                    // Single uppercase + digits/symbols (`C++`, `C#`, `V2`, `K8s`)
+                    // Single uppercase + digits/symbols/hyphenated-uppercase (`C++`, `C#`, `V2`, `K8s`, `A-A`)
                     sym_end
                 } else {
-                    // Single uppercase + lowercase letters not yet in dictionary (user mid-typing e.g. `Dock`, `TestFl`, `Hello`):
-                    // consume consecutive ASCII letters/digits/symbols as an English token!
+                    // Single uppercase + lowercase letters not in dictionary (e.g. `Dock`, `TestFl`, or unknown brand
+                    // followed by Chinese pinyin like `anzhuangCodexbanben` -> `安装Codex版本`!):
                     let mut j = i + 1;
                     while j < full_len
                         && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'+' | b'#' | b'-' | b'_'))
                     {
                         j += 1;
                     }
-                    j
+                    let mut split_at = j;
+                    if j - i >= 7 && bytes[i + 1..j].iter().all(|b| b.is_ascii_lowercase()) {
+                        for cand_split in (i + 3)..=(j.saturating_sub(4)) {
+                            let tail = &raw[cand_split..j];
+                            let prev_ch = bytes[cand_split - 1];
+                            let likely_en_end = matches!(
+                                prev_ch,
+                                b'x' | b'v' | b'k' | b'd' | b't' | b'p' | b'b' | b'm' | b's'
+                                    | b'l' | b'r' | b'f' | b'c' | b'w' | b'y' | b'h' | b'n' | b'z'
+                            );
+                            if !likely_en_end {
+                                continue;
+                            }
+                            let tail_syls = if is_shuangpin {
+                                if tail.len() % 2 != 0 {
+                                    continue;
+                                }
+                                decode_shuangpin(&inp.shuangpin_scheme, tail, false).0
+                            } else {
+                                if !is_pure_valid_quanpin(tail) {
+                                    continue;
+                                }
+                                segment_quanpin(tail)
+                            };
+                            if tail_syls.len() >= 2
+                                && tail_syls.iter().all(|s| lex.valid_syllables.contains(s.as_str()))
+                            {
+                                let k2 = tail_syls[..2].join(" ");
+                                let kf = tail_syls.join(" ");
+                                let has_cn_word = lex.by_full_py.contains_key(kf.as_str())
+                                    || lex.by_full_py.contains_key(k2.as_str())
+                                    || lm.is_some_and(|s| {
+                                        !s.lookup_py(kf.as_str(), tail_syls.len() as u8, 1).is_empty()
+                                            || !s.lookup_py(k2.as_str(), 2, 1).is_empty()
+                                    });
+                                if has_cn_word {
+                                    split_at = cand_split;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    split_at
                 };
                 if en_end <= i {
                     en_end = (i + 1).min(full_len);
@@ -5701,25 +9860,16 @@ impl BuiltinEngine {
             return self.build_t9_candidates(settings);
         }
 
-        // R09 + R09a + F05 + R02: Active URL/email or identifier bypasses Chinese decoding, EXCEPT mixed CN+EN
-        // sentences carrying uppercase tech tokens (`woysC++xpddma`, `uiyskkjpjmControl+c`).
+        // R09 + R09a + F05 + R02 + NUMPAD01: Active URL/email or identifier bypasses Chinese decoding,
+        // EXCEPT mixed CN+EN sentences carrying uppercase tech tokens (`woysC++xpddma`, `RTX5080xkka`),
+        // and emits rich offline URL/email domain completions (all tagged `raw_url` so zero PII is learned!).
         let raw_lower = self.raw_buffer.to_ascii_lowercase();
         if inp.url_email_completion
             && !crate::is_mixed_tech_sentence(&self.raw_buffer)
             && crate::is_active_url_email_or_ident(&raw_lower, self.is_ja_mode)
         {
-            let item = CandidateItem {
-                text: self.raw_buffer.clone(),
-                comment: String::new(),
-                kind: "raw_url".into(),
-                is_pinned: false,
-            };
-            return (
-                self.raw_buffer.clone(),
-                vec![(item, full_len)],
-                Vec::new(),
-                None,
-            );
+            let items = Self::build_url_email_candidates(&self.raw_buffer, &raw_lower, full_len);
+            return (self.raw_buffer.clone(), items, Vec::new(), None);
         }
 
         let lex = lexicon();
@@ -6258,10 +10408,15 @@ impl BuiltinEngine {
                 && !crate::special_modes::is_compound_surname_pair(&syllables[0], &syllables[1])
         };
         if !self.is_ja_mode
-            && (syllables.len() == 2 || syllables.len() == 3)
+            && (syllables.len() == 2
+                || syllables.len() == 3
+                || (syllables.len() == 4
+                    && crate::special_modes::is_compound_surname_pair(&syllables[0], &syllables[1])))
             && all_complete_syls
             && !lead2_is_common_phrase
-            && crate::special_modes::is_common_surname_syllable(&syllables[0])
+            && (crate::special_modes::is_common_surname_syllable(&syllables[0])
+                || (syllables.len() >= 3
+                    && crate::special_modes::is_compound_surname_pair(&syllables[0], &syllables[1])))
             && !scored.iter().any(|(_, tier, _, _)| *tier >= 6)
         {
             let passive_names = crate::special_modes::generate_ranked_names(
@@ -6707,6 +10862,27 @@ impl BuiltinEngine {
             && !self.raw_buffer.is_empty()
             && !self.raw_buffer.contains('/');
 
+        // NUMPAD01: Numpad digits & operators (`XK_KP_0..9`, `.`, `+`, `-`, `*`, `/`, `=`) enter active
+        // composition directly (never selecting candidates 1..9 or paging!) and pass through natively when idle!
+        if let Some(kp_ch) = crate::keypad_keycode_to_ascii(keycode) {
+            if !self.raw_buffer.is_empty() {
+                if self.raw_is_t9 {
+                    return (true, None);
+                }
+                if self.raw_buffer.len() < 256 {
+                    self.raw_buffer.push(kp_ch);
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                }
+                return (true, None);
+            }
+            self.reset_prediction_context();
+            if self.is_full_shape {
+                return (true, Some(to_full_width(kp_ch).to_string()));
+            }
+            return (false, None);
+        }
+
         if (0x21..=0x7E).contains(&keycode) {
             let ch = (keycode as u8) as char;
             let raw_lower = self.raw_buffer.to_ascii_lowercase();
@@ -6908,27 +11084,25 @@ impl BuiltinEngine {
             } else {
                 to_simplified_lookup_key(&out)
             };
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let now_day = crate::evolution::today_epoch_day();
+            // R26-26: Separate unclamped wall clock (for 10s/15s/20s interactive windows) from clamped
+            // persistence clock (`now_ms`, monotonically >= `cleared_at_ms` and any tombstone on `out_simp`)!
+            let wall_ms = chrono::Utc::now().timestamp_millis();
+            let now_ms = self
+                .evolution
+                .try_next_mutation_ts_for_words(&[&out_simp])
+                .unwrap_or(crate::evolution::MAX_VALID_EPOCH_MS);
+            let now_day = crate::evolution::epoch_day_from_ms(now_ms).max(1);
 
             // EVO02: Implicit negative feedback (non-Top-1 pick on same full-code span) & Backspace-retype correction
             if can_evolve && !consumed_syls.is_empty() && consumed_syls.len() == out_simp.chars().count() {
                 let py_key = consumed_syls.join(" ");
                 // 1. Check Backspace-undo + immediate retype correction
-                if let Some((ref pen_py, ref erased_word, pen_ms)) = self.pending_retype.clone() {
-                    if now_ms.saturating_sub(pen_ms) <= 20_000 && pen_py == &py_key && erased_word != &out_simp {
-                        if self.evolution.record_demotion(&py_key, erased_word, 3, now_day) {
-                            self.dirty_evolution = true;
-                            self.async_evolution_pending = true;
-                            self.async_evolution_seq = 0;
-                        }
+                if let Some((ref pen_py, ref erased_word, pen_wall_ms)) = self.pending_retype.clone() {
+                    if wall_ms.saturating_sub(pen_wall_ms) <= 20_000 && pen_py == &py_key && erased_word != &out_simp {
+                        let _ = self.record_learned_demotion(&py_key, erased_word, 3, now_day);
                         self.record_freq_delta(&out, 3, settings.input.learn_freq);
                         if crate::evolution::is_safe_cjk_phrase(&out_simp) {
-                            if self.evolution.record_phrase(&py_key, &out_simp, 2, now_day) {
-                                self.dirty_evolution = true;
-                                self.async_evolution_pending = true;
-                                self.async_evolution_seq = 0;
-                            }
+                            let _ = self.record_learned_phrase(&py_key, &out_simp, 2, now_day);
                         }
                     }
                     self.pending_retype = None;
@@ -6942,24 +11116,14 @@ impl BuiltinEngine {
                             && crate::evolution::is_safe_cjk_word(&top1_simp)
                             && crate::evolution::is_safe_cjk_word(&out_simp)
                         {
-                            if self.evolution.record_demotion(&py_key, &top1_simp, 1, now_day) {
-                                self.dirty_evolution = true;
-                                self.async_evolution_pending = true;
-                                self.async_evolution_seq = 0;
-                            }
-                            if self.evolution.clear_demotion(&py_key, &out_simp) {
-                                self.dirty_evolution = true;
-                                self.async_evolution_pending = true;
-                                self.async_evolution_seq = 0;
-                            }
+                            let _ = self.record_learned_demotion(&py_key, &top1_simp, 1, now_day);
+                            let _ = self.clear_learned_demotion(&py_key, &out_simp);
                             // Extra +1 boost so non-Top-1 choice climbs decisively
                             self.record_freq_delta(&out, 1, settings.input.learn_freq);
                         }
                     }
-                } else if self.evolution.clear_demotion(&py_key, &out_simp) {
-                    self.dirty_evolution = true;
-                    self.async_evolution_pending = true;
-                    self.async_evolution_seq = 0;
+                } else {
+                    let _ = self.clear_learned_demotion(&py_key, &out_simp);
                 }
             } else {
                 self.pending_retype = None;
@@ -6969,6 +11133,7 @@ impl BuiltinEngine {
             // into user_freq, user_bigrams, or next-word predictions; reset prediction chain!
             if chosen_kind == "raw_url" {
                 self.last_committed_word.clear();
+                self.last_committed_ms = 0;
                 self.recent_context.clear();
                 self.editor_context.clear();
                 self.last_committed_learnable = false;
@@ -6978,13 +11143,17 @@ impl BuiltinEngine {
                 self.record_external_commit_inner(&out, settings.input.learn_freq, settings.input.learn_new_word, false);
             }
 
-            // EVO03: Auto-Phrase Synthesis from multi-segment partial commits AND rapid sequential commits (<=10s)
+            // EVO03 + R24-08: Auto-Phrase Synthesis from multi-segment partial commits AND rapid sequential commits (<=10s),
+            // stamping each synthesized phrase with the earliest contributing segment's commit timestamp (`origin_ts_ms`)!
             if can_evolve
                 && !consumed_syls.is_empty()
                 && consumed_syls.len() == out_simp.chars().count()
                 && crate::evolution::is_safe_cjk_word(&out_simp)
             {
                 if !is_full_consume {
+                    if self.partial_text.is_empty() {
+                        self.partial_origin_ms = now_ms;
+                    }
                     self.partial_syls.extend(consumed_syls.iter().cloned());
                     self.partial_text.push_str(&out_simp);
                     self.last_commit_trace = None;
@@ -6993,28 +11162,38 @@ impl BuiltinEngine {
                     self.partial_text.push_str(&out_simp);
                     let synth_word = std::mem::take(&mut self.partial_text);
                     let synth_syls = std::mem::take(&mut self.partial_syls);
+                    let origin_ts = if self.partial_origin_ms > 0 {
+                        self.partial_origin_ms
+                    } else {
+                        now_ms
+                    };
+                    self.partial_origin_ms = 0;
                     let synth_py = synth_syls.join(" ");
                     if crate::evolution::is_safe_cjk_phrase(&synth_word) {
-                        if self.evolution.record_phrase(&synth_py, &synth_word, 2, now_day) {
-                            self.dirty_evolution = true;
-                            self.async_evolution_pending = true;
-                            self.async_evolution_seq = 0;
-                        }
+                        let _ = self.record_learned_phrase_with_origin(
+                            &synth_py,
+                            &synth_word,
+                            2,
+                            now_day,
+                            origin_ts,
+                        );
                     }
                     self.prev_commit_syls = synth_syls;
                     self.prev_commit_word = synth_word.clone();
+                    self.prev_commit_wall_ms = wall_ms;
                     self.prev_commit_ms = now_ms;
+                    self.prev_commit_origin_ms = origin_ts;
                     self.last_commit_trace = Some(LastCommitTrace {
                         full_py: synth_py,
                         word_simp: synth_word.clone(),
                         char_len: synth_word.chars().count(),
-                        at_ms: now_ms,
+                        at_wall_ms: wall_ms,
                         backspaces_seen: 0,
                     });
                 } else {
-                    // Check sequential commit synthesis within 10s (e.g. `保尔` + `柯察金` -> `保尔柯察金`, `星语` + `阁` -> `星语阁`)
+                    // Check sequential commit synthesis within 10s (unclamped wall clock — `R26-26`!)
                     if !self.prev_commit_word.is_empty()
-                        && now_ms.saturating_sub(self.prev_commit_ms) <= 10_000
+                        && wall_ms.saturating_sub(self.prev_commit_wall_ms) <= 10_000
                     {
                         let combined_word = format!("{}{}", self.prev_commit_word, out_simp);
                         let combined_chars = combined_word.chars().count();
@@ -7025,30 +11204,42 @@ impl BuiltinEngine {
                             let mut combined_syls = self.prev_commit_syls.clone();
                             combined_syls.extend(consumed_syls.iter().cloned());
                             let combined_py = combined_syls.join(" ");
-                            if self.evolution.record_phrase(&combined_py, &combined_word, 1, now_day) {
-                                self.dirty_evolution = true;
-                                self.async_evolution_pending = true;
-                                self.async_evolution_seq = 0;
-                            }
+                            let origin_ts = if self.prev_commit_origin_ms > 0 {
+                                self.prev_commit_origin_ms
+                            } else {
+                                self.prev_commit_ms
+                            };
+                            let _ = self.record_learned_phrase_with_origin(
+                                &combined_py,
+                                &combined_word,
+                                1,
+                                now_day,
+                                origin_ts,
+                            );
                         }
                     }
                     let full_py = consumed_syls.join(" ");
                     self.prev_commit_syls = consumed_syls;
                     self.prev_commit_word = out_simp.clone();
+                    self.prev_commit_wall_ms = wall_ms;
                     self.prev_commit_ms = now_ms;
+                    self.prev_commit_origin_ms = now_ms;
                     self.last_commit_trace = Some(LastCommitTrace {
                         full_py,
                         word_simp: out_simp.clone(),
                         char_len: out_simp.chars().count(),
-                        at_ms: now_ms,
+                        at_wall_ms: wall_ms,
                         backspaces_seen: 0,
                     });
                 }
             } else if is_full_consume {
                 self.partial_syls.clear();
                 self.partial_text.clear();
+                self.partial_origin_ms = 0;
                 self.prev_commit_syls.clear();
                 self.prev_commit_word.clear();
+                self.prev_commit_ms = 0;
+                self.prev_commit_origin_ms = 0;
                 self.last_commit_trace = None;
             }
 
@@ -7063,6 +11254,150 @@ impl BuiltinEngine {
             return Some(out);
         }
         None
+    }
+
+    /// NUMPAD01: Build candidate #1 (exact raw input) followed by relevant offline email/URL completions.
+    /// Every candidate carries `kind: "raw_url"` so zero email/URL/account strings ever enter learning tables.
+    pub(crate) fn build_url_email_candidates(
+        raw: &str,
+        raw_lower: &str,
+        full_len: usize,
+    ) -> Vec<(CandidateItem, usize)> {
+        const EMAIL_DOMAINS: &[&str] = &[
+            "qq.com",
+            "icloud.com",
+            "gmail.com",
+            "163.com",
+            "outlook.com",
+            "foxmail.com",
+            "126.com",
+            "sina.com",
+            "hotmail.com",
+            "yahoo.com",
+            "live.com",
+            "me.com",
+            "yeah.net",
+            "139.com",
+            "189.cn",
+        ];
+        const URL_TLDS: &[&str] = &[
+            "com", "cn", "org", "net", "io", "dev", "com.cn", "edu.cn", "gov.cn", "app", "ai", "me",
+            "co", "jp", "tw", "hk",
+        ];
+        const KNOWN_FINAL_EXTS: &[&str] = &[
+            "com", "cn", "org", "net", "io", "dev", "edu", "gov", "app", "ai", "me", "co", "jp",
+            "tw", "hk", "md", "rs", "ts", "tsx", "js", "jsx", "py", "json", "yaml", "yml", "toml",
+            "txt", "html", "css", "swift", "kt", "cpp", "c", "h", "hpp", "plist", "xml", "sql",
+            "sh", "ps1", "exe", "dll", "dmg", "apk", "ipa", "zip", "tar", "gz", "pdf", "png",
+            "jpg", "jpeg", "webp", "svg",
+        ];
+
+        let mut suggestions: Vec<String> = Vec::new();
+        let mut push_sug = |s: String| {
+            if s != raw && !suggestions.iter().any(|x| x == &s) && suggestions.len() < 8 {
+                suggestions.push(s);
+            }
+        };
+
+        if let Some((local, dom_prefix)) = raw.split_once('@') {
+            if !local.is_empty() && !dom_prefix.contains('/') && !dom_prefix.contains('@') {
+                let dp_low = dom_prefix.to_ascii_lowercase();
+                for &dom in EMAIL_DOMAINS {
+                    if dom.starts_with(&dp_low) {
+                        push_sug(format!("{local}@{dom}"));
+                    }
+                }
+            }
+        } else if let Some(host_after_scheme) = raw_lower
+            .strip_prefix("https://")
+            .or_else(|| raw_lower.strip_prefix("http://"))
+            .or_else(|| raw_lower.strip_prefix("www."))
+        {
+            if host_after_scheme.len() >= 2
+                && !host_after_scheme.contains('/')
+                && !host_after_scheme.contains(':')
+                && host_after_scheme.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                if raw.ends_with('.') {
+                    for &tld in &URL_TLDS[..6] {
+                        push_sug(format!("{raw}{tld}"));
+                    }
+                } else if let Some((_before_dot, after_dot)) = host_after_scheme.rsplit_once('.') {
+                    if !KNOWN_FINAL_EXTS.contains(&after_dot) {
+                        let base_end = raw.len().saturating_sub(after_dot.len());
+                        let base = &raw[..base_end];
+                        for &tld in URL_TLDS {
+                            if tld.starts_with(after_dot) {
+                                push_sug(format!("{base}{tld}"));
+                            }
+                        }
+                    }
+                } else {
+                    for &tld in &URL_TLDS[..6] {
+                        push_sug(format!("{raw}.{tld}"));
+                    }
+                }
+            }
+        } else if raw.ends_with('.')
+            && raw.len() >= 2
+            && !raw.contains('/')
+            && !raw.contains(':')
+            && !raw.bytes().any(|b| b.is_ascii_uppercase())
+            && raw[..raw.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            for &tld in &URL_TLDS[..6] {
+                push_sug(format!("{raw}{tld}"));
+            }
+        } else if (3..=48).contains(&raw.len())
+            && raw.as_bytes()[0].is_ascii_alphanumeric()
+            && !raw.bytes().any(|b| b.is_ascii_uppercase())
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+            && raw.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            let already_has_known_ext = raw_lower
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| KNOWN_FINAL_EXTS.contains(&ext));
+            if !already_has_known_ext {
+                for &dom in &EMAIL_DOMAINS[..6] {
+                    push_sug(format!("{raw}@{dom}"));
+                }
+                if !raw.contains('.') && !raw.contains('_') && !raw.contains('+') {
+                    push_sug(format!("{raw}.com"));
+                }
+            }
+        }
+
+        let badge = if !suggestions.is_empty() || raw.contains('@') || raw_lower.contains("://") || raw_lower.starts_with("www.") {
+            "网址/邮箱"
+        } else {
+            ""
+        };
+        let mut out = Vec::with_capacity(1 + suggestions.len());
+        out.push((
+            CandidateItem {
+                text: raw.to_string(),
+                comment: badge.to_string(),
+                kind: "raw_url".into(),
+                is_pinned: false,
+            },
+            full_len,
+        ));
+        for s in suggestions {
+            out.push((
+                CandidateItem {
+                    text: s,
+                    comment: String::new(),
+                    kind: "raw_url".into(),
+                    is_pinned: false,
+                },
+                full_len,
+            ));
+        }
+        out
     }
 
     pub fn merged_total_len(

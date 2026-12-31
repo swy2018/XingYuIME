@@ -86,6 +86,7 @@ pub enum CandidateSource {
     Rime(usize),
     Ai(String),
     CustomPhrase(String),
+    RawUrl(String),
     Accent(String),
     SpecialOverlay(String),
 }
@@ -1463,6 +1464,63 @@ impl RimeEngine {
 
         let is_raw_passthrough = !raw_code.is_empty()
             && crate::is_active_url_email_or_ident(&raw_code.to_ascii_lowercase(), is_ja_mode);
+        if is_raw_passthrough {
+            let raw_low = raw_code.to_ascii_lowercase();
+            let all_url = crate::builtin_engine::BuiltinEngine::build_url_email_candidates(
+                &raw_code,
+                &raw_low,
+                raw_code.len(),
+            );
+            let max_items = (page_size as usize).max(1);
+            let total_pages = all_url.len().div_ceil(max_items).max(1);
+            let eff_page = self.overflow_subpage.min(total_pages - 1);
+            let s0 = eff_page * max_items;
+            let s1 = (s0 + max_items).min(all_url.len());
+            let page_cands: Vec<CandidateItem> = all_url[s0..s1].iter().map(|(c, _)| c.clone()).collect();
+            let page_srcs: Vec<CandidateSource> = page_cands
+                .iter()
+                .map(|c| CandidateSource::RawUrl(c.text.clone()))
+                .collect();
+            let mapped_hi = if page_cands.is_empty() {
+                0
+            } else {
+                self.display_highlight.min(page_cands.len() - 1) as i32
+            };
+            let n = page_cands.len();
+            return (
+                CompositionSnapshot {
+                    schema_id,
+                    mode_badge,
+                    is_composing: true,
+                    is_ascii_mode,
+                    is_ascii_punct,
+                    is_full_shape,
+                    is_traditional,
+                    is_ja_mode,
+                    chaifen_active: self.get_option("chaifen_switch"),
+                    preedit: raw_code.clone(),
+                    raw_input: raw_code.clone(),
+                    cursor_pos: raw_code.len() as i32,
+                    page_size,
+                    page_no: eff_page as i32,
+                    is_last_page: (eff_page + 1) >= total_pages,
+                    highlighted_index: mapped_hi,
+                    candidates: page_cands,
+                    commit_text: None,
+                    ai_loading: false,
+                    ai_status: String::new(),
+                    candidate_native_ranks: vec![0; n],
+                    candidate_prev_words: vec![None; n],
+                    candidate_next_words: vec![None; n],
+                    t9_syllables: Vec::new(),
+                    next_word_predictions: Vec::new(),
+                    is_raw_passthrough: true,
+                    digit_appends: true,
+                },
+                page_srcs,
+                select_keys,
+            );
+        }
         (
             CompositionSnapshot {
                 schema_id,

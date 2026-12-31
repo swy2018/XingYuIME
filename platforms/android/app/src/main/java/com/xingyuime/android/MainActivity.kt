@@ -61,6 +61,11 @@ class MainActivity : AppCompatActivity() {
     private var settingsJson: JSONObject = JSONObject()
     private var settingsAccountKey: String? = null
     private var settingsOpGen: Long = 0L
+    // R6-06 + R7-10: Use process-wide `XingYuCoreHolder.coreIoCommitSeq` so screen rotation during
+    // an in-flight E2EE sync or settings save preserves monotonic ordering across Activity recreation!
+    private var uiAppliedCoreIoSeq: Long = 0L
+    private var lastObservedE2eeEventSeq: Long = 0L
+    private var myE2eeListener: ((Boolean, String?, XingYuCoreHolder.E2eeCompletionEvent?) -> Unit)? = null
     private var builtinSkins: List<SkinPresetItem> = emptyList()
     private var extraDictsCache: JSONArray? = null
     private var extraDictsLoading: Boolean = false
@@ -104,7 +109,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
     private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.2.0"
+    private var cachedAppVersion: String = "1.2.5"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -200,10 +205,15 @@ class MainActivity : AppCompatActivity() {
         // Public SHA-256 fingerprint of the official persistent Android release signing certificate
         private const val OFFICIAL_RELEASE_CERT_SHA256 =
             "6cc1079e4c45ebd68aeca20f211674e59cb802d797a297e3e7ffdfa6e39624bc"
+        // R4-03: Process-wide dedicated single-thread executor for slow E2EE network I/O so revoking
+        // consent on `coreIo` is NEVER blocked AND no thread leaks across Activity recreation!
+        private val e2eeNetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
 
     @Volatile private var cachedUpdate: AndroidUpdateInfo? = null
     @Volatile private var updateBusy: Boolean = false
+    private var activeE2eeModeButtons: List<Button> = emptyList()
+    private var activeE2eeStatusTv: TextView? = null
     private var updateStatusMessage: String = ""
 
     private val allowedDownloadHosts = setOf(
@@ -251,6 +261,26 @@ class MainActivity : AppCompatActivity() {
         }
         cachedAppVersion = computeAppVersion()
         cachedOfficialSigned = computeOfficialReleaseSigned()
+        // R7-10 + R8-09: Subscribe recreated Activity to process-wide E2EE sync state & completion events!
+        // While `coreInitPending` / `settingsAccountKey == null`, leave `event` unconsumed so `finishInitOnUi`
+        // replays it deterministically AFTER binding the initial snapshot's commit sequence and account!
+        val e2eeCb: (Boolean, String?, XingYuCoreHolder.E2eeCompletionEvent?) -> Unit = { busy, status, event ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                activeE2eeModeButtons.forEach {
+                    it.isEnabled = !busy
+                    it.alpha = if (busy) 0.5f else 1.0f
+                }
+                if (status != null) {
+                    activeE2eeStatusTv?.text = status
+                }
+                if (event != null && !coreInitPending && settingsAccountKey != null && event.seq > lastObservedE2eeEventSeq) {
+                    applyE2eeCompletionEventOnUi(event)
+                }
+            }
+        }
+        myE2eeListener = e2eeCb
+        XingYuCoreHolder.setE2eeListener(e2eeCb)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -328,30 +358,43 @@ class MainActivity : AppCompatActivity() {
             val h = XingYuCoreHolder.ensureOpen(appCtx)
             var sJson = JSONObject()
             var acctKey: String? = null
+            var initCommitSeq = XingYuCoreHolder.coreIoCommitSeq.get()
             var consistent = (h == 0L)
             if (h != 0L) {
-                // AND13b: Verify non-null session identity before AND after reading settings so a concurrent migration
-                // or unreadable session JSON can never pair old-account settings with "local"!
+                // AND13b + R8-09: Verify non-null session identity AND monotonic commit sequence before/after read!
                 for (attempt in 0 until 3) {
+                    val seqBefore = XingYuCoreHolder.coreIoCommitSeq.get()
                     val acctBefore = XingYuCoreHolder.accountSessionKey(h)
                     val readSettings = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
                     val acctAfter = XingYuCoreHolder.accountSessionKey(h)
-                    if (acctBefore != null && acctBefore == acctAfter) {
+                    val seqAfter = XingYuCoreHolder.coreIoCommitSeq.get()
+                    if (acctBefore != null && acctBefore == acctAfter && seqBefore == seqAfter) {
                         sJson = readSettings
                         acctKey = acctAfter
+                        initCommitSeq = seqAfter
                         consistent = true
                         break
                     }
                 }
             }
-            fun finishInitOnUi(handle: Long, json: JSONObject, acct: String?, skins: List<SkinPresetItem>) {
+            fun finishInitOnUi(handle: Long, json: JSONObject, acct: String?, initSeq: Long, skins: List<SkinPresetItem>) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     nativeHandle = handle
                     coreInitPending = false
-                    settingsJson = json
+                    if (initSeq >= uiAppliedCoreIoSeq) {
+                        uiAppliedCoreIoSeq = initSeq
+                        settingsJson = json
+                    }
                     settingsAccountKey = acct
                     builtinSkins = skins
+                    // R8-09: Deterministically replay any newer process-wide E2EE completion event whose
+                    // commitSeq exceeded this init read so old init snapshots NEVER overwrite a newer sync!
+                    XingYuCoreHolder.latestE2eeEvent?.let { ev ->
+                        if (ev.seq > uiAppliedCoreIoSeq && ev.seq > lastObservedE2eeEventSeq) {
+                            applyE2eeCompletionEventOnUi(ev)
+                        }
+                    }
                     // AND13b-1: Bind migration outcome listener on BOTH init branches independent of activeTab,
                     // and replay any buffered success/account_changed outcome immediately on non-Tab-0 tabs
                     // (while keeping failure outcomes buffered for Tab 0's migration card)!
@@ -375,18 +418,50 @@ class MainActivity : AppCompatActivity() {
                 XingYuCoreHolder.coreIo.execute {
                     val safeJson = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrElse { JSONObject() }
                     val safeAcct = XingYuCoreHolder.accountSessionKey(h)
+                    val safeSeq = XingYuCoreHolder.coreIoCommitSeq.get()
                     val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
-                    finishInitOnUi(h, safeJson, safeAcct, skins)
+                    finishInitOnUi(h, safeJson, safeAcct, safeSeq, skins)
                 }
                 return@Runnable
             }
             val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
-            finishInitOnUi(h, sJson, acctKey, skins)
+            finishInitOnUi(h, sJson, acctKey, initCommitSeq, skins)
         }
         if (XingYuCoreHolder.existingHandle() != 0L) {
             Thread(initTask, "XingYuSettingsInit").start()
         } else {
             XingYuCoreHolder.coreIo.execute(initTask)
+        }
+    }
+
+    private fun applyE2eeCompletionEventOnUi(event: XingYuCoreHolder.E2eeCompletionEvent) {
+        if (event.seq <= lastObservedE2eeEventSeq) return
+        lastObservedE2eeEventSeq = event.seq
+        if (event.refreshedSettings != null &&
+            (event.accountKey == null || event.accountKey == settingsAccountKey) &&
+            event.seq > uiAppliedCoreIoSeq
+        ) {
+            uiAppliedCoreIoSeq = maxOf(uiAppliedCoreIoSeq, event.seq)
+            settingsJson = event.refreshedSettings
+        }
+        if (event.isSync) {
+            if (event.ok) {
+                extraDictsCache = null
+                activePrefsCache = null
+                renderActiveTab()
+                refreshExtraDictsAsync()
+                toast("✅ ${event.message}")
+            } else if (event.committed) {
+                extraDictsCache = null
+                activePrefsCache = null
+                activeE2eeStatusTv?.text = "⚠️ ${event.message}"
+                renderActiveTab()
+                refreshExtraDictsAsync()
+            } else {
+                activeE2eeStatusTv?.text = "❌ ${event.message}"
+            }
+        } else {
+            activeE2eeStatusTv?.text = if (event.ok) "✅ ${event.message}" else "❌ ${event.message}"
         }
     }
 
@@ -428,6 +503,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         myCustomImportListener = null
+        XingYuCoreHolder.clearE2eeListener(myE2eeListener)
+        myE2eeListener = null
         // AND02 + AND05: Do NOT shut down process-wide coreIo or safIoExecutor so queued saves & SAF imports survive rotation!
         updateExecutor.shutdownNow()
         super.onDestroy()
@@ -446,11 +523,13 @@ class MainActivity : AppCompatActivity() {
             // AND14a: Capture legacyMigrationSeq on serial coreIo AFTER reading snapshot so a pre-migration
             // reload callback can NEVER mistakenly consume a later migration outcome!
             val observedMigrateSeq = synchronized(legacyMigrationLock) { legacyMigrationSeq }
+            val reloadSeq = XingYuCoreHolder.coreIoCommitSeq.incrementAndGet()
             val skins = XingYuCoreHolder.getBuiltinSkinsSafe()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val applied = (reqGen == settingsOpGen && sJson != null && acctKey != null)
                 if (applied) {
+                    uiAppliedCoreIoSeq = maxOf(uiAppliedCoreIoSeq, reloadSeq)
                     settingsJson = sJson!!
                     settingsAccountKey = acctKey
                     if (needsExtraDictUiRefresh) {
@@ -562,8 +641,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@execute
             }
-            runCatching { patch(latest) }
-            val ok = runCatching { XingYuNative.updateSettingsJson(h, latest.toString()) == 1 }.getOrDefault(false)
+            val patchOk = runCatching { patch(latest) }.isSuccess
+            val ok = patchOk && runCatching { XingYuNative.updateSettingsJson(h, latest.toString()) == 1 }.getOrDefault(false)
             val authoritativeAfter = if (ok) {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.remove(consentField)
                 if (consentField == "ai.enabled") {
@@ -583,10 +662,12 @@ class MainActivity : AppCompatActivity() {
                 runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
             }
             val observedMigrateSeq = synchronized(legacyMigrationLock) { legacyMigrationSeq }
+            val commitSeq = XingYuCoreHolder.coreIoCommitSeq.incrementAndGet()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (ok) {
-                    if (opGen == settingsOpGen && authoritativeAfter != null) {
+                    if (authoritativeAfter != null && (opGen == settingsOpGen || commitSeq > uiAppliedCoreIoSeq)) {
+                        uiAppliedCoreIoSeq = maxOf(uiAppliedCoreIoSeq, commitSeq)
                         settingsJson = authoritativeAfter
                         flushPendingExtraDictUiRefresh()
                     }
@@ -594,6 +675,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     if (opGen == settingsOpGen) {
                         if (authoritativeAfter != null) {
+                            uiAppliedCoreIoSeq = maxOf(uiAppliedCoreIoSeq, commitSeq)
                             settingsJson = authoritativeAfter
                             val refreshedTab0 = flushPendingExtraDictUiRefresh()
                             if (!refreshedTab0) {
@@ -732,6 +814,8 @@ class MainActivity : AppCompatActivity() {
         evoStatsTv = null
         backupStatusTv = null
         sandboxEditText = null
+        activeE2eeModeButtons = emptyList()
+        activeE2eeStatusTv = null
         contentContainer.removeAllViews()
         if (coreInitPending && activeTab != 3) {
             val loadingCard = makeCard("星语输入法")
@@ -1182,6 +1266,12 @@ class MainActivity : AppCompatActivity() {
                     .put("haptic_feedback", v)
             }
         })
+        layoutCard.addView(makeSwitchRow("动态触控热区自适应（隐形防误触）", inputObj.optBoolean("adaptive_touch_hitbox", true)) { v ->
+            saveSettingsPatch { root ->
+                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
+                    .put("adaptive_touch_hitbox", v)
+            }
+        })
         layoutCard.addView(makeSwitchRow("按键弹出放大预览", inputObj.optBoolean("key_popup_preview", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
@@ -1374,10 +1464,10 @@ class MainActivity : AppCompatActivity() {
         }
         contentContainer.addView(fuzzyCard)
 
-        // 4. Curated Open-Source Specialty Dictionaries (18 packs: Wanxiang / zhwiki / THUOCL) + Local Custom Import
+        // 4. Curated Open-Source Specialty Dictionaries (23 packs: general / encyclopedia / entity / domain) + Local Custom Import
         val dictObj = settingsJson.optJSONObject("dict") ?: JSONObject().also { settingsJson.put("dict", it) }
-        val extraCard = makeCard("专业扩展词库与本地导入（18 套开源 + 自定义）")
-        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储。提供万象（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 18 套合规词库，并支持导入本地 Rime .dict.yaml（如白霜/雾凇）或纯中文词表 .txt："))
+        val extraCard = makeCard("专业扩展词库与本地导入（23 套开源 + 自定义）")
+        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储。提供 23 套合规开源词库（含百科、人名/地名/实体热词与学科专业词库），并支持导入本地 Rime .dict.yaml 或纯中文词表 .txt："))
         extraCard.addView(makeSwitchRow("启用扩展专业词库总开关", dictObj.optBoolean("use_extended_dicts", true)) { v ->
             saveSettingsPatch(if (v) "已开启专业扩展词库" else "已停用专业扩展词库", onDone = { ok ->
                 if (ok) {
@@ -1414,6 +1504,343 @@ class MainActivity : AppCompatActivity() {
         populateExtraDictsCard(listBox)
         contentContainer.addView(extraCard)
 
+        // 4b. Zero-Account Cross-Platform E2EE Manual Sync (Folder / WebDAV / LAN)
+        val syncObj = settingsJson.optJSONObject("sync") ?: JSONObject()
+        val curE2eeMode = syncObj.optString("e2ee_mode", "off")
+        val e2eeCard = makeCard("跨端零账号端到端加密同步（E2EE · 手动双向同步）")
+        e2eeCard.addView(makeSubtitle("默认关闭；首次开启时三类默认勾选且均可独立开关。点击按钮手动触发 Argon2id + AES-256-GCM 本地加密双向同步，免账号零遥测。"))
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        val modes = listOf("off" to "关闭", "folder" to "文件夹", "webdav" to "WebDAV", "lan" to "局域网")
+        val modeButtons = mutableListOf<Button>()
+        modes.forEachIndexed { idx, (mid, mlabel) ->
+            if (idx > 0) modeRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(5), 1) })
+            val isBusyNow = XingYuCoreHolder.e2eeBusy.get()
+            val mb = makeActionButton(mlabel, primary = curE2eeMode == mid) {
+                if (XingYuCoreHolder.e2eeBusy.get()) {
+                    toast("正在执行 E2EE 同步，请等待完成后再切换模式")
+                    return@makeActionButton
+                }
+                runCatching { XingYuNative.bumpE2eeAuthRev() }
+                saveSettingsPatch("已切换 E2EE 同步方式：$mlabel", onDone = { ok -> if (ok) renderActiveTab() }) { root ->
+                    (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_mode", mid)
+                }
+            }.apply {
+                textSize = 13f
+                setPadding(dp(4), 0, dp(4), 0)
+                isEnabled = !isBusyNow
+                alpha = if (isBusyNow) 0.5f else 1.0f
+            }
+            modeButtons.add(mb)
+            modeRow.addView(mb)
+        }
+        activeE2eeModeButtons = modeButtons
+        e2eeCard.addView(modeRow)
+        if (curE2eeMode != "off") {
+            val passIn = makeFieldInput("端到端加密口令（各端填写相同口令，至少 4 位）", syncObj.optString("e2ee_passphrase", ""), password = true)
+            e2eeCard.addView(passIn)
+            var folderIn: EditText? = null
+            var davUrlIn: EditText? = null
+            var davUserIn: EditText? = null
+            var davPassIn: EditText? = null
+            var lanUrlIn: EditText? = null
+            var allowLanHttpVal = syncObj.optBoolean("allow_lan_http", false)
+            var allowWebdavLanHttpVal = syncObj.optBoolean("allow_webdav_lan_http", false)
+            var syncSettingsVal = syncObj.optBoolean("e2ee_sync_settings", true)
+            var syncPrefsVal = syncObj.optBoolean("e2ee_sync_prefs", true)
+            var syncUserdbVal = syncObj.optBoolean("e2ee_sync_userdb", true)
+            val e2eeStatusTv = makeSubtitle(XingYuCoreHolder.e2eeLiveStatusText ?: syncObj.optString("e2ee_last_status", ""))
+            activeE2eeStatusTv = e2eeStatusTv
+            when (curE2eeMode) {
+                "folder" -> {
+                    val defPath = syncObj.optString("e2ee_folder_path", "").ifBlank {
+                        File(getExternalFilesDir(null) ?: filesDir, "XingYuSync").absolutePath
+                    }
+                    folderIn = makeFieldInput("本地同步文件夹路径（可配合 Syncthing/网盘同步）", defPath)
+                    e2eeCard.addView(folderIn)
+                }
+                "webdav" -> {
+                    val initDavUrl = syncObj.optString("e2ee_webdav_url", "")
+                    var lastDavOrigin = webdavUrlOrigin(initDavUrl)
+                    davUrlIn = makeFieldInput("WebDAV 地址（如 https://dav.jianguoyun.com/dav/XingYu）", initDavUrl)
+                    davUserIn = makeFieldInput("WebDAV 用户名", syncObj.optString("e2ee_webdav_username", ""))
+                    davPassIn = makeFieldInput("应用专用密码（含凭据时强制 HTTPS，仅存本机）", syncObj.optString("e2ee_webdav_password", ""), password = true)
+                    davUrlIn.addTextChangedListener(object : TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                        override fun afterTextChanged(s: Editable?) {
+                            val nextOrigin = webdavUrlOrigin(s?.toString().orEmpty())
+                            // R3-01: Clear WebDAV credentials when URL is cleared/invalid OR origin changes!
+                            if ((nextOrigin.isEmpty() || (lastDavOrigin.isNotEmpty() && nextOrigin != lastDavOrigin)) &&
+                                (davPassIn.text.isNotEmpty() || davUserIn.text.isNotEmpty())
+                            ) {
+                                davPassIn.setText("")
+                                davUserIn.setText("")
+                                val warnMsg = if (nextOrigin.isEmpty()) {
+                                    "⚠️ WebDAV 地址已清空，已自动清除旧账号密码以防误绑定新站点"
+                                } else {
+                                    "⚠️ WebDAV 站点已变更，已自动清空旧凭据，请重新填写新站点账号密码"
+                                }
+                                XingYuCoreHolder.e2eeLiveStatusText = warnMsg
+                                activeE2eeStatusTv?.text = warnMsg
+                            }
+                            lastDavOrigin = nextOrigin
+                        }
+                    })
+                    e2eeCard.addView(davUrlIn)
+                    e2eeCard.addView(davUserIn)
+                    e2eeCard.addView(davPassIn)
+                    e2eeCard.addView(makeSwitchRow("允许私网匿名 HTTP WebDAV（带账号密码时仍强制 HTTPS）", allowWebdavLanHttpVal) { v ->
+                        allowWebdavLanHttpVal = v
+                        runCatching { XingYuNative.bumpE2eeAuthRev() }
+                        saveSettingsPatch { root ->
+                            (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("allow_webdav_lan_http", v)
+                        }
+                    })
+                }
+                "lan" -> {
+                    lanUrlIn = makeFieldInput("局域网对端地址（如 http://192.168.1.10:37890）", syncObj.optString("e2ee_lan_peer_url", ""))
+                    e2eeCard.addView(lanUrlIn)
+                    e2eeCard.addView(makeSwitchRow("允许局域网 HTTP 密文传输", allowLanHttpVal) { v ->
+                        allowLanHttpVal = v
+                        runCatching { XingYuNative.bumpE2eeAuthRev() }
+                        saveSettingsPatch { root ->
+                            (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("allow_lan_http", v)
+                        }
+                    })
+                }
+            }
+            e2eeCard.addView(makeSwitchRow("同步输入方案、布局与外观设置（剔除 AI 密钥）", syncSettingsVal) { v ->
+                syncSettingsVal = v
+                runCatching { XingYuNative.bumpE2eeAuthRev() }
+                saveSettingsPatch { root ->
+                    (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_sync_settings", v)
+                }
+            })
+            e2eeCard.addView(makeSwitchRow("同步置顶 / 删词偏好与自定义短语", syncPrefsVal) { v ->
+                syncPrefsVal = v
+                runCatching { XingYuNative.bumpE2eeAuthRev() }
+                saveSettingsPatch { root ->
+                    (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_sync_prefs", v)
+                }
+            })
+            e2eeCard.addView(makeSwitchRow("同步个人词频、二元记忆与自进化词库", syncUserdbVal) { v ->
+                syncUserdbVal = v
+                runCatching { XingYuNative.bumpE2eeAuthRev() }
+                saveSettingsPatch { root ->
+                    (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_sync_userdb", v)
+                }
+            })
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, dp(4))
+            }
+            fun setE2eeControlsLocked(locked: Boolean, statusMsg: String? = null) {
+                XingYuCoreHolder.updateE2eeProgress(locked, statusMsg)
+            }
+            btnRow.addView(makeActionButton("保存并立即 E2EE 手动同步", primary = true) {
+                val h = nativeHandle
+                if (h == 0L) {
+                    toast("引擎尚未就绪")
+                    return@makeActionButton
+                }
+                val expectedAcct = settingsAccountKey
+                if (expectedAcct == null) {
+                    toast("账号状态未就绪，请稍候重试")
+                    return@makeActionButton
+                }
+                if (!XingYuCoreHolder.e2eeBusy.compareAndSet(false, true)) {
+                    toast("正在执行 E2EE 同步，请稍候")
+                    return@makeActionButton
+                }
+                setE2eeControlsLocked(true, "正在保存配置并执行端到端加密双向同步...")
+                // R2-40 (UI04): Capture immutable form snapshot + expected mode & account on main thread,
+                // then execute save + mode/account verification + e2eeSyncNow inside ONE serialized coreIo task!
+                val expectedMode = curE2eeMode
+                val snapPass = passIn.text.toString()
+                val snapFolder = folderIn?.text?.toString()?.trim()
+                val snapDavUrl = davUrlIn?.text?.toString()?.trim()
+                val snapDavUser = davUserIn?.text?.toString()?.trim()
+                val snapDavPass = davPassIn?.text?.toString()
+                val snapLanUrl = lanUrlIn?.text?.toString()?.trim()
+                val snapAllowLanHttp = allowLanHttpVal
+                val snapAllowWebdavLanHttp = allowWebdavLanHttpVal
+                val snapSyncSettings = syncSettingsVal
+                val snapSyncPrefs = syncPrefsVal
+                val snapSyncUserdb = syncUserdbVal
+                val enqueueAuthRev = XingYuNative.currentE2eeAuthRev()
+                val appCtx = applicationContext
+                XingYuCoreHolder.coreIo.execute {
+                    // R6-02: Abort BEFORE saving snapped fields if auth/consent was revoked while queued!
+                    if (XingYuNative.currentE2eeAuthRev() != enqueueAuthRev) {
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ 同步授权已变更，已中止旧同步请求")
+                        return@execute
+                    }
+                    val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+                    if (liveAcct == null || liveAcct != expectedAcct) {
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ 账号状态已变更，已取消同步")
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                reloadDataAsync { applied -> if (applied) renderActiveTab() }
+                            }
+                        }
+                        return@execute
+                    }
+                    val latest = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
+                    if (latest == null) {
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ 读取最新配置失败，已取消同步")
+                        return@execute
+                    }
+                    val sy = latest.optJSONObject("sync") ?: JSONObject().also { latest.put("sync", it) }
+                    if (sy.optString("e2ee_mode", "off") != expectedMode) {
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ 同步模式已变更，已中止旧同步请求")
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                reloadDataAsync { applied -> if (applied) renderActiveTab() }
+                            }
+                        }
+                        return@execute
+                    }
+                    sy.put("e2ee_passphrase", snapPass)
+                    sy.put("e2ee_sync_settings", snapSyncSettings)
+                    sy.put("e2ee_sync_prefs", snapSyncPrefs)
+                    sy.put("e2ee_sync_userdb", snapSyncUserdb)
+                    snapFolder?.let { sy.put("e2ee_folder_path", it) }
+                    snapDavUrl?.let { sy.put("e2ee_webdav_url", it) }
+                    snapDavUser?.let { sy.put("e2ee_webdav_username", it) }
+                    snapDavPass?.let { sy.put("e2ee_webdav_password", it) }
+                    snapLanUrl?.let { sy.put("e2ee_lan_peer_url", it) }
+                    sy.put("allow_lan_http", snapAllowLanHttp)
+                    sy.put("allow_webdav_lan_http", snapAllowWebdavLanHttp)
+                    val savedOk = runCatching { XingYuNative.updateSettingsJson(h, latest.toString()) == 1 }.getOrDefault(false)
+                    if (!savedOk) {
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ 保存同步配置失败，已取消同步")
+                        return@execute
+                    }
+                    // R5-05 + R6-02: Strict 3-phase E2EE split binding `enqueueAuthRev` captured at tap time!
+                    val prepRaw = runCatching { XingYuNative.e2eeSyncPrepareChecked(h, enqueueAuthRev) }.getOrNull() ?: ""
+                    val prepObj = runCatching { JSONObject(prepRaw) }.getOrNull()
+                    val prepOk = prepObj?.optBoolean("ok", false) == true
+                    val stageToken = prepObj?.optLong("token", 0L) ?: 0L
+                    if (!prepOk || stageToken == 0L) {
+                        val prepErr = prepObj?.optString("error", "准备 E2EE 同步失败").orEmpty().ifBlank { "准备 E2EE 同步失败" }
+                        XingYuCoreHolder.updateE2eeProgress(false, "❌ $prepErr")
+                        return@execute
+                    }
+                    e2eeNetExecutor.execute {
+                        val execRaw = runCatching { XingYuNative.e2eeSyncExecute(stageToken) }.getOrNull() ?: ""
+                        val execObj = runCatching { JSONObject(execRaw) }.getOrNull()
+                        if (execObj?.optBoolean("ok", false) != true) {
+                            runCatching { XingYuNative.e2eeSyncAbort(stageToken) }
+                            val execErr = execObj?.optString("error", "同步传输失败").orEmpty().ifBlank { "同步传输失败" }
+                            XingYuCoreHolder.updateE2eeProgress(false, "❌ $execErr")
+                            return@execute
+                        }
+                        XingYuCoreHolder.coreIo.execute {
+                            val raw = runCatching { XingYuNative.e2eeSyncCommit(h, stageToken) }.getOrNull() ?: ""
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            val ok = obj?.optBoolean("ok", false) == true
+                            val committed = obj?.optBoolean("committed", ok) == true
+                            val msg = obj?.optString("message", "").orEmpty().ifBlank { obj?.optString("error", "同步失败").orEmpty() }
+                            val errMsg = obj?.optString("error", msg).orEmpty().ifBlank { msg }
+                            val liveAcctAfter = XingYuCoreHolder.accountSessionKey(h)
+                            val refreshed = runCatching { XingYuNative.getSettingsJson(h) }.getOrNull()
+                                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            val commitSeq = XingYuCoreHolder.coreIoCommitSeq.incrementAndGet()
+                            if (committed) {
+                                XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                            }
+                            val finalMsg = if (ok) msg else errMsg
+                            val finalStatus = if (ok) null else if (committed) "⚠️ $errMsg" else "❌ $errMsg"
+                            XingYuCoreHolder.updateE2eeProgress(
+                                busy = false,
+                                status = finalStatus,
+                                event = XingYuCoreHolder.E2eeCompletionEvent(
+                                    seq = commitSeq,
+                                    isSync = true,
+                                    ok = ok,
+                                    committed = committed,
+                                    message = finalMsg,
+                                    accountKey = liveAcctAfter,
+                                    refreshedSettings = refreshed,
+                                ),
+                            )
+                        }
+                    }
+                }
+            })
+            if (curE2eeMode == "webdav") {
+                btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+                btnRow.addView(makeActionButton("检测连通性", primary = false) {
+                    val h = nativeHandle
+                    val expectedAcct = settingsAccountKey
+                    if (h == 0L || expectedAcct == null) return@makeActionButton
+                    if (!XingYuCoreHolder.e2eeBusy.compareAndSet(false, true)) return@makeActionButton
+                    setE2eeControlsLocked(true, "正在保存并检测 WebDAV 连通性...")
+                    val expectedMode = curE2eeMode
+                    val snapDavUrl = davUrlIn?.text?.toString()?.trim()
+                    val snapDavUser = davUserIn?.text?.toString()?.trim()
+                    val snapDavPass = davPassIn?.text?.toString()
+                    val snapAllowWebdavLanHttp = allowWebdavLanHttpVal
+                    val enqueueAuthRev = XingYuNative.currentE2eeAuthRev()
+                    XingYuCoreHolder.coreIo.execute {
+                        // R6-05: Abort before saving or sending OPTIONS if auth/account/mode changed while queued!
+                        if (XingYuNative.currentE2eeAuthRev() != enqueueAuthRev) {
+                            XingYuCoreHolder.updateE2eeProgress(false, "❌ 同步授权已变更，已取消检测")
+                            return@execute
+                        }
+                        val liveAcct = XingYuCoreHolder.accountSessionKey(h)
+                        if (liveAcct == null || liveAcct != expectedAcct) {
+                            XingYuCoreHolder.updateE2eeProgress(false, "❌ 账号状态已变更，已取消检测")
+                            return@execute
+                        }
+                        val latest = runCatching { JSONObject(XingYuNative.getSettingsJson(h)) }.getOrNull()
+                        val sy = latest?.optJSONObject("sync") ?: JSONObject().also { latest?.put("sync", it) }
+                        if (latest == null || sy.optString("e2ee_mode", "off") != expectedMode) {
+                            XingYuCoreHolder.updateE2eeProgress(false, "❌ 同步模式已变更，已取消检测")
+                            return@execute
+                        }
+                        snapDavUrl?.let { sy.put("e2ee_webdav_url", it) }
+                        snapDavUser?.let { sy.put("e2ee_webdav_username", it) }
+                        snapDavPass?.let { sy.put("e2ee_webdav_password", it) }
+                        sy.put("allow_webdav_lan_http", snapAllowWebdavLanHttp)
+                        val savedOk = runCatching { XingYuNative.updateSettingsJson(h, latest.toString()) == 1 }.getOrDefault(false)
+                        if (!savedOk) {
+                            XingYuCoreHolder.updateE2eeProgress(false, "❌ 保存 WebDAV 配置失败")
+                            return@execute
+                        }
+                        val saveSeq = XingYuCoreHolder.coreIoCommitSeq.incrementAndGet()
+                        e2eeNetExecutor.execute {
+                            val raw = runCatching { XingYuNative.testE2eeWebdavChecked(h, enqueueAuthRev) }.getOrNull() ?: ""
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            val ok = obj?.optBoolean("ok", false) == true
+                            val msg = obj?.optString("message", "").orEmpty().ifBlank { obj?.optString("error", "连接失败").orEmpty() }
+                            val refreshed = runCatching { XingYuNative.getSettingsJson(h) }.getOrNull()
+                                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            XingYuCoreHolder.updateE2eeProgress(
+                                busy = false,
+                                status = if (ok) "✅ $msg" else "❌ $msg",
+                                event = XingYuCoreHolder.E2eeCompletionEvent(
+                                    seq = saveSeq,
+                                    isSync = false,
+                                    ok = ok,
+                                    committed = false,
+                                    message = msg,
+                                    accountKey = expectedAcct,
+                                    refreshedSettings = refreshed,
+                                ),
+                            )
+                        }
+                    }
+                })
+            }
+            e2eeCard.addView(btnRow)
+            e2eeCard.addView(e2eeStatusTv)
+        }
+        contentContainer.addView(e2eeCard)
+
         // 5. Cross-Device Personal Data Manual Export / Import (.json)
         val backupCard = makeCard("跨设备手动同步（个人数据导出 / 导入 .json）")
         backupCard.addView(makeSubtitle("一键导出本机全部输入设置、自定义短语、置顶/删词偏好与个人词频（自动剔除 AI 密钥），可直接导入 Windows / macOS / iOS / Android 任意设备，免账号零云端依赖。"))
@@ -1421,7 +1848,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(4))
         }
-        backupRow.addView(makeActionButton("导出个人备份 (.json)", primary = true) {
+        backupRow.addView(makeActionButton("导出个人备份", primary = true) {
             if (nativeHandle == 0L) {
                 toast("引擎尚未就绪")
             } else {
@@ -1430,7 +1857,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
         backupRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-        backupRow.addView(makeActionButton("导入个人备份 (.json)", primary = false) {
+        backupRow.addView(makeActionButton("导入个人备份", primary = false) {
             if (nativeHandle == 0L) {
                 toast("引擎尚未就绪")
             } else {
@@ -1525,7 +1952,7 @@ class MainActivity : AppCompatActivity() {
         val evoTv = makeSubtitle("正在读取自进化统计…")
         evoStatsTv = evoTv
         evoCard.addView(evoTv)
-        evoCard.addView(makeSubtitle("自动从多段组词、人名、撤回重打纠错与分应用词频中离线进化（严格过滤密码/数字/网址/英文凭据，绝不联网上传）。"))
+        evoCard.addView(makeSubtitle("自动从多段组词、人名、撤回重打纠错与分应用词频中离线进化（严格过滤密码/数字/网址/英文凭据；默认仅存本机，仅在您主动开启并勾选 E2EE 同步类别后以本地加密密文同步至您指定的存储位置）。"))
         val forgetInput = makeFieldInput("输入要遗忘的词条（如误打词）", "")
         evoCard.addView(forgetInput)
         val evoBtnRow = LinearLayout(this).apply {
@@ -2400,7 +2827,7 @@ class MainActivity : AppCompatActivity() {
     private fun computeAppVersion(): String {
         return runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.2.0"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.2.5"
     }
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
@@ -2731,14 +3158,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun studioCreditLabel(): String {
+        val loc = resources.configuration.locales[0]
+        val lang = loc.language.lowercase()
+        val country = loc.country.uppercase()
+        val script = loc.script.lowercase()
+        return when {
+            lang == "zh" && (script == "hant" || country == "TW" || country == "HK" || country == "MO") ->
+                "蘇晚顏軟體工作室出品"
+            lang == "ja" ->
+                "Su Wanyan Software Studio 制作"
+            lang == "zh" ->
+                "苏晚颜软件工作室出品"
+            else ->
+                "Created by Su Wanyan Software Studio"
+        }
+    }
+
     private fun renderPrivacyTab() {
         val ver = currentAppVersion()
         val info = cachedUpdate
         val officialSigned = isOfficialReleaseSigned()
+        val credit = studioCreditLabel()
 
         // 1. Built-in SHA-256 Verified Self-Updater Card (AND04: accurately reflect actual APK signing identity)
         val signTag = if (officialSigned) "官方持久签名" else "调试/社区签名"
         val updateCard = makeCard("版本更新 · 当前 v$ver（$signTag）")
+        updateCard.addView(makeSubtitle("星语输入法 · $credit"))
         val summary = when {
             info?.hasUpdate == true -> {
                 val mb = if (info.apkSize > 0) String.format("%.1f MB", info.apkSize / (1024.0 * 1024.0)) else ""
@@ -2857,6 +3303,7 @@ class MainActivity : AppCompatActivity() {
                         inp.put("keyboard_height", "normal")
                         inp.put("one_handed_mode", "off")
                         inp.put("haptic_feedback", true)
+                        inp.put("adaptive_touch_hitbox", true)
                         inp.put("key_popup_preview", true)
                         inp.put("auto_capitalize", true)
                         inp.put("double_space_period", true)
@@ -2886,8 +3333,8 @@ class MainActivity : AppCompatActivity() {
             "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、智能上下文联想、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
                 "• 本地上下文预测边界：仅在普通文本输入框且您开启「智能联想预测」时，键盘会在本机内存中临时读取光标前最多 32 个字符用于生成下一字/词预测，绝不落盘、绝不上传；密码、邮箱、网址与数字输入框自动屏蔽。\n\n" +
                 "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输，且自动切回 26 键安全直输。\n\n" +
-                "• 按需联网：仅当您主动配置并开启「AI 混输」（含手动点击「检测连通性」）、下载专业扩展词库或手动「检查更新」时，才会发起网络请求。AI 密钥仅存于本机不参与同步，公网接口强制要求 HTTPS 才发送密钥，局域网自定义 HTTP 接口请仅在可信内网中使用。\n\n" +
-                "• 许可与分发：Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断，支持 Apple 原生 iCloud 同步）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"
+                "• 按需联网：仅当您主动配置并开启「AI 混输」（含手动点击「检测连通性」）、主动触发「跨端 E2EE 手动同步」（含 WebDAV 连通性检测，按您勾选的同步类别在本地完成 Argon2id + AES-256-GCM 加密后仅发往您指定的存储/节点，带凭据的 WebDAV 强制 HTTPS）、下载专业扩展词库或手动「检查更新」时，才会发起网络请求。AI 密钥与同步凭据仅存于本机不参与同步，公网接口强制要求 HTTPS 才发送密钥，局域网自定义 HTTP 接口请仅在可信内网中使用。\n\n" +
+                "• 许可与分发：$credit · Copyright © 2026 Wanyan Su。Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断，支持 Apple 原生 iCloud 同步）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"
         ))
         contentContainer.addView(card)
     }
@@ -3246,6 +3693,20 @@ class MainActivity : AppCompatActivity() {
                 setStroke(dp(strokeWidthDp), stroke)
             }
         }
+    }
+
+    private fun webdavUrlOrigin(raw: String): String {
+        val t = raw.trim()
+        if (t.isEmpty()) return ""
+        val u = runCatching { URI(t) }.getOrNull() ?: return t.lowercase()
+        val scheme = u.scheme?.lowercase() ?: return t.lowercase()
+        val host = u.host?.lowercase() ?: return t.lowercase()
+        val port = if (u.port > 0) u.port else when (scheme) {
+            "https" -> 443
+            "http" -> 80
+            else -> -1
+        }
+        return "$scheme://$host:$port"
     }
 
     private fun toast(msg: String) {

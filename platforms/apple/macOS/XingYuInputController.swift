@@ -936,6 +936,30 @@ final class XingYuInputController: IMKInputController {
         default: break
         }
 
+        // NUMPAD01: Map hardware Keypad digits & operators to canonical X11 keypad keysyms BEFORE
+        // event.characters fallback so Numpad enters active composition without selecting candidates 1..9!
+        if !flags.contains(.control) && !flags.contains(.option) && !flags.contains(.shift) {
+            switch Int(event.keyCode) {
+            case kVK_ANSI_Keypad0: return (0xFFB0, mask)
+            case kVK_ANSI_Keypad1: return (0xFFB1, mask)
+            case kVK_ANSI_Keypad2: return (0xFFB2, mask)
+            case kVK_ANSI_Keypad3: return (0xFFB3, mask)
+            case kVK_ANSI_Keypad4: return (0xFFB4, mask)
+            case kVK_ANSI_Keypad5: return (0xFFB5, mask)
+            case kVK_ANSI_Keypad6: return (0xFFB6, mask)
+            case kVK_ANSI_Keypad7: return (0xFFB7, mask)
+            case kVK_ANSI_Keypad8: return (0xFFB8, mask)
+            case kVK_ANSI_Keypad9: return (0xFFB9, mask)
+            case kVK_ANSI_KeypadDecimal: return (0xFFAE, mask)
+            case kVK_ANSI_KeypadMultiply: return (0xFFAA, mask)
+            case kVK_ANSI_KeypadPlus: return (0xFFAB, mask)
+            case kVK_ANSI_KeypadMinus: return (0xFFAD, mask)
+            case kVK_ANSI_KeypadDivide: return (0xFFAF, mask)
+            case kVK_ANSI_KeypadEquals: return (0xFFBD, mask)
+            default: break
+            }
+        }
+
         // For Control/Option custom hotkeys, resolve physical ANSI keyCode first so Option-key diacritics never break matching
         if flags.contains(.control) || flags.contains(.option),
            let baseAscii = Self.ansiKeyCodeToAscii(Int(event.keyCode)) {

@@ -80,6 +80,8 @@ class XingYuImeService : InputMethodService() {
     private var keyboardHeightMode: String = "normal" // "compact" | "normal" | "tall"
     private var oneHandedMode: String = "off" // "off" | "left" | "right"
     private var hapticFeedbackEnabled: Boolean = true
+    private var adaptiveTouchHitboxEnabled: Boolean = true
+    private var nextKeyWeights: FloatArray = FloatArray(26) { 0.5f }
     private var keyPopupPreviewEnabled: Boolean = true
     private var autoCapitalizeEnabled: Boolean = true
     private var doubleSpacePeriodEnabled: Boolean = true
@@ -743,6 +745,7 @@ class XingYuImeService : InputMethodService() {
                 currentSnapshot = res.snapshot
                 currentRevision = res.revision
             }
+            refreshNextKeyWeights()
         }
         if (::outerRoot.isInitialized) {
             applySkinToContainers()
@@ -1093,7 +1096,9 @@ class XingYuImeService : InputMethodService() {
         keyboardHeightMode = inpObj?.optString("keyboard_height", "normal") ?: "normal"
         oneHandedMode = inpObj?.optString("one_handed_mode", "off") ?: "off"
         hapticFeedbackEnabled = inpObj?.optBoolean("haptic_feedback", true) ?: true
+        adaptiveTouchHitboxEnabled = inpObj?.optBoolean("adaptive_touch_hitbox", true) ?: true
         keyPopupPreviewEnabled = inpObj?.optBoolean("key_popup_preview", true) ?: true
+        refreshNextKeyWeights()
         autoCapitalizeEnabled = inpObj?.optBoolean("auto_capitalize", true) ?: true
         doubleSpacePeriodEnabled = inpObj?.optBoolean("double_space_period", true) ?: true
         nextWordPredictionEnabled = inpObj?.optBoolean("next_word_prediction", true) ?: true
@@ -1823,6 +1828,8 @@ class XingYuImeService : InputMethodService() {
 
         candidateScrollView = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(18))
             minimumWidth = dp(120)
             layoutParams = LinearLayout.LayoutParams(
                 0,
@@ -2944,8 +2951,185 @@ class XingYuImeService : InputMethodService() {
         return listView
     }
 
+    private inner class AdaptiveQwertyContainer(context: android.content.Context) : LinearLayout(context) {
+        private var redirectDx: Float = 0f
+        private var redirectDy: Float = 0f
+        private var redirectedPointerId: Int = MotionEvent.INVALID_POINTER_ID
+
+        private fun dispatchWithPointerOffset(ev: MotionEvent, ptrId: Int, dx: Float, dy: Float): Boolean {
+            val count = ev.pointerCount
+            if (count == 1 && ev.getPointerId(0) == ptrId) {
+                val copy = MotionEvent.obtain(ev)
+                copy.offsetLocation(dx, dy)
+                val r = super.dispatchTouchEvent(copy)
+                copy.recycle()
+                return r
+            }
+            val props = Array(count) { MotionEvent.PointerProperties() }
+            val coords = Array(count) { MotionEvent.PointerCoords() }
+            var found = false
+            for (i in 0 until count) {
+                ev.getPointerProperties(i, props[i])
+                ev.getPointerCoords(i, coords[i])
+                if (props[i].id == ptrId) {
+                    coords[i].x += dx
+                    coords[i].y += dy
+                    found = true
+                }
+            }
+            if (!found) return super.dispatchTouchEvent(ev)
+            val copy = MotionEvent.obtain(
+                ev.downTime, ev.eventTime, ev.action, count, props, coords,
+                ev.metaState, ev.buttonState, ev.xPrecision, ev.yPrecision,
+                ev.deviceId, ev.edgeFlags, ev.source, ev.flags
+            )
+            val r = super.dispatchTouchEvent(copy)
+            copy.recycle()
+            return r
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    redirectedPointerId = MotionEvent.INVALID_POINTER_ID
+                    redirectDx = 0f
+                    redirectDy = 0f
+                    if (adaptiveTouchHitboxEnabled && !sensitiveField && letterKeyViews.size >= 20) {
+                        val shift = resolveAdaptiveTouchOffset(this, ev.x, ev.y)
+                        if (shift != null) {
+                            redirectDx = shift.first
+                            redirectDy = shift.second
+                            redirectedPointerId = ev.getPointerId(0)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = ev.actionIndex
+                    if (redirectedPointerId != MotionEvent.INVALID_POINTER_ID &&
+                        ev.getPointerId(idx) == redirectedPointerId
+                    ) {
+                        val ptrId = redirectedPointerId
+                        val dx = redirectDx
+                        val dy = redirectDy
+                        redirectedPointerId = MotionEvent.INVALID_POINTER_ID
+                        redirectDx = 0f
+                        redirectDy = 0f
+                        return dispatchWithPointerOffset(ev, ptrId, dx, dy)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (redirectedPointerId != MotionEvent.INVALID_POINTER_ID) {
+                        val ptrId = redirectedPointerId
+                        val dx = redirectDx
+                        val dy = redirectDy
+                        redirectedPointerId = MotionEvent.INVALID_POINTER_ID
+                        redirectDx = 0f
+                        redirectDy = 0f
+                        return dispatchWithPointerOffset(ev, ptrId, dx, dy)
+                    }
+                }
+            }
+            if (redirectedPointerId != MotionEvent.INVALID_POINTER_ID) {
+                return dispatchWithPointerOffset(ev, redirectedPointerId, redirectDx, redirectDy)
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
+    private fun refreshNextKeyWeights() {
+        val h = nativeHandle
+        if (h == 0L || sensitiveField || !adaptiveTouchHitboxEnabled) {
+            nextKeyWeights = FloatArray(26) { 0.5f }
+            return
+        }
+        val arr = runCatching { XingYuNative.getNextKeyWeights(h) }.getOrNull()
+        if (arr != null && arr.size == 26) {
+            nextKeyWeights = arr
+        }
+    }
+
+    /// Pillar 3: Invisible Voronoi / gravity-weighted adaptive touch resolution for 26-key QWERTY.
+    /// Protects the inner 52% core of every key so intentional centered taps NEVER redirect,
+    /// while gently pulling ambiguous edge/inter-key taps toward high-probability next letters.
+    private fun resolveAdaptiveTouchOffset(container: View, x: Float, y: Float): Pair<Float, Float>? {
+        val vg = container as? ViewGroup ?: return null
+        val letterSet = HashSet<View>(letterKeyViews.size)
+        var geoView: TextView? = null
+        var minY = Float.MAX_VALUE
+        var maxY = Float.MIN_VALUE
+        for ((_, tv) in letterKeyViews) {
+            letterSet.add(tv)
+            val row = tv.parent as? View ?: continue
+            if (row.parent !== container) continue
+            val l = (row.left + tv.left).toFloat()
+            val t = (row.top + tv.top).toFloat()
+            val w = tv.width.toFloat()
+            val h = tv.height.toFloat()
+            if (w <= 4f || h <= 4f) continue
+            if (t < minY) minY = t
+            if (t + h > maxY) maxY = t + h
+            if (x >= l && x <= l + w && y >= t && y <= t + h) {
+                geoView = tv
+                val cx = l + w * 0.5f
+                val cy = t + h * 0.5f
+                // Inner 52% core dead-zone: never hijack an explicit centered tap!
+                if (kotlin.math.abs(x - cx) <= w * 0.26f && kotlin.math.abs(y - cy) <= h * 0.26f) {
+                    return null
+                }
+            }
+        }
+        if (y < minY - dp(2) || y > maxY + dp(2)) return null
+
+        // Never steal taps that landed inside ANY non-letter button (Shift, Backspace, Row 4 controls)!
+        if (geoView == null) {
+            for (rIdx in 0 until vg.childCount) {
+                val row = vg.getChildAt(rIdx) as? ViewGroup ?: continue
+                if (y < row.top || y > row.bottom) continue
+                for (cIdx in 0 until row.childCount) {
+                    val child = row.getChildAt(cIdx)
+                    if (child in letterSet) continue
+                    val l = (row.left + child.left).toFloat()
+                    val t = (row.top + child.top).toFloat()
+                    if (x >= l && x <= l + child.width && y >= t && y <= t + child.height) {
+                        return null
+                    }
+                }
+            }
+        }
+
+        var bestView: TextView? = null
+        var bestCx = 0f
+        var bestCy = 0f
+        var bestScore = Float.MAX_VALUE
+        for ((ch, tv) in letterKeyViews) {
+            val row = tv.parent as? View ?: continue
+            if (row.parent !== container) continue
+            val w = tv.width.toFloat()
+            val h = tv.height.toFloat()
+            if (w <= 4f || h <= 4f) continue
+            val cx = row.left + tv.left + w * 0.5f
+            val cy = row.top + tv.top + h * 0.5f
+            val dx = (x - cx) / w
+            val dy = (y - cy) / h
+            if (kotlin.math.abs(dx) > 1.15f || kotlin.math.abs(dy) > 0.95f) continue
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            val idx = ch.code - 'a'.code
+            val wt = if (idx in 0..25) nextKeyWeights[idx] else 0.5f
+            val eff = dist - 0.36f * (wt - 0.5f)
+            if (eff < bestScore) {
+                bestScore = eff
+                bestView = tv
+                bestCx = cx
+                bestCy = cy
+            }
+        }
+        // Only redirect when touch fell on a letter key (or inter-key gap between letters) AND winner differs!
+        if (bestView == null || bestView === geoView) return null
+        return (bestCx - x) to (bestCy - y)
+    }
+
     private fun buildLettersKeyboard(): View {
-        val box = LinearLayout(this).apply {
+        val box = AdaptiveQwertyContainer(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -3467,7 +3651,7 @@ class XingYuImeService : InputMethodService() {
                     }
                     if (sentAbs > 0) {
                         cursorMovedSteps += sentAbs
-                        performHaptic(view)
+                        performHaptic(view, HapticKind.TICK)
                     }
                     if (steps > 0) sentAbs else -sentAbs
                 } else 0
@@ -4355,6 +4539,7 @@ class XingYuImeService : InputMethodService() {
                 }
             }
         }
+        refreshNextKeyWeights()
         return true
     }
 
@@ -4518,10 +4703,21 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    private fun performHaptic(v: View) {
+    private enum class HapticKind { KEY, TICK, SPECIAL }
+
+    private fun performHaptic(v: View, kind: HapticKind = HapticKind.KEY) {
         // AND04: Never vibrate on password/sensitive fields!
         if (!sensitiveField && hapticFeedbackEnabled) {
-            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            val code = when (kind) {
+                HapticKind.KEY -> HapticFeedbackConstants.KEYBOARD_TAP
+                HapticKind.TICK -> if (Build.VERSION.SDK_INT >= 27) {
+                    HapticFeedbackConstants.TEXT_HANDLE_MOVE
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
+                }
+                HapticKind.SPECIAL -> HapticFeedbackConstants.CONTEXT_CLICK
+            }
+            v.performHapticFeedback(code)
         }
     }
 

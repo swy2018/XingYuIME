@@ -88,6 +88,8 @@ pub enum SyncError {
     Unauthenticated,
     #[error("Server error ({0}): {1}")]
     Server(u16, String),
+    #[error("Cancelled: {0}")]
+    Cancelled(String),
     #[error("Network error: {0}")]
     Network(String),
 }
@@ -127,24 +129,13 @@ impl SyncClient {
         false
     }
 
-    fn is_private_lan_host(host: &str) -> bool {
-        let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-        if h.ends_with(".local") {
-            return true;
-        }
-        if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-            return ip.is_private() || ip.is_link_local();
-        }
-        false
-    }
-
-    fn clean_base_with_policy(server_url: &str, allow_lan_http: bool) -> Result<String, SyncError> {
+    fn clean_base_with_policy(server_url: &str, _allow_lan_http: bool) -> Result<String, SyncError> {
         let trimmed = server_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             return Err(SyncError::NotConfigured);
         }
-        // NEW-PRIV02: Enforce HTTPS by default; cleartext HTTP allowed ONLY for loopback
-        // or private LAN hosts when the user explicitly opts into `allow_lan_http`.
+        // R4-06: Legacy account sync carries account credentials / bearer tokens — ALWAYS require HTTPS
+        // (except localhost loopback for local self-tests), strictly decoupled from E2EE `allow_lan_http`!
         let parsed = reqwest::Url::parse(trimmed)
             .map_err(|e| SyncError::Network(format!("无效同步服务器地址: {e}")))?;
         match parsed.scheme() {
@@ -152,16 +143,10 @@ impl SyncClient {
             "http" => {
                 let host = parsed.host_str().unwrap_or("");
                 if Self::is_loopback_host(host) {
-                    // Local loopback allowed
-                } else if allow_lan_http && Self::is_private_lan_host(host) {
-                    // Explicit user opt-in for self-hosted private LAN NAS
-                } else if Self::is_private_lan_host(host) {
-                    return Err(SyncError::Network(
-                        "局域网明文 HTTP 同步默认关闭；请改用 HTTPS 或在同步设置中显式勾选「允许局域网 HTTP 同步」".into(),
-                    ));
+                    // Local loopback allowed for local diagnostics
                 } else {
                     return Err(SyncError::Network(
-                        "公网同步服务器必须使用 HTTPS/TLS 加密传输".into(),
+                        "账号同步接口承载登录凭据与令牌，必须使用 HTTPS/TLS 加密传输（不受 E2EE 局域网密文 HTTP 开关影响）".into(),
                     ));
                 }
             }
@@ -331,6 +316,31 @@ impl SyncClient {
         userdb_snapshot_b64: Option<String>,
         userdb_updated_at_ms: i64,
     ) -> Result<(SyncOutcome, Option<String>, i64), SyncError> {
+        self.sync_now_with_guard(
+            session,
+            since_rev,
+            settings,
+            prefs,
+            userdb_snapshot_b64,
+            userdb_updated_at_ms,
+            None,
+        )
+        .await
+    }
+
+    /// R33-08: Multi-batch sync accepting an optional `pre_batch_guard` invoked right BEFORE the first
+    /// HTTP exchange AND before every continuation batch (>4000 prefs) so revoked consent or switched
+    /// sessions abort immediately instead of uploading subsequent chunks with stale tokens!
+    pub async fn sync_now_with_guard(
+        &self,
+        session: &AuthSession,
+        since_rev: i64,
+        settings: &mut XingYuSettings,
+        prefs: &mut CandidatePrefStore,
+        userdb_snapshot_b64: Option<String>,
+        userdb_updated_at_ms: i64,
+        pre_batch_guard: Option<&(dyn Fn() -> Result<(), String> + Sync)>,
+    ) -> Result<(SyncOutcome, Option<String>, i64), SyncError> {
         const MAX_PREF_BATCH: usize = 4_000;
         let base = Self::clean_base_with_policy(
             &session.server_url,
@@ -340,17 +350,12 @@ impl SyncClient {
         let sync_prefs = settings.sync.sync_prefs;
         let sync_userdb = settings.sync.sync_userdb;
 
-        // NEW-PRIV04 / SYNC03B: Strip per-device AI, sync URL, app_compat, AND custom_phrases from settings payload;
-        // sync custom_phrases strictly under `sync_prefs` so toggling settings vs prefs never clobbers phrases!
+        // NEW-PRIV04 / SYNC03B / R3-35: Strip ALL per-device AI fields via AiSettings::default(),
+        // sync config, app_compat, AND custom_phrases from settings payload!
         let upload_settings = if sync_settings {
             let mut sanitized = settings.clone();
-            sanitized.ai.enabled = false;
-            sanitized.ai.endpoint_url.clear();
-            sanitized.ai.api_token.clear();
-            sanitized.ai.model_name.clear();
-            sanitized.ai.send_context = false;
-            sanitized.sync.server_url.clear();
-            sanitized.sync.allow_lan_http = false;
+            sanitized.ai = crate::settings::AiSettings::default();
+            sanitized.sync = crate::settings::SyncSettings::default();
             sanitized.app_compat = crate::settings::AppCompatSettings::default();
             sanitized.dict.custom_phrases.clear();
             Some(sanitized)
@@ -393,6 +398,15 @@ impl SyncClient {
             include_userdb: sync_userdb,
         };
 
+        if let Some(guard) = pre_batch_guard {
+            if let Err(e) = guard() {
+                return Err(if let Some(msg) = e.strip_prefix("CANCELLED:") {
+                    SyncError::Cancelled(msg.to_string())
+                } else {
+                    SyncError::Network(e)
+                });
+            }
+        }
         let resp = self
             .http
             .post(format!("{base}/v1/sync/exchange"))
@@ -417,6 +431,15 @@ impl SyncClient {
         let mut all_remote_deltas = wire.remote_pref_deltas;
         let known_udb_ts = wire.userdb_updated_at_ms.max(userdb_updated_at_ms);
         for chunk in batches {
+            if let Some(guard) = pre_batch_guard {
+                if let Err(e) = guard() {
+                    return Err(if let Some(msg) = e.strip_prefix("CANCELLED:") {
+                        SyncError::Cancelled(msg.to_string())
+                    } else {
+                        SyncError::Network(e)
+                    });
+                }
+            }
             // SYNC03 / NEW-PRIV05: Continuation batches carry already-fetched userdb version and only request prefs!
             let follow_req = SyncExchangeRequest {
                 device_id: session.device_id.clone(),

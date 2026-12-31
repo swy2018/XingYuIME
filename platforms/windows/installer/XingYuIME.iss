@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.5"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.2.0"
+  #define MyAppNumericVersion "1.2.5"
 #endif
 
 #ifndef StagingDir
@@ -30,7 +30,7 @@
 
 #define MyAppName "星语输入法 (XingYu IME)"
 #define MyAppShortName "星语输入法"
-#define MyAppPublisher "XingYu IME Contributors"
+#define MyAppPublisher "Wanyan Su"
 #define MyAppURL "https://swy2018.github.io/XingYuIME/"
 #define MyAppRepoURL "https://github.com/swy2018/XingYuIME"
 #define MyAppStudioExe "xingyu-studio.exe"
@@ -72,7 +72,7 @@ VersionInfoVersion={#MyAppNumericVersion}.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=星语输入法 (XingYu IME) Windows x64/x86 商业级三语输入法安装程序
 VersionInfoProductName=XingYu IME
-VersionInfoCopyright=Copyright (c) 2026 XingYu IME Contributors (Apache-2.0)
+VersionInfoCopyright=Copyright (c) 2026 Wanyan Su (Apache-2.0)
 
 [Languages]
 Name: "ChineseSimplified"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"

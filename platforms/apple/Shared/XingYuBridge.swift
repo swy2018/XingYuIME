@@ -730,6 +730,248 @@ public final class XingYuEngine {
         return (decodeJsonDict(xingyu_clear_learned_data(h))["ok"] as? Bool) == true
     }
 
+    public func nextKeyWeights() -> [Float] {
+        guard let h = handle else { return Array(repeating: 0.5, count: 26) }
+        var buf = [Float](repeating: 0.5, count: 26)
+        _ = buf.withUnsafeMutableBufferPointer { ptr in
+            xingyu_get_next_key_weights(h, ptr.baseAddress)
+        }
+        return buf
+    }
+
+    public func e2eeSyncNow(platform: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "引擎未初始化"] }
+        let ptr = platform.withCString { p in xingyu_e2ee_sync_now(h, p) }
+        return decodeJsonDict(ptr)
+    }
+
+    public func e2eeSyncPrepare(platform: String, expectedManualRev: UInt64? = nil) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "引擎未初始化"] }
+        let ptr = platform.withCString { p in
+            if let exp = expectedManualRev {
+                return xingyu_e2ee_sync_prepare_checked(h, p, exp)
+            }
+            return xingyu_e2ee_sync_prepare(h, p)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func e2eeSyncExecute(token: UInt64) -> [String: Any] {
+        return decodeJsonDict(xingyu_e2ee_sync_execute(token))
+    }
+
+    public func e2eeSyncCommit(token: UInt64) -> [String: Any] {
+        guard let h = handle else {
+            xingyu_e2ee_sync_abort(token)
+            return ["ok": false, "error": "引擎未初始化"]
+        }
+        return decodeJsonDict(xingyu_e2ee_sync_commit(h, token))
+    }
+
+    public func e2eeSyncAbort(token: UInt64) {
+        xingyu_e2ee_sync_abort(token)
+    }
+
+    @discardableResult
+    public static func bumpE2eeAuthRev() -> UInt64 {
+        return xingyu_bump_e2ee_auth_rev()
+    }
+
+    public static func currentE2eeAuthRev() -> UInt64 {
+        return xingyu_current_e2ee_auth_rev()
+    }
+
+    /// R2-12 + R17-24: Validate & deterministically bound `builtin_user_evolution.json` <= 512 KiB via Rust core.
+    public static func sanitizeEvolutionJson(_ data: Data) -> Data? {
+        guard !data.isEmpty, data.count <= 512 * 1024, !data.contains(0),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        let ptr = str.withCString { xingyu_sanitize_evolution_json($0) }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        let outStr = String(cString: p)
+        return outStr.data(using: .utf8)
+    }
+
+    /// R10-11 + R10-12 + R11-09: Authoritative Rust sensitive-word predicate (URLs, emails, IPv4/IPv6, secrets)
+    /// used to filter sensitive keys BEFORE sorting & truncating to 4000/1500 entries!
+    /// Rejects any key containing an embedded NUL byte (`0x00`) BEFORE crossing the C-string boundary so
+    /// `"word\\u0000@example.com"` can NEVER truncate at `\0` and bypass filtering!
+    public static func isSensitiveWord(_ word: String) -> Bool {
+        if word.utf8.contains(0) {
+            return true
+        }
+        return word.withCString { xingyu_is_sensitive_word($0) } != 0
+    }
+
+    /// R9-13 + R9-14 + R17-24: Filter sensitive words/URLs/emails/IPs/secrets and enforce count & 512 KiB bounds
+    /// on `builtin_user_freq.json` via Rust core's single source of truth.
+    public static func sanitizeUserFreqJson(_ data: Data) -> Data? {
+        guard !data.isEmpty, data.count <= 512 * 1024, !data.contains(0),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        let ptr = str.withCString { xingyu_sanitize_user_freq_json($0) }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        let outStr = String(cString: p)
+        return outStr.data(using: .utf8)
+    }
+
+    /// R9-13 + R9-14 + R17-24: Normalize legacy 2-field keys, filter sensitive bigrams, and enforce count & 512 KiB
+    /// bounds on `builtin_user_bigrams.json` via Rust core's single source of truth.
+    public static func sanitizeUserBigramsJson(_ data: Data) -> Data? {
+        guard !data.isEmpty, data.count <= 512 * 1024, !data.contains(0),
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        let ptr = str.withCString { xingyu_sanitize_user_bigrams_json($0) }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        let outStr = String(cString: p)
+        return outStr.data(using: .utf8)
+    }
+
+    /// R16-03..R16-12 + R17-24: Authoritative Rust 3-table userdb CRDT reconciler (`freq`, `bigrams`, `evolution`).
+    /// Strictly distinguishes `nil` (missing file -> C `NULL`) from existing empty/truncated `Data()` (fails closed!).
+    public static func reconcileUserdbTriplets(
+        aFreq: Data?,
+        aBigrams: Data?,
+        aEvo: Data?,
+        bFreq: Data?,
+        bBigrams: Data?,
+        bEvo: Data?,
+        isManualRestore: Bool = false
+    ) -> (freq: Data, bigrams: Data, evolution: Data)? {
+        let maxBytes = 512 * 1024
+        enum SafeUtf8Arg {
+            case missing
+            case present(String)
+            case invalid
+        }
+        func toSafeUtf8(_ d: Data?) -> SafeUtf8Arg {
+            guard let data = d else { return .missing }
+            if data.isEmpty || data.count > maxBytes || data.contains(0) { return .invalid }
+            guard let s = String(data: data, encoding: .utf8) else { return .invalid }
+            return .present(s)
+        }
+        func withOptCString<R>(_ arg: SafeUtf8Arg, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+            switch arg {
+            case .missing:
+                return body(nil)
+            case .present(let s):
+                return s.withCString { body($0) }
+            case .invalid:
+                return body(nil)
+            }
+        }
+        let sAf = toSafeUtf8(aFreq)
+        let sAb = toSafeUtf8(aBigrams)
+        let sAe = toSafeUtf8(aEvo)
+        let sBf = toSafeUtf8(bFreq)
+        let sBb = toSafeUtf8(bBigrams)
+        let sBe = toSafeUtf8(bEvo)
+        for arg in [sAf, sAb, sAe, sBf, sBb, sBe] {
+            if case .invalid = arg { return nil }
+        }
+        let ptr: UnsafeMutablePointer<CChar>? = withOptCString(sAf) { pAf in
+            withOptCString(sAb) { pAb in
+                withOptCString(sAe) { pAe in
+                    withOptCString(sBf) { pBf in
+                        withOptCString(sBb) { pBb in
+                            withOptCString(sBe) { pBe in
+                                xingyu_reconcile_userdb_triplets_json(
+                                    pAf, pAb, pAe,
+                                    pBf, pBb, pBe,
+                                    isManualRestore ? 1 : 0
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        guard let rawData = String(cString: p).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+              let fStr = obj["freq_json"] as? String,
+              let bStr = obj["bigrams_json"] as? String,
+              let eStr = obj["evolution_json"] as? String,
+              let fData = fStr.data(using: .utf8),
+              let bData = bStr.data(using: .utf8),
+              let eData = eStr.data(using: .utf8),
+              fData.count <= maxBytes,
+              bData.count <= maxBytes,
+              eData.count <= maxBytes else {
+            return nil
+        }
+        return (fData, bData, eData)
+    }
+
+    /// R18-22: Single-pass N-way 3-table userdb CRDT reconciler so iCloud sync reconciles `[Host, Extension, iCloud]`
+    /// atomically without premature 2-stage bounding or cross-side timestamp borrowing!
+    public static func reconcileUserdbTripletsMany(
+        sides: [(freq: Data?, bigrams: Data?, evo: Data?)],
+        manualRestoreFromIndex: Int? = nil
+    ) -> (freq: Data, bigrams: Data, evolution: Data)? {
+        let maxBytes = 512 * 1024
+        guard !sides.isEmpty else { return nil }
+        func encodeOptJson(_ d: Data?) -> (ok: Bool, val: Any) {
+            guard let data = d else { return (true, NSNull()) }
+            if data.isEmpty || data.count > maxBytes || data.contains(0) { return (false, NSNull()) }
+            guard let s = String(data: data, encoding: .utf8) else { return (false, NSNull()) }
+            return (true, s)
+        }
+        var arr: [[String: Any]] = []
+        arr.reserveCapacity(sides.count)
+        for side in sides {
+            let rf = encodeOptJson(side.freq)
+            let rb = encodeOptJson(side.bigrams)
+            let re = encodeOptJson(side.evo)
+            guard rf.ok && rb.ok && re.ok else { return nil }
+            arr.append([
+                "freq_json": rf.val,
+                "bigrams_json": rb.val,
+                "evolution_json": re.val,
+            ])
+        }
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: arr),
+              let payloadStr = String(data: payloadData, encoding: .utf8) else {
+            return nil
+        }
+        // R19-22: Safely bounds-check and convert `manualRestoreFromIndex` without trapping on `Int.max` or out-of-range indices!
+        let restoreIdx: Int32
+        if let idx = manualRestoreFromIndex {
+            guard sides.indices.contains(idx), let cIdx = Int32(exactly: idx) else { return nil }
+            restoreIdx = cIdx
+        } else {
+            restoreIdx = -1
+        }
+        let ptr: UnsafeMutablePointer<CChar>? = payloadStr.withCString { pSides in
+            xingyu_reconcile_userdb_triplets_many_json(pSides, restoreIdx)
+        }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        guard let rawData = String(cString: p).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+              let fStr = obj["freq_json"] as? String,
+              let bStr = obj["bigrams_json"] as? String,
+              let eStr = obj["evolution_json"] as? String,
+              let fData = fStr.data(using: .utf8),
+              let bData = bStr.data(using: .utf8),
+              let eData = eStr.data(using: .utf8),
+              fData.count <= maxBytes,
+              bData.count <= maxBytes,
+              eData.count <= maxBytes else {
+            return nil
+        }
+        return (fData, bData, eData)
+    }
+
+    public func testE2eeWebdav(expectedManualRev: UInt64? = nil) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "引擎未初始化"] }
+        if let exp = expectedManualRev {
+            return decodeJsonDict(xingyu_test_e2ee_webdav_checked(h, exp))
+        }
+        return decodeJsonDict(xingyu_test_e2ee_webdav(h))
+    }
+
     public func toggleMode(_ cmd: UInt32) -> KeyResult {
         guard let h = handle else { return KeyResult() }
         return decodeKeyResult(xingyu_toggle_mode(h, cmd))
@@ -860,6 +1102,90 @@ public final class XingYuEngine {
         return str.withCString { cstr in
             xingyu_validate_settings_json(cstr) == 1
         }
+    }
+
+    /// R20-15: Strictly validate raw JSON bytes via Rust BEFORE `JSONSerialization` can fold duplicate keys!
+    public static func validateJsonObjectNoDupKeys(_ data: Data) -> Bool {
+        if data.isEmpty || data.count > 1024 * 1024 || data.contains(0) { return false }
+        guard let str = String(data: data, encoding: .utf8) else { return false }
+        return str.withCString { cstr in
+            xingyu_validate_json_object_no_dup_keys(cstr) == 1
+        }
+    }
+
+    /// R26-30: Produce Rust's exact canonical syncable `XingYuSettings` JSON bytes (struct-field order,
+    /// scrubbed local-only sections, expanded serde defaults) so Swift iCloud tie-breaking matches Rust E2EE 1:1!
+    public static func canonicalSyncableSettingsData(_ dict: [String: Any]) -> Data? {
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              !data.isEmpty, data.count <= 1024 * 1024, !data.contains(0),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let ptr = str.withCString { xingyu_canonical_syncable_settings_json($0) }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        return String(cString: p).data(using: .utf8)
+    }
+
+    /// R26-29: Decode iCloud KVS `xy_userfreq_v1` (v2 envelope or legacy v1 map) strictly in pure-UTF-8 Rust
+    /// without ever passing user words or tombstones through Swift's NFC/NFD-folding `[String: Any]` dictionary!
+    public static func icloudDecodeUserFreqBlob(
+        _ data: Data
+    ) -> (freq: Data, evo: Data, clearedAtMs: Int64, updatedAtMs: Int64)? {
+        let maxBytes = 512 * 1024
+        guard !data.isEmpty, data.count <= maxBytes, !data.contains(0),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        let ptr = str.withCString { xingyu_icloud_decode_userfreq_blob_json($0) }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        guard let rawData = String(cString: p).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any],
+              let fStr = obj["freq_json"] as? String,
+              let eStr = obj["evo_json"] as? String,
+              let fData = fStr.data(using: .utf8),
+              let eData = eStr.data(using: .utf8),
+              let clearedNum = obj["cleared_at_ms"] as? NSNumber,
+              let updatedNum = obj["updated_at_ms"] as? NSNumber else {
+            return nil
+        }
+        return (fData, eData, clearedNum.int64Value, updatedNum.int64Value)
+    }
+
+    /// R26-29: Encode reconciled `(freq, evo)` into an iCloud KVS `xy_userfreq_v1` v2 envelope strictly in
+    /// pure-UTF-8 Rust (preserving 100% of raw UTF-8 `forgotten_words` & `forgotten_at_ms` without NFC/NFD folding!).
+    public static func icloudEncodeUserFreqEnvelope(
+        freqData: Data,
+        evoData: Data,
+        fallbackUpdatedAtMs: Int64 = 0,
+        maxCloudEntries: Int,
+        maxPayloadBytes: Int
+    ) -> Data? {
+        let maxBytes = 512 * 1024
+        guard !freqData.isEmpty, freqData.count <= maxBytes, !freqData.contains(0),
+              !evoData.isEmpty, evoData.count <= maxBytes, !evoData.contains(0),
+              let fStr = String(data: freqData, encoding: .utf8),
+              let eStr = String(data: evoData, encoding: .utf8),
+              let cMaxEntries = Int32(exactly: maxCloudEntries),
+              let cMaxBytes = Int32(exactly: maxPayloadBytes) else {
+            return nil
+        }
+        let ptr: UnsafeMutablePointer<CChar>? = fStr.withCString { pf in
+            eStr.withCString { pe in
+                xingyu_icloud_encode_userfreq_envelope_json(
+                    pf,
+                    pe,
+                    fallbackUpdatedAtMs,
+                    cMaxEntries,
+                    cMaxBytes
+                )
+            }
+        }
+        guard let p = ptr else { return nil }
+        defer { xingyu_free_string(p) }
+        return String(cString: p).data(using: .utf8)
     }
 
     /// IC08: Query Rust core's authoritative UTF-8 session status and active personal profile directory.
