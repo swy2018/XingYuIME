@@ -11,8 +11,12 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -36,6 +40,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -258,14 +263,31 @@ class XingYuImeService : InputMethodService() {
     private lateinit var predictionBar: LinearLayout
     private lateinit var predictionStrip: LinearLayout
     private var predictionHairline: View? = null
-    private var predictionVoiceBtn: TextView? = null
     private var predictionHideBtn: TextView? = null
+    // Option B native bottom corner utility bar (bottom-left Globe, bottom-right Mic — ZERO floating capsule!)
+    private var bottomSystemBar: LinearLayout? = null
+    private var bottomGlobeBtn: ImageView? = null
+    private var bottomVoiceMicBtn: ImageView? = null
+    // Embedded native voice dictation UI (replaces top bar & keyboard body seamlessly in-place)
     private var voiceOverlayBar: LinearLayout? = null
-    private var voiceTrackChip: TextView? = null
-    private var voiceLevelBar: ProgressBar? = null
+    private var voiceSegContainer: LinearLayout? = null
+    private var voiceBaseSegBtn: TextView? = null
+    private var voiceAiSegBtn: TextView? = null
+    private var voiceVariantBtn: TextView? = null
+    private var voiceCancelTopBtn: ImageView? = null
+    private var voiceWaveView: VoiceWaveView? = null
+    private var voiceLiveDot: View? = null
+    private var voiceSpinner: ProgressBar? = null
     private var voiceStatusLabel: TextView? = null
+    private var voiceSubLabel: TextView? = null
+    private var voiceCommitBtn: TextView? = null
+    private var lastKeyboardTotalHeightPx: Int = 0
     private var voiceBaseEnabled: Boolean = false
     private var voiceAiMixedEnabled: Boolean = false
+    private var voiceMandarinVariant: String = "auto"
+    private var voiceLastSettingsGen: Long = -1L
+    private var voiceVariantSyncedOnce: Boolean = false
+    private var voicePreferredTrack: String = "base"
     private var voiceAiModelId: String = "ai_sensevoice"
     private var voiceCustomApiUrl: String = ""
     // N04: Target snapshot bound strictly at recording start (never mutated mid-recording!)
@@ -276,6 +298,209 @@ class XingYuImeService : InputMethodService() {
     @Volatile private var voiceTranscribing: Boolean = false
     @Volatile private var voiceSessionGen: Long = 0L
     private val voiceExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** Crisp monochrome vector linear Microphone icon (matching Fig 2 Option B bottom-right corner). */
+    private class MicIconDrawable(
+        private val strokeColor: Int,
+        private val accentDotColor: Int? = null,
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = strokeColor
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = accentDotColor ?: Color.TRANSPARENT
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val w = b.width().toFloat()
+            val h = b.height().toFloat()
+            val s = minOf(w, h)
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            paint.strokeWidth = (1.9f * u).coerceAtLeast(1.5f)
+
+            val head = RectF(cx - 3.1f * u, cy - 9.2f * u, cx + 3.1f * u, cy + 1.0f * u)
+            canvas.drawRoundRect(head, 3.1f * u, 3.1f * u, paint)
+
+            val arcRect = RectF(cx - 6.6f * u, cy - 5.6f * u, cx + 6.6f * u, cy + 5.0f * u)
+            canvas.drawArc(arcRect, 0f, 180f, false, paint)
+
+            canvas.drawLine(cx, cy + 5.0f * u, cx, cy + 8.8f * u, paint)
+            canvas.drawLine(cx - 3.4f * u, cy + 8.8f * u, cx + 3.4f * u, cy + 8.8f * u, paint)
+
+            if (accentDotColor != null) {
+                canvas.drawCircle(cx + 6.6f * u, cy - 6.8f * u, 2.5f * u, dotPaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha; dotPaint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Crisp monochrome vector linear Globe icon (matching Fig 2 Option B bottom-left corner). */
+    private class GlobeIconDrawable(private val strokeColor: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = strokeColor
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            val r = 8.8f * u
+            paint.strokeWidth = (1.75f * u).coerceAtLeast(1.4f)
+            canvas.drawCircle(cx, cy, r, paint)
+            canvas.drawOval(RectF(cx - 4.0f * u, cy - r, cx + 4.0f * u, cy + r), paint)
+            canvas.drawLine(cx - r, cy, cx + r, cy, paint)
+            canvas.drawLine(cx - r * 0.82f, cy - r * 0.48f, cx + r * 0.82f, cy - r * 0.48f, paint)
+            canvas.drawLine(cx - r * 0.82f, cy + r * 0.48f, cx + r * 0.82f, cy + r * 0.48f, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Crisp monochrome vector Keyboard icon for returning from embedded dictation panel. */
+    private class KeyboardIconDrawable(private val strokeColor: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = strokeColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = strokeColor
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            paint.strokeWidth = (1.8f * u).coerceAtLeast(1.4f)
+            canvas.drawRoundRect(RectF(cx - 9.5f * u, cy - 6.5f * u, cx + 9.5f * u, cy + 6.5f * u), 2.4f * u, 2.4f * u, paint)
+            val dotR = 1.05f * u
+            for (dx in listOf(-5.5f, -1.8f, 1.8f, 5.5f)) {
+                canvas.drawCircle(cx + dx * u, cy - 2.3f * u, dotR, fillPaint)
+            }
+            for (dx in listOf(-4.2f, 0f, 4.2f)) {
+                canvas.drawCircle(cx + dx * u, cy + 0.6f * u, dotR, fillPaint)
+            }
+            canvas.drawLine(cx - 4.8f * u, cy + 3.6f * u, cx + 4.8f * u, cy + 3.6f * u, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha; fillPaint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Crisp vector Close (X) icon. */
+    private class CloseIconDrawable(private val strokeColor: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = strokeColor
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val r = s * 0.25f
+            paint.strokeWidth = (s * 0.085f).coerceAtLeast(1.6f)
+            canvas.drawLine(cx - r, cy - r, cx + r, cy + r, paint)
+            canvas.drawLine(cx + r, cy - r, cx - r, cy + r, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Smooth 16-bar live audio equalizer rendered directly inside the embedded dictation panel. */
+    private class VoiceWaveView(context: Context) : View(context) {
+        private val bars = FloatArray(16) { 0.16f }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private var transcribing = false
+        private var phase = 0
+
+        fun setAccentColor(color: Int) {
+            barPaint.color = color
+            invalidate()
+        }
+
+        fun setTranscribing(active: Boolean) {
+            transcribing = active
+            if (active) {
+                for (i in bars.indices) bars[i] = 0.24f
+            }
+            invalidate()
+        }
+
+        fun pushLevel(level0To100: Int) {
+            transcribing = false
+            val norm = (level0To100 / 100f).coerceIn(0.08f, 1.0f)
+            phase += 1
+            for (i in bars.indices) {
+                val distFromCenter = kotlin.math.abs(i - 7.5f) / 7.5f
+                val envelope = 1.0f - 0.55f * distFromCenter * distFromCenter
+                val ripple = 0.72f + 0.28f * kotlin.math.sin((phase * 0.7 + i * 0.85)).toFloat()
+                val target = (norm * envelope * ripple).coerceIn(0.14f, 1.0f)
+                bars[i] = bars[i] * 0.42f + target * 0.58f
+            }
+            invalidate()
+        }
+
+        fun resetIdle() {
+            transcribing = false
+            for (i in bars.indices) bars[i] = 0.16f
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val count = bars.size
+            val barW = (w * 0.017f).coerceAtLeast(3f)
+            val gap = (barW * 1.15f).coerceAtLeast(3f)
+            val totalW = count * barW + (count - 1) * gap
+            var x = (w - totalW) * 0.5f
+            val cy = h * 0.5f
+            val maxH = h * 0.72f
+            val minH = (h * 0.14f).coerceAtLeast(4f)
+            for (i in 0 until count) {
+                val bh = (bars[i] * maxH).coerceAtLeast(minH)
+                val r = barW * 0.5f
+                canvas.drawRoundRect(x, cy - bh * 0.5f, x + barW, cy + bh * 0.5f, r, r, barPaint)
+                x += barW + gap
+            }
+        }
+    }
     private lateinit var composingContainer: LinearLayout
     private lateinit var composingModeBadge: TextView
     private lateinit var jaHiraBtn: TextView
@@ -704,7 +929,7 @@ class XingYuImeService : InputMethodService() {
         topHeaderBar.addView(vBar)
         rootContainer.addView(topHeaderBar)
 
-        // 2. Main Keyboard / Expanded Candidate Grid Body
+        // 2. Main Keyboard / Expanded Candidate Grid / Embedded Voice Dictation Body
         keyboardBodySlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -712,6 +937,11 @@ class XingYuImeService : InputMethodService() {
             )
         }
         rootContainer.addView(keyboardBodySlot)
+
+        // 3. Option B Native Bottom System Bar (bottom-left Globe, bottom-right linear Mic — ZERO floating capsule!)
+        val sysBar = buildBottomSystemBar()
+        bottomSystemBar = sysBar
+        rootContainer.addView(sysBar)
         outerRoot.addView(rootContainer)
 
         keyPopupBubble = TextView(this).apply {
@@ -1282,6 +1512,32 @@ class XingYuImeService : InputMethodService() {
         val voiceObj = settingsObj?.optJSONObject("voice")
         voiceBaseEnabled = voiceObj?.optBoolean("base_enabled", false) == true
         voiceAiMixedEnabled = voiceObj?.optBoolean("ai_mixed_enabled", false) == true
+        val nextPersistedVar = voiceObj?.optString("mandarin_variant", "auto")
+            ?.takeIf { it == "zh_cn" || it == "zh_tw" } ?: "auto"
+        // R205 + R308 + R409: Synchronize directly against Rust's monotonic `variant_settings_gen`!
+        // On initial service creation, clear any stale process-wide HUD override synchronously; on resume/reload,
+        // adopt Rust's authoritative effective variant whenever `settings_gen` advanced (even across auto->zh_tw->auto).
+        if (!voiceVariantSyncedOnce) {
+            val clearObj = runCatching { JSONObject(XingYuNative.voiceSetVariantOverrideJson("")) }.getOrNull()
+            voiceLastSettingsGen = clearObj?.optLong("settings_gen", 0L) ?: 0L
+            voiceMandarinVariant = nextPersistedVar
+            voiceVariantSyncedOnce = true
+        } else {
+            val qObj = runCatching { JSONObject(XingYuNative.voiceSetVariantOverrideJson("?")) }.getOrNull()
+            val curGen = qObj?.optLong("settings_gen", voiceLastSettingsGen) ?: voiceLastSettingsGen
+            if (curGen != voiceLastSettingsGen) {
+                voiceLastSettingsGen = curGen
+                voiceMandarinVariant = qObj?.optString("variant", nextPersistedVar)
+                    ?.takeIf { it == "zh_cn" || it == "zh_tw" || it == "auto" } ?: nextPersistedVar
+            }
+        }
+        if (voicePreferredTrack == "ai" && !voiceAiMixedEnabled && voiceBaseEnabled) {
+            voicePreferredTrack = "base"
+        } else if (voicePreferredTrack == "base" && !voiceBaseEnabled && voiceAiMixedEnabled) {
+            voicePreferredTrack = "ai"
+        } else if (!voiceBaseEnabled && voiceAiMixedEnabled) {
+            voicePreferredTrack = "ai"
+        }
         voiceAiModelId = voiceObj?.optString("ai_model_id", "ai_sensevoice")
             ?.takeIf { it.isNotBlank() } ?: "ai_sensevoice"
         voiceCustomApiUrl = voiceObj?.optString("custom_api_url", "")?.trim() ?: ""
@@ -1409,6 +1665,8 @@ class XingYuImeService : InputMethodService() {
         predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
         expandedCollapseBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 210))
         styleExpandedHeaderTabs()
+        updateBottomSystemBarStyle()
+        styleVoiceDictationHeader()
         window?.window?.let { w ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 WindowCompat.setDecorFitsSystemWindows(w, false)
@@ -1556,19 +1814,13 @@ class XingYuImeService : InputMethodService() {
             requestHideSelf(0)
         }
 
-        val voiceMenuBtn = makeMenuChip("🎙语音") {
-            if (!sensitiveField) {
-                quickMenuOpen = false
-                triggerVoiceDictationFromKeyboard()
-            }
-        }
         val closeMenuBtn = makeMenuChip("✕") {
             quickMenuOpen = false
             renderTopArea()
         }
 
         listOf(
-            modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, voiceMenuBtn, punctBtn, fullBtn,
+            modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, punctBtn, fullBtn,
             nmBtn, radBtn, layBtn, handBtn, symBtn, emojiBtn, imePickerBtn, settingsBtn, hideBtn, closeMenuBtn
         ).forEach { row.addView(it) }
         return row
@@ -1732,23 +1984,7 @@ class XingYuImeService : InputMethodService() {
         predictionHairline = pHairline
         bar.addView(pHairline)
 
-        val micBtn = TextView(this).apply {
-            text = "🎙"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
-            setOnClickListener {
-                if (!sensitiveField) {
-                    performHaptic(it)
-                    triggerVoiceDictationFromKeyboard()
-                }
-            }
-        }
-        predictionVoiceBtn = micBtn
-        bar.addView(micBtn)
-
-        // Single borderless chevron-down matching native top bar (⚙ lives on bottom row, zero duplication)
+        // Single borderless chevron-down matching native top bar (voice mic lives cleanly in Option B bottom-right corner!)
         val hideBtn = TextView(this).apply {
             text = "⌄"
             typeface = Typeface.DEFAULT
@@ -1767,126 +2003,485 @@ class XingYuImeService : InputMethodService() {
         return bar
     }
 
+    /** Option B: iOS-native bottom corner utility bar (bottom-left Globe, bottom-right linear Mic). */
+    private fun buildBottomSystemBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(2), dp(14), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38),
+            )
+        }
+        val globe = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+            contentDescription = "切换语言或输入法"
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
+            setOnClickListener {
+                performHaptic(it)
+                if (!sensitiveField) toggleModeCmd(0)
+            }
+            setOnLongClickListener {
+                performHaptic(it)
+                runCatching {
+                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
+                }
+                true
+            }
+        }
+        bottomGlobeBtn = globe
+        bar.addView(globe)
+
+        bar.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+
+        val mic = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+            contentDescription = "语音听写"
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
+            setOnClickListener {
+                if (!sensitiveField) {
+                    performHaptic(it)
+                    triggerVoiceDictationFromKeyboard()
+                }
+            }
+            setOnLongClickListener {
+                if (!sensitiveField && voiceBaseEnabled && voiceAiMixedEnabled) {
+                    performHaptic(it)
+                    voicePreferredTrack = if (voicePreferredTrack == "ai") "base" else "ai"
+                    updateBottomSystemBarStyle()
+                    val label = if (voicePreferredTrack == "ai") "AI 多语混输" else "基础单语极速"
+                    Toast.makeText(this@XingYuImeService, "默认语音轨道已切换：$label", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+        }
+        bottomVoiceMicBtn = mic
+        bar.addView(mic)
+        updateBottomSystemBarStyle()
+        return bar
+    }
+
+    private fun updateBottomSystemBarStyle() {
+        val bar = bottomSystemBar ?: return
+        bar.visibility = if (voiceOverlayActive && !sensitiveField) View.GONE else View.VISIBLE
+        val iconTint = ColorUtils.setAlphaComponent(skin.textColor, if (skin.isDark) 205 else 185)
+        bottomGlobeBtn?.setImageDrawable(GlobeIconDrawable(iconTint))
+
+        val showMic = !sensitiveField && (voiceBaseEnabled || voiceAiMixedEnabled)
+        bottomVoiceMicBtn?.let { mic ->
+            mic.visibility = if (showMic) View.VISIBLE else View.INVISIBLE
+            val showAiDot = voiceAiMixedEnabled && (voicePreferredTrack == "ai" || !voiceBaseEnabled)
+            mic.setImageDrawable(MicIconDrawable(iconTint, if (showAiDot) skin.accentColor else null))
+        }
+    }
+
+    /** Embedded Dictation Top Header Bar (replaces topHeaderBar in-place during dictation — ZERO floating capsule!). */
     private fun buildVoiceOverlayBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(10), dp(4), dp(8), dp(4))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
-        val trackBtn = TextView(this).apply {
-            text = "基础·中"
-            typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#2563EB"))
-            }
+
+        val seg = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(28),
-            ).apply { marginEnd = dp(8) }
+                dp(32),
+            )
+        }
+        voiceSegContainer = seg
+
+        val baseBtn = TextView(this).apply {
+            text = "基础·中"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            )
             setOnClickListener {
-                if (!voiceTranscribing && voiceBaseEnabled && voiceAiMixedEnabled) {
-                    val nextTrack = if (voiceActiveTrack == "ai") "base" else "ai"
-                    if (nextTrack == "ai" && voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
+                if (!voiceTranscribing && voiceBaseEnabled && voiceActiveTrack != "base") {
+                    performHaptic(it)
+                    switchAndroidVoiceTrackInSession("base")
+                }
+            }
+        }
+        voiceBaseSegBtn = baseBtn
+        seg.addView(baseBtn)
+
+        val aiBtn = TextView(this).apply {
+            text = "AI·多语混输"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            )
+            setOnClickListener {
+                if (!voiceTranscribing && voiceAiMixedEnabled && voiceActiveTrack != "ai") {
+                    if (voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
                         Toast.makeText(this@XingYuImeService, "语音配置正在保存，请稍候", Toast.LENGTH_SHORT).show()
                         return@setOnClickListener
                     }
                     performHaptic(it)
-                    voiceActiveTrack = nextTrack
-                    if (nextTrack == "ai") {
-                        voiceBoundAiModelId = voiceAiModelId
-                        voiceBoundCustomApiUrl = voiceCustomApiUrl
-                    }
-                    updateVoiceTrackChipLabel()
+                    switchAndroidVoiceTrackInSession("ai")
                 }
             }
         }
-        voiceTrackChip = trackBtn
-        bar.addView(trackBtn)
+        voiceAiSegBtn = aiBtn
+        seg.addView(aiBtn)
+        bar.addView(seg)
 
-        val lvlBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 12
-            progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
-            layoutParams = LinearLayout.LayoutParams(0, dp(8), 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
-        voiceLevelBar = lvlBar
-        bar.addView(lvlBar)
+        bar.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
 
-        val statusTv = TextView(this).apply {
-            text = "0.0s"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(skin.textColor)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = dp(8) }
-        }
-        voiceStatusLabel = statusTv
-        bar.addView(statusTv)
-
-        val commitBtn = TextView(this).apply {
-            text = "上屏"
+        val varBtn = TextView(this).apply {
+            text = "自动 ▾"
             typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.parseColor("#16A34A"))
-            }
+            isSingleLine = true
+            setPadding(dp(9), 0, dp(9), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(30),
+                dp(28),
             ).apply { marginEnd = dp(6) }
             setOnClickListener {
-                performHaptic(it)
-                stopVoiceAndCommit()
+                if (!voiceTranscribing) {
+                    performHaptic(it)
+                    val next = when (voiceMandarinVariant) {
+                        "auto" -> "zh_cn"
+                        "zh_cn" -> "zh_tw"
+                        else -> "auto"
+                    }
+                    voiceMandarinVariant = next
+                    // R409: Pure in-memory JNI update synchronously eliminates stale queued executor tasks!
+                    runCatching {
+                        val resp = JSONObject(XingYuNative.voiceSetVariantOverrideJson(next))
+                        voiceLastSettingsGen = resp.optLong("settings_gen", voiceLastSettingsGen)
+                    }
+                    styleVoiceDictationHeader()
+                }
             }
         }
-        bar.addView(commitBtn)
+        voiceVariantBtn = varBtn
+        bar.addView(varBtn)
 
-        val cancelBtn = TextView(this).apply {
-            text = "✕"
-            typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(skin.textColor)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        val cancelBtn = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            contentDescription = "取消语音听写"
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             setOnClickListener {
                 performHaptic(it)
                 cancelVoiceOverlay()
             }
         }
+        voiceCancelTopBtn = cancelBtn
         bar.addView(cancelBtn)
+        styleVoiceDictationHeader()
         return bar
     }
 
-    private fun updateVoiceTrackChipLabel() {
+    private fun styleVoiceDictationHeader() {
+        val seg = voiceSegContainer ?: return
+        val trackBg = if (skin.isDark) {
+            ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.12f)
+        } else {
+            ColorUtils.blendARGB(skin.panelBg, Color.parseColor("#94A3B8"), 0.24f)
+        }
+        val activeFill = if (skin.isDark) ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.24f) else Color.WHITE
+        applyRoundedBg(seg, trackBg, Color.TRANSPARENT, 10f)
+
         val snap = currentSnapshot
-        val label = if (voiceActiveTrack == "ai") {
-            "AI混输"
-        } else when {
+        val baseLabel = when {
             snap?.isJaMode == true -> "基础·日"
             snap?.isAsciiMode == true -> "基础·EN"
             snap?.isTraditional == true -> "基础·臺"
             else -> "基础·中"
         }
-        voiceTrackChip?.text = label
+        voiceBaseSegBtn?.let { b ->
+            b.text = baseLabel
+            b.visibility = if (voiceBaseEnabled) View.VISIBLE else View.GONE
+            val sel = voiceActiveTrack != "ai"
+            b.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            b.setTextColor(if (sel) skin.accentColor else ColorUtils.setAlphaComponent(skin.textColor, 185))
+            applyRoundedBg(b, if (sel) activeFill else Color.TRANSPARENT, Color.TRANSPARENT, 8f)
+        }
+        voiceAiSegBtn?.let { b ->
+            b.visibility = if (voiceAiMixedEnabled) View.VISIBLE else View.GONE
+            val sel = voiceActiveTrack == "ai"
+            b.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            b.setTextColor(if (sel) skin.accentColor else ColorUtils.setAlphaComponent(skin.textColor, 185))
+            applyRoundedBg(b, if (sel) activeFill else Color.TRANSPARENT, Color.TRANSPARENT, 8f)
+        }
+        voiceVariantBtn?.let { vb ->
+            vb.text = when (voiceMandarinVariant) {
+                "zh_cn" -> "简 ▾"
+                "zh_tw" -> "臺 ▾"
+                else -> "自动 ▾"
+            }
+            vb.setTextColor(skin.textColor)
+            val vFill = if (skin.isDark) ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.14f) else Color.WHITE
+            val vStroke = ColorUtils.setAlphaComponent(skin.panelBorder, 180)
+            applyRoundedBg(vb, vFill, vStroke, 8f)
+        }
+        voiceCancelTopBtn?.setImageDrawable(
+            CloseIconDrawable(ColorUtils.setAlphaComponent(skin.textColor, 200))
+        )
+    }
+
+    /** Embedded Native Dictation Body (replaces key grid seamlessly in-place — ZERO floating capsule, ZERO height jump!). */
+    private fun buildVoiceDictationBody(): View {
+        // V20: Preserve exact measured landscape/portrait keyboard height (compact layout when < 215dp avoids 22dp jump!).
+        val targetH = (if (lastKeyboardTotalHeightPx > 0) lastKeyboardTotalHeightPx else dp(248))
+            .coerceAtLeast(dp(168))
+        val compact = targetH < dp(215)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), if (compact) dp(8) else dp(14), dp(16), if (compact) dp(8) else dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                targetH,
+            )
+        }
+
+        // Top flexible spacer
+        root.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, 0, if (compact) 0.5f else 1f)
+        })
+
+        // Centered waveform stage card
+        val stageBg = if (skin.isDark) ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.08f) else Color.WHITE
+        val stageStroke = ColorUtils.setAlphaComponent(skin.accentColor, if (skin.isDark) 95 else 68)
+        val waveStage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(258), if (compact) dp(42) else dp(58)).apply {
+                bottomMargin = if (compact) dp(6) else dp(12)
+            }
+            applyRoundedBg(this, stageBg, stageStroke, if (compact) 12f else 16f)
+            setPadding(dp(14), if (compact) dp(5) else dp(8), dp(14), if (compact) dp(5) else dp(8))
+        }
+        val wave = VoiceWaveView(this).apply {
+            setAccentColor(skin.accentColor)
+            setTranscribing(voiceTranscribing)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        voiceWaveView = wave
+        waveStage.addView(wave)
+        root.addView(waveStage)
+
+        // Status row (live blue dot / spinner + timer/status)
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = if (compact) dp(2) else dp(5) }
+        }
+        val liveDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(skin.accentColor)
+            }
+            visibility = if (voiceTranscribing) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(7) }
+        }
+        voiceLiveDot = liveDot
+        statusRow.addView(liveDot)
+
+        val spin = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(skin.accentColor)
+            visibility = if (voiceTranscribing) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(7) }
+        }
+        voiceSpinner = spin
+        statusRow.addView(spin)
+
+        val statusTv = TextView(this).apply {
+            text = if (voiceTranscribing) "正在识别转写…" else "正在聆听 · 0.0s"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13f else 14f)
+            setTextColor(skin.textColor)
+        }
+        voiceStatusLabel = statusTv
+        statusRow.addView(statusTv)
+        root.addView(statusRow)
+
+        val subTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 11f else 12f)
+            setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 155))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        voiceSubLabel = subTv
+        root.addView(subTv)
+
+        // Bottom flexible spacer
+        root.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, 0, if (compact) 0.55f else 1.15f)
+        })
+
+        // Bottom action row: [ ⌨ 返回键盘 ]   [ ✓ 完成并上屏 ]   [ ⌫ 退格 ]
+        val btnH = if (compact) dp(36) else dp(42)
+        val commitH = if (compact) dp(38) else dp(44)
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                commitH + dp(2),
+            )
+        }
+        val specialBg = if (skin.isDark) {
+            ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.16f)
+        } else {
+            ColorUtils.blendARGB(skin.panelBg, Color.parseColor("#94A3B8"), 0.28f)
+        }
+        val iconColor = skin.textColor
+
+        val kbBackBtn = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), if (compact) dp(7) else dp(9), dp(10), if (compact) dp(7) else dp(9))
+            setImageDrawable(KeyboardIconDrawable(iconColor))
+            contentDescription = "返回键盘"
+            applyRoundedBg(this, specialBg, Color.TRANSPARENT, 11f)
+            layoutParams = LinearLayout.LayoutParams(dp(46), btnH)
+            setOnClickListener {
+                performHaptic(it)
+                cancelVoiceOverlay()
+            }
+        }
+        actionRow.addView(kbBackBtn)
+
+        actionRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+
+        val commitBtn = TextView(this).apply {
+            text = if (voiceTranscribing) "识别中…" else "✓ 完成并上屏"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13.5f else 14.5f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(26), 0, dp(26), 0)
+            applyRoundedBg(this, skin.accentColor, Color.TRANSPARENT, if (compact) 19f else 22f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                commitH,
+            )
+            isEnabled = !voiceTranscribing
+            alpha = if (voiceTranscribing) 0.65f else 1.0f
+            setOnClickListener {
+                performHaptic(it)
+                stopVoiceAndCommit()
+            }
+        }
+        voiceCommitBtn = commitBtn
+        actionRow.addView(commitBtn)
+
+        actionRow.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+
+        val bsBtn = TextView(this).apply {
+            text = "⌫"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 16.5f else 18f)
+            setTextColor(iconColor)
+            gravity = Gravity.CENTER
+            applyRoundedBg(this, specialBg, Color.TRANSPARENT, 11f)
+            layoutParams = LinearLayout.LayoutParams(dp(46), btnH)
+            setOnClickListener {
+                performHaptic(it)
+                performBackspace(isRepeat = false)
+            }
+        }
+        actionRow.addView(bsBtn)
+
+        root.addView(actionRow)
+        updateVoiceBodyLabels()
+        return root
+    }
+
+    private fun updateVoiceBodyLabels() {
+        val isAi = voiceActiveTrack == "ai"
+        val isRemote = isAi && voiceBoundAiModelId == "ai_custom_api"
+        voiceSubLabel?.text = when {
+            isRemote -> "自定义接口 / 电脑局域网中继语音识别"
+            isAi && voiceBoundAiModelId == "ai_sensevoice" -> "SenseVoice 中英日韩粤混输 · 100% 本地离线"
+            isAi -> "中英日混输 + 22 种中文方言 · 100% 本地离线"
+            else -> "单语极速听写 · 100% 本地离线"
+        }
+    }
+
+    /** R203: When switching across local <-> remote boundary during active recording, discard old audio & restart capture cleanly! */
+    private fun switchAndroidVoiceTrackInSession(nextTrack: String) {
+        val wasRemote = (voiceActiveTrack == "ai" && voiceBoundAiModelId == "ai_custom_api")
+        val willBeRemote = (nextTrack == "ai" && voiceAiModelId == "ai_custom_api")
+        voiceActiveTrack = nextTrack
+        voicePreferredTrack = nextTrack
+        voiceBoundAiModelId = voiceAiModelId
+        voiceBoundCustomApiUrl = voiceCustomApiUrl
+        if (voiceOverlayActive && !voiceTranscribing && wasRemote != willBeRemote) {
+            val myVoiceGen = ++voiceSessionGen
+            AndroidVoiceEngine.cancelRecording()
+            voiceWaveView?.resetIdle()
+            voiceStatusLabel?.text = "正在聆听 · 0.0s"
+            val res = AndroidVoiceEngine.startRecording(
+                onLevel = { level, durMs ->
+                    mainHandler.post {
+                        if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive || voiceTranscribing) return@post
+                        voiceWaveView?.pushLevel(level)
+                        voiceStatusLabel?.text = String.format("正在聆听 · %.1fs", durMs / 1000.0)
+                    }
+                },
+                onAutoStop = { reason, reachedLimit ->
+                    mainHandler.post {
+                        if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive) return@post
+                        if (reachedLimit) {
+                            stopVoiceAndCommit()
+                        } else {
+                            cancelVoiceOverlay()
+                            Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+            )
+            if (res.isFailure) {
+                cancelVoiceOverlay()
+                Toast.makeText(this, "切换轨道重新启动麦克风失败：${res.exceptionOrNull()?.message ?: "请检查权限"}", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        styleVoiceDictationHeader()
+        updateVoiceBodyLabels()
     }
 
     private fun triggerVoiceDictationFromKeyboard() {
@@ -1913,24 +2508,33 @@ class XingYuImeService : InputMethodService() {
             }
             return
         }
-        voiceActiveTrack = if (voiceAiMixedEnabled) "ai" else "base"
+        voiceActiveTrack = when {
+            voicePreferredTrack == "ai" && voiceAiMixedEnabled -> "ai"
+            voicePreferredTrack == "base" && voiceBaseEnabled -> "base"
+            voiceAiMixedEnabled -> "ai"
+            else -> "base"
+        }
         // R304: Immediately block remote AI voice start while a revocation/URL-change save is queued!
         if (voiceActiveTrack == "ai" && voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
             Toast.makeText(this, "语音配置正在保存，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
+        // Capture current total keyboard height (body + bottom system bar) before swapping in-place for ZERO layout jump!
+        val curBodyH = if (::keyboardBodySlot.isInitialized) keyboardBodySlot.height else 0
+        val curSysH = bottomSystemBar?.takeIf { it.visibility == View.VISIBLE }?.height ?: dp(38)
+        if (curBodyH > dp(120)) {
+            lastKeyboardTotalHeightPx = curBodyH + curSysH
+        }
         // N04: Bind target AI model + custom API URL snapshot AT RECORDING START!
         voiceBoundAiModelId = voiceAiModelId
         voiceBoundCustomApiUrl = voiceCustomApiUrl
-        updateVoiceTrackChipLabel()
         val myVoiceGen = ++voiceSessionGen
         val res = AndroidVoiceEngine.startRecording(
             onLevel = { level, durMs ->
                 mainHandler.post {
-                    if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive) return@post
-                    voiceLevelBar?.isIndeterminate = false
-                    voiceLevelBar?.progress = level
-                    voiceStatusLabel?.text = String.format("%.1fs", durMs / 1000.0)
+                    if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive || voiceTranscribing) return@post
+                    voiceWaveView?.pushLevel(level)
+                    voiceStatusLabel?.text = String.format("正在聆听 · %.1fs", durMs / 1000.0)
                 }
             },
             onAutoStop = { reason, reachedLimit ->
@@ -1951,19 +2555,24 @@ class XingYuImeService : InputMethodService() {
             return
         }
         voiceOverlayActive = true
-        voiceStatusLabel?.setTextColor(skin.textColor)
-        voiceStatusLabel?.text = "0.0s"
-        voiceLevelBar?.isIndeterminate = false
-        voiceLevelBar?.progress = 10
+        updateBottomSystemBarStyle()
+        styleVoiceDictationHeader()
         renderTopArea()
+        rebuildBody()
     }
 
     private fun cancelVoiceOverlay() {
+        val wasActive = voiceOverlayActive || voiceTranscribing
         voiceSessionGen += 1L
         AndroidVoiceEngine.cancelRecording()
         voiceOverlayActive = false
         voiceTranscribing = false
+        voiceWaveView?.resetIdle()
+        updateBottomSystemBarStyle()
         renderTopArea()
+        if (wasActive || currentBodyKind == "VOICE_DICTATION") {
+            rebuildBody()
+        }
     }
 
     private fun stopVoiceAndCommit() {
@@ -1974,8 +2583,16 @@ class XingYuImeService : InputMethodService() {
             return
         }
         voiceTranscribing = true
-        voiceLevelBar?.isIndeterminate = true
-        voiceStatusLabel?.text = "识别中…"
+        voiceWaveView?.setTranscribing(true)
+        voiceLiveDot?.visibility = View.GONE
+        voiceSpinner?.visibility = View.VISIBLE
+        val isRemote = voiceActiveTrack == "ai" && voiceBoundAiModelId == "ai_custom_api"
+        voiceStatusLabel?.text = if (isRemote) "正在上传识别转写…" else "正在本地离线识别…"
+        voiceCommitBtn?.let { btn ->
+            btn.text = "识别中…"
+            btn.isEnabled = false
+            btn.alpha = 0.65f
+        }
         val pcm16 = AndroidVoiceEngine.stopAndCollectPcm16()
         val track = voiceActiveTrack
         val snap = currentSnapshot
@@ -2016,7 +2633,9 @@ class XingYuImeService : InputMethodService() {
                 if (serviceDestroyed || voiceSessionGen != boundVoiceGen) return@post
                 voiceOverlayActive = false
                 voiceTranscribing = false
+                updateBottomSystemBarStyle()
                 renderTopArea()
+                rebuildBody()
                 if (inputSessionGen != boundSessionGen || sensitiveField) return@post
                 if (res.ok && res.text.isNotEmpty()) {
                     // N06: Reuse commitDirectText so any active composing preedit & core state are flushed cleanly first!
@@ -2448,6 +3067,8 @@ class XingYuImeService : InputMethodService() {
     private fun renderTopArea() {
         if (!::toolbarRow.isInitialized) return
         if (voiceOverlayActive && !sensitiveField) {
+            // V19: Sync host inline preedit even during embedded dictation so pressing Backspace updates host field immediately!
+            syncInlineComposingText(currentSnapshot)
             toolbarScroll.visibility = View.GONE
             predictionBar.visibility = View.GONE
             composingContainer.visibility = View.GONE
@@ -2455,9 +3076,12 @@ class XingYuImeService : InputMethodService() {
             expandedHeaderBar.visibility = View.GONE
             accentPopupStrip.visibility = View.GONE
             voiceOverlayBar?.visibility = View.VISIBLE
+            styleVoiceDictationHeader()
+            updateBottomSystemBarStyle()
             return
         }
         voiceOverlayBar?.visibility = View.GONE
+        updateBottomSystemBarStyle()
         val snap = currentSnapshot
         val activeComposing = !sensitiveField && snap != null && snap.isComposing
 
@@ -3076,6 +3700,7 @@ class XingYuImeService : InputMethodService() {
 
     private fun resolveExpectedBodyKind(): String {
         return when {
+            voiceOverlayActive && !sensitiveField -> "VOICE_DICTATION"
             candidateGridExpanded && currentSnapshot?.isComposing == true -> "GRID"
             isJaFlick12Active() -> "JA_FLICK12"
             isT9ModeActive() -> "T9"
@@ -3100,8 +3725,15 @@ class XingYuImeService : InputMethodService() {
         t9ClearBtn = null
         t9EnterBtn = null
         jaFlickEnterBtn = null
+        voiceWaveView = null
+        voiceLiveDot = null
+        voiceSpinner = null
+        voiceStatusLabel = null
+        voiceSubLabel = null
+        voiceCommitBtn = null
         keyboardBodySlot.removeAllViews()
         val (kind, rawView) = when {
+            voiceOverlayActive && !sensitiveField -> "VOICE_DICTATION" to buildVoiceDictationBody()
             candidateGridExpanded && currentSnapshot?.isComposing == true -> "GRID" to buildExpandedCandidateGrid()
             isJaFlick12Active() -> "JA_FLICK12" to buildJaFlick12Keyboard()
             isT9ModeActive() -> "T9" to buildT9Keyboard()
@@ -3112,7 +3744,7 @@ class XingYuImeService : InputMethodService() {
             else -> PanelMode.LETTERS.name to buildLettersKeyboard()
         }
         currentBodyKind = kind
-        val finalView = if (!isLandscape && oneHandedMode != "off" && kind != "GRID") {
+        val finalView = if (!isLandscape && oneHandedMode != "off" && kind != "GRID" && kind != "VOICE_DICTATION") {
             wrapOneHanded(rawView)
         } else {
             rawView

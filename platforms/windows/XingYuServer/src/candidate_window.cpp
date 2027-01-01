@@ -371,8 +371,13 @@ ComPtr<IDWriteTextLayout> CandidateWindow::CreateStyledLayout(
 void CandidateWindow::SetSettings(const RenderSettings& s) {
     settings_ = s;
     RebuildFonts();
-    // W15: Never resurrect a hidden candidate window when settings/skin reload!
-    if (visible_ && state_.is_composing) {
+    // W15 + R303: Never resurrect a hidden candidate window when settings/skin reload, and notify host if voice card fails to render!
+    if (visible_ && voice_inline_.visible) {
+        SetVoiceInline(voice_inline_);
+        if (!voice_inline_.visible && on_voice_render_failed) {
+            on_voice_render_failed();
+        }
+    } else if (visible_ && state_.is_composing) {
         UpdateState(state_);
         if (!visible_ && !render_failed_notified_ && on_render_failed) {
             render_failed_notified_ = true;
@@ -475,16 +480,100 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         return measure_layout(s, fmt, tmp);
     };
 
+    // Inline Voice Dictation Mode: reuse exact CandidateWindow card & skin right at the caret (ZERO floating capsule!)
+    if (voice_inline_.visible) {
+        float pad_x = std::clamp(settings_.padding_x, 10.0f, 22.0f);
+        float pad_y = std::clamp(settings_.padding_y, 8.0f, 16.0f);
+        cand_rects_.clear();
+        cand_layouts_.clear();
+        preedit_layout_.Reset();
+        pill_buttons_.clear();
+        hover_pill_rect_ = {};
+        settings_btn_rect_ = {};
+        mic_btn_rect_ = {};
+
+        std::wstring trk_lbl = voice_inline_.track_badge.empty()
+            ? (voice_inline_.track == "ai" ? L"AI·三语混输" : L"基础·中文")
+            : voice_inline_.track_badge;
+        if (voice_inline_.both_tracks_enabled && !voice_inline_.is_error && !voice_inline_.processing) {
+            trk_lbl += L" ▾";
+        }
+        D2D1_SIZE_F trk_sz = measure(trk_lbl, fmt_pill_.Get());
+        float trk_w = std::clamp(trk_sz.width + 18.0f, 68.0f, 138.0f);
+
+        float var_w = 0.0f;
+        if (!voice_inline_.is_error && !voice_inline_.variant_badge.empty()) {
+            std::wstring v_lbl = voice_inline_.variant_badge + L" ▾";
+            D2D1_SIZE_F vsz = measure(v_lbl, fmt_pill_.Get());
+            var_w = std::clamp(vsz.width + 14.0f, 44.0f, 74.0f);
+        }
+
+        D2D1_SIZE_F st_sz = measure(voice_inline_.status_text, fmt_comment_.Get());
+        D2D1_SIZE_F sub_sz = measure(voice_inline_.subtitle_text, fmt_comment_.Get());
+        D2D1_SIZE_F hk_sz = measure(voice_inline_.hotkey_hint, fmt_comment_.Get());
+        float left_row2_w = voice_inline_.listening ? st_sz.width : std::max(sub_sz.width, 120.0f);
+        float row2_w = left_row2_w + (hk_sz.width > 0.0f ? (22.0f + hk_sz.width) : 0.0f);
+        float row1_min_w = trk_w + (var_w > 0.0f ? (6.0f + var_w) : 0.0f)
+            + (voice_inline_.listening ? 236.0f : (std::min(260.0f, st_sz.width) + 46.0f));
+        float content_w = std::clamp(std::max(row1_min_w, row2_w), 416.0f, 560.0f);
+
+        float row1_h = std::max(26.0f, settings_.font_size * 1.35f);
+        float row_gap = 10.0f;
+        float row2_h = std::max(20.0f, settings_.font_size * 1.15f);
+        panel_rect_ = D2D1::RectF(
+            kOuterPad,
+            kOuterPad,
+            kOuterPad + pad_x * 2.0f + content_w,
+            kOuterPad + pad_y * 2.0f + row1_h + row_gap + row2_h);
+
+        float rx = panel_rect_.left + pad_x;
+        float y1 = panel_rect_.top + pad_y;
+        float y2 = y1 + row1_h;
+        voice_track_btn_rect_ = D2D1::RectF(rx, y1 + 1.0f, rx + trk_w, y2 - 1.0f);
+        rx += trk_w + 6.0f;
+        if (var_w > 0.0f) {
+            voice_variant_btn_rect_ = D2D1::RectF(rx, y1 + 1.0f, rx + var_w, y2 - 1.0f);
+        } else {
+            voice_variant_btn_rect_ = {};
+        }
+
+        float right_x = panel_rect_.right - pad_x;
+        voice_cancel_btn_rect_ = D2D1::RectF(right_x - 24.0f, y1 + 1.0f, right_x, y2 - 1.0f);
+        if (voice_inline_.listening) {
+            voice_commit_btn_rect_ = D2D1::RectF(
+                voice_cancel_btn_rect_.left - 6.0f - 58.0f,
+                y1 + 1.0f,
+                voice_cancel_btn_rect_.left - 6.0f,
+                y2 - 1.0f);
+        } else {
+            voice_commit_btn_rect_ = {};
+        }
+        divider_y_ = y2 + row_gap * 0.5f;
+
+        float dip_w = panel_rect_.right + kOuterPad;
+        float dip_h = panel_rect_.bottom + kOuterPad;
+        float scale = static_cast<float>(dpi_) / 96.0f;
+        out_w = static_cast<int>(std::ceil(dip_w * scale));
+        out_h = static_cast<int>(std::ceil(dip_h * scale));
+        return;
+    }
+
+    voice_track_btn_rect_ = {};
+    voice_variant_btn_rect_ = {};
+    voice_commit_btn_rect_ = {};
+    voice_cancel_btn_rect_ = {};
+
     // Reserve top space for hover micro-toolbar pill so it pops cleanly above the hovered candidate!
     float top_reserve = settings_.hover_toolbar_enabled ? (kPillHeight + kPillGap) : 0.0f;
     float pad_x = std::clamp(settings_.padding_x, 6.0f, 26.0f);
     float pad_y = std::clamp(settings_.padding_y, 4.0f, 20.0f);
     float row_gap = settings_.divider_visible ? 10.0f : 8.0f;
+    bool show_mic = settings_.voice_base_enabled || settings_.voice_ai_enabled;
 
     D2D1_SIZE_F pre_sz = measure_layout(state_.preedit, fmt_text_.Get(), preedit_layout_);
     float pre_row_h = std::max(22.0f, pre_sz.height);
-    // Reserve right-side space for [mode badge] + [settings gear button]
-    float badge_w = 62.0f;
+    // Reserve right-side space for [mode badge] + optional [embedded mic] + [settings gear button]
+    float badge_w = show_mic ? 92.0f : 62.0f;
 
     float cand_start_x = kOuterPad + pad_x;
     float cand_start_y = kOuterPad + top_reserve + pad_y + pre_row_h + row_gap;
@@ -563,12 +652,21 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         kOuterPad + pad_x * 2.0f + content_w,
         cands_bottom + pad_y);
 
-    // Top-right Settings button (accessible even when floating status bar is hidden)
+    // Top-right Settings button + optional embedded monochrome vector Mic button (directly left of gear!)
     settings_btn_rect_ = D2D1::RectF(
         panel_rect_.right - 30.0f,
         panel_rect_.top + pad_y,
         panel_rect_.right - 8.0f,
         panel_rect_.top + pad_y + 22.0f);
+    if (show_mic) {
+        mic_btn_rect_ = D2D1::RectF(
+            panel_rect_.right - 58.0f,
+            panel_rect_.top + pad_y,
+            panel_rect_.right - 34.0f,
+            panel_rect_.top + pad_y + 22.0f);
+    } else {
+        mic_btn_rect_ = {};
+    }
 
     // Compute floating hover action micro-pill directly above hovered native candidate (A08 + A21)!
     pill_buttons_.clear();
@@ -694,9 +792,223 @@ bool CandidateWindow::Render() {
         d2d_ctx_->DrawRoundedRectangle(panel_rr, brush, std::clamp(settings_.border_width, 0.0f, 3.0f));
     }
 
-    // Row 1: Preedit + Mode badge + Settings gear button + Optional divider hairline
+    // Inline Voice Dictation Card Render (shares exact skin card above — ZERO separate floating capsule!)
+    if (voice_inline_.visible) {
+        float pad_x = std::clamp(settings_.padding_x, 10.0f, 22.0f);
+        float pad_y = std::clamp(settings_.padding_y, 8.0f, 16.0f);
+        const D2D1_COLOR_F err_col = D2D1::ColorF(0xDC2626, 1.0f);
+
+        // 1. Track badge pill (clickable when both tracks enabled & listening)
+        std::wstring trk_lbl = voice_inline_.track_badge.empty()
+            ? (voice_inline_.track == "ai" ? L"AI·三语混输" : L"基础·中文")
+            : voice_inline_.track_badge;
+        if (voice_inline_.both_tracks_enabled && !voice_inline_.is_error && !voice_inline_.processing) {
+            trk_lbl += L" ▾";
+        }
+        bool is_ai_trk = (voice_inline_.track == "ai");
+        D2D1_COLOR_F pill_fill = voice_inline_.is_error
+            ? WithAlpha(err_col, 0.14f)
+            : (is_ai_trk
+                ? (hovered_voice_btn_ == 1 ? WithAlpha(th.accent_color, 0.88f) : th.accent_color)
+                : (hovered_voice_btn_ == 1 ? WithAlpha(th.accent_color, 0.22f) : WithAlpha(th.accent_color, 0.14f)));
+        brush->SetColor(pill_fill);
+        d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(voice_track_btn_rect_, 6.0f, 6.0f), brush);
+        brush->SetColor(voice_inline_.is_error ? err_col : (is_ai_trk ? D2D1::ColorF(1, 1, 1, 1) : th.accent_color));
+        if (fmt_pill_) {
+            fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            d2d_ctx_->DrawText(trk_lbl.c_str(), static_cast<UINT32>(trk_lbl.size()), fmt_pill_.Get(), voice_track_btn_rect_, brush);
+            fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        // 2. Mainland / Taiwan variant pill (clickable while listening/idle; disabled while transcribing - R209)
+        if (voice_variant_btn_rect_.right > voice_variant_btn_rect_.left) {
+            bool var_enabled = !voice_inline_.is_error && !voice_inline_.processing;
+            brush->SetColor((var_enabled && hovered_voice_btn_ == 2) ? th.pill_hover_bg : WithAlpha(th.text_color, var_enabled ? 0.08f : 0.05f));
+            d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(voice_variant_btn_rect_, 6.0f, 6.0f), brush);
+            brush->SetColor(!var_enabled ? WithAlpha(th.text_color, 0.48f) : (hovered_voice_btn_ == 2 ? th.accent_color : th.text_color));
+            std::wstring v_lbl = var_enabled ? (voice_inline_.variant_badge + L" ▾") : voice_inline_.variant_badge;
+            if (fmt_pill_) {
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                d2d_ctx_->DrawText(v_lbl.c_str(), static_cast<UINT32>(v_lbl.size()), fmt_pill_.Get(), voice_variant_btn_rect_, brush);
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        }
+
+        // 3. Center live 12-bar waveform + timer (when listening) OR processing/error text
+        float mid_left = (voice_variant_btn_rect_.right > voice_variant_btn_rect_.left
+            ? voice_variant_btn_rect_.right : voice_track_btn_rect_.right) + 10.0f;
+        if (voice_inline_.listening) {
+            float timer_right = voice_commit_btn_rect_.left - 6.0f;
+            float timer_left = timer_right - 42.0f;
+            float wave_w = 12.0f * 6.5f;
+            float wave_x = mid_left + std::max(0.0f, ((timer_left - mid_left) - wave_w) * 0.5f);
+            float wave_cy = (voice_track_btn_rect_.top + voice_track_btn_rect_.bottom) * 0.5f;
+            brush->SetColor(th.accent_color);
+            for (int i = 0; i < 12; ++i) {
+                float norm = std::clamp(static_cast<float>(voice_inline_.bars[i]) / 100.0f, 0.14f, 1.0f);
+                float bh = std::max(4.0f, norm * 20.0f);
+                float bx = wave_x + i * 6.5f;
+                d2d_ctx_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(bx, wave_cy - bh * 0.5f, bx + 3.5f, wave_cy + bh * 0.5f), 1.75f, 1.75f),
+                    brush);
+            }
+            wchar_t tbuf[32]{};
+            double sec = static_cast<double>(voice_inline_.duration_ms) / 1000.0;
+            swprintf_s(tbuf, L"%.1fs", sec);
+            D2D1_RECT_F t_rc = D2D1::RectF(timer_left, voice_track_btn_rect_.top, timer_right, voice_track_btn_rect_.bottom);
+            brush->SetColor(th.accent_color);
+            if (fmt_pill_) {
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                d2d_ctx_->DrawText(tbuf, static_cast<UINT32>(wcslen(tbuf)), fmt_pill_.Get(), t_rc, brush);
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+
+            // 4. Commit pill (`✓ 上屏`)
+            brush->SetColor(hovered_voice_btn_ == 3 ? WithAlpha(th.accent_color, 0.86f) : th.accent_color);
+            d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(voice_commit_btn_rect_, 6.0f, 6.0f), brush);
+            brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            if (fmt_pill_) {
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                const wchar_t* ok_txt = L"✓ 上屏";
+                d2d_ctx_->DrawText(ok_txt, static_cast<UINT32>(wcslen(ok_txt)), fmt_pill_.Get(), voice_commit_btn_rect_, brush);
+                fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        } else {
+            D2D1_RECT_F msg_rc = D2D1::RectF(
+                mid_left,
+                voice_track_btn_rect_.top,
+                voice_cancel_btn_rect_.left - 8.0f,
+                voice_track_btn_rect_.bottom);
+            const float msg_w = std::max(16.0f, msg_rc.right - msg_rc.left);
+            const float msg_h = std::max(16.0f, msg_rc.bottom - msg_rc.top);
+            brush->SetColor(voice_inline_.is_error ? err_col : th.text_color);
+            // R507: Clip & character-ellipsize Row 1 status/error text so 20pt long errors NEVER overlap the ✕ button!
+            if (fmt_comment_ && dwrite_) {
+                ComPtr<IDWriteTextLayout> msg_lay;
+                if (SUCCEEDED(dwrite_->CreateTextLayout(
+                        voice_inline_.status_text.c_str(),
+                        static_cast<UINT32>(voice_inline_.status_text.size()),
+                        fmt_comment_.Get(),
+                        msg_w,
+                        msg_h,
+                        &msg_lay)) && msg_lay) {
+                    msg_lay->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                    msg_lay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    msg_lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    ComPtr<IDWriteInlineObject> ell;
+                    if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(fmt_comment_.Get(), &ell)) && ell) {
+                        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                        msg_lay->SetTrimming(&tr, ell.Get());
+                    }
+                    d2d_ctx_->PushAxisAlignedClip(msg_rc, D2D1_ANTIALIAS_MODE_ALIASED);
+                    d2d_ctx_->DrawTextLayout(D2D1::Point2F(msg_rc.left, msg_rc.top), msg_lay.Get(), brush);
+                    d2d_ctx_->PopAxisAlignedClip();
+                }
+            }
+        }
+
+        // 5. Cancel (`✕`) vector button
+        brush->SetColor(hovered_voice_btn_ == 4 ? th.pill_hover_bg : WithAlpha(th.text_color, 0.07f));
+        d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(voice_cancel_btn_rect_, 6.0f, 6.0f), brush);
+        float cx = (voice_cancel_btn_rect_.left + voice_cancel_btn_rect_.right) * 0.5f;
+        float cy = (voice_cancel_btn_rect_.top + voice_cancel_btn_rect_.bottom) * 0.5f;
+        brush->SetColor(hovered_voice_btn_ == 4 ? th.accent_color : th.label_color);
+        d2d_ctx_->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.0f), D2D1::Point2F(cx + 4.0f, cy + 4.0f), brush, 1.5f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), brush, 1.5f);
+
+        // 6. Divider hairline
+        brush->SetColor(th.divider_color);
+        d2d_ctx_->DrawLine(
+            D2D1::Point2F(panel_rect_.left + pad_x, divider_y_),
+            D2D1::Point2F(panel_rect_.right - pad_x, divider_y_),
+            brush, 1.0f);
+
+        // 7. Row 2: truthful left subtitle + right hotkey hint (R414: strictly separated rects + ellipsis/clip so 20pt NEVER overlaps!)
+        D2D1_RECT_F row2_rc = D2D1::RectF(
+            panel_rect_.left + pad_x,
+            divider_y_ + 3.0f,
+            panel_rect_.right - pad_x,
+            panel_rect_.bottom - pad_y + 2.0f);
+        if (fmt_comment_ && dwrite_) {
+            const std::wstring& left_sub = !voice_inline_.subtitle_text.empty()
+                ? voice_inline_.subtitle_text
+                : (voice_inline_.listening
+                    ? voice_inline_.status_text
+                    : (voice_inline_.is_error ? L"请检查语音设置或重试" : L"正在处理语音请求…"));
+            const float row2_total_w = std::max(1.0f, row2_rc.right - row2_rc.left);
+            const float row2_h_px = std::max(1.0f, row2_rc.bottom - row2_rc.top);
+            float hint_w = 0.0f;
+            ComPtr<IDWriteTextLayout> hint_lay;
+            if (!voice_inline_.hotkey_hint.empty()) {
+                ComPtr<IDWriteTextLayout> raw_hint;
+                if (SUCCEEDED(dwrite_->CreateTextLayout(
+                        voice_inline_.hotkey_hint.c_str(),
+                        static_cast<UINT32>(voice_inline_.hotkey_hint.size()),
+                        fmt_comment_.Get(),
+                        row2_total_w,
+                        row2_h_px,
+                        &raw_hint)) && raw_hint) {
+                    DWRITE_TEXT_METRICS hm{};
+                    if (SUCCEEDED(raw_hint->GetMetrics(&hm))) {
+                        hint_w = std::min(std::ceil(hm.width) + 4.0f, row2_total_w * 0.44f);
+                    }
+                }
+                if (hint_w > 1.0f) {
+                    if (SUCCEEDED(dwrite_->CreateTextLayout(
+                            voice_inline_.hotkey_hint.c_str(),
+                            static_cast<UINT32>(voice_inline_.hotkey_hint.size()),
+                            fmt_comment_.Get(),
+                            hint_w,
+                            row2_h_px,
+                            &hint_lay)) && hint_lay) {
+                        hint_lay->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        hint_lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        ComPtr<IDWriteInlineObject> ell;
+                        if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(fmt_comment_.Get(), &ell)) && ell) {
+                            DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                            hint_lay->SetTrimming(&tr, ell.Get());
+                        }
+                    }
+                }
+            }
+            const float gap_w = (hint_w > 1.0f) ? 10.0f : 0.0f;
+            const float left_max_w = std::max(24.0f, row2_total_w - hint_w - gap_w);
+            ComPtr<IDWriteTextLayout> left_lay;
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    left_sub.c_str(),
+                    static_cast<UINT32>(left_sub.size()),
+                    fmt_comment_.Get(),
+                    left_max_w,
+                    row2_h_px,
+                    &left_lay)) && left_lay) {
+                left_lay->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                left_lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                ComPtr<IDWriteInlineObject> ell;
+                if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(fmt_comment_.Get(), &ell)) && ell) {
+                    DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    left_lay->SetTrimming(&tr, ell.Get());
+                }
+                D2D1_RECT_F left_clip = D2D1::RectF(row2_rc.left, row2_rc.top, row2_rc.left + left_max_w, row2_rc.bottom);
+                d2d_ctx_->PushAxisAlignedClip(left_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                brush->SetColor(th.comment_color);
+                d2d_ctx_->DrawTextLayout(D2D1::Point2F(row2_rc.left, row2_rc.top), left_lay.Get(), brush);
+                d2d_ctx_->PopAxisAlignedClip();
+            }
+            if (hint_lay && hint_w > 1.0f) {
+                D2D1_RECT_F hint_clip = D2D1::RectF(row2_rc.right - hint_w, row2_rc.top, row2_rc.right, row2_rc.bottom);
+                d2d_ctx_->PushAxisAlignedClip(hint_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                brush->SetColor(th.comment_color);
+                d2d_ctx_->DrawTextLayout(D2D1::Point2F(row2_rc.right - hint_w, row2_rc.top), hint_lay.Get(), brush);
+                d2d_ctx_->PopAxisAlignedClip();
+            }
+        }
+    } else {
+
+    // Row 1: Preedit + Mode badge + optional embedded Mic + Settings gear button + Optional divider hairline
     float pad_x = std::clamp(settings_.padding_x, 6.0f, 26.0f);
     float pad_y = std::clamp(settings_.padding_y, 4.0f, 20.0f);
+    bool show_mic = mic_btn_rect_.right > mic_btn_rect_.left;
+    float mic_shift = show_mic ? 30.0f : 0.0f;
     brush->SetColor(th.preedit_text);
     if (preedit_layout_) {
         DWRITE_TEXT_METRICS pm{};
@@ -704,7 +1016,7 @@ bool CandidateWindow::Render() {
         float pre_y = panel_rect_.top + pad_y + std::max(0.0f, (22.0f - pm.height) * 0.5f);
         float pre_clip_right = std::max(
             panel_rect_.left + pad_x,
-            panel_rect_.right - (state_.ai_loading ? 178.0f : 64.0f));
+            panel_rect_.right - ((state_.ai_loading ? 178.0f : 64.0f) + mic_shift));
         d2d_ctx_->PushAxisAlignedClip(
             D2D1::RectF(panel_rect_.left + pad_x, panel_rect_.top + pad_y - 2.0f, pre_clip_right, divider_y_),
             D2D1_ANTIALIAS_MODE_ALIASED);
@@ -757,8 +1069,12 @@ bool CandidateWindow::Render() {
         d2d_ctx_->PopAxisAlignedClip();
     }
 
-    // Subtle right-side mode pill (shifted left to sit cleanly beside the settings gear button)
-    D2D1_RECT_F badge_rect = D2D1::RectF(panel_rect_.right - 58.0f, panel_rect_.top + pad_y, panel_rect_.right - 34.0f, panel_rect_.top + pad_y + 22.0f);
+    // Subtle right-side mode pill (shifted left cleanly beside embedded mic + settings gear)
+    D2D1_RECT_F badge_rect = D2D1::RectF(
+        panel_rect_.right - (58.0f + mic_shift),
+        panel_rect_.top + pad_y,
+        panel_rect_.right - (34.0f + mic_shift),
+        panel_rect_.top + pad_y + 22.0f);
     brush->SetColor(WithAlpha(th.accent_color, 0.14f));
     d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 5.0f, 5.0f), brush);
     brush->SetColor(th.accent_color);
@@ -766,6 +1082,35 @@ bool CandidateWindow::Render() {
         fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         d2d_ctx_->DrawText(state_.mode_badge.c_str(), static_cast<UINT32>(state_.mode_badge.size()), fmt_pill_.Get(), badge_rect, brush);
         fmt_pill_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    // Embedded monochrome vector Microphone button inside candidate box (left-click: start, right-click: switch track)
+    if (show_mic) {
+        if (hovered_mic_btn_) {
+            brush->SetColor(th.pill_hover_bg);
+            d2d_ctx_->FillRoundedRectangle(D2D1::RoundedRect(mic_btn_rect_, 5.0f, 5.0f), brush);
+        }
+        float mx = (mic_btn_rect_.left + mic_btn_rect_.right) * 0.5f;
+        float my = (mic_btn_rect_.top + mic_btn_rect_.bottom) * 0.5f;
+        brush->SetColor(hovered_mic_btn_ ? th.accent_color : th.label_color);
+        // Mic capsule head
+        d2d_ctx_->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(mx - 2.6f, my - 6.6f, mx + 2.6f, my + 0.6f), 2.6f, 2.6f),
+            brush, 1.4f);
+        // Mic U cradle
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx - 5.0f, my - 1.2f), D2D1::Point2F(mx - 4.4f, my + 2.0f), brush, 1.35f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx - 4.4f, my + 2.0f), D2D1::Point2F(mx - 2.2f, my + 3.6f), brush, 1.35f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx - 2.2f, my + 3.6f), D2D1::Point2F(mx + 2.2f, my + 3.6f), brush, 1.35f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx + 2.2f, my + 3.6f), D2D1::Point2F(mx + 4.4f, my + 2.0f), brush, 1.35f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx + 4.4f, my + 2.0f), D2D1::Point2F(mx + 5.0f, my - 1.2f), brush, 1.35f);
+        // Stem + base
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx, my + 3.6f), D2D1::Point2F(mx, my + 6.4f), brush, 1.35f);
+        d2d_ctx_->DrawLine(D2D1::Point2F(mx - 3.0f, my + 6.4f), D2D1::Point2F(mx + 3.0f, my + 6.4f), brush, 1.35f);
+        // Tiny accent dot indicating AI multilingual mixed track is active
+        if (settings_.voice_ai_enabled && settings_.voice_default_track == "ai") {
+            brush->SetColor(th.accent_color);
+            d2d_ctx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mic_btn_rect_.right - 4.0f, mic_btn_rect_.top + 4.0f), 2.3f, 2.3f), brush);
+        }
     }
 
     // Crisp vector gear button to open XingYu Studio Settings directly from candidate box
@@ -791,7 +1136,11 @@ bool CandidateWindow::Render() {
 
     if (state_.ai_loading && fmt_comment_) {
         std::wstring ai_lbl = state_.ai_status.empty() ? L"AI 思考中..." : state_.ai_status;
-        D2D1_RECT_F ai_rect = D2D1::RectF(panel_rect_.right - 174.0f, panel_rect_.top + pad_y, panel_rect_.right - 64.0f, panel_rect_.top + pad_y + 22.0f);
+        D2D1_RECT_F ai_rect = D2D1::RectF(
+            panel_rect_.right - (174.0f + mic_shift),
+            panel_rect_.top + pad_y,
+            panel_rect_.right - (64.0f + mic_shift),
+            panel_rect_.top + pad_y + 22.0f);
         brush->SetColor(th.accent_color);
         d2d_ctx_->DrawText(ai_lbl.c_str(), static_cast<UINT32>(ai_lbl.size()), fmt_comment_.Get(), ai_rect, brush);
     }
@@ -920,6 +1269,7 @@ bool CandidateWindow::Render() {
             }
         }
     }
+    } // end else (normal composing mode)
 
     HRESULT hr_end = d2d_ctx_->EndDraw();
     HRESULT hr_pres = SUCCEEDED(hr_end) ? swap_chain_->Present(0, 0) : hr_end;
@@ -944,7 +1294,7 @@ bool CandidateWindow::Render() {
             recovering = true;
             ReleaseDeviceResources();
             bool ok = false;
-            if (InitDeviceResources() && state_.is_composing) {
+            if (InitDeviceResources() && (state_.is_composing || voice_inline_.visible)) {
                 last_render_ok_ = true;
                 int w = 0, h = 0;
                 ComputeLayout(w, h);
@@ -960,6 +1310,116 @@ bool CandidateWindow::Render() {
     return SUCCEEDED(hr_end) && SUCCEEDED(hr_pres) && SUCCEEDED(hr_commit);
 }
 
+void CandidateWindow::SetVoiceInline(const VoiceInlineState& voice) {
+    voice_inline_ = voice;
+    if (!voice_inline_.visible) {
+        hovered_voice_btn_ = 0;
+        if (press_kind_ == PressKind::VoiceTrackBtn ||
+            press_kind_ == PressKind::VoiceVariantBtn ||
+            press_kind_ == PressKind::VoiceCommitBtn ||
+            press_kind_ == PressKind::VoiceCancelBtn) {
+            press_kind_ = PressKind::None;
+        }
+        if (state_.is_composing && (!state_.candidates.empty() || !state_.preedit.empty())) {
+            UpdateState(state_);
+        } else {
+            HideAll();
+        }
+        return;
+    }
+
+    // V14: Anchor cleanly to live foreground caret when invoking inline voice from an empty input box;
+    // NEVER reuse a stale caret rect from a previous app or different monitor!
+    if (HWND fg = GetForegroundWindow()) {
+        bool got_live_caret = false;
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+        if (tid != 0 && GetGUIThreadInfo(tid, &gti) && gti.hwndCaret &&
+            (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top)) {
+            POINT p1{ gti.rcCaret.left, gti.rcCaret.top };
+            POINT p2{ gti.rcCaret.right, gti.rcCaret.bottom };
+            if (ClientToScreen(gti.hwndCaret, &p1) && ClientToScreen(gti.hwndCaret, &p2)) {
+                caret_rect_ = { p1.x, p1.y, std::max(p1.x + 2L, p2.x), std::max(p1.y + 18L, p2.y) };
+                got_live_caret = true;
+            }
+        }
+        if (!got_live_caret) {
+            RECT fg_rc{};
+            if (GetWindowRect(fg, &fg_rc) && fg_rc.right > fg_rc.left && fg_rc.bottom > fg_rc.top) {
+                RECT inter{};
+                bool caret_in_fg = IntersectRect(&inter, &caret_rect_, &fg_rc) != 0;
+                if (!caret_in_fg) {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && PtInRect(&fg_rc, pt)) {
+                        caret_rect_ = { pt.x, pt.y, pt.x + 2, pt.y + 22 };
+                    } else {
+                        LONG cx = fg_rc.left + std::max<LONG>(24, (fg_rc.right - fg_rc.left) / 2 - 210);
+                        LONG cy = fg_rc.top + std::max<LONG>(48, (fg_rc.bottom - fg_rc.top) / 3);
+                        caret_rect_ = { cx, cy, cx + 2, cy + 22 };
+                    }
+                }
+            }
+        }
+    }
+
+    last_render_ok_ = true;
+    render_failed_notified_ = false;
+    if (!d2d_ctx_ || !dcomp_visual_ || !dcomp_dev_) {
+        if (!hwnd_ || !InitDeviceResources()) {
+            last_render_ok_ = false;
+            HideAll();
+            return;
+        }
+    }
+    int w = 0, h = 0;
+    ComputeLayout(w, h);
+    // V15: On swap-chain/render failure, hide window and clear hit targets so no stale visible card or shifted rects survive!
+    if (!RebuildSwapChain(w, h) || !Render() || !last_render_ok_) {
+        last_render_ok_ = false;
+        HideAll();
+        return;
+    }
+    struct VoiceInlineGuard {
+        bool& flag;
+        ~VoiceInlineGuard() { flag = false; }
+    };
+    in_set_voice_inline_ = true;
+    VoiceInlineGuard vig{ in_set_voice_inline_ };
+    rendered_dpi_ = dpi_;
+    MoveNearCaret(caret_rect_);
+    if (dpi_ != rendered_dpi_) {
+        ComputeLayout(w, h);
+        if (!RebuildSwapChain(w, h) || !Render() || !last_render_ok_) {
+            last_render_ok_ = false;
+            HideAll();
+            return;
+        }
+        rendered_dpi_ = dpi_;
+        last_pos_x_ = INT_MIN;
+        MoveNearCaret(caret_rect_);
+    }
+    if (!last_render_ok_) {
+        HideAll();
+        return;
+    }
+    if (!visible_) {
+        // R407: Verify SetWindowPos & actual OS window visibility — never claim voice card visible if OS show failed!
+        BOOL shown_ok = SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+        if (!shown_ok || !IsWindowVisible(hwnd_)) {
+            last_render_ok_ = false;
+            HideAll();
+            return;
+        }
+        visible_ = true;
+    } else if (!IsWindowVisible(hwnd_)) {
+        last_render_ok_ = false;
+        HideAll();
+        return;
+    }
+}
+
 void CandidateWindow::UpdateState(const RenderState& state) {
     bool cands_changed = (state_.raw_input != state.raw_input ||
         state_.candidates.size() != state.candidates.size());
@@ -972,6 +1432,9 @@ void CandidateWindow::UpdateState(const RenderState& state) {
         }
     }
     state_ = state;
+    if (voice_inline_.visible) {
+        return;
+    }
     if (!state_.is_composing || (state_.candidates.empty() && state_.preedit.empty())) {
         Hide();
         return;
@@ -1050,7 +1513,8 @@ void CandidateWindow::MoveNearCaret(const RECT& caret_rect) {
     if (!hwnd_ || win_w_ <= 0 || win_h_ <= 0) return;
 
     float scale = static_cast<float>(dpi_) / 96.0f;
-    int top_reserve_px = settings_.hover_toolbar_enabled ? static_cast<int>(std::ceil((kPillHeight + kPillGap) * scale)) : 0;
+    int top_reserve_px = (!voice_inline_.visible && settings_.hover_toolbar_enabled)
+        ? static_cast<int>(std::ceil((kPillHeight + kPillGap) * scale)) : 0;
     int x = caret_rect_.left - static_cast<int>(kOuterPad * scale);
     int y = caret_rect_.bottom + 4 - top_reserve_px;
 
@@ -1063,11 +1527,19 @@ void CandidateWindow::MoveNearCaret(const RECT& caret_rect) {
         if (y < mi.rcWork.top) y = mi.rcWork.top;
     }
     if (x != last_pos_x_ || y != last_pos_y_ || win_w_ != last_pos_w_ || win_h_ != last_pos_h_) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, win_w_, win_h_, SWP_NOACTIVATE | SWP_NOREDRAW);
-        last_pos_x_ = x;
-        last_pos_y_ = y;
-        last_pos_w_ = win_w_;
-        last_pos_h_ = win_h_;
+        if (SetWindowPos(hwnd_, HWND_TOPMOST, x, y, win_w_, win_h_, SWP_NOACTIVATE | SWP_NOREDRAW)) {
+            last_pos_x_ = x;
+            last_pos_y_ = y;
+            last_pos_w_ = win_w_;
+            last_pos_h_ = win_h_;
+        } else if (voice_inline_.visible) {
+            // R407 + R505: Positioning failure on voice card marks render invalid AND triggers HandleRenderFailure
+            // when called standalone (caret update / WM_DPICHANGED) so host cancels recording immediately!
+            last_render_ok_ = false;
+            if (!in_set_voice_inline_) {
+                HandleRenderFailure();
+            }
+        }
     }
 }
 
@@ -1075,15 +1547,32 @@ void CandidateWindow::Hide() {
     // W15: Clear composing state on Hide so subsequent SetSettings() never resurrects a hidden window
     state_.is_composing = false;
     state_.candidates.clear();
+    if (voice_inline_.visible) {
+        return;
+    }
+    HideAll();
+}
+
+void CandidateWindow::HideAll() {
+    voice_inline_ = {};
+    state_.is_composing = false;
+    state_.candidates.clear();
     cand_rects_.clear();
     cand_layouts_.clear();
     preedit_layout_.Reset();
     pill_buttons_.clear();
     settings_btn_rect_ = {};
+    mic_btn_rect_ = {};
+    voice_track_btn_rect_ = {};
+    voice_variant_btn_rect_ = {};
+    voice_commit_btn_rect_ = {};
+    voice_cancel_btn_rect_ = {};
     hovered_cand_ = -1;
     hover_toolbar_cand_ = -1;
     hovered_pill_btn_ = -1;
     hovered_settings_btn_ = false;
+    hovered_mic_btn_ = false;
+    hovered_voice_btn_ = 0;
     press_kind_ = PressKind::None;
     visible_ = false;
     last_pos_x_ = INT_MIN;
@@ -1109,6 +1598,22 @@ void CandidateWindow::Hide() {
             cap_h_ = 0;
             dcomp_dirty_ = true;
         }
+    }
+}
+
+void CandidateWindow::HandleRenderFailure() {
+    // R206: Unify D2D/swap-chain failure teardown across DPI change, hover & mouse-leave so voice_inline_ & global Esc never get stuck!
+    bool was_voice = voice_inline_.visible;
+    bool was_composing = state_.is_composing;
+    last_render_ok_ = false;
+    HideAll();
+    if (was_voice) {
+        if (on_voice_render_failed) {
+            on_voice_render_failed();
+        }
+    } else if (was_composing && on_render_failed) {
+        render_failed_notified_ = true;
+        on_render_failed();
     }
 }
 
@@ -1156,29 +1661,17 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (d2d_ctx_) {
             d2d_ctx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
         }
-        if (in_dpi_change_ || !visible_ || !state_.is_composing) {
+        if (in_dpi_change_ || !visible_ || (!state_.is_composing && !voice_inline_.visible)) {
             last_pos_x_ = INT_MIN;
             return 0;
         }
         in_dpi_change_ = true;
         int w = 0, h = 0;
         ComputeLayout(w, h);
-        // W11: Only keep interactive hit targets if swap-chain rebuild & Present/Commit succeed!
+        // W11 + R206: Only keep interactive hit targets if swap-chain rebuild & Present/Commit succeed!
         if (!RebuildSwapChain(w, h) || !Render()) {
-            bool was_composing = state_.is_composing;
-            last_render_ok_ = false;
-            cand_rects_.clear();
-            pill_buttons_.clear();
-            press_kind_ = PressKind::None;
-            if (visible_ && hwnd_) {
-                ShowWindow(hwnd_, SW_HIDE);
-                visible_ = false;
-            }
             in_dpi_change_ = false;
-            if (was_composing && on_render_failed) {
-                render_failed_notified_ = true;
-                on_render_failed();
-            }
+            HandleRenderFailure();
             return 0;
         }
         rendered_dpi_ = dpi_;
@@ -1196,6 +1689,32 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         float x = GET_X_LPARAM(lp) / scale;
         float y = GET_Y_LPARAM(lp) / scale;
+
+        // 0. Inline Voice Dictation buttons (R206 + R209: disable variant while processing; handle Render() failure!)
+        if (voice_inline_.visible) {
+            int next_vb = 0;
+            if (voice_inline_.both_tracks_enabled && !voice_inline_.is_error && !voice_inline_.processing &&
+                PtInRectF(voice_track_btn_rect_, x, y)) {
+                next_vb = 1;
+            } else if (!voice_inline_.is_error && !voice_inline_.processing &&
+                voice_variant_btn_rect_.right > voice_variant_btn_rect_.left &&
+                PtInRectF(voice_variant_btn_rect_, x, y)) {
+                next_vb = 2;
+            } else if (voice_commit_btn_rect_.right > voice_commit_btn_rect_.left &&
+                PtInRectF(voice_commit_btn_rect_, x, y)) {
+                next_vb = 3;
+            } else if (voice_cancel_btn_rect_.right > voice_cancel_btn_rect_.left &&
+                PtInRectF(voice_cancel_btn_rect_, x, y)) {
+                next_vb = 4;
+            }
+            if (next_vb != hovered_voice_btn_) {
+                hovered_voice_btn_ = next_vb;
+                if (!Render()) {
+                    HandleRenderFailure();
+                }
+            }
+            return 0;
+        }
 
         // 1. Check hover micro-toolbar buttons first
         int new_pill_btn = -1;
@@ -1233,10 +1752,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
 
-        // 1.5 Check top-right Settings gear button
+        // 1.5 Check top-right Settings gear & embedded Mic button
         bool in_settings = (settings_btn_rect_.right > settings_btn_rect_.left) && PtInRectF(settings_btn_rect_, x, y);
-        if (in_settings != hovered_settings_btn_) {
+        bool in_mic = (mic_btn_rect_.right > mic_btn_rect_.left) && PtInRectF(mic_btn_rect_, x, y);
+        if (in_settings != hovered_settings_btn_ || in_mic != hovered_mic_btn_) {
             hovered_settings_btn_ = in_settings;
+            hovered_mic_btn_ = in_mic;
             if (!Render()) {
                 bool was_composing = state_.is_composing;
                 cand_rects_.clear();
@@ -1334,21 +1855,51 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         hovered_cand_ = -1;
         hovered_pill_btn_ = -1;
         hovered_settings_btn_ = false;
+        hovered_mic_btn_ = false;
+        hovered_voice_btn_ = 0;
         press_kind_ = PressKind::None;
         if (hover_toolbar_cand_ >= 0) {
             SetTimer(hwnd_, kHidePillTimerId, 200, nullptr);
         }
-        if (visible_ && !Render() && state_.is_composing) {
-            Hide();
-            if (on_render_failed) on_render_failed();
+        if (visible_ && !Render()) {
+            HandleRenderFailure();
         }
         return 0;
+
+    case WM_RBUTTONUP: {
+        float x = GET_X_LPARAM(lp) / scale;
+        float y = GET_Y_LPARAM(lp) / scale;
+        if (!voice_inline_.visible &&
+            mic_btn_rect_.right > mic_btn_rect_.left &&
+            PtInRectF(mic_btn_rect_, x, y)) {
+            if (on_voice_cycle_track) on_voice_cycle_track();
+            return 0;
+        }
+        return 0;
+    }
 
     case WM_LBUTTONDOWN: {
         // W13: Bind exact rendered target identity & revision on press so async updates between down/up never act on the wrong candidate!
         press_kind_ = PressKind::None;
         float x = GET_X_LPARAM(lp) / scale;
         float y = GET_Y_LPARAM(lp) / scale;
+        if (voice_inline_.visible) {
+            if (voice_inline_.both_tracks_enabled && !voice_inline_.is_error && !voice_inline_.processing &&
+                PtInRectF(voice_track_btn_rect_, x, y)) {
+                press_kind_ = PressKind::VoiceTrackBtn;
+            } else if (!voice_inline_.is_error && !voice_inline_.processing &&
+                voice_variant_btn_rect_.right > voice_variant_btn_rect_.left &&
+                PtInRectF(voice_variant_btn_rect_, x, y)) {
+                press_kind_ = PressKind::VoiceVariantBtn;
+            } else if (voice_commit_btn_rect_.right > voice_commit_btn_rect_.left &&
+                PtInRectF(voice_commit_btn_rect_, x, y)) {
+                press_kind_ = PressKind::VoiceCommitBtn;
+            } else if (voice_cancel_btn_rect_.right > voice_cancel_btn_rect_.left &&
+                PtInRectF(voice_cancel_btn_rect_, x, y)) {
+                press_kind_ = PressKind::VoiceCancelBtn;
+            }
+            return 0;
+        }
         for (const auto& b : pill_buttons_) {
             if (PtInRectF(b.rect, x, y)) {
                 if (hover_toolbar_cand_ >= 0 &&
@@ -1375,6 +1926,10 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+        }
+        if (mic_btn_rect_.right > mic_btn_rect_.left && PtInRectF(mic_btn_rect_, x, y)) {
+            press_kind_ = PressKind::MicBtn;
+            return 0;
         }
         if (settings_btn_rect_.right > settings_btn_rect_.left && PtInRectF(settings_btn_rect_, x, y)) {
             press_kind_ = PressKind::SettingsBtn;
@@ -1423,6 +1978,36 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (kind == PressKind::VoiceTrackBtn) {
+            if (voice_inline_.visible && PtInRectF(voice_track_btn_rect_, x, y) && on_voice_cycle_track) {
+                on_voice_cycle_track();
+            }
+            return 0;
+        }
+        if (kind == PressKind::VoiceVariantBtn) {
+            if (voice_inline_.visible && PtInRectF(voice_variant_btn_rect_, x, y) && on_voice_cycle_variant) {
+                on_voice_cycle_variant();
+            }
+            return 0;
+        }
+        if (kind == PressKind::VoiceCommitBtn) {
+            if (voice_inline_.visible && PtInRectF(voice_commit_btn_rect_, x, y) && on_voice_commit) {
+                on_voice_commit();
+            }
+            return 0;
+        }
+        if (kind == PressKind::VoiceCancelBtn) {
+            if (voice_inline_.visible && PtInRectF(voice_cancel_btn_rect_, x, y) && on_voice_cancel) {
+                on_voice_cancel();
+            }
+            return 0;
+        }
+        if (kind == PressKind::MicBtn) {
+            if (!voice_inline_.visible && mic_btn_rect_.right > mic_btn_rect_.left && PtInRectF(mic_btn_rect_, x, y)) {
+                if (on_voice_start) on_voice_start(settings_.voice_default_track);
+            }
+            return 0;
+        }
         if (kind == PressKind::SettingsBtn) {
             if (settings_btn_rect_.right > settings_btn_rect_.left && PtInRectF(settings_btn_rect_, x, y)) {
                 if (on_open_settings) on_open_settings();
@@ -1446,7 +2031,8 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEWHEEL: {
         short delta = GET_WHEEL_DELTA_WPARAM(wp);
-        if (delta != 0 && on_scroll_page && state_.is_composing) {
+        // V17: Block hidden candidate paging while inline voice card is visible!
+        if (delta != 0 && on_scroll_page && !voice_inline_.visible && state_.is_composing) {
             if ((wheel_accum_ > 0 && delta < 0) || (wheel_accum_ < 0 && delta > 0)) {
                 wheel_accum_ = 0;
             }

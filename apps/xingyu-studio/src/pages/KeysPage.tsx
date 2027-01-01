@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { SwitchRow } from "../components/SwitchRow";
+import { canonicalizeHotkeySpec } from "../hotkeyCanonical";
 import type { HotkeySettings, InputSettings, XingYuSettings } from "../types";
 
 interface KeysPageProps {
@@ -139,15 +140,27 @@ export const KeysPage: React.FC<KeysPageProps> = ({
     if (e.shiftKey) parts.push("Shift");
     parts.push(keyTok);
     const formatted = parts.join("+");
+    const formattedCanon = canonicalizeHotkeySpec(formatted, item.scope);
 
-    // Check duplicate against other customizable hotkeys
+    // Check duplicate against other customizable hotkeys AND voice global hotkeys (R210 + R307 + R504 scope parity!)
     const conflict = CUSTOMIZABLE_HOTKEYS.find(
       (other) =>
         other.id !== item.id &&
-        (hk[other.id] ?? other.defaultShortcut).trim().toLowerCase() === formatted.toLowerCase()
+        formattedCanon !== null &&
+        canonicalizeHotkeySpec(hk[other.id] ?? other.defaultShortcut, other.scope) === formattedCanon
     );
     if (conflict) {
       setRecordError(`快捷键 ${formatted} 与「${conflict.title}」冲突，请换一个组合键`);
+      return;
+    }
+    const voiceBaseCanon = canonicalizeHotkeySpec(settings.voice?.base_hotkey, "global");
+    const voiceAiCanon = canonicalizeHotkeySpec(settings.voice?.ai_hotkey, "global");
+    if (formattedCanon && voiceBaseCanon === formattedCanon) {
+      setRecordError(`快捷键 ${formatted} 与「基础单语语音听写」冲突，请换一个组合键`);
+      return;
+    }
+    if (formattedCanon && voiceAiCanon === formattedCanon) {
+      setRecordError(`快捷键 ${formatted} 与「AI 多语混输语音听写」冲突，请换一个组合键`);
       return;
     }
 
@@ -157,6 +170,19 @@ export const KeysPage: React.FC<KeysPageProps> = ({
   };
 
   const handleResetDefaults = () => {
+    const voiceBaseCanon = canonicalizeHotkeySpec(settings.voice?.base_hotkey, "global");
+    const voiceAiCanon = canonicalizeHotkeySpec(settings.voice?.ai_hotkey, "global");
+    for (const item of CUSTOMIZABLE_HOTKEYS) {
+      const defCanon = canonicalizeHotkeySpec(item.defaultShortcut, item.scope);
+      if (defCanon && voiceBaseCanon === defCanon) {
+        setRecordError(`无法恢复默认：${item.defaultShortcut}（${item.title}）与「基础单语语音听写」冲突`);
+        return;
+      }
+      if (defCanon && voiceAiCanon === defCanon) {
+        setRecordError(`无法恢复默认：${item.defaultShortcut}（${item.title}）与「AI 多语混输语音听写」冲突`);
+        return;
+      }
+    }
     const patch: Partial<HotkeySettings> = {};
     for (const item of CUSTOMIZABLE_HOTKEYS) {
       patch[item.id] = item.defaultShortcut;

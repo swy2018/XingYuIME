@@ -107,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         AppDelegate.refreshResolvedSkin()
         AppDelegate.refreshCachedInputFlags()
+        VoiceDictationCoordinator.shared.refreshCachedVoiceSettings()
 
         // AP-18: Dynamically re-resolve skin when macOS Light/Dark appearance changes.
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in

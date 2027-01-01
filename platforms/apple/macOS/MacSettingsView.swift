@@ -430,6 +430,21 @@ struct MacSettingsView: View {
                     Spacer()
                     Button("恢复默认快捷键") {
                         stopHotkeyRecording()
+                        if let voiceMap = engine.settingsDict()["voice"] as? [String: Any] {
+                            let vbCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["base_hotkey"] as? String) ?? "Ctrl+Alt+S", scope: .global)
+                            let vaCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["ai_hotkey"] as? String) ?? "Ctrl+Alt+V", scope: .global)
+                            for spec in customizableHotkeySpecs {
+                                guard let defCanon = MacVoiceHotkeyMapper.canonicalSpec(spec.def, scope: .from(spec.scope)) else { continue }
+                                if let vb = vbCanon, vb == defCanon {
+                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「基础单语语音听写」冲突"
+                                    return
+                                }
+                                if let va = vaCanon, va == defCanon {
+                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「AI 多语混输语音听写」冲突"
+                                    return
+                                }
+                            }
+                        }
                         for spec in customizableHotkeySpecs {
                             customHotkeys[spec.key] = spec.def
                         }
@@ -582,13 +597,28 @@ struct MacSettingsView: View {
             if shift { parts.append("Shift") }
             parts.append(tok)
             let formatted = parts.joined(separator: "+")
+            let formattedCanon = MacVoiceHotkeyMapper.canonicalSpec(formatted, scope: .from(spec.scope))
 
-            if let dup = customizableHotkeySpecs.first(where: {
-                $0.key != spec.key &&
-                (customHotkeys[$0.key] ?? $0.def).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == formatted.lowercased()
-            }) {
+            if let fc = formattedCanon,
+               let dup = customizableHotkeySpecs.first(where: {
+                   $0.key != spec.key &&
+                   MacVoiceHotkeyMapper.canonicalSpec(customHotkeys[$0.key] ?? $0.def, scope: .from($0.scope)) == fc
+               }) {
                 hotkeyError = "快捷键 \(formatted) 与「\(dup.title)」冲突，请换一个组合键"
                 return nil
+            }
+            if let fc = formattedCanon,
+               let voiceMap = engine.settingsDict()["voice"] as? [String: Any] {
+                let vbCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["base_hotkey"] as? String) ?? "Ctrl+Alt+S", scope: .global)
+                let vaCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["ai_hotkey"] as? String) ?? "Ctrl+Alt+V", scope: .global)
+                if vbCanon == fc {
+                    hotkeyError = "快捷键 \(formatted) 与「基础单语语音听写」冲突，请换一个组合键"
+                    return nil
+                }
+                if vaCanon == fc {
+                    hotkeyError = "快捷键 \(formatted) 与「AI 多语混输语音听写」冲突，请换一个组合键"
+                    return nil
+                }
             }
             customHotkeys[spec.key] = formatted
             hotkeyError = ""

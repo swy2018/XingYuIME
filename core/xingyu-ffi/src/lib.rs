@@ -1539,7 +1539,7 @@ pub extern "C" fn xingyu_update_settings_json(
                 // variant override when `mandarin_variant` differs from pre-commit in-memory settings!
                 xingyu_core::voice_asr::sync_idle_voice_reaper(&data_dir, parsed.voice.idle_unload_mins);
                 if prev_mem_settings.voice.mandarin_variant != parsed.voice.mandarin_variant {
-                    xingyu_core::voice_asr::set_voice_variant_override(&parsed.voice.mandarin_variant);
+                    xingyu_core::voice_asr::sync_voice_variant_from_settings(&parsed.voice.mandarin_variant);
                 }
                 Ok(())
             });
@@ -2583,15 +2583,16 @@ pub extern "C" fn xingyu_voice_start_capture_json(
         };
         let req = xingyu_core::voice_asr::VoiceTargetRequest::parse(cstr_arg(track));
         let t = req.track_kind();
-        let (voice_cfg, ai_cfg, snap_lang, snap_tw) = {
+        let (voice_cfg, ai_cfg, snap_lang, snap_tw, snap_variant_gen) = {
             let Ok(mut core) = arc.lock() else {
                 return ptr::null_mut();
             };
             if core.closed || closed_atomic.load(std::sync::atomic::Ordering::SeqCst) {
                 return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
             }
-            // N03 + N04 + R302: When caller specifies an expected target, read fresh disk settings strictly
-            // under lock (failing closed on missing/unreadable file) and verify full target identity atomically!
+            // N03 + N04 + R302 + R502: Snapshot variant_settings_gen BEFORE cloning voice settings under lock
+            // so any settings update racing with capture_op_lock or cpal init is merged cleanly!
+            let v_gen = xingyu_core::voice_asr::voice_variant_settings_gen();
             let (v_cfg, a_cfg) = if req.expected_model_id.is_some()
                 || req.expected_api_origin.is_some()
                 || req.expected_api_url.is_some()
@@ -2620,7 +2621,7 @@ pub extern "C" fn xingyu_voice_start_capture_json(
                 }
                 None => ("zh", core.settings.input.schema_id == "wanxiang_pro_tw"),
             };
-            (v_cfg, a_cfg, auto_lang.to_string(), snap_tw)
+            (v_cfg, a_cfg, auto_lang.to_string(), snap_tw, v_gen)
         };
         let lang_in = cstr_arg(active_lang_hint).trim();
         let eff_lang = if lang_in.is_empty() {
@@ -2641,6 +2642,7 @@ pub extern "C" fn xingyu_voice_start_capture_json(
             allow_preempt_other_owner: req.allow_preempt.unwrap_or(true),
             closed_flag: Some(closed_atomic),
             ai_settings: &ai_cfg,
+            variant_settings_gen: Some(snap_variant_gen),
         };
         match xingyu_core::voice_asr::start_voice_capture_checked(
             opts, &voice_cfg, t, eff_lang, eff_tw,
@@ -2735,8 +2737,13 @@ pub extern "C" fn xingyu_voice_poll_hud_json() -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_voice_set_variant_override_json(variant: *const c_char) -> *mut c_char {
     ffi_ptr(|| {
-        let cur = xingyu_core::voice_asr::set_voice_variant_override(cstr_arg(variant));
-        to_c_json(&serde_json::json!({"ok": true, "variant": cur}))
+        let arg = cstr_arg(variant);
+        if arg.trim() == "?" {
+            let (cur, vgen) = xingyu_core::voice_asr::query_effective_voice_variant();
+            return to_c_json(&serde_json::json!({"ok": true, "variant": cur, "settings_gen": vgen}));
+        }
+        let (cur, vgen) = xingyu_core::voice_asr::set_voice_variant_override_with_gen(arg);
+        to_c_json(&serde_json::json!({"ok": true, "variant": cur, "settings_gen": vgen}))
     })
 }
 

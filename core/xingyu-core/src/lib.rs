@@ -1101,7 +1101,7 @@ impl XingYuCore {
         let ffi_observed_profile_marker = active_profile_marker.clone();
         // B06 + R306: Sync idle voice reaper and variant override with persisted settings on open!
         voice_asr::sync_idle_voice_reaper(data_dir, settings.voice.idle_unload_mins);
-        voice_asr::set_voice_variant_override(&settings.voice.mandarin_variant);
+        voice_asr::sync_voice_variant_from_settings(&settings.voice.mandarin_variant);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             device_id,
@@ -2560,7 +2560,7 @@ impl XingYuCore {
         // when `mandarin_variant` actually changed (preserving multi-utterance accent memory in auto mode!).
         voice_asr::sync_idle_voice_reaper(&self.data_dir, self.settings.voice.idle_unload_mins);
         if prev_settings.voice.mandarin_variant != self.settings.voice.mandarin_variant {
-            voice_asr::set_voice_variant_override(&self.settings.voice.mandarin_variant);
+            voice_asr::sync_voice_variant_from_settings(&self.settings.voice.mandarin_variant);
         }
         Ok(())
     }
@@ -4358,7 +4358,7 @@ impl XingYuCore {
         // without resetting auto accent memory on unrelated saves!
         voice_asr::sync_idle_voice_reaper(&self.data_dir, self.settings.voice.idle_unload_mins);
         if prev_settings.voice.mandarin_variant != self.settings.voice.mandarin_variant {
-            voice_asr::set_voice_variant_override(&self.settings.voice.mandarin_variant);
+            voice_asr::sync_voice_variant_from_settings(&self.settings.voice.mandarin_variant);
         }
         Ok(())
     }

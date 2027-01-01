@@ -1,4 +1,5 @@
 import AVFoundation
+import Carbon
 import SwiftUI
 
 // N15 + A09 + A15: Process-wide monotonic counters surviving SwiftUI view recreation!
@@ -53,8 +54,12 @@ struct MacVoiceSettingsView: View {
     @State private var aiMixedEnabled: Bool = false
     @State private var aiModelId: String = "ai_qwen3_1_7b_gguf"
     @State private var mandarinVariant: String = "auto"
+    @State private var triggerMode: String = "toggle"
     @State private var baseHotkey: String = "Ctrl+Alt+S"
     @State private var aiHotkey: String = "Ctrl+Alt+V"
+    @State private var recordingHotkeyField: String? = nil
+    @State private var hotkeyErrorText: String = ""
+    @State private var hotkeyMonitor: Any? = nil
     @State private var llmPolish: Bool = false
     @State private var idleUnloadMins: Int = 5
     @State private var downloadSource: String = "auto"
@@ -67,6 +72,8 @@ struct MacVoiceSettingsView: View {
     @State private var lanRelayToken: String = ""
 
     @State private var statusDict: [String: Any] = [:]
+    @State private var initialLoaded: Bool = false
+    @State private var applyingProgrammaticLoad: Bool = false
     @State private var deployingId: String? = nil
     @State private var noticeText: String = ""
     @State private var noticeIsError: Bool = false
@@ -217,18 +224,43 @@ struct MacVoiceSettingsView: View {
                 }
             }
 
+            Section("全局语音快捷键与触发方式（输入框内联听写 · 零悬浮胶囊）") {
+                Text("平时打字可直接点击候选框右上角麦克风启动（右键切轨道）；空输入框时按全局快捷键在光标处原地展开内联语音框（按 Esc 取消）。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if !hotkeyErrorText.isEmpty {
+                    Text(hotkeyErrorText)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+
+                voiceHotkeyRecorderRow(
+                    field: "base_hotkey",
+                    title: "基础单语听写 · 全局快捷键",
+                    desc: "按当前输入法中/英/日模式自动选极小单语模型",
+                    current: baseHotkey,
+                    defaultValue: "Ctrl+Alt+S"
+                )
+                voiceHotkeyRecorderRow(
+                    field: "ai_hotkey",
+                    title: "AI 多语混输听写 · 全局快捷键",
+                    desc: "中英日同句混输 + 22 种中文方言 + 两岸自适应",
+                    current: aiHotkey,
+                    defaultValue: "Ctrl+Alt+V"
+                )
+
+                Picker("全局按键触发方式", selection: $triggerMode) {
+                    Text("点按开/关（长段口述推荐）").tag("toggle")
+                    Text("按住说话（松手自动上屏）").tag("hold")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: triggerMode) { _ in saveVoiceSettings() }
+            }
+
             Section("轨道 A · 基础单语极速听写（按输入法语种自动切换）") {
                 Toggle("启用基础单语极速听写（全三语合计仅 137 MB）", isOn: $baseEnabled)
                     .onChange(of: baseEnabled) { _ in saveVoiceSettings() }
-
-                Picker("基础听写快捷键", selection: $baseHotkey) {
-                    Text("Ctrl + Option + S（默认）").tag("Ctrl+Alt+S")
-                    Text("F4").tag("F4")
-                    Text("Option + S").tag("Alt+S")
-                    Text("Ctrl + Shift + S").tag("Ctrl+Shift+S")
-                    Text("关闭").tag("none")
-                }
-                .onChange(of: baseHotkey) { _ in saveVoiceSettings() }
 
                 ForEach(Array(baseModels.enumerated()), id: \.offset) { _, m in
                     modelRow(m, isAiTrack: false)
@@ -248,15 +280,6 @@ struct MacVoiceSettingsView: View {
                     // R306: Persisted save commits variant override inside Rust core; never mutate override before save!
                     saveVoiceSettings()
                 }
-
-                Picker("AI 混合听写快捷键", selection: $aiHotkey) {
-                    Text("Ctrl + Option + V（默认）").tag("Ctrl+Alt+V")
-                    Text("F8").tag("F8")
-                    Text("Ctrl + Shift + V").tag("Ctrl+Shift+V")
-                    Text("Option + V").tag("Alt+V")
-                    Text("关闭").tag("none")
-                }
-                .onChange(of: aiHotkey) { _ in saveVoiceSettings() }
 
                 HStack {
                     Picker("下载源", selection: $downloadSource) {
@@ -352,6 +375,7 @@ struct MacVoiceSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(!initialLoaded)
         .onAppear {
             lifecycle.isVisible = true
             loadInitial()
@@ -395,8 +419,163 @@ struct MacVoiceSettingsView: View {
                     eng.voiceCancelCapture(captureId: cid)
                 }
             }
+            stopVoiceHotkeyRecording()
             pollTimer?.invalidate()
             pollTimer = nil
+        }
+    }
+
+    @ViewBuilder
+    private func voiceHotkeyRecorderRow(
+        field: String,
+        title: String,
+        desc: String,
+        current: String,
+        defaultValue: String
+    ) -> some View {
+        let isRec = (recordingHotkeyField == field)
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isOff = trimmed.isEmpty || trimmed.lowercased() == "none" || trimmed.lowercased() == "off"
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text(desc).font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            Button {
+                if isRec {
+                    stopVoiceHotkeyRecording()
+                } else {
+                    startVoiceHotkeyRecording(field: field)
+                }
+            } label: {
+                Text(isRec ? "请按键…（Esc 取消）" : (isOff ? "已禁用" : trimmed.replacingOccurrences(of: "Alt", with: "Option")))
+                    .font(.system(size: 12, weight: .semibold, design: isRec ? .default : .monospaced))
+                    .frame(minWidth: 132)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(isRec ? Color.accentColor : Color.accentColor.opacity(0.12))
+                    .foregroundColor(isRec ? .white : .primary)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+
+            if !isOff && !isRec {
+                Button("清空") {
+                    hotkeyErrorText = ""
+                    if field == "base_hotkey" { baseHotkey = "none" } else { aiHotkey = "none" }
+                    saveVoiceSettings()
+                }
+                .controlSize(.small)
+            }
+            if trimmed != defaultValue && !isRec {
+                Button("默认") {
+                    if let conflict = findVoiceHotkeyConflict(field: field, candidate: defaultValue) {
+                        hotkeyErrorText = conflict
+                        return
+                    }
+                    hotkeyErrorText = ""
+                    if field == "base_hotkey" { baseHotkey = defaultValue } else { aiHotkey = defaultValue }
+                    saveVoiceSettings()
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func findVoiceHotkeyConflict(field: String, candidate: String) -> String? {
+        guard let candCanon = MacVoiceHotkeyMapper.canonicalSpec(candidate, scope: .global) else { return nil }
+        let otherVal = (field == "base_hotkey" ? aiHotkey : baseHotkey)
+        if let otherCanon = MacVoiceHotkeyMapper.canonicalSpec(otherVal, scope: .global), otherCanon == candCanon {
+            return "快捷键 \(candidate) 与另一条语音快捷键冲突，请换一个组合键"
+        }
+        let s = engine.settingsDict()
+        if let hk = s["hotkeys"] as? [String: Any] {
+            let pairs: [(String, String, MacVoiceHotkeyMapper.HotkeyScope, String)] = [
+                ("ai_trigger", "Tab", .composing, "AI 混输改写"),
+                ("toggle_tw", "Ctrl+Shift+F", .global, "切换台湾正体"),
+                ("toggle_ja", "Ctrl+Shift+J", .global, "切换日语模式"),
+                ("accent_picker", "Ctrl+Shift+'", .global, "戴帽字母面板"),
+                ("toggle_name_mode", "Ctrl+Shift+R", .global, "智能人名模式"),
+                ("toggle_radical", "Shift+U", .idleCn, "拆字反查"),
+                ("kaomoji", "Ctrl+Shift+E", .global, "颜文字面板"),
+                ("toggle_chaifen", "Ctrl+C", .global, "拆字提示"),
+            ]
+            for (k, def, scope, title) in pairs {
+                // V12 + R210 + R504: Respect explicitly cleared "" value and compare scoped canonical specs!
+                let raw = (hk[k] as? String) ?? def
+                if let curCanon = MacVoiceHotkeyMapper.canonicalSpec(raw, scope: scope), curCanon == candCanon {
+                    return "快捷键 \(candidate) 与「\(title)」冲突，请换一个组合键"
+                }
+            }
+        }
+        return nil
+    }
+
+    private func stopVoiceHotkeyRecording() {
+        if let mon = hotkeyMonitor {
+            NSEvent.removeMonitor(mon)
+            hotkeyMonitor = nil
+        }
+        recordingHotkeyField = nil
+    }
+
+    private func startVoiceHotkeyRecording(field: String) {
+        stopVoiceHotkeyRecording()
+        hotkeyErrorText = ""
+        recordingHotkeyField = field
+        hotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let kc = Int(event.keyCode)
+            let ctrl = flags.contains(.control)
+            let shift = flags.contains(.shift)
+            let alt = flags.contains(.option)
+            let cmd = flags.contains(.command)
+
+            if kc == kVK_Escape && !ctrl && !shift && !alt && !cmd {
+                stopVoiceHotkeyRecording()
+                return nil
+            }
+            if (kc == kVK_Delete || kc == kVK_ForwardDelete) && !ctrl && !shift && !alt && !cmd {
+                if field == "base_hotkey" { baseHotkey = "none" } else { aiHotkey = "none" }
+                hotkeyErrorText = ""
+                stopVoiceHotkeyRecording()
+                saveVoiceSettings()
+                return nil
+            }
+            if cmd {
+                hotkeyErrorText = "不支持 Command (⌘) 作为全局语音快捷键，请使用 Control / Option / Shift 组合"
+                return nil
+            }
+            guard let tok = MacVoiceHotkeyMapper.token(forKeyCode: kc) else {
+                hotkeyErrorText = "暂不支持该按键，请使用字母、数字、常用符号、Space、Tab 或 F1–F12"
+                return nil
+            }
+            let isFn = tok.hasPrefix("F") && tok.count >= 2 && Int(tok.dropFirst()) != nil
+            if alt && !ctrl && !shift && (tok == "Tab" || tok == "F4") {
+                hotkeyErrorText = "不可占用系统保留快捷键（Option+Tab / Option+F4）"
+                return nil
+            }
+            if !ctrl && !alt && !isFn {
+                hotkeyErrorText = "全局语音快捷键需包含 Control / Option 组合键，或使用 F1–F12"
+                return nil
+            }
+            var parts: [String] = []
+            if ctrl { parts.append("Ctrl") }
+            if alt { parts.append("Alt") }
+            if shift { parts.append("Shift") }
+            parts.append(tok)
+            let formatted = parts.joined(separator: "+")
+            if let conflict = findVoiceHotkeyConflict(field: field, candidate: formatted) {
+                hotkeyErrorText = conflict
+                return nil
+            }
+
+            if field == "base_hotkey" { baseHotkey = formatted } else { aiHotkey = formatted }
+            hotkeyErrorText = ""
+            stopVoiceHotkeyRecording()
+            saveVoiceSettings()
+            return nil
         }
     }
 
@@ -450,31 +629,44 @@ struct MacVoiceSettingsView: View {
     }
 
     private func loadInitial() {
+        let loadSeq = VoiceSettingsSharedState.currentEditSeq()
         statusQueue.async {
             let s = engine.settingsDict()
             let st = engine.voiceStatus()
             DispatchQueue.main.async {
-                if let v = s["voice"] as? [String: Any] {
-                    baseEnabled = (v["base_enabled"] as? Bool) ?? false
-                    aiMixedEnabled = (v["ai_mixed_enabled"] as? Bool) ?? false
-                    aiModelId = (v["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
-                    mandarinVariant = (v["mandarin_variant"] as? String) ?? "auto"
-                    baseHotkey = (v["base_hotkey"] as? String) ?? "Ctrl+Alt+S"
-                    aiHotkey = (v["ai_hotkey"] as? String) ?? "Ctrl+Alt+V"
-                    llmPolish = (v["llm_polish"] as? Bool) ?? false
-                    idleUnloadMins = (v["idle_unload_mins"] as? Int) ?? 5
-                    downloadSource = (v["download_source"] as? String) ?? "auto"
-                    gpuMode = (v["gpu_mode"] as? String) ?? "auto"
-                    let loadedUrl = (v["custom_api_url"] as? String) ?? ""
-                    lifecycle.lastCustomApiOrigin = urlOrigin(loadedUrl)
-                    customApiUrl = loadedUrl
-                    customApiToken = (v["custom_api_token"] as? String) ?? ""
-                    customApiModel = (v["custom_api_model"] as? String) ?? "qwen3-asr"
-                    lanRelayEnabled = (v["lan_relay_enabled"] as? Bool) ?? false
-                    lanRelayPort = (v["lan_relay_port"] as? Int) ?? 18793
-                    lanRelayToken = (v["lan_relay_token"] as? String) ?? ""
-                }
                 statusDict = st
+                // R412: Only apply async settings snapshot if no newer user edit superseded it, and suppress onChange auto-saves!
+                if VoiceSettingsSharedState.currentEditSeq() == loadSeq {
+                    applyingProgrammaticLoad = true
+                    if let v = s["voice"] as? [String: Any] {
+                        baseEnabled = (v["base_enabled"] as? Bool) ?? false
+                        aiMixedEnabled = (v["ai_mixed_enabled"] as? Bool) ?? false
+                        aiModelId = (v["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
+                        mandarinVariant = (v["mandarin_variant"] as? String) ?? "auto"
+                        let loadedTrig = (v["trigger_mode"] as? String) ?? "toggle"
+                        triggerMode = (loadedTrig == "hold") ? "hold" : "toggle"
+                        baseHotkey = (v["base_hotkey"] as? String) ?? "Ctrl+Alt+S"
+                        aiHotkey = (v["ai_hotkey"] as? String) ?? "Ctrl+Alt+V"
+                        llmPolish = (v["llm_polish"] as? Bool) ?? false
+                        idleUnloadMins = (v["idle_unload_mins"] as? Int) ?? 5
+                        downloadSource = (v["download_source"] as? String) ?? "auto"
+                        gpuMode = (v["gpu_mode"] as? String) ?? "auto"
+                        let loadedUrl = (v["custom_api_url"] as? String) ?? ""
+                        lifecycle.lastCustomApiOrigin = urlOrigin(loadedUrl)
+                        customApiUrl = loadedUrl
+                        customApiToken = (v["custom_api_token"] as? String) ?? ""
+                        customApiModel = (v["custom_api_model"] as? String) ?? "qwen3-asr"
+                        lanRelayEnabled = (v["lan_relay_enabled"] as? Bool) ?? false
+                        lanRelayPort = (v["lan_relay_port"] as? Int) ?? 18793
+                        lanRelayToken = (v["lan_relay_token"] as? String) ?? ""
+                    }
+                    initialLoaded = true
+                    DispatchQueue.main.async {
+                        applyingProgrammaticLoad = false
+                    }
+                } else {
+                    initialLoaded = true
+                }
             }
         }
     }
@@ -491,6 +683,8 @@ struct MacVoiceSettingsView: View {
     }
 
     private func saveVoiceSettings() {
+        // R412: Block programmatic load onChange callbacks & edits before initial disk settings arrive!
+        guard initialLoaded && !applyingProgrammaticLoad else { return }
         let myEditSeq = VoiceSettingsSharedState.nextEditSeq()
         let box = lifecycle
         // N21: Normal voice settings saves NEVER overwrite LAN relay fields (owned exclusively by `toggleLanRelay()`)!
@@ -499,7 +693,7 @@ struct MacVoiceSettingsView: View {
             "ai_mixed_enabled": aiMixedEnabled,
             "ai_model_id": aiModelId,
             "mandarin_variant": mandarinVariant,
-            "trigger_mode": "toggle",
+            "trigger_mode": triggerMode,
             "base_hotkey": baseHotkey,
             "ai_hotkey": aiHotkey,
             "llm_polish": llmPolish,
@@ -527,11 +721,21 @@ struct MacVoiceSettingsView: View {
                 if !savedOk {
                     noticeText = "❌ 保存语音配置失败，已恢复为磁盘上的权威配置"
                     noticeIsError = true
-                    if let uv = updatedSettings["voice"] as? [String: Any] {
+                    // R309: Only roll back if no newer edit superseded this save, and restore ALL voice settings fields!
+                    if VoiceSettingsSharedState.currentEditSeq() == myEditSeq,
+                       let uv = updatedSettings["voice"] as? [String: Any] {
                         baseEnabled = (uv["base_enabled"] as? Bool) ?? false
                         aiMixedEnabled = (uv["ai_mixed_enabled"] as? Bool) ?? false
                         aiModelId = (uv["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
                         mandarinVariant = (uv["mandarin_variant"] as? String) ?? "auto"
+                        triggerMode = (uv["trigger_mode"] as? String) ?? "toggle"
+                        baseHotkey = (uv["base_hotkey"] as? String) ?? "Ctrl+Alt+S"
+                        aiHotkey = (uv["ai_hotkey"] as? String) ?? "Ctrl+Alt+V"
+                        llmPolish = (uv["llm_polish"] as? Bool) ?? false
+                        idleUnloadMins = (uv["idle_unload_mins"] as? Int) ?? 5
+                        downloadSource = (uv["download_source"] as? String) ?? "auto"
+                        gpuMode = (uv["gpu_mode"] as? String) ?? "auto"
+                        customApiModel = (uv["custom_api_model"] as? String) ?? "whisper-1"
                         let savedUrl = (uv["custom_api_url"] as? String) ?? ""
                         box.lastCustomApiOrigin = urlOrigin(savedUrl)
                         customApiUrl = savedUrl

@@ -4,6 +4,7 @@ import {
   Cpu,
   Download,
   HardDrive,
+  Keyboard,
   Mic,
   Radio,
   RefreshCw,
@@ -13,7 +14,49 @@ import {
   Trash2,
   Wifi,
 } from "lucide-react";
+
+const VOICE_CODE_TO_KEY_NAME: Record<string, string> = {
+  Tab: "Tab",
+  Space: "Space",
+  Quote: "'",
+  Semicolon: ";",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Backquote: "`",
+};
+
+function mapVoiceKeyEventToToken(e: React.KeyboardEvent): string | null {
+  const { code } = e;
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  if (VOICE_CODE_TO_KEY_NAME[code]) return VOICE_CODE_TO_KEY_NAME[code];
+  return null;
+}
+
+function validateVoiceGlobalHotkey(
+  ctrl: boolean,
+  shift: boolean,
+  alt: boolean,
+  keyTok: string
+): string | null {
+  if (alt && !ctrl && !shift && (keyTok === "Tab" || keyTok === "F4")) {
+    return "不可占用系统保留快捷键（Alt+Tab / Alt+F4）";
+  }
+  const isFn = /^F([1-9]|1[0-2])$/.test(keyTok);
+  if (!ctrl && !alt && !isFn) {
+    return "全局语音快捷键需包含 Ctrl / Alt 组合键，或使用 F1–F12";
+  }
+  return null;
+}
 import { api } from "../api";
+import { canonicalizeHotkeySpec } from "../hotkeyCanonical";
 import { SwitchRow } from "../components/SwitchRow";
 import type {
   VoiceHudSnapshot,
@@ -98,6 +141,8 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
   const [startingMic, setStartingMic] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [recordingHotkeyTarget, setRecordingHotkeyTarget] = useState<"base_hotkey" | "ai_hotkey" | null>(null);
+  const [hotkeyErr, setHotkeyErr] = useState<string>("");
   const [hud, setHud] = useState<VoiceHudSnapshot | null>(null);
   const [testResult, setTestResult] = useState<VoiceTranscribeResult | null>(null);
   const mountedRef = useRef(true);
@@ -408,6 +453,99 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
     }
   };
 
+  const findVoiceHotkeyConflict = (
+    field: "base_hotkey" | "ai_hotkey",
+    formatted: string
+  ): string | null => {
+    const candCanon = canonicalizeHotkeySpec(formatted, "global");
+    if (!candCanon) return null;
+
+    const otherField = field === "base_hotkey" ? "ai_hotkey" : "base_hotkey";
+    const otherCanon = canonicalizeHotkeySpec(voice[otherField], "global");
+    if (otherCanon && otherCanon === candCanon) {
+      return `快捷键 ${formatted} 与「${otherField === "ai_hotkey" ? "AI 多语混输听写" : "基础单语听写"}」冲突，请换一个组合键`;
+    }
+
+    const hk = settings.hotkeys;
+    // V12 + R210 + R307 + R504: Use `??` and compare ParsedHotkey-parity canonical specs with exact HotkeyScope!
+    const generalSpecs: [string, "global" | "composing" | "idle_cn", string][] = [
+      [hk.ai_trigger ?? "Tab", "composing", "AI 混输改写"],
+      [hk.toggle_tw ?? "Ctrl+Shift+F", "global", "切换台湾正体"],
+      [hk.toggle_ja ?? "Ctrl+Shift+J", "global", "切换日语模式"],
+      [hk.accent_picker ?? "Ctrl+Shift+'", "global", "戴帽字母面板"],
+      [hk.toggle_name_mode ?? "Ctrl+Shift+R", "global", "智能人名模式"],
+      [hk.toggle_radical ?? "Shift+U", "idle_cn", "拆字反查"],
+      [hk.kaomoji ?? "Ctrl+Shift+E", "global", "颜文字面板"],
+      [hk.toggle_chaifen ?? "Ctrl+C", "global", "拆字提示"],
+    ];
+    const conflictGeneral = generalSpecs.find(([val, scope]) => {
+      const c = canonicalizeHotkeySpec(val, scope);
+      return c !== null && c === candCanon;
+    });
+    if (conflictGeneral) {
+      return `快捷键 ${formatted} 与「${conflictGeneral[2]}」冲突，请换一个组合键`;
+    }
+    return null;
+  };
+
+  const handleRecordVoiceHotkey = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    field: "base_hotkey" | "ai_hotkey"
+  ) => {
+    if (recordingHotkeyTarget !== field) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+    if (e.key === "Escape" && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      setRecordingHotkeyTarget(null);
+      setHotkeyErr("");
+      return;
+    }
+    if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      patchVoiceTracked({ [field]: "none" });
+      setRecordingHotkeyTarget(null);
+      setHotkeyErr("");
+      return;
+    }
+    if (e.metaKey) {
+      setHotkeyErr("不支持 Win / Command 键作为全局语音快捷键");
+      return;
+    }
+    const keyTok = mapVoiceKeyEventToToken(e);
+    if (!keyTok) {
+      setHotkeyErr("暂不支持该按键，请使用字母、数字、常用符号、Space、Tab 或 F1–F12");
+      return;
+    }
+    const err = validateVoiceGlobalHotkey(e.ctrlKey, e.shiftKey, e.altKey, keyTok);
+    if (err) {
+      setHotkeyErr(err);
+      return;
+    }
+    const parts: string[] = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    parts.push(keyTok);
+    const formatted = parts.join("+");
+
+    const conflictErr = findVoiceHotkeyConflict(field, formatted);
+    if (conflictErr) {
+      setHotkeyErr(conflictErr);
+      return;
+    }
+
+    patchVoiceTracked({ [field]: formatted });
+    setRecordingHotkeyTarget(null);
+    setHotkeyErr("");
+  };
+
+  const formatHotkeyDisplay = (raw: string) => {
+    const s = (raw || "").trim();
+    if (!s || s.toLowerCase() === "none" || s.toLowerCase() === "off") return "未设置（已禁用）";
+    return s.split("+").join(" + ");
+  };
+
   return (
     <div className="stack">
       <div className="page-head">
@@ -611,6 +749,171 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         </div>
       </section>
 
+      {/* Global Hotkeys & Trigger Mode (Desktop free hotkey recorder) */}
+      <section className="card">
+        <div className="card-head">
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <Keyboard size={17} style={{ color: "var(--accent)" }} />
+            <h2 className="card-title">桌面端全局语音快捷键（空输入框也可原地唤起）</h2>
+          </div>
+          <span className="badge badge-muted">输入框内联听写 · 零悬浮胶囊</span>
+        </div>
+
+        <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 12 }}>
+          平时打字可直接点击候选框右上角麦克风启动（右键切换轨道）；不打字时在任意输入框按全局快捷键，光标处原地展开与当前皮肤一致的内联语音框（按 Esc 取消）。
+        </p>
+
+        {hotkeyErr && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: "8px 12px",
+              borderRadius: 9,
+              fontSize: 12.5,
+              background: "rgba(220,38,38,0.08)",
+              border: "1px solid rgba(220,38,38,0.28)",
+              color: "var(--danger, #dc2626)",
+            }}
+          >
+            {hotkeyErr}
+          </div>
+        )}
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 }}>
+          {(
+            [
+              {
+                field: "base_hotkey" as const,
+                title: "基础单语听写 · 全局快捷键",
+                desc: "按当前输入法中/英/日模式自动选轻量模型",
+                def: "Ctrl+Alt+S",
+              },
+              {
+                field: "ai_hotkey" as const,
+                title: "AI 多语混输听写 · 全局快捷键",
+                desc: "中英日混输 + 22 方言 + 两岸自适应",
+                def: "Ctrl+Alt+V",
+              },
+            ] as const
+          ).map((item) => {
+            const isRec = recordingHotkeyTarget === item.field;
+            const curVal = voice[item.field] || "";
+            const isDisabled = !curVal || curVal.toLowerCase() === "none" || curVal.toLowerCase() === "off";
+            return (
+              <div
+                key={item.field}
+                style={{
+                  padding: 13,
+                  borderRadius: 11,
+                  border: `1.5px solid ${isRec ? "var(--accent)" : "var(--border-subtle)"}`,
+                  background: isRec
+                    ? "color-mix(in srgb, var(--accent) 6%, var(--bg-surface-subtle))"
+                    : "var(--bg-surface-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 9,
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>{item.title}</div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>{item.desc}</div>
+                </div>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className={`btn ${isRec ? "btn-primary" : ""}`}
+                    style={{
+                      flex: 1,
+                      justifyContent: "center",
+                      fontFamily: isRec ? "inherit" : "ui-monospace, Consolas, monospace",
+                      fontWeight: 600,
+                    }}
+                    onClick={() => {
+                      setHotkeyErr("");
+                      setRecordingHotkeyTarget(isRec ? null : item.field);
+                    }}
+                    onKeyDown={(e) => handleRecordVoiceHotkey(e, item.field)}
+                    onBlur={() => {
+                      if (recordingHotkeyTarget === item.field) setRecordingHotkeyTarget(null);
+                    }}
+                  >
+                    {isRec ? "请直接按下组合键…（Esc 取消）" : formatHotkeyDisplay(curVal)}
+                  </button>
+                  {!isDisabled && !isRec && (
+                    <button
+                      type="button"
+                      className="btn"
+                      title="清空并禁用此全局快捷键"
+                      onClick={() => {
+                        setHotkeyErr("");
+                        patchVoiceTracked({ [item.field]: "none" });
+                      }}
+                    >
+                      清空
+                    </button>
+                  )}
+                  {curVal !== item.def && !isRec && (
+                    <button
+                      type="button"
+                      className="btn"
+                      title={`恢复默认 ${item.def}`}
+                      onClick={() => {
+                        const conflictErr = findVoiceHotkeyConflict(item.field, item.def);
+                        if (conflictErr) {
+                          setHotkeyErr(conflictErr);
+                          return;
+                        }
+                        setHotkeyErr("");
+                        patchVoiceTracked({ [item.field]: item.def });
+                      }}
+                    >
+                      默认
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          <div
+            style={{
+              padding: 13,
+              borderRadius: 11,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface-subtle)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 9,
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13.5 }}>全局快捷键触发方式</div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                「点按」适合长段口述，「按住说话」松手自动上屏
+              </div>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              {(
+                [
+                  ["toggle", "点按开/关"],
+                  ["hold", "按住说话"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`btn ${(voice.trigger_mode || "toggle") === mode ? "btn-primary" : ""}`}
+                  style={{ justifyContent: "center" }}
+                  onClick={() => patchVoiceTracked({ trigger_mode: mode })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Track A: Base Ultra-Small Monolingual Dictation */}
       <section className="card">
         <div className="card-head">
@@ -627,26 +930,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
           checked={voice.base_enabled}
           onChange={(v) => patchVoiceTracked({ base_enabled: v })}
         />
-
-        <div className="item-row">
-          <div>
-            <div style={{ fontWeight: 600 }}>基础听写全局热键</div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              在任意窗口按下即开始/停止当前语种单语听写并自动光标上屏（默认 Ctrl+Alt+S）。
-            </div>
-          </div>
-          <select
-            className="select"
-            value={voice.base_hotkey}
-            onChange={(e) => patchVoiceTracked({ base_hotkey: e.target.value })}
-          >
-            <option value="Ctrl+Alt+S">Ctrl + Alt + S（默认）</option>
-            <option value="F4">F4</option>
-            <option value="Alt+S">Alt + S</option>
-            <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
-            <option value="none">关闭快捷键</option>
-          </select>
-        </div>
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10, marginTop: 12 }}>
           {baseModels.map((m) => (
@@ -790,26 +1073,6 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
               </button>
             ))}
           </div>
-        </div>
-
-        <div className="item-row">
-          <div>
-            <div style={{ fontWeight: 600 }}>AI 混合听写全局热键</div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              与基础单语听写热键完全分离，随时一键唤起多语混输/方言识别。
-            </div>
-          </div>
-          <select
-            className="select"
-            value={voice.ai_hotkey}
-            onChange={(e) => patchVoiceTracked({ ai_hotkey: e.target.value })}
-          >
-            <option value="Ctrl+Alt+V">Ctrl + Alt + V（默认）</option>
-            <option value="F8">F8</option>
-            <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
-            <option value="Alt+V">Alt + V</option>
-            <option value="none">关闭快捷键</option>
-          </select>
         </div>
 
         <div className="item-row">

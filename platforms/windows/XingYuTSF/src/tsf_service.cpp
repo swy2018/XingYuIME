@@ -2764,6 +2764,9 @@ void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
         } else if (sens == ContextSensitivity::Unverified) {
             focus_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
         }
+    } else {
+        // R404: No active ITfContext means we cannot commit text or verify non-password status — block AI/voice!
+        focus_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
     }
     DropPendingCommitsForOtherContext();
     auto reply = RoundTrip(
@@ -3552,6 +3555,9 @@ STDMETHODIMP XingYuTextService::OnPushContext(ITfContext* pic) {
                 } else if (next_sens == ContextSensitivity::Unverified) {
                     cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
                 }
+            } else {
+                // R404: No active ITfContext after pop — block AI/voice until an editable context is active!
+                cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
             }
             auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
             if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
@@ -3598,6 +3604,9 @@ STDMETHODIMP XingYuTextService::OnPopContext(ITfContext* pic) {
                 } else if (next_sens == ContextSensitivity::Unverified) {
                     cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
                 }
+            } else {
+                // R404: No active ITfContext after pop — block AI/voice until an editable context is active!
+                cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
             }
             auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
             if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {

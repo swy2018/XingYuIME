@@ -6,6 +6,7 @@
 #include <dxgi1_2.h>
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
@@ -67,6 +68,9 @@ struct RenderSettings {
     UINT hover_delay_ms = 140;
     bool show_comment_badges = false;
     bool ai_enabled = false;
+    bool voice_base_enabled = false;
+    bool voice_ai_enabled = false;
+    std::string voice_default_track = "base"; // "base" | "ai"
     std::string fill_style = "solid";        // "solid" | "linear"
     std::string highlight_style = "bar";     // "bar" | "pill" | "underline" | "outline" | "block"
     std::string theme_name = "porcelain_slate_light";
@@ -89,6 +93,22 @@ struct RenderState {
     std::vector<CandidateView> candidates;
 };
 
+struct VoiceInlineState {
+    bool visible = false;
+    bool listening = false;
+    bool processing = false;
+    bool is_error = false;
+    bool both_tracks_enabled = false;
+    std::string track = "base"; // "base" | "ai"
+    std::wstring track_badge;
+    std::wstring variant_badge;
+    std::wstring status_text;
+    std::wstring subtitle_text;
+    std::wstring hotkey_hint;
+    std::array<uint8_t, 12> bars{};
+    uint64_t duration_ms = 0;
+};
+
 struct HoverActionEvent {
     std::string action; // "pin" | "clear_word" | "delete" | "up" | "down" | "reset"
     int candidate_index = 0;
@@ -108,8 +128,11 @@ public:
     bool Create(HINSTANCE hinst);
     void SetSettings(const RenderSettings& s);
     void UpdateState(const RenderState& state);
+    void SetVoiceInline(const VoiceInlineState& voice);
+    bool IsVoiceInlineVisible() const { return voice_inline_.visible; }
     void MoveNearCaret(const RECT& caret_rect);
     void Hide();
+    void HideAll();
     bool IsVisible() const { return visible_; }
     HWND hwnd() const { return hwnd_; }
 
@@ -118,6 +141,12 @@ public:
     std::function<void()> on_open_settings;
     std::function<void(int)> on_scroll_page;
     std::function<void()> on_render_failed;
+    std::function<void()> on_voice_render_failed;
+    std::function<void(const std::string&)> on_voice_start;
+    std::function<void()> on_voice_cycle_track;
+    std::function<void()> on_voice_cycle_variant;
+    std::function<void()> on_voice_commit;
+    std::function<void()> on_voice_cancel;
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -129,6 +158,7 @@ private:
     bool RebuildSwapChain(int w, int h);
     void ComputeLayout(int& out_w, int& out_h);
     bool Render();
+    void HandleRenderFailure();
     Microsoft::WRL::ComPtr<IDWriteTextLayout> CreateStyledLayout(
         const std::wstring& text, IDWriteTextFormat* base_fmt, float max_w, float max_h) const;
 
@@ -144,6 +174,7 @@ private:
     bool dcomp_dirty_ = false;
     bool visible_ = false;
     bool in_dpi_change_ = false;
+    bool in_set_voice_inline_ = false;
     bool last_render_ok_ = true;
     bool render_failed_notified_ = false;
     bool has_twemoji_ = false;
@@ -154,11 +185,17 @@ private:
 
     RenderSettings settings_;
     RenderState state_;
+    VoiceInlineState voice_inline_;
 
     // Layout rects in DIPs
     std::vector<D2D1_RECT_F> cand_rects_;
     D2D1_RECT_F panel_rect_{};
     D2D1_RECT_F settings_btn_rect_{};
+    D2D1_RECT_F mic_btn_rect_{};
+    D2D1_RECT_F voice_track_btn_rect_{};
+    D2D1_RECT_F voice_variant_btn_rect_{};
+    D2D1_RECT_F voice_commit_btn_rect_{};
+    D2D1_RECT_F voice_cancel_btn_rect_{};
     float divider_y_ = 0.0f;
     D2D1_RECT_F hover_pill_rect_{};
     struct PillBtn {
@@ -172,11 +209,23 @@ private:
     int hover_toolbar_cand_ = -1;
     int hovered_pill_btn_ = -1;
     bool hovered_settings_btn_ = false;
+    bool hovered_mic_btn_ = false;
+    int hovered_voice_btn_ = 0; // 0=none, 1=track, 2=variant, 3=commit, 4=cancel
     bool tracking_mouse_ = false;
     int wheel_accum_ = 0;
 
     // W13: Pressed pointer identity captured on WM_LBUTTONDOWN and verified on WM_LBUTTONUP
-    enum class PressKind { None, Candidate, Pill, SettingsBtn };
+    enum class PressKind {
+        None,
+        Candidate,
+        Pill,
+        SettingsBtn,
+        MicBtn,
+        VoiceTrackBtn,
+        VoiceVariantBtn,
+        VoiceCommitBtn,
+        VoiceCancelBtn
+    };
     PressKind press_kind_ = PressKind::None;
     int press_cand_idx_ = -1;
     int press_native_rank_ = 0;

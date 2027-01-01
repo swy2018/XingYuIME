@@ -688,19 +688,51 @@ final class XingYuInputController: IMKInputController {
             return false
         }
 
-        // Dual-Track Voice Dictation Hotkeys (B17 + N08: immutable main-thread cache; B18: ignore repeats!)
+        // V08: Swallow key-repeat events for the active hold-to-talk physical key BEFORE any IME/host routing!
+        let vc = VoiceDictationCoordinator.shared
+        if vc.shouldSwallowRepeatEvent(event, controller: self) {
+            return true
+        }
+        // Dual-Track Voice Dictation Hotkeys & Esc cancel (B17 + N08 + V18: covers starting/listening/transcribing/error!)
         if !event.isARepeat {
-            let vc = VoiceDictationCoordinator.shared
+            if Int(event.keyCode) == kVK_Escape && vc.isActiveForController(self) {
+                vc.cancelActiveDictation()
+                return true
+            }
             vc.ensureCachedVoiceSettingsLoaded()
             let cfg = vc.currentHotkeyConfig
             if cfg.baseEnabled && vc.matchesConfiguredVoiceHotkey(event: event, spec: cfg.baseHotkey) {
-                vc.toggle(track: "base", client: client, controller: self, activationGen: activationGen)
+                vc.toggle(track: "base", client: client, controller: self, activationGen: activationGen, triggerKeyCode: event.keyCode)
                 return true
             }
             if cfg.aiMixedEnabled && vc.matchesConfiguredVoiceHotkey(event: event, spec: cfg.aiHotkey) {
-                vc.toggle(track: "ai", client: client, controller: self, activationGen: activationGen)
+                vc.toggle(track: "ai", client: client, controller: self, activationGen: activationGen, triggerKeyCode: event.keyCode)
                 return true
             }
+        }
+        // R413 + R506 + R604: While inline voice card covers CandidatePanel, dismiss transient error cards first and
+        // ONLY absorb actual translated candidate selection/paging keys (never Shift+1 '!', AZERTY letters, or normal typing)!
+        if vc.isShowingErrorCard {
+            vc.dismissTransientErrorIfShowing()
+            if (wasComposing || lastSnapshot?.isComposing == true),
+               let (txKey, txMask) = translateKeyEvent(event, flags: flags) {
+                let noCtrlAlt = (txMask & ((1 << 2) | (1 << 3))) == 0
+                let isCandSelectionKey = noCtrlAlt && (
+                    txKey == 0x20 ||
+                    (txKey >= 0x30 && txKey <= 0x39) ||
+                    txKey == 0x5B || txKey == 0x5D ||
+                    txKey == 0x3B || txKey == 0x27 ||
+                    txKey == 0x2C || txKey == 0x2E ||
+                    txKey == 0x2D || txKey == 0x3D ||
+                    txKey == 0xFF55 || txKey == 0xFF56 ||
+                    txKey == 0xFF52 || txKey == 0xFF54
+                )
+                if isCandSelectionKey {
+                    return true
+                }
+            }
+        } else if vc.isOverlayVisible {
+            return true
         }
 
         // Windows-style Caps Lock: pass plain uppercase English straight through,
@@ -1063,8 +1095,41 @@ final class XingYuInputController: IMKInputController {
         AppDelegate.candidatePanel.onOpenSettings = {
             AppDelegate.shared?.openSettingsWindow()
         }
+        AppDelegate.candidatePanel.onVoiceStart = { [weak self] track in
+            guard let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen,
+                  !self.clearOnSecureInputIfNeeded() else { return }
+            VoiceDictationCoordinator.shared.toggle(
+                track: track,
+                client: self.liveImkClient(),
+                controller: self,
+                activationGen: boundGen,
+                triggerKeyCode: nil
+            )
+        }
+        AppDelegate.candidatePanel.onVoiceCycleTrack = { [weak self] in
+            guard let self = self,
+                  AppDelegate.activeController === self,
+                  AppDelegate.activeActivationGen == boundGen else { return }
+            VoiceDictationCoordinator.shared.cyclePreferredTrack(
+                client: self.liveImkClient(),
+                controller: self,
+                activationGen: boundGen
+            )
+        }
+        AppDelegate.candidatePanel.onVoiceCycleVariant = {
+            VoiceDictationCoordinator.shared.cycleVariantOverride()
+        }
+        AppDelegate.candidatePanel.onVoiceCommit = {
+            VoiceDictationCoordinator.shared.commitActiveFromInline()
+        }
+        AppDelegate.candidatePanel.onVoiceCancel = {
+            VoiceDictationCoordinator.shared.cancelActiveDictation()
+        }
         AppDelegate.candidatePanel.onScrollPage = { [weak self] next in
             guard AppDelegate.cachedPageMouseWheel,
+                  !VoiceDictationCoordinator.shared.isOverlayVisible,
                   let self = self,
                   AppDelegate.activeController === self,
                   AppDelegate.activeActivationGen == boundGen,
@@ -1138,6 +1203,20 @@ final class XingYuInputController: IMKInputController {
             let expanded = screen.frame.insetBy(dx: -80, dy: -80)
             return expanded.intersects(rect) || expanded.contains(rect.origin)
         }
+    }
+
+    func caretRectForVoice(client: (any IMKTextInput)?) -> NSRect {
+        if let c = client {
+            let r = resolveCaretRect(for: c, relIdx: 0)
+            if Self.isValidScreenRect(r) {
+                return r
+            }
+        }
+        if let cached = lastCompositionCaretRect, Self.isValidScreenRect(cached) {
+            return cached
+        }
+        let mouse = NSEvent.mouseLocation
+        return NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
     }
 
     private func resolveCaretRect(for client: any IMKTextInput, relIdx: Int) -> NSRect {

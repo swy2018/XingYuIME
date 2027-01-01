@@ -29,6 +29,21 @@ struct PanelPresentation: Equatable {
     let revision: UInt64
 }
 
+struct VoiceInlinePresentation: Equatable {
+    var listening: Bool = false
+    var processing: Bool = false
+    var isError: Bool = false
+    var bothTracksEnabled: Bool = false
+    var track: String = "base" // "base" | "ai"
+    var trackBadge: String = "基础·中文"
+    var variantBadge: String = "自动"
+    var statusText: String = ""
+    var subtitleText: String = ""
+    var hotkeyHint: String = ""
+    var bars: [CGFloat] = Array(repeating: 0.16, count: 12)
+    var durationSec: Double = 0.0
+}
+
 struct HoverActionPayload: Equatable {
     let snapshot: CompositionSnapshot
     let revision: UInt64
@@ -62,6 +77,10 @@ final class CandidatePanelState: ObservableObject {
     @Published var palette: ResolvedSkinPalette = .fallback
     @Published var hoveredIndex: Int? = nil
     @Published var aiEnabled: Bool = false
+    @Published var voiceBaseEnabled: Bool = false
+    @Published var voiceAiEnabled: Bool = false
+    @Published var voiceDefaultTrack: String = "base"
+    @Published var voiceInline: VoiceInlinePresentation? = nil
 
     var candidateRects: [Int: CGRect] = [:]
     var onMeasuredSize: ((CGSize) -> Void)?
@@ -99,12 +118,22 @@ final class CandidatePanelController {
     var onCandidateAction: ((String, CompositionSnapshot, UInt64, Int, CandidateItem) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onScrollPage: ((Bool) -> Void)?
+    var onVoiceStart: ((String) -> Void)?
+    var onVoiceCycleTrack: (() -> Void)?
+    var onVoiceCycleVariant: (() -> Void)?
+    var onVoiceCommit: (() -> Void)?
+    var onVoiceCancel: (() -> Void)?
 
     init() {
         let view = CandidatePanelView(
             state: state,
             onSelect: { _, _ in },
-            onOpenSettings: {}
+            onOpenSettings: {},
+            onVoiceStart: { _ in },
+            onVoiceCycleTrack: {},
+            onVoiceCycleVariant: {},
+            onVoiceCommit: {},
+            onVoiceCancel: {}
         )
         hosting = FirstMouseHostingView(rootView: view)
         hosting.sizingOptions = [.intrinsicContentSize]
@@ -144,13 +173,16 @@ final class CandidatePanelController {
         hoverPanel.contentView = hoverHosting
 
         hosting.onScrollPage = { [weak self] next in
-            self?.onScrollPage?(next)
+            // V17: Do not scroll hidden candidates while inline voice card is visible!
+            guard let self = self, self.state.voiceInline == nil else { return }
+            self.onScrollPage?(next)
         }
         state.onMeasuredSize = { [weak self] size in
             guard let self = self else { return }
             self.lastMeasuredSize = size
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.panel.isVisible, self.presentedSnapshot != nil else { return }
+                guard let self = self, self.panel.isVisible,
+                      (self.presentedSnapshot != nil || self.state.voiceInline != nil) else { return }
                 self.updatePanelFrame(caretRect: self.lastCaretRect, measuredSize: size)
             }
         }
@@ -174,7 +206,12 @@ final class CandidatePanelController {
         hosting.rootView = CandidatePanelView(
             state: state,
             onSelect: { [weak self] idx, rev in self?.onSelectCandidate?(idx, rev) },
-            onOpenSettings: { [weak self] in self?.onOpenSettings?() }
+            onOpenSettings: { [weak self] in self?.onOpenSettings?() },
+            onVoiceStart: { [weak self] track in self?.onVoiceStart?(track) },
+            onVoiceCycleTrack: { [weak self] in self?.onVoiceCycleTrack?() },
+            onVoiceCycleVariant: { [weak self] in self?.onVoiceCycleVariant?() },
+            onVoiceCommit: { [weak self] in self?.onVoiceCommit?() },
+            onVoiceCancel: { [weak self] in self?.onVoiceCancel?() }
         )
         hoverHosting.rootView = HoverActionPillView(
             state: hoverState,
@@ -189,6 +226,49 @@ final class CandidatePanelController {
         let apply = {
             if self.state.aiEnabled != enabled {
                 self.state.aiEnabled = enabled
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    func updateVoiceCapabilities(baseEnabled: Bool, aiEnabled: Bool, defaultTrack: String) {
+        let apply = {
+            if self.state.voiceBaseEnabled != baseEnabled { self.state.voiceBaseEnabled = baseEnabled }
+            if self.state.voiceAiEnabled != aiEnabled { self.state.voiceAiEnabled = aiEnabled }
+            if self.state.voiceDefaultTrack != defaultTrack { self.state.voiceDefaultTrack = defaultTrack }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    func showVoiceInline(_ inline: VoiceInlinePresentation, caretRect: NSRect?) {
+        let apply = {
+            self.hideHoverPillImmediately()
+            if let r = caretRect, r.width > 0 || r.height > 0 || r.origin != .zero {
+                self.lastCaretRect = r
+            } else if self.lastCaretRect == .zero {
+                let mouse = NSEvent.mouseLocation
+                self.lastCaretRect = NSRect(x: mouse.x, y: mouse.y - 24, width: 2, height: 20)
+            }
+            self.state.voiceInline = inline
+            self.updatePanelFrame(caretRect: self.lastCaretRect)
+            if !self.panel.isVisible {
+                self.panel.orderFrontRegardless()
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    func hideVoiceInline() {
+        let apply = {
+            guard self.state.voiceInline != nil else { return }
+            self.state.voiceInline = nil
+            if let snap = self.presentedSnapshot, snap.isComposing {
+                self.updatePanelFrame(caretRect: self.lastCaretRect)
+                if !self.panel.isVisible {
+                    self.panel.orderFrontRegardless()
+                }
+            } else if self.panel.isVisible {
+                self.panel.orderOut(nil)
             }
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
@@ -453,6 +533,9 @@ final class CandidatePanelController {
                 if self.state.presentation != next {
                     self.state.presentation = next
                 }
+                if self.state.voiceInline != nil {
+                    return
+                }
                 self.updatePanelFrame(caretRect: self.lastCaretRect)
                 if !self.panel.isVisible {
                     self.panel.orderFrontRegardless()
@@ -472,6 +555,9 @@ final class CandidatePanelController {
             self.hideHoverPillImmediately()
             self.presentedSnapshot = nil
             self.presentedRevision = 0
+            if self.state.voiceInline != nil {
+                return
+            }
             if self.panel.isVisible {
                 self.panel.orderOut(nil)
             }
@@ -489,10 +575,44 @@ final class CandidatePanelController {
     func debugHostingView() -> NSView { hosting }
 }
 
+/// Tiny non-activating right-click interceptor for the embedded Mic icon inside CandidatePanelView.
+private struct RightClickActionOverlay: NSViewRepresentable {
+    let onRightClick: () -> Void
+
+    final class CatcherView: NSView {
+        var onRightClick: (() -> Void)?
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func rightMouseUp(with event: NSEvent) {
+            onRightClick?()
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            if let ev = NSApp.currentEvent, ev.type == .rightMouseDown || ev.type == .rightMouseUp {
+                return super.hitTest(point)
+            }
+            return nil
+        }
+    }
+
+    func makeNSView(context: Context) -> CatcherView {
+        let v = CatcherView()
+        v.onRightClick = onRightClick
+        return v
+    }
+
+    func updateNSView(_ nsView: CatcherView, context: Context) {
+        nsView.onRightClick = onRightClick
+    }
+}
+
 struct CandidatePanelView: View {
     @ObservedObject var state: CandidatePanelState
     let onSelect: (Int, UInt64) -> Void
     let onOpenSettings: () -> Void
+    let onVoiceStart: (String) -> Void
+    let onVoiceCycleTrack: () -> Void
+    let onVoiceCycleVariant: () -> Void
+    let onVoiceCommit: () -> Void
+    let onVoiceCancel: () -> Void
 
     private func swiftFont(size: CGFloat, weight: Font.Weight, family: String) -> Font {
         let f = family.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -529,7 +649,153 @@ struct CandidatePanelView: View {
         let labelGap = CGFloat(min(max(skin.labelSpacing + 1.0, 2.5), 10.0))
         let isVertical = skin.orientation == "vertical"
 
-        if let pres = state.presentation, pres.snapshot.isComposing {
+        if let vi = state.voiceInline {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: {
+                        if vi.bothTracksEnabled && !vi.isError && !vi.processing {
+                            onVoiceCycleTrack()
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            if vi.track == "ai" && !vi.isError {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            Text(vi.trackBadge + (vi.bothTracksEnabled && !vi.isError && !vi.processing ? " ▾" : ""))
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            vi.isError
+                                ? Color.red.opacity(0.14)
+                                : (vi.track == "ai" ? pal.accentColor : pal.accentBadgeBg)
+                        )
+                        .foregroundColor(
+                            vi.isError
+                                ? .red
+                                : (vi.track == "ai" ? .white : pal.accentColor)
+                        )
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help(vi.bothTracksEnabled ? "点击切换 基础单语 / AI 多语混输" : "当前语音轨道")
+
+                    if !vi.isError && !vi.variantBadge.isEmpty {
+                        Button(action: {
+                            if !vi.processing {
+                                onVoiceCycleVariant()
+                            }
+                        }) {
+                            Text(vi.processing ? vi.variantBadge : "\(vi.variantBadge) ▾")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(pal.textColor.opacity(vi.processing ? 0.52 : 1.0))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(pal.dividerColor.opacity(vi.processing ? 0.35 : 0.55))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vi.processing)
+                        .help(vi.processing ? "识别转写中，暂不可切换两岸用词" : "点击切换两岸用词：自动 / 大陆简 / 台湾臺")
+                    }
+
+                    if vi.listening {
+                        HStack(alignment: .center, spacing: 3) {
+                            ForEach(0..<vi.bars.count, id: \.self) { i in
+                                Capsule()
+                                    .fill(pal.accentColor)
+                                    .frame(width: 3, height: max(4, vi.bars[i] * 20))
+                            }
+                        }
+                        .frame(height: 22)
+                        .padding(.horizontal, 4)
+
+                        Spacer(minLength: 8)
+
+                        Text(String(format: "%.1fs", vi.durationSec))
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(pal.accentColor)
+                            .lineLimit(1)
+
+                        Button(action: onVoiceCommit) {
+                            Text("✓ 上屏")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(pal.accentColor)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        if vi.processing && !vi.isError {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(vi.statusText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(vi.isError ? .red : pal.textColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: true)
+                        Spacer(minLength: 8)
+                    }
+
+                    Button(action: onVoiceCancel) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(pal.labelColor)
+                            .frame(width: 22, height: 22)
+                            .background(pal.dividerColor.opacity(0.45))
+                            .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                    .help("取消（Esc）")
+                }
+
+                Rectangle()
+                    .fill(pal.dividerColor)
+                    .frame(height: 1)
+
+                HStack(spacing: 12) {
+                    Text(!vi.subtitleText.isEmpty ? vi.subtitleText : (vi.listening ? vi.statusText : (vi.isError ? "请检查语音设置或重试" : "正在处理语音请求…")))
+                        .font(.system(size: 12))
+                        .foregroundColor(pal.commentColor)
+                        .lineLimit(1)
+                    Spacer(minLength: 12)
+                    if !vi.hotkeyHint.isEmpty {
+                        Text(vi.hotkeyHint)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(pal.commentColor)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(minWidth: 420)
+            .fixedSize(horizontal: true, vertical: true)
+            .padding(.horizontal, padX)
+            .padding(.vertical, padY)
+            .background(panelBackground(pal))
+            .overlay(
+                RoundedRectangle(cornerRadius: skin.cornerRadius)
+                    .stroke(vi.isError ? Color.red.opacity(0.55) : pal.accentColor.opacity(0.48), lineWidth: max(1.2, skin.borderWidth))
+            )
+            .cornerRadius(skin.cornerRadius)
+            .padding(6)
+            .coordinateSpace(name: "panelRoot")
+            .fixedSize(horizontal: true, vertical: true)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: PanelMeasuredSizeKey.self, value: geo.size)
+                }
+            )
+            .onPreferenceChange(PanelMeasuredSizeKey.self) { size in
+                if size.width > 1 && size.height > 1 {
+                    state.onMeasuredSize?(size)
+                }
+            }
+        } else if let pres = state.presentation, pres.snapshot.isComposing {
             let snap = pres.snapshot
             let renderedRev = pres.revision
             VStack(alignment: .leading, spacing: 8) {
@@ -566,6 +832,27 @@ struct CandidatePanelView: View {
                         .padding(.vertical, 2.5)
                         .background(pal.accentBadgeBg)
                         .cornerRadius(6)
+
+                    if state.voiceBaseEnabled || state.voiceAiEnabled {
+                        Button(action: { onVoiceStart(state.voiceDefaultTrack) }) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "mic")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundColor(pal.labelColor)
+                                    .frame(width: 24, height: 24)
+                                if state.voiceAiEnabled && state.voiceDefaultTrack == "ai" {
+                                    Circle()
+                                        .fill(pal.accentColor)
+                                        .frame(width: 5, height: 5)
+                                        .offset(x: -2, y: 2)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .overlay(RightClickActionOverlay(onRightClick: onVoiceCycleTrack))
+                        .help("左键：语音听写 · 右键：切换基础单语 / AI 多语混输")
+                    }
 
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape")

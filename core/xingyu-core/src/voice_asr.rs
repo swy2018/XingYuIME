@@ -3494,8 +3494,14 @@ fn post_openai_audio_transcription(
 struct AccentMemoryState {
     /// Positive = Taiwan Mandarin leaning, Negative = Mainland Mandarin leaning, clamped [-4, 4]
     score: i32,
-    /// Optional explicit HUD toggle override: None | Some("zh_cn") | Some("zh_tw")
+    /// Optional explicit HUD toggle override: None | Some("auto") | Some("zh_cn") | Some("zh_tw")
     manual_override: Option<String>,
+}
+
+#[cfg(test)]
+fn test_accent_rwlock() -> &'static std::sync::RwLock<()> {
+    static LOCK: OnceLock<std::sync::RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
 }
 
 fn accent_memory_lock() -> &'static Mutex<AccentMemoryState> {
@@ -3508,25 +3514,130 @@ fn accent_memory_lock() -> &'static Mutex<AccentMemoryState> {
     })
 }
 
-pub fn set_voice_variant_override(variant: &str) -> String {
-    let norm = match variant.trim().to_ascii_lowercase().as_str() {
-        "zh_tw" | "tw" | "hant" | "taiwan" => Some("zh_tw".to_string()),
-        "zh_cn" | "cn" | "hans" | "mainland" => Some("zh_cn".to_string()),
-        _ => None,
+/// Synchronize variant state from persisted settings (`XingYuCore::open`, `reload_settings`, `save_settings`).
+/// Clears any temporary HUD manual override so persisted `settings.voice.mandarin_variant` governs transcription.
+/// R503: Always lock `voice_hud_runtime()` BEFORE `accent_memory_lock()` (same universal lock order as poll/start/stop)
+/// so clearing `manual_override` and bumping `variant_settings_gen` happen atomically in one critical section!
+pub fn sync_voice_variant_from_settings(setting: &str) {
+    #[cfg(test)]
+    let _test_guard = test_accent_rwlock().read().ok();
+    let trimmed = setting.trim().to_ascii_lowercase();
+    let canon = match trimmed.as_str() {
+        "zh_tw" | "tw" | "hant" | "taiwan" => "zh_tw",
+        "zh_cn" | "cn" | "hans" | "mainland" => "zh_cn",
+        _ => "auto",
     };
-    if let Ok(mut g) = accent_memory_lock().lock() {
-        g.manual_override = norm.clone();
-        if norm.is_none() {
-            g.score = 0;
+    let is_locked = canon != "auto";
+    if let Ok(mut rt) = voice_hud_runtime().lock() {
+        if let Ok(mut g) = accent_memory_lock().lock() {
+            g.manual_override = None;
+            if !is_locked {
+                g.score = 0;
+            }
+        }
+        rt.persisted_mandarin_variant = canon.to_string();
+        rt.variant_settings_gen = rt.variant_settings_gen.wrapping_add(1);
+        // R306: Sync active capture's mandarin_variant so live transcription matches the updated HUD badge
+        // without altering any other bound target/API/AI snapshot fields!
+        if let Some(ref mut cap) = rt.capture {
+            cap.settings_snapshot.mandarin_variant = canon.to_string();
+        }
+        if rt.snapshot.state != "idle" {
+            rt.snapshot.variant_badge = match canon {
+                "zh_tw" => "臺".to_string(),
+                "zh_cn" => "简".to_string(),
+                _ => "自动".to_string(),
+            };
         }
     }
-    norm.unwrap_or_else(|| "auto".to_string())
+}
+
+/// R409 + R503: Atomic read-only snapshot of effective voice variant + monotonic persisted-settings generation
+/// under universal lock order (`voice_hud_runtime` -> `accent_memory_lock`).
+pub fn query_effective_voice_variant() -> (String, u64) {
+    let Ok(rt) = voice_hud_runtime().lock() else {
+        return ("auto".to_string(), 0);
+    };
+    let manual = accent_memory_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.manual_override.clone());
+    let persisted = rt
+        .capture
+        .as_ref()
+        .map(|c| c.settings_snapshot.mandarin_variant.clone())
+        .unwrap_or_else(|| rt.persisted_mandarin_variant.clone());
+    let vgen = rt.variant_settings_gen;
+    let raw = manual.unwrap_or(persisted);
+    let canon = match raw.trim().to_ascii_lowercase().as_str() {
+        "zh_tw" | "tw" | "hant" | "taiwan" => "zh_tw".to_string(),
+        "zh_cn" | "cn" | "hans" | "mainland" => "zh_cn".to_string(),
+        _ => "auto".to_string(),
+    };
+    (canon, vgen)
+}
+
+pub fn voice_variant_settings_gen() -> u64 {
+    voice_hud_runtime()
+        .lock()
+        .map(|rt| rt.variant_settings_gen)
+        .unwrap_or(0)
+}
+
+/// R602: Atomically update manual variant override AND return `(effective_variant, variant_settings_gen)`
+/// within the SAME `voice_hud_runtime()` critical section (universal HUD -> ACCENT lock order).
+pub fn set_voice_variant_override_with_gen(variant: &str) -> (String, u64) {
+    let trimmed = variant.trim().to_ascii_lowercase();
+    let norm = match trimmed.as_str() {
+        "" => None,
+        "zh_tw" | "tw" | "hant" | "taiwan" => Some("zh_tw".to_string()),
+        "zh_cn" | "cn" | "hans" | "mainland" => Some("zh_cn".to_string()),
+        _ => Some("auto".to_string()),
+    };
+    let mut out = norm.clone().unwrap_or_else(|| "auto".to_string());
+    let mut vgen = 0u64;
+    // R503 + R602: Lock `voice_hud_runtime` FIRST, then `accent_memory_lock` SECOND for atomic state + generation!
+    if let Ok(mut rt) = voice_hud_runtime().lock() {
+        if let Ok(mut g) = accent_memory_lock().lock() {
+            g.manual_override = norm.clone();
+            if !matches!(norm.as_deref(), Some("zh_tw") | Some("zh_cn")) {
+                g.score = 0;
+            }
+        }
+        vgen = rt.variant_settings_gen;
+        if norm.is_none() {
+            let eff_raw = rt
+                .capture
+                .as_ref()
+                .map(|c| c.settings_snapshot.mandarin_variant.as_str())
+                .unwrap_or(rt.persisted_mandarin_variant.as_str());
+            out = match eff_raw.trim().to_ascii_lowercase().as_str() {
+                "zh_tw" | "tw" | "hant" | "taiwan" => "zh_tw".to_string(),
+                "zh_cn" | "cn" | "hans" | "mainland" => "zh_cn".to_string(),
+                _ => "auto".to_string(),
+            };
+        }
+        if rt.snapshot.state != "idle" {
+            rt.snapshot.variant_badge = match out.as_str() {
+                "zh_tw" => "臺".to_string(),
+                "zh_cn" => "简".to_string(),
+                _ => "自动".to_string(),
+            };
+        }
+    }
+    (out, vgen)
+}
+
+pub fn set_voice_variant_override(variant: &str) -> String {
+    set_voice_variant_override_with_gen(variant).0
 }
 
 pub fn current_accent_memory() -> String {
     if let Ok(g) = accent_memory_lock().lock() {
         if let Some(ref ov) = g.manual_override {
-            return ov.clone();
+            if ov == "zh_tw" || ov == "zh_cn" {
+                return ov.clone();
+            }
         }
         if g.score >= 2 {
             return "zh_tw".to_string();
@@ -4128,6 +4239,10 @@ impl Drop for ActiveCaptureMeta {
 struct VoiceHudRuntime {
     snapshot: VoiceHudSnapshot,
     capture: Option<ActiveCaptureMeta>,
+    /// R204 + R408: Last persisted mandarin_variant + monotonic generation so clearing HUD override ("")
+    /// restores the true effective badge and mid-init settings changes are merged into newly installed captures!
+    persisted_mandarin_variant: String,
+    variant_settings_gen: u64,
     /// A09 + N12: Per-(owner_id, caller_tag) monotonic epoch watermark rejecting late/stale starts BEFORE opening mic!
     max_owner_epoch: HashMap<(u64, String), u64>,
 }
@@ -4138,6 +4253,8 @@ fn voice_hud_runtime() -> &'static Mutex<VoiceHudRuntime> {
         Mutex::new(VoiceHudRuntime {
             snapshot: VoiceHudSnapshot::default(),
             capture: None,
+            persisted_mandarin_variant: "auto".to_string(),
+            variant_settings_gen: 0,
             max_owner_epoch: HashMap::new(),
         })
     })
@@ -4224,6 +4341,19 @@ pub fn poll_voice_hud_snapshot() -> VoiceHudSnapshot {
         }
         rt.snapshot.updated_at_ms = chrono::Utc::now().timestamp_millis();
     }
+    if let Some(ov) = accent_memory_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.manual_override.clone())
+    {
+        if rt.snapshot.state != "idle" {
+            rt.snapshot.variant_badge = match ov.as_str() {
+                "zh_tw" => "臺".to_string(),
+                "zh_cn" => "简".to_string(),
+                _ => "自动".to_string(),
+            };
+        }
+    }
     rt.snapshot.clone()
 }
 
@@ -4241,15 +4371,14 @@ fn lang_badge_for(track: VoiceTrack, active_lang_hint: &str, ime_is_traditional:
 }
 
 fn variant_badge_for(setting: &str) -> String {
-    let mem = current_accent_memory();
-    let eff = match setting {
-        "zh_tw" => "zh_tw",
-        "zh_cn" => "zh_cn",
-        _ => mem.as_str(),
-    };
+    let ov = accent_memory_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.manual_override.clone());
+    let eff = ov.as_deref().unwrap_or(setting.trim());
     match eff {
-        "zh_tw" => "臺".to_string(),
-        "zh_cn" => "简".to_string(),
+        "zh_tw" | "tw" | "hant" => "臺".to_string(),
+        "zh_cn" | "cn" | "hans" => "简".to_string(),
         _ => "自动".to_string(),
     }
 }
@@ -4261,6 +4390,8 @@ pub struct VoiceCaptureStartOpts<'a> {
     pub allow_preempt_other_owner: bool,
     pub closed_flag: Option<Arc<AtomicBool>>,
     pub ai_settings: &'a AiSettings,
+    /// R502: Generation captured atomically when `settings` was cloned (before waiting on capture_op_lock / old worker join)!
+    pub variant_settings_gen: Option<u64>,
 }
 
 pub fn start_voice_capture(
@@ -4278,6 +4409,7 @@ pub fn start_voice_capture(
             allow_preempt_other_owner: true,
             closed_flag: None,
             ai_settings: &default_ai,
+            variant_settings_gen: None,
         },
         settings,
         track,
@@ -4302,6 +4434,7 @@ pub fn start_voice_capture_for_owner(
             allow_preempt_other_owner: true,
             closed_flag: None,
             ai_settings: &default_ai,
+            variant_settings_gen: None,
         },
         settings,
         track,
@@ -4360,6 +4493,10 @@ pub fn start_voice_capture_checked(
         };
         drop(prev_cap);
 
+        // R408 + R502: Use generation captured when caller cloned `settings` (covering waits on capture_op_lock & old capture drop)!
+        let start_variant_gen = opts
+            .variant_settings_gen
+            .unwrap_or_else(voice_variant_settings_gen);
         let samples_16k = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16_000 * 10)));
         let level_u16 = Arc::new(AtomicU16::new(0));
         let bars = Arc::new(Mutex::new([0u8; 12]));
@@ -4557,7 +4694,7 @@ pub fn start_voice_capture_checked(
 
         let capture_id = next_voice_capture_id();
         let is_remote = track == VoiceTrack::Ai && settings.ai_model_id == "ai_custom_api";
-        let snap = VoiceHudSnapshot {
+        let mut snap = VoiceHudSnapshot {
             state: "listening".to_string(),
             track: track.as_str().to_string(),
             capture_id,
@@ -4571,7 +4708,16 @@ pub fn start_voice_capture_checked(
             error: String::new(),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
         };
+        let mut cap_settings = settings.clone();
         let replaced = if let Ok(mut rt) = voice_hud_runtime().lock() {
+            // R408: If persisted mandarin_variant changed while cpal mic was initializing, merge latest persisted variant
+            // into both the installed capture snapshot and HUD badge instead of clobbering with stale pre-init settings!
+            if rt.variant_settings_gen != start_variant_gen {
+                cap_settings.mandarin_variant = rt.persisted_mandarin_variant.clone();
+                snap.variant_badge = variant_badge_for(&cap_settings.mandarin_variant);
+            } else {
+                rt.persisted_mandarin_variant = cap_settings.mandarin_variant.clone();
+            }
             rt.snapshot = snap.clone();
             rt.capture.replace(ActiveCaptureMeta {
                 owner_id: opts.owner_id,
@@ -4581,7 +4727,7 @@ pub fn start_voice_capture_checked(
                 track,
                 active_lang_hint: active_lang_hint.to_string(),
                 ime_is_traditional,
-                settings_snapshot: settings.clone(),
+                settings_snapshot: cap_settings,
                 ai_settings_snapshot: opts.ai_settings.clone(),
                 started_at: Instant::now(),
                 samples_16k,
@@ -5515,6 +5661,8 @@ mod tests {
 
     #[test]
     fn asr_tag_parser_strips_qwen3_and_sensevoice_metadata() {
+        let _accent_guard = test_accent_rwlock().write().unwrap();
+        let _ = set_voice_variant_override("");
         let (t1, l1) = parse_asr_tags_and_clean_raw(
             "<think>language Minnan</think>今天去捷运站买便当",
             "",
@@ -5604,6 +5752,7 @@ mod tests {
                 allow_preempt_other_owner: false,
                 closed_flag: None,
                 ai_settings: &default_ai,
+                variant_settings_gen: None,
             },
             &VoiceSettings::default(),
             VoiceTrack::Base,
@@ -5620,7 +5769,8 @@ mod tests {
 
     #[test]
     fn adaptive_router_distinguishes_mainland_taiwan_and_preserves_japanese() {
-        let _ = set_voice_variant_override("auto");
+        let _accent_guard = test_accent_rwlock().write().unwrap();
+        let _ = set_voice_variant_override("");
         // Taiwan lexical + Minnan tag -> Taiwan Traditional + Taiwan vocabulary!
         let (tw_text, _, tw_var, tw_dia) = finalize_voice_transcript(
             "<think>language Minnan</think>今天坐捷运去买便当，顺便买一个滑鼠和记忆体",
@@ -5656,6 +5806,40 @@ mod tests {
         assert!(locked_tw.contains("支援"));
         assert!(locked_tw.contains("伺服器"));
         assert!(locked_tw.contains("記憶體"));
+
+        // V10: Explicit HUD "auto" override MUST beat a persisted "zh_tw" setting and update variant badge,
+        // and sync_voice_variant_from_settings("zh_tw") clears the temporary override back to persisted "zh_tw".
+        assert_eq!(set_voice_variant_override("auto"), "auto");
+        assert_eq!(variant_badge_for("zh_tw"), "自动");
+        let (auto_over_tw, _, v_auto, _) = finalize_voice_transcript(
+            "这个软件的视频质量很不错，默认支持服务器内存",
+            "",
+            &[],
+            VoiceTrack::Ai,
+            "zh",
+            false,
+            "zh_tw",
+        );
+        assert_eq!(v_auto, "zh_cn");
+        assert!(auto_over_tw.contains("软件") && auto_over_tw.contains("内存"));
+        // R204: Clearing override with "" MUST restore effective badge from persisted mandarin_variant (not always "自动")!
+        {
+            if let Ok(mut rt) = voice_hud_runtime().lock() {
+                rt.persisted_mandarin_variant = "zh_tw".to_string();
+                rt.snapshot.state = "listening".to_string();
+                rt.snapshot.variant_badge = "自动".to_string();
+            }
+            assert_eq!(set_voice_variant_override(""), "zh_tw");
+            assert_eq!(poll_voice_hud_snapshot().variant_badge, "臺");
+            let (q_var, _) = query_effective_voice_variant();
+            assert_eq!(q_var, "zh_tw");
+            if let Ok(mut rt) = voice_hud_runtime().lock() {
+                rt.persisted_mandarin_variant = "auto".to_string();
+                rt.snapshot.state = "idle".to_string();
+                rt.snapshot.variant_badge.clear();
+            }
+        }
+        assert_eq!(variant_badge_for("zh_tw"), "臺");
 
         // Pure Japanese must NOT be mangled by Chinese s2tw (even when llama-server omits api_lang)!
         let (ja_text, ja_lang, ja_var, _) = finalize_voice_transcript(

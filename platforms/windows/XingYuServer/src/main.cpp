@@ -1,7 +1,6 @@
 #include "candidate_window.h"
 #include "floating_bar.h"
 #include "pipe_server.h"
-#include "voice_hud.h"
 #include "xingyu_core.h"
 #include <windows.h>
 #include <exdisp.h>
@@ -39,6 +38,7 @@ constexpr UINT WM_XINGYU_BAR_MAYBE_HIDE = WM_APP + 10;
 constexpr UINT WM_XINGYU_SHOW_TRAY_MENU = WM_APP + 11;
 constexpr UINT WM_XINGYU_VOICE_DONE = WM_APP + 12;
 constexpr UINT WM_XINGYU_VOICE_STARTED = WM_APP + 13;
+constexpr UINT WM_XINGYU_VOICE_CANCEL = WM_APP + 14;
 constexpr UINT_PTR kDisconnectGraceTimerId = 502;
 constexpr UINT_PTR kUiRetryTimerId = 503;
 constexpr UINT_PTR kBarInactiveTimerId = 504;
@@ -46,6 +46,7 @@ constexpr UINT_PTR kVoiceHudPollTimerId = 505;
 constexpr UINT_PTR kVoiceHudAutoHideTimerId = 506;
 constexpr int kVoiceBaseHotkeyId = 101;
 constexpr int kVoiceAiHotkeyId = 102;
+constexpr int kVoiceEscHotkeyId = 103;
 constexpr ULONGLONG kReconnectGraceMs = 1500;
 constexpr UINT kBarInactiveHideDelayMs = 300;
 const UINT g_wm_drain_commit = RegisterWindowMessageW(L"XingYuIME_DrainPendingCommit_v1");
@@ -85,6 +86,7 @@ struct FfiApi {
     decltype(&xingyu_voice_cancel_capture_for_handle) voice_cancel_capture_for_handle = nullptr;
     decltype(&xingyu_voice_cancel_capture) voice_cancel_capture = nullptr;
     decltype(&xingyu_voice_poll_hud_json) voice_poll_hud_json = nullptr;
+    decltype(&xingyu_voice_set_variant_override_json) voice_set_variant_override_json = nullptr;
     decltype(&xingyu_voice_start_lan_relay_json) voice_start_lan_relay_json = nullptr;
     decltype(&xingyu_voice_stop_lan_relay_json) voice_stop_lan_relay_json = nullptr;
 
@@ -123,6 +125,7 @@ struct FfiApi {
         voice_cancel_capture_for_handle = reinterpret_cast<decltype(voice_cancel_capture_for_handle)>(GetProcAddress(mod, "xingyu_voice_cancel_capture_for_handle"));
         voice_cancel_capture = reinterpret_cast<decltype(voice_cancel_capture)>(GetProcAddress(mod, "xingyu_voice_cancel_capture"));
         voice_poll_hud_json = reinterpret_cast<decltype(voice_poll_hud_json)>(GetProcAddress(mod, "xingyu_voice_poll_hud_json"));
+        voice_set_variant_override_json = reinterpret_cast<decltype(voice_set_variant_override_json)>(GetProcAddress(mod, "xingyu_voice_set_variant_override_json"));
         voice_start_lan_relay_json = reinterpret_cast<decltype(voice_start_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_start_lan_relay_json"));
         voice_stop_lan_relay_json = reinterpret_cast<decltype(voice_stop_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_stop_lan_relay_json"));
         return free_string && open && close && process_key && candidate_action;
@@ -1190,24 +1193,44 @@ struct AppContext {
     std::atomic<uint64_t> ai_trigger_packed{ 0 };
     ULONGLONG last_studio_launch_tick = 0;
 
-    // Dual-track Voice-to-Text runtime state (UI-thread driven HUD + off-thread transcription)
-    xingyu::ui::VoiceHudWindow voice_hud;
-    bool voice_hud_ready = false;
+    // Dual-track Voice-to-Text runtime state (inline inside CandidateWindow — ZERO standalone floating capsule!)
     bool voice_base_enabled = false;
     bool voice_ai_enabled = false;
     bool voice_lan_relay_running = false;
     std::string voice_base_hotkey = "Ctrl+Alt+S";
     std::string voice_ai_hotkey = "Ctrl+Alt+V";
+    std::string voice_trigger_mode = "toggle"; // "toggle" | "hold"
+    std::string voice_bound_trigger_mode = "toggle"; // R411: session-bound trigger_mode snapshot!
+    std::string voice_mandarin_variant = "auto"; // "auto" | "zh_cn" | "zh_tw"
+    std::string voice_last_persisted_variant = "auto"; // R205: only reset live override when persisted variant changes!
+    bool voice_settings_synced_once = false;
+    std::string voice_ai_model_id = "ai_qwen3_1_7b_gguf"; // R211: model-aware listening subtitle
+    std::string voice_bound_ai_model_id = "ai_qwen3_1_7b_gguf";
+    std::wstring pending_voice_hk_warn; // R207: deferred hotkey registration warning if busy during voice session
+    std::string voice_preferred_track = "base"; // "base" | "ai"
+    UINT voice_base_vk = 0;
+    UINT voice_base_mods = 0;
+    UINT voice_ai_vk = 0;
+    UINT voice_ai_mods = 0;
+    bool voice_esc_hotkey_armed = false;
+    UINT voice_started_via_vk = 0;
+    ULONGLONG voice_hotkey_down_tick = 0;
+    xingyu::ui::RenderSettings last_render_settings{};
+    bool has_last_render_settings = false;
     std::atomic<bool> voice_starting{ false };
     std::atomic<bool> voice_listening{ false };
     std::atomic<bool> voice_transcribing{ false };
+    std::atomic<bool> voice_inline_visible{ false };
     std::atomic<uint64_t> voice_session_gen{ 0 };
     std::string voice_active_track = "base";
-    // A02: Bind dictation session strictly to foreground window + TSF session + active connection + non-sensitive state!
+    // A02 + R501: Bind dictation session strictly to foreground window + TSF session + active connection + non-sensitive state!
     HWND voice_bound_hwnd = nullptr;
     uint32_t voice_bound_pid = 0;
     uint32_t voice_bound_session_id = 0;
     uint32_t voice_bound_epoch = 0;
+    std::atomic<uint32_t> voice_bound_pid_atomic{ 0 };
+    std::atomic<uint32_t> voice_bound_sid_atomic{ 0 };
+    std::atomic<uint32_t> voice_bound_epoch_atomic{ 0 };
     // N20 + A04 + A02: Single persistent serial background command worker + separate per-message result queues
     // so Start & Done messages NEVER share mutable result slots or commit stale text to a newer target!
     struct VoiceCmd {
@@ -1220,10 +1243,13 @@ struct AppContext {
         uint32_t bound_pid = 0;
         uint32_t bound_sid = 0;
         uint32_t bound_epoch = 0;
+        UINT trigger_vk = 0;
+        bool bound_is_hold = false;
     };
     struct VoiceStartResult {
         uint64_t gen = 0;
         bool ok = false;
+        bool cancelled_silently = false;
         uint64_t capture_id = 0;
         bool is_remote = false;
         std::string error;
@@ -1306,9 +1332,40 @@ struct AppContext {
             }
 
             if (cmd.kind == VoiceCmd::Kind::Start) {
-                // N20: Skip opening mic altogether if session was already cancelled or superseded!
-                if (shutting_down.load(std::memory_order_acquire)
-                    || voice_session_gen.load(std::memory_order_acquire) != cmd.gen) {
+                // N20 + R402: Re-verify shutdown, generation, live bound TSF target & hold-key state BEFORE opening mic!
+                bool still_valid_start = false;
+                bool gen_matches = false;
+                {
+                    std::lock_guard<std::mutex> tx(tx_mu);
+                    gen_matches = !shutting_down.load(std::memory_order_acquire)
+                        && voice_session_gen.load(std::memory_order_acquire) == cmd.gen;
+                    if (gen_matches) {
+                        bool hold_ok = !cmd.bound_is_hold || cmd.trigger_vk == 0
+                            || ((GetAsyncKeyState(static_cast<int>(cmd.trigger_vk)) & 0x8000) != 0);
+                        still_valid_start = hold_ok && IsBoundVoiceTargetValidLocked(
+                            cmd.bound_hwnd, cmd.bound_pid, cmd.bound_sid, cmd.bound_epoch);
+                    }
+                }
+                if (!still_valid_start) {
+                    if (gen_matches && cmd.host) {
+                        {
+                            std::lock_guard<std::mutex> lk(voice_done_mu);
+                            VoiceStartResult sr{};
+                            sr.gen = cmd.gen;
+                            sr.ok = false;
+                            sr.cancelled_silently = true;
+                            voice_start_results.push_back(std::move(sr));
+                        }
+                        if (!PostMessageW(cmd.host, WM_XINGYU_VOICE_STARTED, 0, 0)) {
+                            std::lock_guard<std::mutex> lk(voice_done_mu);
+                            if (!voice_start_results.empty() && voice_start_results.back().gen == cmd.gen) {
+                                voice_start_results.pop_back();
+                            }
+                            if (voice_session_gen.load(std::memory_order_acquire) == cmd.gen) {
+                                voice_starting.store(false, std::memory_order_release);
+                            }
+                        }
+                    }
                     continue;
                 }
                 bool ok = false;
@@ -1372,6 +1429,52 @@ struct AppContext {
             }
 
             if (cmd.kind == VoiceCmd::Kind::StopTranscribe) {
+                // R301 + R401 + R405: Acquire tx_mu FIRST, then re-check shutdown, gen & live bound TSF target!
+                // If target became invalid while queued (without Esc bumping gen), notify UI with same-gen failure
+                // so voice_transcribing & global Esc are ALWAYS cleaned up cleanly!
+                bool valid_to_transcribe = false;
+                bool gen_still_current = false;
+                {
+                    std::lock_guard<std::mutex> tx(tx_mu);
+                    gen_still_current = !shutting_down.load(std::memory_order_acquire)
+                        && voice_session_gen.load(std::memory_order_acquire) == cmd.gen;
+                    if (gen_still_current) {
+                        valid_to_transcribe = IsBoundVoiceTargetValidLocked(
+                            cmd.bound_hwnd, cmd.bound_pid, cmd.bound_sid, cmd.bound_epoch);
+                    }
+                }
+                if (!valid_to_transcribe) {
+                    if (c && cmd.capture_id != 0 && ffi.voice_cancel_capture_for_handle) {
+                        ffi.voice_cancel_capture_for_handle(c, cmd.capture_id);
+                    }
+                    if (gen_still_current) {
+                        {
+                            std::lock_guard<std::mutex> lk(voice_done_mu);
+                            VoiceTranscribeResultMsg dr{};
+                            dr.gen = cmd.gen;
+                            dr.ok = false;
+                            dr.error = "焦点窗口或输入框已切换，已取消上屏";
+                            dr.bound_hwnd = cmd.bound_hwnd;
+                            dr.bound_pid = cmd.bound_pid;
+                            dr.bound_sid = cmd.bound_sid;
+                            dr.bound_epoch = cmd.bound_epoch;
+                            voice_done_results.push_back(std::move(dr));
+                        }
+                        if (!cmd.host || shutting_down.load(std::memory_order_acquire)
+                            || !PostMessageW(cmd.host, WM_XINGYU_VOICE_DONE, 0, 0)) {
+                            {
+                                std::lock_guard<std::mutex> lk(voice_done_mu);
+                                if (!voice_done_results.empty() && voice_done_results.back().gen == cmd.gen) {
+                                    voice_done_results.pop_back();
+                                }
+                            }
+                            if (voice_session_gen.load(std::memory_order_acquire) == cmd.gen) {
+                                voice_transcribing.store(false, std::memory_order_release);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 char* js = nullptr;
                 if (c && ffi.voice_stop_and_transcribe_capture_json) {
                     js = ffi.voice_stop_and_transcribe_capture_json(c, cmd.capture_id);
@@ -1452,32 +1555,123 @@ struct AppContext {
         EnqueueVoiceCmd(std::move(cmd));
     }
 
+    void ArmVoiceEscHotkeyOnUiThread(bool arm) {
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (!h) {
+            voice_esc_hotkey_armed = false;
+            return;
+        }
+        if (arm && !voice_esc_hotkey_armed) {
+            voice_esc_hotkey_armed = (RegisterHotKey(h, kVoiceEscHotkeyId, MOD_NOREPEAT, VK_ESCAPE) != 0);
+        } else if (!arm && voice_esc_hotkey_armed) {
+            UnregisterHotKey(h, kVoiceEscHotkeyId);
+            voice_esc_hotkey_armed = false;
+        }
+    }
+
+    bool PresentVoiceInlineOnUiThread(const xingyu::ui::VoiceInlineState& vw) {
+        cand_win.SetVoiceInline(vw);
+        bool now_vis = cand_win.IsVoiceInlineVisible();
+        voice_inline_visible.store(now_vis, std::memory_order_release);
+        ArmVoiceEscHotkeyOnUiThread(now_vis);
+        return now_vis;
+    }
+
+    void HideVoiceInlineOnUiThread() {
+        xingyu::ui::VoiceInlineState empty{};
+        empty.visible = false;
+        cand_win.SetVoiceInline(empty);
+        voice_inline_visible.store(false, std::memory_order_release);
+        ArmVoiceEscHotkeyOnUiThread(false);
+    }
+
+    void FlushPendingVoiceHotkeyWarnOnUiThread() {
+        if (shutting_down.load(std::memory_order_acquire)) return;
+        if (pending_voice_hk_warn.empty()) return;
+        if (voice_listening.load(std::memory_order_acquire) ||
+            voice_starting.load(std::memory_order_acquire) ||
+            voice_transcribing.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::wstring msg = std::move(pending_voice_hk_warn);
+        pending_voice_hk_warn.clear();
+        ShowVoiceInlineErrorOnUiThread(L"快捷键", msg, 3000);
+    }
+
+    std::wstring CurrentVoiceListeningSubtitle() const {
+        if (voice_bound_is_remote) {
+            return L"正在聆听… 完成后将发送至自定义语音 API";
+        }
+        if (voice_active_track == "ai") {
+            if (voice_bound_ai_model_id == "ai_sensevoice") {
+                return L"正在聆听… SenseVoice 中英日韩粤混输（本地离线）";
+            }
+            return L"正在聆听… 中英日混输 + 22 方言自适应";
+        }
+        return L"正在聆听… 本地单语极速听写";
+    }
+
+    std::wstring CurrentVoiceVariantBadge() const {
+        if (voice_mandarin_variant == "zh_cn") return L"简";
+        if (voice_mandarin_variant == "zh_tw") return L"臺";
+        return L"自动";
+    }
+
+    std::wstring CurrentVoiceHotkeyHint(const std::string& track) const {
+        if (voice_bound_trigger_mode == "hold" && voice_started_via_vk != 0) {
+            return L"松开快捷键上屏 · Esc 取消";
+        }
+        const std::string& hk = (track == "ai") ? voice_ai_hotkey : voice_base_hotkey;
+        std::string trimmed = hk;
+        trimmed.erase(std::remove_if(trimmed.begin(), trimmed.end(), [](unsigned char c) { return std::isspace(c); }), trimmed.end());
+        std::string low = trimmed;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low.empty() || low == "none" || low == "off") {
+            return L"点 ✓ 上屏 · Esc 取消";
+        }
+        return L"再按 " + Utf8ToWideLocal(trimmed) + L" 上屏 · Esc 取消";
+    }
+
+    void ShowVoiceInlineErrorOnUiThread(const std::wstring& badge, const std::wstring& msg, UINT auto_hide_ms = 2200) {
+        xingyu::ui::VoiceInlineState vw{};
+        vw.visible = true;
+        vw.is_error = true;
+        vw.track = voice_active_track;
+        vw.track_badge = badge;
+        vw.status_text = msg;
+        vw.subtitle_text = L"请检查语音设置或重试";
+        vw.hotkey_hint = L"Esc 关闭";
+        PresentVoiceInlineOnUiThread(vw);
+        if (HWND h = host_hwnd.load(std::memory_order_acquire)) {
+            SetTimer(h, kVoiceHudAutoHideTimerId, auto_hide_ms, nullptr);
+        }
+    }
+
     void CancelActiveVoiceOnUiThread(bool hide_hud = true) {
         voice_session_gen.fetch_add(1, std::memory_order_acq_rel);
         bool was_listening = voice_listening.exchange(false, std::memory_order_acq_rel);
         bool was_starting = voice_starting.exchange(false, std::memory_order_acq_rel);
+        voice_transcribing.store(false, std::memory_order_release);
         uint64_t cid = voice_active_capture_id;
         voice_active_capture_id = 0;
         voice_bound_is_remote = false;
+        voice_started_via_vk = 0;
+        voice_hotkey_down_tick = 0;
+        voice_bound_pid_atomic.store(0, std::memory_order_release);
+        voice_bound_sid_atomic.store(0, std::memory_order_release);
+        voice_bound_epoch_atomic.store(0, std::memory_order_release);
         if (was_listening || (was_starting && cid != 0)) {
             CancelVoiceCaptureAsync(cid);
         }
         HWND h = host_hwnd.load(std::memory_order_acquire);
-        if (h) KillTimer(h, kVoiceHudPollTimerId);
-        if (hide_hud && voice_hud_ready) {
-            voice_hud.Hide();
+        if (h) {
+            KillTimer(h, kVoiceHudPollTimerId);
+            KillTimer(h, kVoiceHudAutoHideTimerId);
         }
-        RefreshFloatingBarVoiceIndicatorOnUiThread();
-    }
-
-    void RefreshFloatingBarVoiceIndicatorOnUiThread() {
-        xingyu::ui::FloatingBarStatus bar{};
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            pending_bar_status.voice_listening = voice_listening.load(std::memory_order_acquire);
-            bar = pending_bar_status;
+        if (hide_hud) {
+            HideVoiceInlineOnUiThread();
+            FlushPendingVoiceHotkeyWarnOnUiThread();
         }
-        float_bar.UpdateStatus(bar);
     }
 
     static std::wstring Utf8ToWideLocal(const std::string& utf8) {
@@ -1507,38 +1701,115 @@ struct AppContext {
     }
 
     static bool ParseWinGlobalHotkey(const std::string& spec, UINT& out_mods, UINT& out_vk) {
+        // R403: Strict ParsedHotkey::parse_scoped parity — handles ⌃/⌥/⇧, trailing `++`, F01-F12, & all punctuation aliases,
+        // while rejecting Meta/Cmd/Win/⌘ and unknown/multiple primary tokens!
         out_mods = MOD_NOREPEAT;
         out_vk = 0;
-        std::string low;
-        for (char c : spec) {
-            if (!std::isspace(static_cast<unsigned char>(c))) {
-                low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        auto trim_ascii = [](std::string s) {
+            size_t b = 0;
+            while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+            size_t e = s.size();
+            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+            return s.substr(b, e - b);
+        };
+        auto ascii_lower = [](std::string s) {
+            for (char& c : s) {
+                unsigned char uc = static_cast<unsigned char>(c);
+                if (uc >= 'A' && uc <= 'Z') c = static_cast<char>(uc + ('a' - 'A'));
+            }
+            return s;
+        };
+        std::string trimmed = trim_ascii(spec);
+        std::string low_full = ascii_lower(trimmed);
+        if (trimmed.empty() || low_full == "none" || low_full == "off" || low_full == "disabled") {
+            return false;
+        }
+        std::string work = trimmed;
+        bool trailing_plus = false;
+        if (work == "+") {
+            trailing_plus = true;
+            work.clear();
+        } else if (work.size() >= 2 && work[work.size() - 1] == '+' && work[work.size() - 2] == '+') {
+            trailing_plus = true;
+            work.resize(work.size() - 2);
+        }
+        std::vector<std::string> tokens;
+        if (!work.empty()) {
+            size_t pos = 0;
+            while (pos <= work.size()) {
+                size_t next = work.find('+', pos);
+                std::string tok = trim_ascii(next == std::string::npos ? work.substr(pos) : work.substr(pos, next - pos));
+                if (tok.empty()) return false;
+                tokens.push_back(std::move(tok));
+                if (next == std::string::npos) break;
+                pos = next + 1;
             }
         }
-        if (low.empty() || low == "none" || low == "off") return false;
-        size_t pos = 0;
+        if (trailing_plus) tokens.push_back("+");
+        if (tokens.empty()) return false;
+
         std::string key_tok;
-        while (pos <= low.size()) {
-            size_t next = low.find('+', pos);
-            std::string tok = (next == std::string::npos) ? low.substr(pos) : low.substr(pos, next - pos);
-            if (tok == "ctrl" || tok == "control") out_mods |= MOD_CONTROL;
-            else if (tok == "alt") out_mods |= MOD_ALT;
-            else if (tok == "shift") out_mods |= MOD_SHIFT;
-            else if (!tok.empty()) key_tok = tok;
-            if (next == std::string::npos) break;
-            pos = next + 1;
+        for (const auto& raw_tok : tokens) {
+            std::string tok = ascii_lower(raw_tok);
+            if (tok == "ctrl" || tok == "control" || raw_tok == "\xE2\x8C\x83") {
+                out_mods |= MOD_CONTROL;
+            } else if (tok == "alt" || tok == "option" || tok == "opt" || raw_tok == "\xE2\x8C\xA5") {
+                out_mods |= MOD_ALT;
+            } else if (tok == "shift" || raw_tok == "\xE2\x87\xA7") {
+                out_mods |= MOD_SHIFT;
+            } else if (tok == "cmd" || tok == "command" || tok == "meta" || tok == "win" || tok == "super" || raw_tok == "\xE2\x8C\x98") {
+                return false;
+            } else {
+                if (!key_tok.empty()) return false;
+                key_tok = std::move(tok);
+            }
         }
+        if (key_tok.empty()) return false;
+
+        const bool has_ctrl = (out_mods & MOD_CONTROL) != 0;
+        const bool has_alt = (out_mods & MOD_ALT) != 0;
+        const bool has_shift = (out_mods & MOD_SHIFT) != 0;
+        const bool has_ctrl_or_alt = has_ctrl || has_alt;
+
         if (key_tok.size() == 1 && key_tok[0] >= 'a' && key_tok[0] <= 'z') {
             out_vk = static_cast<UINT>('A' + (key_tok[0] - 'a'));
-            return (out_mods & (MOD_CONTROL | MOD_ALT)) != 0;
+            return has_ctrl_or_alt;
         }
-        if (key_tok.size() >= 2 && key_tok[0] == 'f') {
-            int fn = std::atoi(key_tok.c_str() + 1);
-            if (fn >= 1 && fn <= 12) {
-                out_vk = static_cast<UINT>(VK_F1 + (fn - 1));
-                return true;
+        if (key_tok.size() == 1 && key_tok[0] >= '0' && key_tok[0] <= '9') {
+            out_vk = static_cast<UINT>('0' + (key_tok[0] - '0'));
+            return has_ctrl_or_alt;
+        }
+        if (key_tok.size() >= 2 && key_tok.size() <= 3 && key_tok[0] == 'f') {
+            bool all_digits = true;
+            for (size_t i = 1; i < key_tok.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(key_tok[i]))) { all_digits = false; break; }
+            }
+            if (all_digits) {
+                int fn = std::atoi(key_tok.c_str() + 1);
+                if (fn >= 1 && fn <= 12) {
+                    if (fn == 4 && has_alt && !has_ctrl && !has_shift) return false; // Block Alt+F4
+                    out_vk = static_cast<UINT>(VK_F1 + (fn - 1));
+                    return true;
+                }
             }
         }
+        if (key_tok == "space") { out_vk = VK_SPACE; return has_ctrl_or_alt; }
+        if (key_tok == "tab") {
+            if (has_alt && !has_ctrl && !has_shift) return false; // Block Alt+Tab
+            out_vk = VK_TAB;
+            return has_ctrl_or_alt;
+        }
+        if (key_tok == "'" || key_tok == "\"" || key_tok == "quote" || key_tok == "apostrophe") { out_vk = VK_OEM_7; return has_ctrl_or_alt; }
+        if (key_tok == ";" || key_tok == ":" || key_tok == "semicolon") { out_vk = VK_OEM_1; return has_ctrl_or_alt; }
+        if (key_tok == "," || key_tok == "<" || key_tok == "comma") { out_vk = VK_OEM_COMMA; return has_ctrl_or_alt; }
+        if (key_tok == "." || key_tok == ">" || key_tok == "period") { out_vk = VK_OEM_PERIOD; return has_ctrl_or_alt; }
+        if (key_tok == "/" || key_tok == "?" || key_tok == "slash") { out_vk = VK_OEM_2; return has_ctrl_or_alt; }
+        if (key_tok == "-" || key_tok == "_" || key_tok == "minus") { out_vk = VK_OEM_MINUS; return has_ctrl_or_alt; }
+        if (key_tok == "=" || key_tok == "+" || key_tok == "equal" || key_tok == "plus") { out_vk = VK_OEM_PLUS; return has_ctrl_or_alt; }
+        if (key_tok == "[" || key_tok == "{" || key_tok == "bracketleft") { out_vk = VK_OEM_4; return has_ctrl_or_alt; }
+        if (key_tok == "]" || key_tok == "}" || key_tok == "bracketright") { out_vk = VK_OEM_6; return has_ctrl_or_alt; }
+        if (key_tok == "\\" || key_tok == "|" || key_tok == "backslash") { out_vk = VK_OEM_5; return has_ctrl_or_alt; }
+        if (key_tok == "`" || key_tok == "~" || key_tok == "backquote" || key_tok == "grave") { out_vk = VK_OEM_3; return has_ctrl_or_alt; }
         return false;
     }
 
@@ -1548,29 +1819,97 @@ struct AppContext {
         const JsonValue* v = root.Get("voice");
         bool next_base = false, next_ai = false, next_relay = false;
         std::string next_bhk = "Ctrl+Alt+S", next_ahk = "Ctrl+Alt+V";
+        std::string next_trig = "toggle", next_var = "auto", next_ai_model = "ai_qwen3_1_7b_gguf";
         if (v && v->IsObject()) {
             if (auto* x = v->Get("base_enabled")) next_base = x->AsBool(false);
             if (auto* x = v->Get("ai_mixed_enabled")) next_ai = x->AsBool(false);
             if (auto* x = v->Get("lan_relay_enabled")) next_relay = x->AsBool(false);
             if (auto* x = v->Get("base_hotkey")) next_bhk = x->AsString("Ctrl+Alt+S");
             if (auto* x = v->Get("ai_hotkey")) next_ahk = x->AsString("Ctrl+Alt+V");
+            if (auto* x = v->Get("trigger_mode")) next_trig = x->AsString("toggle");
+            if (auto* x = v->Get("mandarin_variant")) next_var = x->AsString("auto");
+            if (auto* x = v->Get("ai_model_id")) next_ai_model = x->AsString("ai_qwen3_1_7b_gguf");
         }
+        // V13: Preserve previous valid hotkey registration if RegisterHotKey fails (occupied by another app)!
+        const UINT prev_base_mods = voice_base_mods, prev_base_vk = voice_base_vk;
+        const UINT prev_ai_mods = voice_ai_mods, prev_ai_vk = voice_ai_vk;
+        const std::string prev_base_spec = voice_base_hotkey;
+        const std::string prev_ai_spec = voice_ai_hotkey;
+
         voice_base_enabled = next_base;
         voice_ai_enabled = next_ai;
         voice_base_hotkey = next_bhk;
         voice_ai_hotkey = next_ahk;
+        voice_trigger_mode = (next_trig == "hold") ? "hold" : "toggle";
+        voice_ai_model_id = next_ai_model.empty() ? "ai_qwen3_1_7b_gguf" : next_ai_model;
+        std::string norm_persisted_var = (next_var == "zh_cn" || next_var == "zh_tw") ? next_var : "auto";
+        // R205: Only reset live HUD variant badge when persisted mandarin_variant actually changed (matching Rust R502)!
+        if (!voice_settings_synced_once || norm_persisted_var != voice_last_persisted_variant) {
+            voice_mandarin_variant = norm_persisted_var;
+            voice_last_persisted_variant = norm_persisted_var;
+            voice_settings_synced_once = true;
+        }
+        if (voice_preferred_track == "ai" && !voice_ai_enabled && voice_base_enabled) {
+            voice_preferred_track = "base";
+        } else if (voice_preferred_track == "base" && !voice_base_enabled && voice_ai_enabled) {
+            voice_preferred_track = "ai";
+        } else if (!voice_base_enabled && voice_ai_enabled) {
+            voice_preferred_track = "ai";
+        }
 
+        voice_base_vk = 0;
+        voice_base_mods = 0;
+        voice_ai_vk = 0;
+        voice_ai_mods = 0;
+        std::wstring failed_hk_msg;
         HWND h = host_hwnd.load(std::memory_order_acquire);
         if (h) {
             UnregisterHotKey(h, kVoiceBaseHotkeyId);
             UnregisterHotKey(h, kVoiceAiHotkeyId);
             UINT mods = 0, vk = 0;
             if (voice_base_enabled && ParseWinGlobalHotkey(voice_base_hotkey, mods, vk)) {
-                RegisterHotKey(h, kVoiceBaseHotkeyId, mods, vk);
+                if (RegisterHotKey(h, kVoiceBaseHotkeyId, mods, vk)) {
+                    voice_base_mods = mods;
+                    voice_base_vk = vk;
+                } else {
+                    if (prev_base_vk != 0 && RegisterHotKey(h, kVoiceBaseHotkeyId, prev_base_mods, prev_base_vk)) {
+                        voice_base_mods = prev_base_mods;
+                        voice_base_vk = prev_base_vk;
+                        voice_base_hotkey = prev_base_spec;
+                        failed_hk_msg = L"基础语音快捷键被系统或其他软件占用，已保留原绑定";
+                    } else {
+                        failed_hk_msg = L"基础语音快捷键被系统或其他软件占用，请在设置中更换";
+                    }
+                }
             }
             if (voice_ai_enabled && ParseWinGlobalHotkey(voice_ai_hotkey, mods, vk)) {
-                RegisterHotKey(h, kVoiceAiHotkeyId, mods, vk);
+                if (RegisterHotKey(h, kVoiceAiHotkeyId, mods, vk)) {
+                    voice_ai_mods = mods;
+                    voice_ai_vk = vk;
+                } else {
+                    if (prev_ai_vk != 0 && RegisterHotKey(h, kVoiceAiHotkeyId, prev_ai_mods, prev_ai_vk)) {
+                        voice_ai_mods = prev_ai_mods;
+                        voice_ai_vk = prev_ai_vk;
+                        voice_ai_hotkey = prev_ai_spec;
+                        failed_hk_msg = L"AI 语音快捷键被系统或其他软件占用，已保留原绑定";
+                    } else {
+                        failed_hk_msg = L"AI 语音快捷键被系统或其他软件占用，请在设置中更换";
+                    }
+                }
             }
+        }
+        if (!failed_hk_msg.empty()) {
+            if (!voice_listening.load(std::memory_order_acquire) &&
+                !voice_starting.load(std::memory_order_acquire) &&
+                !voice_transcribing.load(std::memory_order_acquire)) {
+                pending_voice_hk_warn.clear();
+                ShowVoiceInlineErrorOnUiThread(L"快捷键", failed_hk_msg, 3000);
+            } else {
+                // R207: Cache warning while active voice session is busy and display once session finishes!
+                pending_voice_hk_warn = failed_hk_msg;
+            }
+        } else {
+            pending_voice_hk_warn.clear();
         }
         // A11: If the currently recording voice track was disabled in settings, cancel recording immediately!
         if (voice_listening.load(std::memory_order_acquire) || voice_starting.load(std::memory_order_acquire)) {
@@ -1622,18 +1961,17 @@ struct AppContext {
         }
     }
 
-    void ToggleVoiceCaptureOnUiThread(const std::string& requested_track) {
+    void ToggleVoiceCaptureOnUiThread(const std::string& requested_track, UINT trigger_vk = 0) {
         if (!core || !ffi.voice_start_capture_json || !ffi.voice_stop_and_transcribe_json) return;
         if (voice_transcribing.load(std::memory_order_acquire) || voice_starting.load(std::memory_order_acquire)) return;
         HWND h = host_hwnd.load(std::memory_order_acquire);
-        if (!voice_hud_ready && h) {
-            voice_hud_ready = voice_hud.Create(GetModuleHandleW(nullptr));
-        }
 
         if (!voice_listening.load(std::memory_order_acquire)) {
             std::string track = requested_track;
             if (track.empty()) {
-                if (voice_ai_enabled) track = "ai";
+                if (voice_preferred_track == "ai" && voice_ai_enabled) track = "ai";
+                else if (voice_preferred_track == "base" && voice_base_enabled) track = "base";
+                else if (voice_ai_enabled) track = "ai";
                 else if (voice_base_enabled) track = "base";
                 else {
                     OpenStudioSettings();
@@ -1662,51 +2000,64 @@ struct AppContext {
                 ai_allowed_now = owner_ai_allowed;
             }
             if (!ai_allowed_now) {
-                if (voice_hud_ready) {
-                    xingyu::ui::VoiceHudView vw{};
-                    vw.visible = true;
-                    vw.is_error = true;
-                    vw.badge = L"安全";
-                    vw.text = L"敏感或密码输入框已禁用语音听写";
-                    voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-                    if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
-                }
+                ShowVoiceInlineErrorOnUiThread(L"安全", L"敏感或密码输入框已禁用语音听写", 2000);
                 return;
             }
             if (bound_conn == 0 || bound_pid == 0 || bound_sid == 0 || fg_pid != bound_pid) {
-                if (voice_hud_ready) {
-                    xingyu::ui::VoiceHudView vw{};
-                    vw.visible = true;
-                    vw.is_error = true;
-                    vw.badge = L"语音";
-                    vw.text = L"请先点击一个支持星语输入法的输入框后再听写";
-                    voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-                    if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
-                }
+                ShowVoiceInlineErrorOnUiThread(L"语音", L"请先点击一个支持星语输入法的输入框后再听写", 2000);
                 return;
             }
             uint64_t my_gen = voice_session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             voice_active_track = track;
+            voice_preferred_track = track;
+            // V16: Keep CandidateWindow's embedded mic default_track synced whenever a hotkey starts the other track!
+            if (has_last_render_settings && last_render_settings.voice_default_track != track) {
+                last_render_settings.voice_default_track = track;
+                cand_win.SetSettings(last_render_settings);
+            }
             voice_active_capture_id = 0;
+            voice_bound_ai_model_id = voice_ai_model_id;
+            voice_bound_trigger_mode = voice_trigger_mode;
             voice_bound_hwnd = fg;
             voice_bound_pid = bound_pid;
             voice_bound_session_id = bound_sid;
             voice_bound_epoch = bound_epoch;
+            voice_bound_pid_atomic.store(bound_pid, std::memory_order_release);
+            voice_bound_sid_atomic.store(bound_sid, std::memory_order_release);
+            voice_bound_epoch_atomic.store(bound_epoch, std::memory_order_release);
+            voice_started_via_vk = trigger_vk;
+            voice_hotkey_down_tick = trigger_vk ? GetTickCount64() : 0;
             voice_starting.store(true, std::memory_order_release);
-            if (voice_hud_ready) {
-                xingyu::ui::VoiceHudView vw{};
+            if (h) KillTimer(h, kVoiceHudAutoHideTimerId);
+            {
+                xingyu::ui::VoiceInlineState vw{};
                 vw.visible = true;
                 vw.processing = true;
-                vw.badge = (track == "ai") ? L"AI混输" : L"基础";
-                vw.text = L"正在打开麦克风…";
-                voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                vw.both_tracks_enabled = voice_base_enabled && voice_ai_enabled && !(voice_bound_trigger_mode == "hold" && trigger_vk != 0);
+                vw.track = track;
+                vw.track_badge = (track == "ai") ? L"AI·三语混输" : L"基础·单语";
+                vw.variant_badge = CurrentVoiceVariantBadge();
+                vw.status_text = L"正在打开麦克风…";
+                vw.subtitle_text = L"正在准备语音引擎…";
+                vw.hotkey_hint = L"Esc 取消";
+                // R202: Abort cleanly if inline voice card fails to render — NEVER open mic silently without visible UI!
+                if (!PresentVoiceInlineOnUiThread(vw)) {
+                    CancelActiveVoiceOnUiThread(true);
+                    return;
+                }
             }
-            // N20: Non-blocking dispatch onto persistent serial background worker!
+            // N20 + R402: Non-blocking dispatch carrying bound target & hold-key snapshot for pre-mic verification!
             VoiceCmd cmd{};
             cmd.kind = VoiceCmd::Kind::Start;
             cmd.gen = my_gen;
             cmd.track = track;
             cmd.host = h;
+            cmd.bound_hwnd = voice_bound_hwnd;
+            cmd.bound_pid = voice_bound_pid;
+            cmd.bound_sid = voice_bound_session_id;
+            cmd.bound_epoch = voice_bound_epoch;
+            cmd.trigger_vk = trigger_vk;
+            cmd.bound_is_hold = (voice_bound_trigger_mode == "hold");
             EnqueueVoiceCmd(std::move(cmd));
             return;
         }
@@ -1720,15 +2071,7 @@ struct AppContext {
         }
         if (!target_still_valid) {
             CancelActiveVoiceOnUiThread(true);
-            if (voice_hud_ready) {
-                xingyu::ui::VoiceHudView vw{};
-                vw.visible = true;
-                vw.is_error = true;
-                vw.badge = L"安全";
-                vw.text = L"焦点窗口或输入框已切换，已取消听写";
-                voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-                if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
-            }
+            ShowVoiceInlineErrorOnUiThread(L"安全", L"焦点窗口或输入框已切换，已取消听写", 2000);
             return;
         }
 
@@ -1736,17 +2079,28 @@ struct AppContext {
         uint64_t my_gen = voice_session_gen.load(std::memory_order_acquire);
         uint64_t my_cid = voice_active_capture_id;
         voice_active_capture_id = 0;
+        voice_started_via_vk = 0;
+        voice_hotkey_down_tick = 0;
         voice_listening.store(false, std::memory_order_release);
         voice_transcribing.store(true, std::memory_order_release);
-        RefreshFloatingBarVoiceIndicatorOnUiThread();
         if (h) KillTimer(h, kVoiceHudPollTimerId);
-        if (voice_hud_ready) {
-            xingyu::ui::VoiceHudView vw{};
+        {
+            xingyu::ui::VoiceInlineState vw{};
             vw.visible = true;
             vw.processing = true;
-            vw.badge = (voice_active_track == "ai") ? L"AI混输" : L"基础";
-            vw.text = voice_bound_is_remote ? L"正在上传至自定义语音 API 转写…" : L"正在离线识别转写…";
-            voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+            vw.both_tracks_enabled = false;
+            vw.track = voice_active_track;
+            vw.track_badge = (voice_active_track == "ai") ? L"AI·三语混输" : L"基础·单语";
+            vw.variant_badge = CurrentVoiceVariantBadge();
+            // V05: Truthful local vs remote processing copy!
+            vw.status_text = voice_bound_is_remote ? L"正在上传至自定义语音 API 转写…" : L"正在本地离线识别转写…";
+            vw.subtitle_text = voice_bound_is_remote ? L"正在请求外部自定义语音 API（非离线）" : L"100% 本地离线推理 · 零音频上传";
+            vw.hotkey_hint = L"Esc 中止";
+            if (!PresentVoiceInlineOnUiThread(vw)) {
+                if (my_cid != 0) CancelVoiceCaptureAsync(my_cid);
+                CancelActiveVoiceOnUiThread(true);
+                return;
+            }
         }
         VoiceCmd cmd{};
         cmd.kind = VoiceCmd::Kind::StopTranscribe;
@@ -1761,13 +2115,37 @@ struct AppContext {
     }
 
     void PollVoiceHudOnUiThread() {
-        if (!voice_hud_ready || !ffi.voice_poll_hud_json) return;
+        if (!ffi.voice_poll_hud_json) return;
+        // R302: Re-verify bound TSF owner, session/epoch & non-sensitive state on EVERY poll tick!
+        {
+            std::lock_guard<std::mutex> tx(tx_mu);
+            if (!IsBoundVoiceTargetValidLocked(
+                    voice_bound_hwnd, voice_bound_pid, voice_bound_session_id, voice_bound_epoch)) {
+                CancelActiveVoiceOnUiThread(true);
+                return;
+            }
+        }
+        // Cancel immediately on Esc while foreground still belongs to bound window
+        if (voice_bound_hwnd && GetForegroundWindow() == voice_bound_hwnd &&
+            (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+            CancelActiveVoiceOnUiThread(true);
+            return;
+        }
+        // Hold-to-talk release detection when started via global hotkey (R411: uses session-bound trigger_mode!)
+        if (voice_bound_trigger_mode == "hold" &&
+            voice_started_via_vk != 0 &&
+            voice_listening.load(std::memory_order_acquire) &&
+            (GetTickCount64() - voice_hotkey_down_tick) >= 180 &&
+            (GetAsyncKeyState(static_cast<int>(voice_started_via_vk)) & 0x8000) == 0) {
+            ToggleVoiceCaptureOnUiThread(voice_active_track);
+            return;
+        }
         char* js = ffi.voice_poll_hud_json();
         if (!js) return;
         JsonValue root;
         bool hit_limit = false;
         if (JsonParser(js).Parse(root) && root.IsObject()) {
-            xingyu::ui::VoiceHudView vw{};
+            xingyu::ui::VoiceInlineState vw{};
             std::string st = root.Get("state") ? root.Get("state")->AsString("idle") : "idle";
             if (st == "limit_reached") {
                 hit_limit = true;
@@ -1775,7 +2153,16 @@ struct AppContext {
             vw.visible = (st == "listening" || st == "processing" || st == "limit_reached");
             vw.listening = (st == "listening");
             vw.processing = (st == "processing" || st == "limit_reached");
-            if (auto* b = root.Get("lang_badge")) vw.badge = Utf8ToWideLocal(b->AsString("语音"));
+            // V06 + R411: Disable in-place track switching while hold-to-talk key is held!
+            vw.both_tracks_enabled = voice_base_enabled && voice_ai_enabled && !(voice_bound_trigger_mode == "hold" && voice_started_via_vk != 0);
+            vw.track = voice_active_track;
+            if (auto* b = root.Get("lang_badge")) vw.track_badge = Utf8ToWideLocal(b->AsString("语音"));
+            // V09: Prefer live in-session variant selection!
+            vw.variant_badge = CurrentVoiceVariantBadge();
+            // V05 + R211: Truthful local/model-aware vs remote copy while listening!
+            vw.status_text = CurrentVoiceListeningSubtitle();
+            vw.subtitle_text = vw.status_text;
+            vw.hotkey_hint = CurrentVoiceHotkeyHint(voice_active_track);
             if (auto* d = root.Get("duration_ms")) vw.duration_ms = static_cast<uint64_t>(std::max(0.0, d->AsNumber(0.0)));
             if (auto* arr = root.Get("bars")) {
                 if (auto* vec = std::get_if<JsonArray>(&arr->data)) {
@@ -1785,7 +2172,14 @@ struct AppContext {
                     }
                 }
             }
-            voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+            if (vw.visible) {
+                // R202: If inline card fails to render during active recording, cancel recording immediately!
+                if (!PresentVoiceInlineOnUiThread(vw)) {
+                    ffi.free_string(js);
+                    CancelActiveVoiceOnUiThread(true);
+                    return;
+                }
+            }
         }
         ffi.free_string(js);
         // B09: When 60s hard cap stops mic stream, immediately finish & transcribe instead of leaving voice_listening=true!
@@ -2337,7 +2731,6 @@ struct AppContext {
         if (auto* v = fb->Get("show_punct_btn")) cfg.show_punct_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_shape_btn")) cfg.show_shape_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_ai_badge_btn")) cfg.show_ai_badge_btn = v->AsBool(true);
-        if (auto* v = fb->Get("show_voice_btn")) cfg.show_voice_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_symbol_btn")) cfg.show_symbol_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_settings_btn")) cfg.show_settings_btn = v->AsBool(true);
         return cfg;
@@ -2387,6 +2780,11 @@ struct AppContext {
             }
         }
         if (has_rs) {
+            rs.voice_base_enabled = voice_base_enabled;
+            rs.voice_ai_enabled = voice_ai_enabled;
+            rs.voice_default_track = voice_preferred_track;
+            last_render_settings = rs;
+            has_last_render_settings = true;
             cand_win.SetSettings(rs);
         }
     }
@@ -2478,7 +2876,6 @@ struct AppContext {
                         shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id, active_owner_pid);
                         std::lock_guard<std::mutex> lk(state_mu);
                         is_demo = demo_mode;
-                        bar.voice_listening = voice_listening.load(std::memory_order_acquire);
                         pending_bar_status = bar;
                         pol = active_ui_policy;
                         ime_active = ime_active_for_bar;
@@ -2982,7 +3379,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (app->float_bar_ready) {
             app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
-            bar.voice_listening = app->voice_listening.load(std::memory_order_acquire);
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
@@ -3008,7 +3404,6 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (app->float_bar_ready) {
             app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
-            bar.voice_listening = app->voice_listening.load(std::memory_order_acquire);
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
@@ -3078,7 +3473,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == kVoiceHudAutoHideTimerId) {
             KillTimer(hwnd, kVoiceHudAutoHideTimerId);
-            app->voice_hud.Hide();
+            if (!app->voice_listening.load(std::memory_order_acquire) &&
+                !app->voice_starting.load(std::memory_order_acquire) &&
+                !app->voice_transcribing.load(std::memory_order_acquire)) {
+                app->HideVoiceInlineOnUiThread();
+                app->FlushPendingVoiceHotkeyWarnOnUiThread();
+            }
             return 0;
         }
         if (wp == kDisconnectGraceTimerId) {
@@ -3148,14 +3548,21 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_HOTKEY:
         if (wp == kVoiceBaseHotkeyId) {
-            app->ToggleVoiceCaptureOnUiThread("base");
+            app->ToggleVoiceCaptureOnUiThread("base", app->voice_base_vk);
             return 0;
         }
         if (wp == kVoiceAiHotkeyId) {
-            app->ToggleVoiceCaptureOnUiThread("ai");
+            app->ToggleVoiceCaptureOnUiThread("ai", app->voice_ai_vk);
+            return 0;
+        }
+        if (wp == kVoiceEscHotkeyId) {
+            app->CancelActiveVoiceOnUiThread(true);
             return 0;
         }
         break;
+    case WM_XINGYU_VOICE_CANCEL:
+        app->CancelActiveVoiceOnUiThread(true);
+        return 0;
     case WM_XINGYU_VOICE_STARTED: {
         AppContext::VoiceStartResult sr{};
         bool has_res = false;
@@ -3190,7 +3597,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->voice_bound_session_id,
                     app->voice_bound_epoch);
             }
-            if (!track_ok || !target_ok) {
+            // V07 + R411: If hold-to-talk key was already released while mic was initializing, abort cleanly!
+            bool hold_released_early = (app->voice_bound_trigger_mode == "hold" &&
+                app->voice_started_via_vk != 0 &&
+                (GetAsyncKeyState(static_cast<int>(app->voice_started_via_vk)) & 0x8000) == 0);
+            if (!track_ok || !target_ok || hold_released_early) {
                 // N01: Explicitly stop the just-opened capture_id BEFORE clearing voice_starting!
                 if (cid != 0) app->CancelVoiceCaptureAsync(cid);
                 app->voice_starting.store(false, std::memory_order_release);
@@ -3201,20 +3612,22 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->voice_bound_is_remote = is_rem;
             app->voice_listening.store(true, std::memory_order_release);
             app->voice_starting.store(false, std::memory_order_release);
-            app->RefreshFloatingBarVoiceIndicatorOnUiThread();
             KillTimer(hwnd, kVoiceHudAutoHideTimerId);
-            SetTimer(hwnd, kVoiceHudPollTimerId, 80, nullptr);
+            // R406: If poll timer cannot be created, cancel recording immediately (never lose target/release/cap checks)!
+            if (SetTimer(hwnd, kVoiceHudPollTimerId, 60, nullptr) == 0) {
+                app->CancelActiveVoiceOnUiThread(true);
+                return 0;
+            }
             app->PollVoiceHudOnUiThread();
         } else {
             app->voice_starting.store(false, std::memory_order_release);
-            if (app->voice_hud_ready) {
-                xingyu::ui::VoiceHudView vw{};
-                vw.visible = true;
-                vw.is_error = true;
-                vw.badge = L"语音";
-                vw.text = AppContext::Utf8ToWideLocal(err.empty() ? "启动麦克风失败" : err);
-                app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-                SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2400, nullptr);
+            if (sr.cancelled_silently) {
+                app->CancelActiveVoiceOnUiThread(true);
+            } else {
+                app->ShowVoiceInlineErrorOnUiThread(
+                    L"语音",
+                    AppContext::Utf8ToWideLocal(err.empty() ? "启动麦克风失败" : err),
+                    2400);
             }
         }
         return 0;
@@ -3236,10 +3649,17 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         // A02: Release voice_transcribing ONLY on UI thread after verifying generation & consuming this message!
         app->voice_transcribing.store(false, std::memory_order_release);
+        app->voice_bound_pid_atomic.store(0, std::memory_order_release);
+        app->voice_bound_sid_atomic.store(0, std::memory_order_release);
+        app->voice_bound_epoch_atomic.store(0, std::memory_order_release);
         if (dr.ok && !dr.text.empty()) {
-            app->voice_hud.Hide();
-            // A02: Strictly verify live TSF connection, foreground HWND/PID, exact message-bound session/epoch & non-sensitive!
+            app->HideVoiceInlineOnUiThread();
+            // A02 + V01: Strictly verify live TSF connection, foreground HWND/PID, exact message-bound session/epoch & non-sensitive!
+            // NEVER fall back to unbound SendInput when notify_hwnd is invalid or queue is full!
             bool still_same_target = false;
+            HWND notify_hwnd = nullptr;
+            bool queued_tsf_commit = false;
+            bool queue_full = false;
             {
                 std::lock_guard<std::mutex> tx(app->tx_mu);
                 still_same_target = app->IsBoundVoiceTargetValidLocked(
@@ -3247,26 +3667,96 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     dr.bound_pid,
                     dr.bound_sid,
                     dr.bound_epoch);
+                if (still_same_target &&
+                    app->active_owner_notify_hwnd &&
+                    IsWindow(app->active_owner_notify_hwnd)) {
+                    notify_hwnd = app->active_owner_notify_hwnd;
+                    // R201 + R304 + R305: Preserve & commit any active non-virtual preedit BEFORE voice text in exact order!
+                    // Require non-empty raw_input so empty special modes (Name/Radical prompts) NEVER commit instructional text;
+                    // prioritize ja_clauses -> ja_convert candidate text (F6-F10) -> raw_input (1:1 parity with macOS!).
+                    std::string preedit_commit;
+                    if (app->core && app->ffi.get_snapshot_json) {
+                        if (char* sjs = app->ffi.get_snapshot_json(app->core)) {
+                            JsonValue sroot;
+                            if (JsonParser(sjs).Parse(sroot) && sroot.IsObject()) {
+                                const JsonValue* sn = sroot.Get("snapshot");
+                                if (sn && sn->IsObject() &&
+                                    sn->Get("is_composing") &&
+                                    sn->Get("is_composing")->AsBool(false)) {
+                                    std::string raw_in = sn->Get("raw_input") ? sn->Get("raw_input")->AsString("") : "";
+                                    std::string badge = sn->Get("mode_badge") ? sn->Get("mode_badge")->AsString("") : "";
+                                    bool is_virtual = (raw_in.empty() || raw_in == "/ac" || raw_in.rfind("/ywz", 0) == 0 || badge == "\xE9\xA2\x9C");
+                                    if (!is_virtual) {
+                                        if (const JsonValue* jc = sn->Get("ja_clauses")) {
+                                            if (auto* arr = std::get_if<JsonArray>(&jc->data)) {
+                                                for (const auto& item : *arr) {
+                                                    preedit_commit += item.AsString("");
+                                                }
+                                            }
+                                        }
+                                        if (preedit_commit.empty()) {
+                                            if (const JsonValue* cands = sn->Get("candidates")) {
+                                                if (auto* carr = std::get_if<JsonArray>(&cands->data)) {
+                                                    if (!carr->empty() && (*carr)[0].IsObject()) {
+                                                        const JsonValue& first = (*carr)[0];
+                                                        std::string ckind = first.Get("kind") ? first.Get("kind")->AsString("") : "";
+                                                        std::string ctext = first.Get("text") ? first.Get("text")->AsString("") : "";
+                                                        if (ckind == "ja_convert" && !ctext.empty()) {
+                                                            preedit_commit = ctext;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (preedit_commit.empty()) {
+                                            preedit_commit = raw_in;
+                                        }
+                                    }
+                                }
+                            }
+                            app->ffi.free_string(sjs);
+                        }
+                    }
+                    const size_t needed_slots = preedit_commit.empty() ? 1u : 2u;
+                    if (app->pending_mouse_commits.size() + needed_slots <= 16) {
+                        if (app->core && app->ffi.clear_composition) {
+                            app->ffi.clear_composition(app->core);
+                        }
+                        if (!preedit_commit.empty()) {
+                            app->pending_mouse_commits.push_back({
+                                app->next_mouse_commit_seq++,
+                                dr.bound_sid,
+                                dr.bound_epoch,
+                                std::move(preedit_commit)
+                            });
+                        }
+                        app->pending_mouse_commits.push_back({
+                            app->next_mouse_commit_seq++,
+                            dr.bound_sid,
+                            dr.bound_epoch,
+                            dr.text
+                        });
+                        queued_tsf_commit = true;
+                    } else {
+                        queue_full = true;
+                    }
+                }
             }
-            if (still_same_target) {
-                AppContext::SendUnicodeTextToForeground(AppContext::Utf8ToWideLocal(dr.text));
-            } else if (app->voice_hud_ready) {
-                xingyu::ui::VoiceHudView vw{};
-                vw.visible = true;
-                vw.is_error = true;
-                vw.badge = L"安全";
-                vw.text = L"焦点窗口或输入框已切换，已取消上屏";
-                app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-                SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2200, nullptr);
+            if (queued_tsf_commit && notify_hwnd) {
+                PostMessageW(notify_hwnd, g_wm_drain_commit, dr.bound_sid, dr.bound_epoch);
+                app->RefreshFromCoreOnUiThread();
+                app->FlushPendingVoiceHotkeyWarnOnUiThread();
+            } else if (queue_full && notify_hwnd) {
+                PostMessageW(notify_hwnd, g_wm_drain_commit, dr.bound_sid, dr.bound_epoch);
+                app->ShowVoiceInlineErrorOnUiThread(L"语音", L"目标输入框待提交队列繁忙，已取消本次上屏，请重试", 2400);
+            } else {
+                app->ShowVoiceInlineErrorOnUiThread(L"安全", L"焦点窗口或输入框已切换，已取消上屏", 2200);
             }
-        } else if (app->voice_hud_ready) {
-            xingyu::ui::VoiceHudView vw{};
-            vw.visible = true;
-            vw.is_error = true;
-            vw.badge = L"语音";
-            vw.text = AppContext::Utf8ToWideLocal(dr.error.empty() ? "未识别到语音内容" : dr.error);
-            app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
-            SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2400, nullptr);
+        } else {
+            app->ShowVoiceInlineErrorOnUiThread(
+                L"语音",
+                AppContext::Utf8ToWideLocal(dr.error.empty() ? "未识别到语音内容" : dr.error),
+                2400);
         }
         return 0;
     }
@@ -3306,11 +3796,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kVoiceHudAutoHideTimerId);
         UnregisterHotKey(hwnd, kVoiceBaseHotkeyId);
         UnregisterHotKey(hwnd, kVoiceAiHotkeyId);
+        app->ArmVoiceEscHotkeyOnUiThread(false);
         if (app->ffi.voice_cancel_capture) app->ffi.voice_cancel_capture();
         if (app->core && app->ffi.voice_stop_lan_relay_json) {
             if (char* js = app->ffi.voice_stop_lan_relay_json(app->core)) app->ffi.free_string(js);
         }
-        app->voice_hud.Destroy();
+        app->cand_win.HideAll();
         if (app->tray_menu_hwnd) {
             DestroyWindow(app->tray_menu_hwnd);
             app->tray_menu_hwnd = nullptr;
@@ -3529,10 +4020,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return;
         }
         if (!app.core) return;
-        if (action == "voice") {
-            app.ToggleVoiceCaptureOnUiThread("");
-            return;
-        }
         if (action == "ai") {
             bool triggered = false;
             {
@@ -3610,6 +4097,67 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     app.cand_win.on_open_settings = [&]() {
         app.shared_state.BumpUiInteract();
         app.OpenStudioSettings();
+    };
+
+    app.cand_win.on_voice_start = [&](const std::string& track) {
+        app.shared_state.BumpUiInteract();
+        app.ToggleVoiceCaptureOnUiThread(track, 0);
+    };
+
+    app.cand_win.on_voice_cycle_track = [&]() {
+        app.shared_state.BumpUiInteract();
+        if (!app.voice_base_enabled || !app.voice_ai_enabled) return;
+        // V06 + R411: Do not discard/restart hold-to-talk audio without its key binding while holding the hotkey!
+        if (app.voice_bound_trigger_mode == "hold" && app.voice_started_via_vk != 0 &&
+            (app.voice_listening.load(std::memory_order_acquire) || app.voice_starting.load(std::memory_order_acquire))) {
+            return;
+        }
+        std::string next_track = (app.voice_preferred_track == "ai") ? "base" : "ai";
+        app.voice_preferred_track = next_track;
+        if (app.has_last_render_settings) {
+            app.last_render_settings.voice_default_track = next_track;
+            app.cand_win.SetSettings(app.last_render_settings);
+        }
+        if (app.voice_listening.load(std::memory_order_acquire) &&
+            !app.voice_transcribing.load(std::memory_order_acquire) &&
+            !app.voice_starting.load(std::memory_order_acquire)) {
+            app.CancelActiveVoiceOnUiThread(false);
+            app.ToggleVoiceCaptureOnUiThread(next_track, 0);
+        }
+    };
+
+    app.cand_win.on_voice_cycle_variant = [&]() {
+        app.shared_state.BumpUiInteract();
+        // R209: Disallow variant switching while transcription is already in-flight!
+        if (app.voice_transcribing.load(std::memory_order_acquire)) return;
+        std::string next_var = (app.voice_mandarin_variant == "auto")
+            ? "zh_cn"
+            : (app.voice_mandarin_variant == "zh_cn" ? "zh_tw" : "auto");
+        app.voice_mandarin_variant = next_var;
+        if (app.ffi.voice_set_variant_override_json) {
+            if (char* js = app.ffi.voice_set_variant_override_json(next_var.c_str())) {
+                app.ffi.free_string(js);
+            }
+        }
+        if (app.voice_listening.load(std::memory_order_acquire)) {
+            app.PollVoiceHudOnUiThread();
+        }
+    };
+
+    app.cand_win.on_voice_render_failed = [&]() {
+        app.CancelActiveVoiceOnUiThread(true);
+    };
+
+    app.cand_win.on_voice_commit = [&]() {
+        app.shared_state.BumpUiInteract();
+        if (app.voice_listening.load(std::memory_order_acquire)) {
+            app.ToggleVoiceCaptureOnUiThread(app.voice_active_track, 0);
+        }
+    };
+
+    app.cand_win.on_voice_cancel = [&]() {
+        app.shared_state.BumpUiInteract();
+        app.CancelActiveVoiceOnUiThread(true);
     };
 
     app.cand_win.on_scroll_page = [&](int dir) {
@@ -3898,6 +4446,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            // R501: Cancel any active voice/transcribing session immediately if focus moved to a different box or sensitive field!
+            if (app.voice_listening.load(std::memory_order_acquire) ||
+                app.voice_starting.load(std::memory_order_acquire) ||
+                app.voice_transcribing.load(std::memory_order_acquire)) {
+                bool still_same_voice = app.owner_ai_allowed &&
+                    client_pid == app.voice_bound_pid_atomic.load(std::memory_order_acquire) &&
+                    hdr.session_id == app.voice_bound_sid_atomic.load(std::memory_order_acquire) &&
+                    hdr.context_epoch == app.voice_bound_epoch_atomic.load(std::memory_order_acquire);
+                if (!still_same_voice) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                    }
+                }
+            }
             clear_grace_locked();
             {
                 std::lock_guard<std::mutex> lk(app.state_mu);
@@ -3949,6 +4511,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            // R501: Cancel any active voice/transcribing session immediately if focus moved to a different box or sensitive field!
+            if (app.voice_listening.load(std::memory_order_acquire) ||
+                app.voice_starting.load(std::memory_order_acquire) ||
+                app.voice_transcribing.load(std::memory_order_acquire)) {
+                bool still_same_voice = app.owner_ai_allowed &&
+                    client_pid == app.voice_bound_pid_atomic.load(std::memory_order_acquire) &&
+                    hdr.session_id == app.voice_bound_sid_atomic.load(std::memory_order_acquire) &&
+                    hdr.context_epoch == app.voice_bound_epoch_atomic.load(std::memory_order_acquire);
+                if (!still_same_voice) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(app.state_mu);
                 app.ime_active_for_bar = true;
@@ -3997,6 +4573,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            // R501: Cancel any active voice/transcribing session immediately if focus moved to a different box or sensitive field!
+            if (app.voice_listening.load(std::memory_order_acquire) ||
+                app.voice_starting.load(std::memory_order_acquire) ||
+                app.voice_transcribing.load(std::memory_order_acquire)) {
+                bool still_same_voice = app.owner_ai_allowed &&
+                    client_pid == app.voice_bound_pid_atomic.load(std::memory_order_acquire) &&
+                    hdr.session_id == app.voice_bound_sid_atomic.load(std::memory_order_acquire) &&
+                    hdr.context_epoch == app.voice_bound_epoch_atomic.load(std::memory_order_acquire);
+                if (!still_same_voice) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(app.state_mu);
                 app.ime_active_for_bar = true;
@@ -4567,6 +5157,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
             app.active_owner_epoch = hdr.context_epoch;
+            // R501: Cancel any active voice/transcribing session immediately if focus moved to a different box or sensitive field!
+            if (app.voice_listening.load(std::memory_order_acquire) ||
+                app.voice_starting.load(std::memory_order_acquire) ||
+                app.voice_transcribing.load(std::memory_order_acquire)) {
+                bool still_same_voice = app.owner_ai_allowed &&
+                    client_pid == app.voice_bound_pid_atomic.load(std::memory_order_acquire) &&
+                    hdr.session_id == app.voice_bound_sid_atomic.load(std::memory_order_acquire) &&
+                    hdr.context_epoch == app.voice_bound_epoch_atomic.load(std::memory_order_acquire);
+                if (!still_same_voice) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                        PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(app.state_mu);
                 app.ime_active_for_bar = true;
@@ -4612,7 +5216,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.pending_mouse_commits.clear();
                 }
                 if (type == xingyu::ipc::MsgType::FocusOut) {
-                    // FG02: Clear owner identity BEFORE publish_from_ffi_locked so SHM publishes owner_session_id=0!
+                    // FG02 + R501: Clear owner identity BEFORE publish_from_ffi_locked & cancel any active voice session!
+                    if (app.voice_listening.load(std::memory_order_acquire) ||
+                        app.voice_starting.load(std::memory_order_acquire) ||
+                        app.voice_transcribing.load(std::memory_order_acquire)) {
+                        if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                            PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                        }
+                    }
                     clear_grace_locked();
                     app.active_owner_conn_id = 0;
                     app.active_owner_pid = 0;
@@ -4621,13 +5232,21 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.active_owner_notify_hwnd = nullptr;
                     app.owner_ai_allowed = true;
                 } else {
-                    // W03 / FG07: Atomically advance active_owner_epoch and reset AI policy on higher-epoch CancelComposition
+                    // W03 / FG07 / R601: Atomically advance active_owner_epoch, update AI policy, and cancel any bound voice/transcribing session!
                     bool blocked = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) != 0;
                     if (hdr.context_epoch > prev_epoch) {
                         app.active_owner_epoch = hdr.context_epoch;
                         app.owner_ai_allowed = !blocked;
                     } else if (blocked) {
                         app.owner_ai_allowed = false;
+                    }
+                    if ((hdr.context_epoch > prev_epoch || blocked) &&
+                        (app.voice_listening.load(std::memory_order_acquire) ||
+                         app.voice_starting.load(std::memory_order_acquire) ||
+                         app.voice_transcribing.load(std::memory_order_acquire))) {
+                        if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                            PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                        }
                     }
                 }
                 if (app.core && app.ffi.get_snapshot_json) {
@@ -4861,6 +5480,79 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             bool is_configured_ai_key = is_press && ((packed_ai & (1ULL << 63)) != 0) &&
                 AppContext::NormalizeHotkeyKeycode(kp.keycode) == static_cast<int32_t>(static_cast<uint32_t>(packed_ai & 0xFFFFFFFFULL)) &&
                 (kp.mask & ((1 << 0) | (1 << 2) | (1 << 3))) == static_cast<int32_t>((packed_ai >> 32) & 0x7FFFFFFFULL);
+            // V02 + V03 + V18 + R413 + R501 + R506:
+            // - Restrict active voice key absorption strictly to the bound (pid, session_id, epoch) owner;
+            //   if a DIFFERENT TSF owner starts typing while an old voice/transcribing session is active, cancel the stale
+            //   voice session immediately without swallowing the new owner's keystrokes!
+            // - When ONLY a transient error card is visible over an active composition, dismiss it and ONLY absorb
+            //   candidate-selection/paging keys so normal typing letters/Backspace/Enter NEVER lose keystrokes!
+            const bool voice_busy = app.voice_listening.load(std::memory_order_acquire)
+                || app.voice_starting.load(std::memory_order_acquire)
+                || app.voice_transcribing.load(std::memory_order_acquire);
+            const bool voice_vis = app.voice_inline_visible.load(std::memory_order_acquire);
+            const bool same_voice_owner = (client_pid != 0 &&
+                client_pid == app.voice_bound_pid_atomic.load(std::memory_order_acquire) &&
+                hdr.session_id == app.voice_bound_sid_atomic.load(std::memory_order_acquire) &&
+                hdr.context_epoch == app.voice_bound_epoch_atomic.load(std::memory_order_acquire));
+            if (voice_busy && !same_voice_owner) {
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                }
+            } else if (is_press && kp.keycode == 0xFF1B && (voice_busy || voice_vis)) {
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                }
+                if (app.ffi.get_snapshot_json) {
+                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
+                        publish_from_ffi_locked(hdr, js, out, false, false, false);
+                        app.ffi.free_string(js);
+                    }
+                } else {
+                    fill_authentic_flags_locked(out);
+                }
+                out.handled = true;
+                out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                app.last_req_result = out;
+                return out;
+            } else if (is_press && voice_busy && same_voice_owner) {
+                if (app.ffi.get_snapshot_json) {
+                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
+                        publish_from_ffi_locked(hdr, js, out, false, false, false);
+                        app.ffi.free_string(js);
+                    }
+                } else {
+                    fill_authentic_flags_locked(out);
+                }
+                out.handled = true;
+                out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                app.last_req_result = out;
+                return out;
+            } else if (is_press && voice_vis && !voice_busy) {
+                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
+                    PostMessageW(h, WM_XINGYU_VOICE_CANCEL, 0, 0);
+                }
+                const bool no_ctrl_alt = (kp.mask & ((1 << 2) | (1 << 3))) == 0;
+                const int32_t k = kp.keycode;
+                // R506 + R603: Only absorb candidate selection/paging keys (NOT numpad 0xFFB0-0xFFB9 which are composition input!)
+                const bool is_cand_selection_key = no_ctrl_alt && (
+                    k == 0x20 ||
+                    (k >= '0' && k <= '9') ||
+                    k == '[' || k == ']' || k == ';' || k == '\'' ||
+                    k == ',' || k == '.' || k == '-' || k == '=' ||
+                    k == 0xFF55 || k == 0xFF56 || k == 0xFF52 || k == 0xFF54);
+                if (is_cand_selection_key && app.ffi.get_snapshot_json) {
+                    if (char* js = app.ffi.get_snapshot_json(app.core)) {
+                        publish_from_ffi_locked(hdr, js, out, false, false, false);
+                        app.ffi.free_string(js);
+                        if (out.is_composing) {
+                            out.handled = true;
+                            out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
+                            app.last_req_result = out;
+                            return out;
+                        }
+                    }
+                }
+            }
             if (is_configured_ai_key && !app.owner_ai_allowed) {
                 if (app.ffi.get_snapshot_json) {
                     if (char* js = app.ffi.get_snapshot_json(app.core)) {

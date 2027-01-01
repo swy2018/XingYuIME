@@ -3080,12 +3080,13 @@ async fn voice_start_capture(
     tauri::async_runtime::spawn_blocking(move || {
         // N02 + N04 + R302: Fail closed on disk reload error, read latest authoritative voice + AI snapshot,
         // and verify expected model ID & full normalized API URL BEFORE opening microphone!
-        let (voice_cfg, ai_cfg) =
+        let (voice_cfg, ai_cfg, snap_variant_gen) =
             xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
                 let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
                 c.reload_from_disk_in_lock(false)
                     .map_err(|e| format!("读取最新语音配置失败，已拒绝启动试音: {e}"))?;
-                Ok((c.settings.voice.clone(), c.settings.ai.clone()))
+                let vgen = xingyu_core::voice_asr::voice_variant_settings_gen();
+                Ok((c.settings.voice.clone(), c.settings.ai.clone(), vgen))
             })?;
         let t = xingyu_core::voice_asr::VoiceTrack::parse(&track);
         if t == xingyu_core::voice_asr::VoiceTrack::Ai {
@@ -3120,6 +3121,7 @@ async fn voice_start_capture(
             allow_preempt_other_owner: false,
             closed_flag: None,
             ai_settings: &ai_cfg,
+            variant_settings_gen: Some(snap_variant_gen),
         };
         xingyu_core::voice_asr::start_voice_capture_checked(
             opts,
