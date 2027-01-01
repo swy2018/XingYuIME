@@ -1,10 +1,11 @@
-/* 星语输入法 · XingYu IME — Next-Gen Pure-Rust Multilingual AI Interactive Script
-   Copyright (c) 2026 Wanyan Su · Apache-2.0 */
+/* 星语输入法 · XingYu IME v1.4.0 — Pure-Rust Independent Engine Interactive Script
+   Copyright (c) 2026 Wanyan Su (Su Wanyan Software Studio) · Apache-2.0 */
 
 const REPO = 'swy2018/XingYuIME';
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
 const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 const LANGS = ['zh', 'en', 'ja'];
 const LANG_ATTR = { zh: 'zh-CN', en: 'en', ja: 'ja' };
@@ -17,7 +18,12 @@ const THEME_LABEL = {
   auto: ['自动', 'Auto', '自動'],
 };
 
-/* Verified Zero-Leakage Paired Benchmarks across CN, JP, EN, & Local Self-Evolution (100% Offline) */
+const MIC_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="1.75" width="5" height="7.5" rx="2.5"/><path d="M3.25 7.5a4.75 4.75 0 0 0 9.5 0M8 12.25v2.25M5.75 14.5h4.5"/></svg>';
+const WAVE_HEIGHTS = [10, 18, 24, 15, 22, 12, 26, 17, 21, 13, 19, 11];
+const waveBarsHtml = (color) =>
+  `<span class="v-wave-bars" aria-hidden="true">${WAVE_HEIGHTS.map((h) => `<i style="height:${h}px${color ? `;background:${color}` : ''}"></i>`).join('')}</span>`;
+
+/* Verified Zero-Leakage Paired Benchmarks across CN, JP, EN & Self-Evolution (100% Offline) */
 const BENCH_DATASETS = {
   desktop: {
     kpis: [
@@ -124,7 +130,7 @@ const BENCH_DATASETS = {
     expandable: false,
     rows: [
       { name: ['真实手滑 / 漏字 / 邻键错拼纠错', 'Real Mobile Typo Autocorrect', '実打鍵タイプミス補正'], n: 'n = 128', xy: 99.2, base: 96.1, delta: '+3.1%', pos: true, cacc: '127/128 vs 123/128' },
-      { name: ['缩略词自动补全与大小写 (dont→don\'t)', 'Contractions & Proper Casing', '短縮形・大文字自動補正'], n: 'n = 39', xy: 100.0, base: 87.2, delta: '+12.8%', pos: true, cacc: '39/39 vs 34/39' },
+      { name: ["缩略词自动补全与大小写 (dont→don't)", 'Contractions & Proper Casing', '短縮形・大文字自動補正'], n: 'n = 39', xy: 100.0, base: 87.2, delta: '+12.8%', pos: true, cacc: '39/39 vs 34/39' },
       { name: ['有效常用词与技术品牌零误改', 'Zero False-Positive Valid Words', '有効語・技術ブランド保護'], n: 'n = 122', xy: 100.0, base: 97.5, delta: '0 误改', pos: true, cacc: '语境次词 Top-3: 100%' },
     ],
   },
@@ -156,34 +162,66 @@ const BENCH_DATASETS = {
 };
 
 const SKINS = [
-  { id: 'porcelain_slate_light', name: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'], tagline: ['品牌蓝白 · 侧边强调条', 'Brand blue & white · accent bar', 'ブランド青白・縦バー'], bg: '#F8FBFF', border: '#C9D9F2', text: '#162235', label: '#5B6E8C', hBg: '#E6F0FF', hText: '#0F3D8A', accent: '#1A56DB', radius: 10, style: 'bar', dark: false },
-  { id: 'cloud_mist_light', name: ['雾霭纯白', 'Cloud Mist', 'クラウドホワイト'], tagline: ['净白清爽 · 柔和胶囊', 'Crisp white pill', '純白ピル'], bg: '#FFFFFF', border: '#E2E8F0', text: '#111827', label: '#64748B', hBg: '#EFF6FF', hText: '#0F172A', accent: '#0369A1', radius: 11, style: 'pill', dark: false },
-  { id: 'minimal_line', name: ['极简素线', 'Minimal Line', 'ミニマルライン'], tagline: ['无重框 · 下划线高亮', 'Clean underline highlight', '極簡下線'], bg: '#FCFCFD', border: '#E5E7EB', text: '#1F2937', label: '#6B7280', hBg: 'transparent', hText: '#111827', accent: '#1A56DB', radius: 6, style: 'underline', dark: false },
-  { id: 'classic_block', name: ['经典方正', 'Classic Block', 'クラシック'], tagline: ['传统精悍 · 反色方块', 'Solid inverse block', '反転ブロック'], bg: '#FFFFFF', border: '#B8C4D4', text: '#1E293B', label: '#475569', hBg: '#1A56DB', hText: '#FFFFFF', accent: '#1A56DB', radius: 4, style: 'pill', dark: false },
-  { id: 'matcha_forest', name: ['竹影森绿', 'Matcha Forest', '竹影グリーン'], tagline: ['温润青绿 · 墨绿竖条', 'Calm botanical green', '森林グリーン'], bg: '#F7FBF7', border: '#C5DEC7', text: '#1B3B2B', label: '#4F7560', hBg: '#DFF0E4', hText: '#11422A', accent: '#15803D', radius: 10, style: 'bar', dark: false },
-  { id: 'retro_ink_paper', name: ['宣纸朱印', 'Ink Paper', '和紙朱印'], tagline: ['温润古纸 · 朱红描边', 'Ivory & vermilion', '和紙・朱印'], bg: '#FAF5EA', border: '#D9C7A7', text: '#261F19', label: '#786652', hBg: '#F5E8D5', hText: '#8F2618', accent: '#B83B2A', radius: 6, style: 'bar', dark: false },
-  { id: 'sakura_blossom', name: ['樱落粉黛', 'Sakura Blossom', '桜ブロッサム'], tagline: ['樱粉柔光 · 实心胶囊', 'Soft sakura pill', '桜ピンク'], bg: '#FFF5F9', border: '#F5C6D8', text: '#3F1F2D', label: '#9B627A', hBg: '#BE185D', hText: '#FFFFFF', accent: '#BE185D', radius: 13, style: 'pill', dark: false },
-  { id: 'sunset_amber', name: ['落日琥珀', 'Sunset Amber', '夕陽アンバー'], tagline: ['暖杏底色 · 焦糖琥珀', 'Warm apricot amber', '暖杏アンバー'], bg: '#FFF8EE', border: '#F2CCA0', text: '#3B1F10', label: '#9A6140', hBg: '#C2410C', hText: '#FFFFFF', accent: '#C2410C', radius: 12, style: 'pill', dark: false },
-  { id: 'aurora_mist', name: ['极光流霞', 'Aurora Mist', 'オーロラミスト'], tagline: ['星海深靛 · 柔和胶囊', 'Indigo night pill', '星海インディゴ'], bg: '#181E3B', border: '#3E4A7A', text: '#E6ECFF', label: '#9BA9D4', hBg: '#4F46E5', hText: '#FFFFFF', accent: '#818CF8', radius: 13, style: 'pill', dark: true },
-  { id: 'porcelain_slate_dark', name: ['星夜深蓝', 'Starlight Dark', '星夜ネイビー'], tagline: ['深海藏青 · 低眩光', 'Low-glare deep navy', '深海ネイビー'], bg: '#142035', border: '#2A3D5E', text: '#E5ECF6', label: '#8CA0C0', hBg: '#1F3559', hText: '#FFFFFF', accent: '#60A5FA', radius: 10, style: 'bar', dark: true },
-  { id: 'obsidian_ink_dark', name: ['墨曜极黑', 'Obsidian Ink', '黒曜インク'], tagline: ['暗夜纯黑 · 琥珀金', 'Obsidian & amber', '純黒ゴールド'], bg: '#14161B', border: '#2A2E38', text: '#F3F4F6', label: '#9CA3AF', hBg: '#232833', hText: '#FACC15', accent: '#F59E0B', radius: 10, style: 'bar', dark: true },
-  { id: 'cyber_neon', name: ['赛博夜霓', 'Cyber Cyan', 'サイバーシアン'], tagline: ['深空暗底 · 霓虹青框', 'Deep space cyan', 'ディープシアン'], bg: '#0C111E', border: '#1E3A5F', text: '#E2E8F0', label: '#7DD3FC', hBg: '#10283D', hText: '#67E8F9', accent: '#22D3EE', radius: 8, style: 'pill', dark: true },
-  { id: 'high_contrast', name: ['高对比护眼', 'High Contrast', 'ハイコントラスト'], tagline: ['WCAG AAA 级反差', 'WCAG AAA contrast', 'WCAG AAA 準拠'], bg: '#000000', border: '#FFFFFF', text: '#FFFFFF', label: '#E2E8F0', hBg: '#FDE047', hText: '#000000', accent: '#FDE047', radius: 6, style: 'pill', dark: true },
+  { id: 'porcelain_slate_light', name: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'], tagline: ['品牌蓝白 · 侧边强调条', 'Brand blue & white · accent bar', 'ブランド青白・縦バー'], bg: '#F8FBFF', border: '#C9D9F2', text: '#162235', label: '#5B6E8C', hBg: '#E6F0FF', hText: '#0F3D8A', accent: '#1A56DB', radius: 12, style: 'bar', dark: false },
+  { id: 'cloud_mist_light', name: ['雾霭纯白', 'Cloud Mist', 'クラウドホワイト'], tagline: ['净白清爽 · 柔和胶囊', 'Crisp white pill', '純白ピル'], bg: '#FFFFFF', border: '#E2E8F0', text: '#111827', label: '#64748B', hBg: '#EFF6FF', hText: '#0F172A', accent: '#0369A1', radius: 12, style: 'pill', dark: false },
+  { id: 'minimal_line', name: ['极简素线', 'Minimal Line', 'ミニマルライン'], tagline: ['无重框 · 下划线高亮', 'Clean underline highlight', '極簡下線'], bg: '#FCFCFD', border: '#E5E7EB', text: '#1F2937', label: '#6B7280', hBg: 'transparent', hText: '#111827', accent: '#1A56DB', radius: 8, style: 'underline', dark: false },
+  { id: 'classic_block', name: ['经典方正', 'Classic Block', 'クラシック'], tagline: ['传统精悍 · 反色方块', 'Solid inverse block', '反転ブロック'], bg: '#FFFFFF', border: '#B8C4D4', text: '#1E293B', label: '#475569', hBg: '#1A56DB', hText: '#FFFFFF', accent: '#1A56DB', radius: 6, style: 'pill', dark: false },
+  { id: 'matcha_forest', name: ['竹影森绿', 'Matcha Forest', '竹影グリーン'], tagline: ['温润青绿 · 墨绿竖条', 'Calm botanical green', '森林グリーン'], bg: '#F7FBF7', border: '#C5DEC7', text: '#1B3B2B', label: '#4F7560', hBg: '#DFF0E4', hText: '#11422A', accent: '#15803D', radius: 12, style: 'bar', dark: false },
+  { id: 'retro_ink_paper', name: ['宣纸朱印', 'Ink Paper', '和紙朱印'], tagline: ['温润古纸 · 朱红描边', 'Ivory & vermilion', '和紙・朱印'], bg: '#FAF5EA', border: '#D9C7A7', text: '#261F19', label: '#786652', hBg: '#F5E8D5', hText: '#8F2618', accent: '#B83B2A', radius: 8, style: 'bar', dark: false },
+  { id: 'sakura_blossom', name: ['樱落粉黛', 'Sakura Blossom', '桜ブロッサム'], tagline: ['樱粉柔光 · 实心胶囊', 'Soft sakura pill', '桜ピンク'], bg: '#FFF5F9', border: '#F5C6D8', text: '#3F1F2D', label: '#9B627A', hBg: '#BE185D', hText: '#FFFFFF', accent: '#BE185D', radius: 14, style: 'pill', dark: false },
+  { id: 'sunset_amber', name: ['落日琥珀', 'Sunset Amber', '夕陽アンバー'], tagline: ['暖杏底色 · 焦糖琥珀', 'Warm apricot amber', '暖杏アンバー'], bg: '#FFF8EE', border: '#F2CCA0', text: '#3B1F10', label: '#9A6140', hBg: '#C2410C', hText: '#FFFFFF', accent: '#C2410C', radius: 13, style: 'pill', dark: false },
+  { id: 'aurora_mist', name: ['极光流霞', 'Aurora Mist', 'オーロラミスト'], tagline: ['星海深靛 · 柔和胶囊', 'Indigo night pill', '星海インディゴ'], bg: '#181E3B', border: '#3E4A7A', text: '#E6ECFF', label: '#9BA9D4', hBg: '#4F46E5', hText: '#FFFFFF', accent: '#818CF8', radius: 14, style: 'pill', dark: true },
+  { id: 'porcelain_slate_dark', name: ['星夜深蓝', 'Starlight Dark', '星夜ネイビー'], tagline: ['深海藏青 · 低眩光', 'Low-glare deep navy', '深海ネイビー'], bg: '#142035', border: '#2A3D5E', text: '#E5ECF6', label: '#8CA0C0', hBg: '#1F3559', hText: '#FFFFFF', accent: '#60A5FA', radius: 12, style: 'bar', dark: true },
+  { id: 'obsidian_ink_dark', name: ['墨曜极黑', 'Obsidian Ink', '黒曜インク'], tagline: ['暗夜纯黑 · 琥珀金', 'Obsidian & amber', '純黒ゴールド'], bg: '#14161B', border: '#2A2E38', text: '#F3F4F6', label: '#9CA3AF', hBg: '#232833', hText: '#FACC15', accent: '#F59E0B', radius: 12, style: 'bar', dark: true },
+  { id: 'cyber_neon', name: ['赛博夜霓', 'Cyber Cyan', 'サイバーシアン'], tagline: ['深空暗底 · 霓虹青框', 'Deep space cyan', 'ディープシアン'], bg: '#0C111E', border: '#1E3A5F', text: '#E2E8F0', label: '#7DD3FC', hBg: '#10283D', hText: '#67E8F9', accent: '#22D3EE', radius: 10, style: 'pill', dark: true },
+  { id: 'high_contrast', name: ['高对比护眼', 'High Contrast', 'ハイコントラスト'], tagline: ['WCAG AAA 级反差', 'WCAG AAA contrast', 'WCAG AAA 準拠'], bg: '#000000', border: '#FFFFFF', text: '#FFFFFF', label: '#E2E8F0', hBg: '#FDE047', hText: '#000000', accent: '#FDE047', radius: 8, style: 'pill', dark: true },
 ];
 
-/* 100% Universal Everyday Multilingual Scenarios */
+/* 8 Universal Everyday Scenarios (AI Trilingual FIRST, Inline Voice SECOND) */
 const SCENARIOS = {
+  ai: {
+    mode: 'AI',
+    editor: ['三语混输：', 'Trilingual AI: ', '日中英混在：'],
+    inline: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
+    preedit: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
+    fullpy: '[按需离线本机 AI · 同句中/英/日直出 · 127.0.0.1 隔离]',
+    cands: [
+      { text: '今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした', comment: 'AI 三语优选' },
+      { text: '今天的 demo 已经发给 Tokyo team 了，お疲れ様', comment: '' },
+    ],
+    hint: [
+      '支持在设置中心一键下载并部署 7 款 0.8B–9B 开源本机离线 AI（免装 Ollama/Python，按显存自动推荐并开启 GPU 加速），默认关闭，按下 Tab 才显式触发。',
+      '1-click deploy 7 Apache-2.0 local AI models (0.8B–9B, zero Ollama/Python, GPU-accelerated) inside Settings; stays off until you explicitly press Tab.',
+      '設定画面から 7 種の本機 AI（0.8B〜9B・Ollama不要・GPU加速）をワンクリック導入。初期オフで、Tab 押下時のみローカル実行されます。',
+    ],
+  },
+  voice: {
+    mode: '语音',
+    kind: 'voice_inline',
+    editor: ['语音实时转写：', 'Live offline dictation: ', 'オフライン音声入力：'],
+    inline: '明天的 sprint review 改到下午三点，よろしくお願いします。',
+    preedit: 'AI 语音 · 自动简繁',
+    fullpy: 'Qwen3-ASR 1.7B · 本地离线 · 中/英/日 + 22 方言 · Ctrl+Alt+V',
+    cands: [
+      { text: '明天的 sprint review 改到下午三点，よろしくお願いします。', comment: '离线实测 180 ms' },
+    ],
+    hint: [
+      'v1.4.0 原位内嵌语音交互：桌面端点击候选框内置单色麦克风或按自由全局快捷键，候选框平滑变形为听写卡；移动端（点击右上「移动键盘」预览）从底部原生角标展开方案 B 内嵌语音面板，零悬浮胶囊。',
+      'v1.4.0 inline voice UX: Desktop transforms the candidate box in-place via the inline mic button or your custom global hotkey; switch to Mobile Keyboard above to inspect Option B embedded dictation with zero floating capsule.',
+      'v1.4.0 インライン音声 UI：PC は候補窓がそのまま音声カードに変形、上部の「モバイル」切替でフローティング不要の埋込パネルを体験できます。',
+    ],
+  },
   quanpin: {
     mode: '全',
     editor: ['下班以后，', 'After work today, ', '仕事が終わったら、'],
     inline: 'jintianxwuqukandianying',
     preedit: "jin'tian'x'wu'qu'kan'dian'ying",
-    fullpy: '[全拼整句 · INT8 神经重排]',
-    cands: [{ text: '今天下午去看电影', comment: '' }, { text: '今天下午去看', comment: '' }, { text: '今天下午', comment: '' }, { text: '今天', comment: '' }, { text: '今', comment: '' }],
+    fullpy: '[全拼整句 · 11.17 MB INT8 双向神经重排]',
+    cands: [{ text: '今天下午去看电影', comment: '' }, { text: '今天下午去看', comment: '' }, { text: '今天下午', comment: '' }, { text: '今天', comment: '' }],
     hint: [
-      '全拼默认开箱即用，44 万+ 词库叠加 11.17 MB 纯 Rust INT8 双向神经重排，长短句首选直出。',
-      'Out-of-the-box Quanpin unites 440k+ entries with our 11.17 MB pure-Rust INT8 bidirectional neural reranker.',
-      '標準全拼は 44 万語辞書と 11.17 MB 純 Rust INT8 神経再順位を統合し、長文も先頭候補から一発変換します。',
+      '全拼默认开箱即用，44 万+ 开源词库叠加 11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器，长短句首选直出。',
+      'Out-of-the-box Quanpin unites 440k+ entries with our 11.17 MB pure-Rust INT8 bidirectional SwiGLU neural reranker.',
+      '標準全拼は 44 万語辞書と 11.17 MB 純 Rust INT8 双方向神経再順位を統合し、長文も先頭候補から一発変換します。',
     ],
   },
   japanese: {
@@ -198,9 +236,9 @@ const SCENARIOS = {
     cands: [{ text: '今日は', comment: '文節 1' }, { text: 'きょうは', comment: 'F6 ひら' }, { text: 'キョウハ', comment: 'F7 カタ' }, { text: 'kyouha', comment: 'F10 半英' }],
     mobCands: [{ text: '今日はいい天気ですね' }, { text: '今日はいい天気' }, { text: 'きょうはいい天気' }],
     hint: [
-      '72.8 万词形态学 + 2672×2672 品词矩阵：桌面端按空格进入文节切分（Shift+←/→ 伸缩、F6–F10 转假名/罗马字）；移动端切换到「移动键盘」即可预览原生 12 键フリック！',
-      '728k morphological entries + 2672×2672 POS matrix: Space enters Desktop Bunsetsu resizing (Shift+Left/Right, F6–F10); toggle Mobile Keyboard above to preview authentic 12-Key Kana Flick!',
-      '72.8 万語形態素＋品詞連接行列。PC では文節変換・Shift+←/→ 伸縮・F6〜F10、上部の「モバイル」切替で本格 12キー・フリック入力をプレビューできます。',
+      '72.8 万词形态学 + 2672×2672 品词矩阵：桌面端按空格进入文节切分（Shift+←/→ 伸缩、F6–F10 转假名）；切换到「移动键盘」即可预览原生 12 键フリック。',
+      '728k morphological entries + 2672×2672 POS matrix: Space enters Desktop Bunsetsu resizing (Shift+Left/Right, F6–F10); toggle Mobile Keyboard above to preview 12-Key Kana Flick.',
+      '72.8 万語形態素＋品詞連接行列。PC では文節変換・Shift+←/→ 伸縮・F6〜F10、「モバイル」切替で本格 12キー・フリック入力をプレビューできます。',
     ],
   },
   english: {
@@ -209,12 +247,12 @@ const SCENARIOS = {
     editor: ['Project update: ', 'Project update: ', 'プロジェクト連絡：'],
     inline: 'tommorow',
     preedit: 'tommorow',
-    fullpy: '[移动端 12 万词三栏纠错 · 99.2% · 桌面保持直通]',
+    fullpy: '[移动端 12 万词三栏纠错 · 99.2% · 桌面保持纯直通]',
     cands: [{ text: '"tommorow"', comment: '原文' }, { text: 'tomorrow', comment: '智能纠错' }, { text: "tomorrow's", comment: '补全' }],
     hint: [
-      '专为 Android / iOS 打造的 12 万词三栏英语引擎（桌面英文维持纯直通）：QWERTY 物理距离加权纠错 99.2%、缩略词 100%、空格纠错后按退格立刻还原原文。',
-      '120k Mobile English engine on Android & iOS (desktop stays pure passthrough): 99.2% QWERTY-proximity autocorrect, 100% contractions, instant Backspace undo, and idle context prediction.',
-      'Android / iOS 専用の 12 万語英語 3 枠エンジン（PC 英数は完全スルー）：QWERTY 近接補正 99.2%、短縮形 100%、スペース確定直後のバックスペース即戻しに対応。',
+      '专为 Android / iOS 打造的 12 万词三栏英语引擎（桌面英文维持纯直通）：QWERTY 物理距离加权纠错 99.2%、缩略词 100%、空格纠错后按退格立刻还原。',
+      '120k Mobile English engine on Android & iOS (desktop stays pure passthrough): 99.2% QWERTY autocorrect, 100% contractions, and instant Backspace undo.',
+      'Android / iOS 専用の 12 万語英語 3 枠エンジン（PC 英数は完全スルー）：QWERTY 近接補正 99.2%、短縮形 100%、バックスペース即戻しに対応。',
     ],
   },
   shuangpin: {
@@ -223,7 +261,7 @@ const SCENARIOS = {
     inline: 'jktktqhh',
     preedit: "jk'tk'tq'h'h",
     fullpy: "[jin'tian'tian'qi'hen'hao]",
-    cands: [{ text: '今天天气很好', comment: '' }, { text: '今天天气', comment: '' }, { text: '今天', comment: '' }, { text: '惊叹', comment: '' }, { text: '金坛', comment: '' }],
+    cands: [{ text: '今天天气很好', comment: '' }, { text: '今天天气', comment: '' }, { text: '今天', comment: '' }, { text: '惊叹', comment: '' }],
     hint: [
       '内置小鹤、自然码、微软、智能 ABC、紫光、拼音加加、国标等全部 8 套主流双拼，末字仅打首字母也能直接补全整句。',
       'All 8 major Shuangpin layouts built in, with trailing-initial sentence completion across every scheme.',
@@ -235,10 +273,10 @@ const SCENARIOS = {
     editor: ['技术文档与联络：', 'Docs & contact: ', '資料と連絡先：'],
     inline: 'alex2026',
     preedit: 'alex2026',
-    fullpy: '[小键盘数字与网址邮箱模式]',
-    cands: [{ text: 'alex2026', comment: '' }, { text: 'alex2026@example.com', comment: '邮箱补全' }, { text: 'alex2026@gmail.com', comment: '邮箱补全' }, { text: 'https://example.org', comment: '网址不入库' }],
+    fullpy: '[小键盘数字与网址邮箱模式 · 不写入学习库]',
+    cands: [{ text: 'alex2026', comment: '' }, { text: 'alex2026@example.com', comment: '邮箱补全' }, { text: 'alex2026@gmail.com', comment: '邮箱补全' }, { text: 'https://example.org', comment: '网址直通' }],
     hint: [
-      '主键盘与右侧小键盘数字标点均可无缝进入输入框触发网址与邮箱补全，且自动屏蔽入库，绝不写入本地学习词频。',
+      '主键盘与右侧小键盘数字标点均可无缝进入输入框触发网址与邮箱补全，并自动拦截入库，绝不写入本地个人词频。',
       'Both main keyboard and numpad digits enter URL/email completion seamlessly while staying strictly excluded from local learning.',
       'メインキーとテンキーの数字・記号がそのままメール/URL 補完へ連動し、学習辞書へは一切保存されません。',
     ],
@@ -248,28 +286,12 @@ const SCENARIOS = {
     editor: ['正体与拆字示例：', 'Traditional & radicals: ', '台湾正体・部首逆引き：'],
     inline: 'Uhuohuo',
     preedit: "Uhuo'huo",
-    fullpy: '[Ctrl+Shift+F 台湾正体 / Shift+U 拆字]',
-    cands: [{ text: '炎', comment: '火·火' }, { text: '焱', comment: '火·火·火' }, { text: '軟體工程', comment: '台湾正体' }, { text: '张伟', comment: '人名模式' }, { text: '一百二十五', comment: '中文数词' }],
+    fullpy: '[Ctrl+Shift+F 台湾正体 / Shift+U 拆字 / Ctrl+Shift+R 人名]',
+    cands: [{ text: '炎', comment: '火·火' }, { text: '焱', comment: '火·火·火' }, { text: '軟體工程', comment: '台湾正体' }, { text: '张伟', comment: '人名模式' }],
     hint: [
       'Ctrl+Shift+F 一键切换台湾正体，Shift+U 偏旁拆字反查生僻字，Ctrl+Shift+R 开启人名模式，并完整支持中文数词与量词精准直出。',
       'Ctrl+Shift+F switches to Taiwan Traditional, Shift+U looks up Hanzi by components, Ctrl+Shift+R enters Name Mode, plus crisp numeral decoding.',
       'Ctrl+Shift+F の台湾正体、Shift+U の部首逆引き、Ctrl+Shift+R の人名モード、正確な漢数字変換を標準搭載。',
-    ],
-  },
-  ai: {
-    mode: 'AI',
-    editor: ['三语混输：', 'Trilingual AI: ', '日中英混在：'],
-    inline: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
-    preedit: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
-    fullpy: '[按需私有 AI · 中/英/日三语混输 · 离机前 PII 脱敏]',
-    cands: [
-      { text: '今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした', comment: 'AI 三语优选' },
-      { text: '今天的 demo 已经发给 Tokyo team 了，お疲れ様', comment: '' },
-    ],
-    hint: [
-      '支持在设置中心一键下载并部署 7 款 0.8B–9B 开源本机离线 AI（免装 Ollama/Python，按硬件自动推荐并支持 GPU 加速），也可手动接入自托管或 OpenAI 兼容网关；默认关闭，按 Tab 显式触发。',
-      '1-click download & deploy 7 open-weight local AI models (0.8B–9B, zero Ollama/Python, GPU-accelerated) right inside Settings, or plug in any OpenAI-compatible gateway; off by default until you press Tab.',
-      '設定画面から 7 種のローカル AI（0.8B〜9B・Ollama不要・GPU加速）をワンクリック導入、または自ホスト API 接続が可能。初期オフ・Tab 押下時のみ動作します。',
     ],
   },
 };
@@ -301,116 +323,92 @@ const EXTRA_DICTS = [
 ];
 
 const WORKFLOWS = {
-  common: {
-    chrome: ['星语设置中心 · 多语言方案与快捷键', 'XingYu Studio — Multilingual & Hotkeys', 'XingYu Studio — 多言語・ショートカット'],
-    title: ['中/繁/英/日全功能一键热切，全端自由改键', 'Full CN/TW/EN/JP switching with custom hotkeys', '中・繁・英・日の即時切替と自由なショートカット'],
+  voice: {
+    chrome: ['星语设置中心 · 双轨离线语音听写与全局快捷键', 'XingYu Studio — Dual-Track Offline Voice & Hotkeys', 'XingYu Studio — 二系統オフライン音声＆ショートカット'],
+    title: ['候选框内嵌原位语音 × 自由录制全局快捷键', 'Inline candidate-box voice × custom global hotkeys', '候補窓インライン音声 × 自由なグローバルキー'],
     desc: [
-      '一套纯 Rust 核心原生统一全拼、8 套主流双拼、台湾正体与 72.8 万词形态学日语（桌面文节切分 + 移动 12 键フリック）；Windows 与 macOS 均支持自由定制快捷键，升级后免重启生效。',
-      'One pure-Rust core unifies Quanpin, 8 Shuangpin schemes, Taiwan Traditional, and 728k morphological Japanese (Desktop Bunsetsu + Mobile 12-key Flick) with customizable hotkeys and hot-swap upgrades.',
-      '純 Rust コアで全拼・8種双拼・台湾正体・72.8万語日本語（PC 文節＋モバイル 12キーフリック）を統一。カスタムショートカットと再起動不要ホット更新に対応。',
+      '彻底拒绝碍眼悬浮胶囊：桌面端在候选框内嵌入极简麦克风入口，并支持点击录制任意组合键作为全局语音热键（支持「点按开/关」与「按住说话」双模式）；基础单语（29–95 MB）与 AI 三语 22 方言独立开关，两岸简繁三层自动识别。',
+      'Zero floating capsules: Desktop embeds a crisp monochrome mic right inside the candidate box and lets you record any global hotkey (toggle or hold-to-talk). Base monolingual (29–95 MB) and AI Trilingual + 22 dialects stay cleanly decoupled.',
+      '邪魔なフローティング表示を撤廃。候補窓内マイクまたは自由登録したグローバルキー（切替／押下中録音）で即座に起動し、軽量単言語と AI 多言語・22 方言を独立スイッチで管理できます。',
+    ],
+    spec1: ['轨道 A 单语（中 95 / 英 29 / 日 46 MB）· 轨道 B AI 三语 + 22 方言（158 MB – 2.35 GB）', 'Track A Base (95 / 29 / 46 MB) · Track B AI Trilingual + 22 Dialects', 'Track A 単言語（95/29/46 MB）・Track B AI 三言語＋22 方言'],
+    spec2: ['Windows / macOS 候选框原位变形 · Android 底部原生角标展开方案 B · 0 MB 局域网直连 PC', 'Desktop in-place transform · Android bottom-corner Option B · 0 MB LAN Relay', 'PC 候補窓原位変形・Android 右下埋込 UI・0 MB LAN 中継'],
+    spec3: ['密码框与敏感栏自动静默阻断 · 全部语音模型 SHA-256 强校验 · 一键彻底删除', 'Auto-blocked in password fields · Strict SHA-256 model check · 1-click delete', 'パスワード欄自動遮断・全モデル SHA-256 検証・即時削除'],
+    rows: [
+      { t: ['基础单语极速听写快捷键（轨道 A）', 'Base Monolingual Hotkey (Track A)', '単言語音声ショートカット'], s: ['随当前中/英/日模式自动切换极小带标点模型，支持点按录制任意快捷键', 'Auto-follows active CN/EN/JA mode; click to record any combo', '現在の言語に自動追従・クリックで任意キー録音'], kbd: 'Ctrl + Alt + S' },
+      { t: ['AI 多语混输 + 22 方言快捷键（轨道 B）', 'AI Trilingual + 22 Dialects Hotkey', 'AI 三言語＋22 方言キー'], s: ['独立开关启用，同句精准转写中英日与粤语/闽南语/四川话等方言', 'Dedicated toggle for single-sentence CN/EN/JA & 22 dialects', '独立スイッチで日中英混在と 22 方言を高精度認識'], kbd: 'Ctrl + Alt + V' },
+      { t: ['触发交互与两岸口音路由', 'Trigger Mode & CN/TW Auto Router', '録音方式＆大陸/台湾自動判定'], s: ['支持「点按开/关」或「按住说话」，三层路由自动区分大陆简体与台湾正体（s2twp）', 'Toggle or Hold-to-Talk; 3-layer Simplified vs Taiwan Traditional routing', '切替／長押し対応・簡体字と台湾正体を 3 層自動切替'], toggle: ['按住 / 自动简繁', 'Hold · Auto CN/TW', '長押し・自動判定'] },
+      { t: ['手机 0 MB 局域网语音中继', '0 MB Phone-to-PC LAN Voice Relay', 'スマホ 0 MB LAN 音声中継'], s: ['Android 免占本机空间，凭独立随机 Bearer 令牌直连自家电脑 1.7B 旗舰引擎', 'Zero phone storage: Bearer-protected LAN link to desktop 1.7B', 'スマホ容量ゼロで自宅 PC の 1.7B エンジンへ安全接続'], toggle: ['局域网安全隔离', 'LAN Bearer Auth', 'LAN 認証保護'] },
+    ],
+  },
+  ai: {
+    chrome: ['星语设置中心 · 一键下载并部署本机离线 AI', 'XingYu Studio — 1-Click Local AI Deployment', 'XingYu Studio — ワンクリック本機 AI 導入'],
+    title: ['免装 Ollama / Python，按硬件一键部署 7 款离线本机 AI', 'Zero Ollama/Python: 1-click deploy 7 offline local AI models', 'Ollama・Python 不要、7 種オフライン本機 AI をワンクリック導入'],
+    desc: [
+      '自动检测本机内存、显存与 GPU 后端（Vulkan / Metal），直接为你高亮推荐最合适的 0.8B–9B Apache-2.0 开源 GGUF 模型；国内高速镜像自动回退、断点续传、SHA-256 强校验，按需停服即可秒释放全部显存。',
+      'Automatically detects RAM, VRAM, and Vulkan/Metal support to recommend the ideal 0.8B–9B Apache-2.0 GGUF model. Resumable SHA-256 verified downloads, and 1-click stop frees GPU memory immediately.',
+      'RAM/VRAM と GPU（Vulkan/Metal）を自動判定し最適な 0.8B〜9B モデルを推奨。SHA-256 検証・レジューム対応、ワンクリック停止で即座に VRAM を解放します。',
+    ],
+    spec1: ['7 款开源模型（0.61 GB 极速 CPU 版 → 2.66 GB 全能推荐 → 5.40 GB 9B 旗舰）', '7 open models (0.61 GB CPU → 2.66 GB Recommended → 5.40 GB Flagship)', '7 種オープンモデル（0.61 GB CPU 〜 5.40 GB フラッグシップ）'],
+    spec2: ['内置官方 llama.cpp 引擎 · 首帧预热与空闲自动释放 · 支持自定义 OpenAI 接口', 'Built-in llama.cpp · Warmup & idle unload · Custom OpenAI gateway optional', '公式 llama.cpp 内蔵・事前ウォームアップ・独自 API も併用可'],
+    spec3: ['仅监听 127.0.0.1 环回地址 · 强制随机 Bearer 令牌 · 离机前 PII 自动脱敏', 'Strictly 127.0.0.1 loopback · Random Bearer auth · Pre-call PII scrubbing', '127.0.0.1 環回限定・ランダムトークン・機密自動マスク'],
+    rows: [
+      { t: ['默认推荐：4B 多语全能 (Transliteration-3.4-4B)', 'Recommended: 4B Multilingual', '標準推奨：4B 多言語万能'], s: ['12 语全能标杆 · 16 GB 内存 + 4 GB+ 独显 / 16 GB Mac · 含引擎 2.66 GB', '12-lang benchmark · 16 GB RAM + 4 GB+ GPU · 2.66 GB total', '12 言語対応・合計 2.66 GB・Vulkan/Metal 加速'], toggle: ['硬件匹配 · 推荐', 'Best Fit · Rec', '最適・推奨'] },
+      { t: ['轻薄本极速：0.8B / 2B 专精轻量', 'Ultrabook Fast: 0.8B / 2B', '軽量ノート向け：0.8B / 2B'], s: ['纯 CPU 80–180 ms 极速响应 · 仅占 0.61 GB / 1.31 GB', 'Pure CPU 80–180 ms response · Only 0.61 GB / 1.31 GB', 'CPU のみ 80〜180 ms・0.61 GB / 1.31 GB'], kbd: '0.61 – 1.31 GB' },
+      { t: ['旗舰三语与精度：Qwen3-8B / 9B 中英旗舰', 'Flagship: Qwen3-8B / 9B CN+EN', '最上位：Qwen3-8B / 9B'], s: ['复杂专业术语与跨语种敬语天花板 · 8 GB+ 独显 / 16–24 GB Mac', 'Complex domain terms & Keigo · 8 GB+ VRAM / 16–24 GB Mac', '専門用語・敬語最高精度・4.79 – 5.40 GB'], kbd: '4.79 – 5.40 GB' },
+      { t: ['安全隔离与一键清理', 'Loopback Isolation & 1-Click Delete', 'ローカル隔離＆完全削除'], s: ['仅本机 127.0.0.1 监听，支持一键停止释放显存或彻底回收磁盘空间', 'Loopback 127.0.0.1 only; stop to free VRAM or delete anytime', '127.0.0.1 限定・停止で VRAM 解放・いつでも削除可能'], toggle: ['100% 离线运行', '100% Offline', '完全オフライン'] },
+    ],
+  },
+  common: {
+    chrome: ['星语设置中心 · 多语言方案、快捷键与实时进度更新', 'XingYu Studio — Schemes, Hotkeys & Live Updater', 'XingYu Studio — 多言語・キー・進捗付更新'],
+    title: ['中/繁/英/日全功能一键热切，全端自由改键与实时自更新', 'Full CN/TW/EN/JP switching, custom hotkeys & live updater', '中・繁・英・日の即時切替・自由改鍵・進捗付自動更新'],
+    desc: [
+      '一套纯 Rust 核心原生统一全拼、8 套主流双拼、台湾正体、72.8 万词形态学日语（桌面文节 + 移动 12 键フリック）与 12 万词移动三栏英语；Windows 永久 Shim 免重启热更新，三端内置实时进度条与 SHA-256 校验自更新。',
+      'One pure-Rust core unifies Quanpin, 8 Shuangpin schemes, Taiwan Traditional, 728k Japanese, and 120k Mobile English — paired with no-restart Windows hot-swap and live-progress SHA-256 self-updaters.',
+      '純 Rust コアで全拼・8種双拼・台湾正体・72.8万語日本語・12万語モバイル英語を統一。再起動不要ホット更新とリアルタイム進捗付自動更新を搭載。',
     ],
     spec1: ['全拼 / 8 套双拼 · 72.8 万词日语（文节 & 12 键フリック）· 12 万词移动英语三栏', 'Quanpin / 8 SP · 728k JP (Bunsetsu & Flick) · 120k Mobile EN', '全拼・8種双拼・72.8万語日本語・12万語モバイル英語'],
-    spec2: ['Windows 永久 Shim 免重启热更新 · macOS Universal2 双态模板图标', 'Windows hot-swap Shim · macOS Universal2 dual-state icons', 'Windows 再起動不要更新・macOS 公証 Universal2'],
-    spec3: ['桌面英文纯直通兼容终端与 IDE，移动端智能三栏纠错与退格撤回', 'Pure passthrough EN on desktop for coding; 3-slot autocorrect on mobile', 'PC 英数はコーディング向け完全スルー・モバイルは 3 枠補正'],
-  },
-  appearance: {
-    chrome: ['星语设置中心 · 外观与悬浮栏', 'XingYu Studio — Appearance & Floating Bar', 'XingYu Studio — 外観とテーマ'],
-    title: ['13 套内置主题与 1:1 实时预览', '13 built-in themes with 1:1 live preview', '13 種の内蔵テーマと 1:1 リアルタイムプレビュー'],
-    desc: [
-      '覆盖青瓷浅蓝、雾霭纯白、宣纸朱印、星夜深蓝与 WCAG AAA 高对比共 13 套主题，支持微调圆角、字重、间距并 1:1 实时同步至原生候选窗与文节高亮样式。',
-      'Thirteen light, dark, paper, and WCAG AAA high-contrast skins with live tuning of radius, typography, and spacing synced 1:1 to native candidate windows and Bunsetsu underlines.',
-      '青磁ブルー・純白・和紙・星夜ダーク・WCAG AAA 高コントラストまで 13 種を内蔵。微調整が即座に候補窓と文節ハイライトへ反映されます。',
-    ],
-    spec1: ['跟随系统深浅色自动切换 · 保存个人自定义配色方案', 'Follows OS Light/Dark appearance · Save custom skin presets', 'OS 外観連動・カスタム配色保存'],
-    spec2: ['悬停候选词一键置顶、隐去或恢复默认排序', 'Hover any candidate to pin, hide, or reset ordering', '候補ホバーで固定・非表示・初期化'],
-    spec3: ['全屏专注与游戏场景自动隐藏悬浮状态条，零打扰', 'Auto-hides floating status bar in fullscreen apps', '全画面アプリ時はフローティングバーを自動非表示'],
-  },
-  dict: {
-    chrome: ['星语设置中心 · 词库、自进化与 E2EE 同步', 'XingYu Studio — Dicts, Evolution & E2EE', 'XingYu Studio — 辞書・自己進化・E2EE'],
-    title: ['23 套开源专业词库、本地自进化与 E2EE 同步', '23 open-source dicts, self-evolution & E2EE sync', '23 種の専門辞書・自己進化・E2EE 同期'],
-    desc: [
-      '按需装卸 23 套商业合规开源专业词库，支持四端本地导入自定义词表；随时查看本地自我进化词条、单条精准遗忘或手动触发零账号四端 E2EE 同步。',
-      'Install 23 commercial-safe open-source specialty dicts on demand or import local wordlists across all 4 platforms. Inspect self-evolution stats, forget single entries, or trigger zero-account E2EE sync.',
-      '23 種の専門辞書を任意導入でき、全 4 端末でローカル辞書取込に対応。自己進化の個別忘却や登録不要 E2EE 同期も一画面で完結。',
-    ],
-    spec1: ['23 套开源词库（CC-BY-4.0 / Unlicense / MIT）+ .dict.yaml / .txt / .tsv 导入', '23 open-source dicts + local .dict.yaml / .txt / .tsv import', '23 種の専門辞書＋ローカル辞書インポート'],
-    spec2: ['本地自我进化隔离只读上下文与敏感词，随时单条遗忘或一键清空', 'Local self-evolution isolates read-only context & secrets, forgettable anytime', 'ローカル自己進化は機密＆読取文脈除外済・個別忘却対応'],
-    spec3: ['零账号四端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 4 端末 E2EE 同期（初期オフ・手動実行）'],
-  },
-  ai: {
-    chrome: ['星语设置中心 · 一键本机 AI 与双轨离线语音', 'XingYu Studio — Local AI & Dual-Track Voice', 'XingYu Studio — 本機 AI・二系統オフライン音声'],
-    title: ['一键部署本机 AI × 双轨离线语音听写，安装包零膨胀', '1-click Local AI & zero-bloat Dual-Track Offline Voice', 'ワンクリック本機 AI ＆ ゼロ肥大の二系統オフライン音声'],
-    desc: [
-      '免装 Ollama / Python，按硬件一键部署 7 款 0.8B–9B 离线本机 AI；同步内置三端双轨离线语音听写——基础单语极速（中 95 MB / 英 29 MB / 日 46 MB）与 AI 三语 22 方言（含大陆普通话/台湾国语三层自适应与手机 0 MB 局域网中继）独立开关，全程 SHA-256 校验。',
-      'Zero Ollama or Python required: 1-click deploy 7 offline local AI models (0.8B–9B), paired with Dual-Track Offline Voice across Windows, macOS & Android — tiny monolingual models (29–95 MB) plus a separate AI Mixed & 22-dialect track with Mainland/Taiwan auto-routing and 0 MB phone-to-PC LAN Relay.',
-      'Ollama・Python 不要の 7 種オフライン本機 AI ワンクリック導入に加え、3 端末共通の二系統オフライン音声入力を搭載。単言語軽量モデル（29〜95 MB）と独立 AI 混在・22 方言・大陸/台湾華語自動判定（スマホ 0 MB LAN 中継対応）を SHA-256 検証付きで安全管理。',
-    ],
-    spec1: ['7 款文本 AI（0.8B–9B）+ 双轨语音（单语 29–95 MB / AI 三语 22 方言 158 MB–2.35 GB）', '7 text AI models (0.8B–9B) + Dual-Track Voice (29–95 MB Base / 158 MB–2.35 GB AI)', 'テキスト AI 7 種＋二系統音声（単言語 29〜95 MB／AI 混在 158 MB〜2.35 GB）'],
-    spec2: ['国内加速镜像 + 断点续传 + SHA-256 强校验 · Vulkan / Metal GPU 加速与首帧预热', 'Mirror fallback · Resumable SHA-256 downloads · Vulkan / Metal GPU & warmup', '高速ミラー切替・レジューム＆SHA-256 検証・Vulkan/Metal GPU 加速'],
-    spec3: ['127.0.0.1 隔离 + 随机 Bearer 令牌 · 手机 0 MB 局域网中继 · 一键停服删模型', '127.0.0.1 isolation + random Bearer auth · 0 MB LAN Relay · 1-click cleanup', '127.0.0.1 隔離＋ランダムトークン・0 MB LAN 中継・ワンクリック完全削除'],
-  },
-};
-
-const WORKFLOW_PANELS = {
-  common: {
-    nav: 0,
-    head: ['多语言方案与快捷键', 'Multilingual & Hotkeys', '多言語・ショートカット'],
-    badge: ['纯 Rust 自研内核', 'Pure-Rust Core', '純 Rust コア'],
+    spec2: ['Shift 切中英 + 独立 Caps Lock · Windows 永久 Shim 免重启热更新 · macOS 公证', 'Shift CN/EN + independent Caps Lock · Windows hot-swap Shim · Notarized macOS', 'Shift 切替・独立 Caps Lock・再起動不要更新・Apple 公証'],
+    spec3: ['三端自动更新显示实时进度条、已下载字节、实时速率与严格 SHA-256 验签', 'Live progress bar, bytes, transfer speed & strict SHA-256 update verification', '進捗バー・速度・厳格な SHA-256 検証付き自動更新'],
     rows: [
-      { t: ['中文方案（简中 / 台湾正体）', 'Chinese (SC / Taiwan Trad)', '中国語（簡体・台湾正体）'], s: ['全拼默认开箱即用，内置 8 套主流双拼与 11 组模糊音', 'Quanpin + 8 built-in Shuangpin schemes + 11 fuzzy pairs', '全拼＋8種の双拼＋11組あいまい音を内蔵'], chip: ['全拼 / 8 双拼', 'Quanpin / 8 SP', '全拼 / 8双拼'] },
-      { t: ['全功能日语（72.8 万词形态学）', 'Full Japanese (728k Morph)', 'フル日本語（72.8万語）'], s: ['桌面文节切分 & Shift+←/→ 伸缩 · 移动原生 12 键フリック', 'Desktop Bunsetsu & F6–F10 · Mobile 12-Key Kana Flick', 'PC 文節伸縮＆F6〜F10・モバイル 12キーフリック'], on: true },
-      { t: ['移动端全功能英语（12 万词三栏）', 'Mobile English (120k 3-Slot)', 'モバイル英語（12万語3枠）'], s: ['99.2% 错拼纠错 · 空格纠错退格秒撤 · 桌面保持纯直通', '99.2% autocorrect · Backspace undo · Pure passthrough on PC', '99.2% 自動補正・即戻し・PC 英数は完全スルー'], on: true },
-      { t: ['全端自定义快捷键 & 热更新核心', 'Custom Hotkeys & Hot-Swap Core', 'カスタムキー＆ホット更新'], s: ['Shift 切中英 · 独立 Caps Lock · Windows 旧窗口免重启生效', 'Shift CN/EN · Independent Caps · No-restart Windows upgrades', 'Shift 切替・独立 Caps Lock・再起動不要アップデート'], chip: ['Shift · Caps', 'Shift · Caps', 'Shift · Caps'] },
-    ],
-  },
-  appearance: {
-    nav: 1,
-    head: ['外观、主题与悬浮栏', 'Appearance & Floating Bar', '外観・テーマ・ステータスバー'],
-    badge: ['13 套内置主题', '13 Built-in Skins', '13 種内蔵テーマ'],
-    rows: [
-      { t: ['默认主题风格', 'Active Theme', '適用テーマ'], s: ['青瓷浅蓝（品牌蓝白），支持跟随系统深浅色自动切换', 'Porcelain Blue default; auto-follows OS light/dark mode', '青磁ブルー標準・OS 外観自動連動'], chip: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'] },
-      { t: ['候选窗 1:1 实时预览', '1:1 Live Candidate Preview', '1:1 リアルタイムプレビュー'], s: ['字号、圆角、文节高亮与边框样式修改后毫秒同步', 'Typography, radius & Bunsetsu highlights sync instantaneously', 'サイズ・角丸・文節ハイライトを即時反映'], on: true },
-      { t: ['候选项悬停快捷操作', 'Hover Pin & Hide Controls', 'ホバー固定・非表示'], s: ['一键置顶常用词、隐去误选词或恢复默认排序', 'Pin favorites, hide unwanted candidates, or reset anytime', '固定・非表示・初期化をワンクリックで'], on: true },
-      { t: ['全屏专注自动隐藏悬浮条', 'Auto-Hide in Fullscreen Apps', '全画面時の自動非表示'], s: ['全屏观影、演示或游戏场景零打扰', 'Zero distraction in fullscreen presentations & games', '全画面表示やゲーム時に自動で非表示'], on: true },
+      { t: ['中 / 繁 / 日 / 英全语种方案', 'CN / TW / JA / EN Schemes', '中・繁・日・英フル対応'], s: ['全拼 + 8 套双拼 + 11 组模糊音 + 72.8 万词日语 + 移动 12 万词英语', 'Quanpin + 8 Shuangpin + 728k Japanese + 120k Mobile English', '全拼＋8種双拼＋72.8万語日本語＋12万語英語'], toggle: ['四端统一内核', '4-OS Unified', '4端末統一核'] },
+      { t: ['Windows & macOS 全套自由快捷键', 'Customizable Desktop Hotkeys', '自由なデスクトップ改鍵'], s: ['Shift 切中英（已打字母先上屏再切）、独立 Caps Lock、繁简/日语热键自定义', 'Shift CN/EN, independent Caps Lock, custom TW/JA/Voice hotkeys', 'Shift 切替・独立 Caps Lock・全ホットキー編集可能'], kbd: 'Shift · Ctrl+Shift+F' },
+      { t: ['13 套内置主题与候选词悬停操作', '13 Curated Skins & Hover Pin/Hide', '13 種テーマ＆ホバー固定'], s: ['跟随系统深浅色自动切换，悬停候选词即可置顶、隐去或恢复排序', 'Auto-follows OS theme; hover any candidate to pin or hide', 'OS 外観連動・ホバーで候補の固定や非表示が可能'], kbd: '13 Themes' },
+      { t: ['三端实时进度条自动更新', 'Live-Progress Verified Updater', 'リアルタイム進捗付自動更新'], s: ['显示百分比、已下载大小与实时速度，安装前流式核对 SHA-256 哈希', 'Percentage, downloaded MB, speed & streaming SHA-256 check', '進捗率・転送速度を表示し、導入前に SHA-256 を検証'], toggle: ['SHA-256 强校验', 'SHA-256 Verified', 'SHA-256 検証済'] },
     ],
   },
   dict: {
-    nav: 2,
-    head: ['词库、本地自进化与 E2EE 同步', 'Dictionaries, Evolution & E2EE', '辞書・自己進化・E2EE 同期'],
-    badge: ['100% 离线零遥测', '100% Offline', '完全オフライン'],
-    rows: [
-      { t: ['零拷贝四合一语言包与 INT8 神经重排', 'Zero-Copy Packs & INT8 Rerank', 'ゼロコピー辞書＆INT8 再順位'], s: ['XYLM 中文 + XYJA 日语 + XYEN 英语 + 11.17 MB INT8，零脏堆内存', 'XYLM + XYJA + XYEN + 11.17 MB INT8 · Zero dirty heap bloat', '日中英ゼロコピー辞書＋11.17 MB INT8・常駐 4.91 MB'], on: true },
-      { t: ['本地自我进化管理', 'On-Device Self-Evolution', 'ローカル自己進化管理'], s: ['严格隔离密码/OTP/只读上下文 · 支持单条遗忘与一键清空', 'Isolates secrets/OTP/read-only context · Forget or clear anytime', '機密・OTP・読取文脈除外・個別忘却＆全消去'], chip: ['单条遗忘 / 清空', 'Forget / Clear', '個別忘却 / 初期化'] },
-      { t: ['23 套开源专业词库 + 本地导入', '23 Open-Source Dicts + Import', '23 種専門辞書＋ローカル取込'], s: ['支持 .dict.yaml / .txt / .tsv，纯词表自动注音', 'Install on demand or import .dict.yaml / .txt / .tsv', '任意追加＆標準形式インポート対応'], chip: ['23 套可选', '23 Available', '23 種対応'] },
-      { t: ['零账号四端 E2EE 双向同步', 'Zero-Account 4-Platform E2EE', '登録不要 4 端末 E2EE 同期'], s: ['Argon2id + AES-256-GCM · 文件夹 / WebDAV / 局域网', 'Argon2id + AES-256-GCM · Folder / WebDAV / LAN', 'Argon2id + AES-256-GCM・手動実行'], on: false },
+    chrome: ['星语设置中心 · 23 套开源词库、本地自进化与 E2EE 同步', 'XingYu Studio — 23 Dicts, Self-Evolution & E2EE', 'XingYu Studio — 23 辞書・自己進化・E2EE 同期'],
+    title: ['23 套合规开源专业词库、本地自进化与零账号 E2EE 同步', '23 open-source dicts, self-evolution & zero-account E2EE', '23 種の専門辞書・ローカル自己進化・登録不要 E2EE 同期'],
+    desc: [
+      '按需装卸 23 套商业合规开源专业词库，支持四端本地导入 .dict.yaml / .txt / .tsv 词表；随时管理本地自我进化词条、单条精准遗忘或手动触发零账号四端 E2EE 端到端加密同步。',
+      'Install 23 open-source specialty dicts on demand or import local wordlists across all 4 platforms. Inspect self-evolution entries, forget any single item, or trigger zero-account E2EE sync.',
+      '23 種の専門辞書を任意導入でき、全 4 端末でローカル辞書取込に対応。自己進化の個別忘却や登録不要 E2EE 同期も一画面で完結します。',
     ],
-  },
-  ai: {
-    nav: 3,
-    head: ['一键本机 AI 与双轨离线语音（100% 离线）', 'Local AI & Dual-Track Voice (100% Offline)', '本機 AI・二系統オフライン音声（完全オフライン）'],
-    badge: ['按需校验 · 安装包零膨胀', 'On-Demand · Zero Bloat', 'オンデマンド・肥大ゼロ'],
+    spec1: ['23 套开源词库（CC-BY-4.0 / Unlicense / MIT）+ .dict.yaml / .txt / .tsv 本地导入', '23 open-source dicts + local .dict.yaml / .txt / .tsv import', '23 種の専門辞書＋ローカル辞書インポート'],
+    spec2: ['OOV 记忆 70%→100% · 退格改错 0%→80% · 只读上下文与密码/OTP 0 泄露', 'OOV 70%→100% · Retype fix 0%→80% · Secrets & OTP 0 leaks', 'OOV 70→100%・修正学習 0→80%・機密/OTP 漏洩ゼロ'],
+    spec3: ['Argon2id + AES-256-GCM 零账号同步（文件夹 / WebDAV / 局域网 / iOS iCloud）', 'Argon2id + AES-256-GCM sync (Folder / WebDAV / LAN / iCloud)', 'Argon2id + AES-256-GCM 同期（初期オフ・アカウント不要）'],
     rows: [
-      { t: ['一键本机 AI（7 款 0.8B–9B 开源模型）', '1-Click Local AI (7 Open Models)', 'ワンクリック本機 AI（7 種）'], s: ['自动检测内存/显存推荐档位，免装 Ollama，Vulkan / Metal 加速', 'Auto RAM/VRAM fit recommendation · Vulkan / Metal GPU acceleration', 'メモリ/VRAM 自動判定・Ollama 不要・Vulkan/Metal 加速'], chip: ['推荐 4B (2.66 GB)', 'Rec: 4B (2.66 GB)', '推奨 4B (2.66 GB)'] },
-      { t: ['轨道 A · 基础单语极速听写（独立开关）', 'Track A · Base Monolingual Voice', 'トラック A・単言語超軽量音声'], s: ['按中/英/日模式自动切换极小带标点模型（95 / 29 / 46 MB），零独显', 'Auto-follows CN/EN/JA mode with tiny punctuated models (95/29/46 MB)', '日中英モードに自動追従（中 95 / 英 29 / 日 46 MB・句読点付）'], on: true },
-      { t: ['轨道 B · AI 三语混输 + 22 方言 + 两岸自适应', 'Track B · AI Mixed + 22 Dialects + CN/TW', 'トラック B・AI 混在＋22 方言＋華語自動判定'], s: ['Qwen3-ASR GPU 122–622 ms 实测 · 自动区分大陆简体与台湾正体（s2twp）', 'Qwen3-ASR GPU 122–622 ms live · 3-layer Mainland/Taiwan auto-routing', 'Qwen3-ASR GPU 実測 122〜622 ms・大陸簡体/台湾正体 3 層自動判定'], chip: ['158 MB – 2.35 GB', '158 MB – 2.35 GB', '158 MB – 2.35 GB'] },
-      { t: ['手机 0 MB 局域网中继 & 实时进度条自更新', '0 MB LAN Voice Relay & Progress Updater', 'スマホ 0 MB LAN 中継＆進捗付自動更新'], s: ['Android 手机零占用直连自家电脑 1.7B 旗舰引擎 · 三端自更新实时进度条', 'Phone taps desktop 1.7B engine via Bearer LAN relay · Live progress updater', 'スマホから PC の 1.7B へ 0 MB 直結・3 端末リアルタイム更新進捗'], on: true },
+      { t: ['零拷贝四合一语言包与 INT8 重排', 'Zero-Copy Packs & INT8 Reranker', 'ゼロコピー辞書＆INT8 再順位'], s: ['XYLM 中文 + XYJA 72.8 万日语 + XYEN 12 万英语 + 11.17 MB INT8 · 基础 4.91 MB', 'XYLM + XYJA 728k + XYEN 120k + 11.17 MB INT8 · 4.91 MB base RSS', '日中英ゼロコピー辞書＋INT8・常駐わずか 4.91 MB'], toggle: ['4.91 MB RSS', '4.91 MB RSS', '4.91 MB 常駐'] },
+      { t: ['本地自我进化 & 单条遗忘', 'On-Device Self-Evolution & Forget', '自己進化＆個別忘却'], s: ['只读上下文与敏感栏永不入库，个人新词可随时单条遗忘或一键清空', 'Secrets never learned; forget individual phrases or clear all anytime', '機密除外済・学習語を 1 件ずつ忘却または全消去可能'], kbd: '单条遗忘 / 清空' },
+      { t: ['23 套商业合规开源专业词库', '23 Commercial-Safe Specialty Dicts', '23 種の専門分野辞書'], s: ['医学、化学、IT、法律、财经、诗词、方言、维基百科等一键装卸', 'Medical, IT, Law, Finance, Chemistry, Poetry, Wikipedia & more', '医学・化学・IT・法律・金融・方言などワンクリック導入'], kbd: '23 Packs' },
+      { t: ['零账号四端 E2EE 端到端加密同步', 'Zero-Account 4-OS E2EE Sync', '登録不要 4 端末 E2EE 同期'], s: ['默认关闭 · 经由你自己的 OneDrive / iCloud Drive / WebDAV / 局域网同步', 'Off by default · Syncs over your own Folder / WebDAV / LAN / iCloud', '初期オフ・自分のフォルダ・WebDAV・LAN で安全同期'], toggle: ['默认关闭 · 零账号', 'Opt-in · No Account', '初期オフ・登録不要'] },
     ],
   },
 };
 
 let lang = 'zh';
 let themeMode = 'light';
-let heroDeskMode = 'mixed';
-let heroMobMode = 'cn';
-let activeBench = 'desktop';
-let benchExpanded = false;
+let heroDeskMode = 'ai';
+let heroMobMode = 'voice';
 let activeScenario = 'ai';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
-let activeFeature = 'common';
+let activeAiVoiceTab = 'voice';
+let activeBench = 'desktop';
+let benchExpanded = false;
+let activeFeature = 'voice';
 let hydratedTag = 'v1.4.0';
-let hydratedSizes = { win: '', android: '', mac: '' };
-let androidReleaseState = 'unknown';
 
 try {
   const savedLang = localStorage.getItem('xingyu-site-lang');
@@ -419,7 +417,7 @@ try {
   if (savedTheme && THEMES.includes(savedTheme)) themeMode = savedTheme;
 } catch { /* ignore */ }
 
-function langIdx() { return LANGS.indexOf(lang); }
+const langIdx = () => LANGS.indexOf(lang);
 
 function safeGitHubReleaseUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -441,667 +439,685 @@ function applyTheme() {
   if (btn) btn.textContent = THEME_LABEL[themeMode][langIdx()];
 }
 
-function renderHeroShowcase() {
-  const idx = langIdx();
-  const deskBody = $('#hero-desktop-body');
-  const badge = $('#hd-ime-badge');
-  if (deskBody) {
-    if (heroDeskMode === 'ja') {
-      if (badge) badge.textContent = 'あ';
-      deskBody.innerHTML = `
-        <p class="hd-doc-muted">${['72.8 万词形态学全功能日语 · 桌面文节切分（0.11 ms）', '728k-entry morphological Japanese · Desktop Bunsetsu (0.11 ms)', '72.8万語形態素フル日本語 · デスクトップ文節変換（0.11 ms）'][idx]}</p>
-        <p class="hd-doc-line">
-          <span>${['出張メモ：', 'Travel note: ', '出張メモ：'][idx]}</span><span class="hd-clause active">今日は</span><span class="hd-clause">いい天気ですね</span><span class="hd-caret" aria-hidden="true"></span>
-        </p>
-        <div class="hd-cand-window">
-          <div class="hd-cand-top">
-            <span class="hd-cand-py"><span class="hd-cl-pill">今日は</span><span class="hd-cl-rest">いい天気ですね</span></span>
-            <span class="hd-cand-tags">
-              <span>${['Shift+←/→ 伸缩文节 · F6–F10', 'Shift+←/→ Resize · F6–F10', 'Shift+←/→ 伸縮 · F6–F10'][idx]}</span>
-              <span class="hd-cand-mode">${['文節 1/2', 'Clause 1/2', '文節 1/2'][idx]}</span>
-            </span>
-          </div>
-          <div class="hd-cand-row">
-            <span class="hd-cand active"><em>1</em>今日は</span>
-            <span class="hd-cand"><em>2</em>きょうは</span>
-            <span class="hd-cand"><em>3</em>キョウハ</span>
-            <span class="hd-cand"><em>4</em>kyouha</span>
-          </div>
-        </div>
-        <div class="hd-spec-strip">
-          <div>
-            <strong>${['超越系统原生日语', 'Beats Native JP IME', '標準 IME を上回る精度'][idx]}</strong>
-            <span>${['金标 +8.4% · 日常 +12.5% · 27.5× 提速', 'Gold +8.4% · Everyday +12.5% · 27.5× faster', '評価集 +8.4% · 日常 +12.5% · 27.5× 高速'][idx]}</span>
-          </div>
-          <div>
-            <strong>${['四端零拷贝形态学引擎', '4-Platform Zero-Copy', '4 端末ゼロコピー'][idx]}</strong>
-            <span>${['728,656 词条 · 2672×2672 品词矩阵', '728,656 entries · 2672×2672 POS matrix', '728,656 語 · 2672×2672 品詞行列'][idx]}</span>
-          </div>
-        </div>`;
-    } else {
-      if (badge) badge.textContent = '星';
-      deskBody.innerHTML = `
-        <p class="hd-doc-muted">${['纯 Rust 从零自研 · 多语言混输 · 11.17 MB INT8 端侧重排', 'Pure Rust from scratch · Multilingual · 11.17 MB INT8 rerank', '純 Rust 独自開発 · 多言語混在 · 11.17 MB INT8 再順位'][idx]}</p>
-        <p class="hd-doc-line">
-          <span>${['今天上午已经把 ', 'This morning we shipped ', '今朝のうちに '][idx]}</span><span class="hd-inline-comp">RustheSwiftdejiekou</span><span class="hd-caret" aria-hidden="true"></span>
-        </p>
-        <div class="hd-cand-window">
-          <div class="hd-cand-top">
-            <span class="hd-cand-py">Rust'he'Swift'de'jie'kou</span>
-            <span class="hd-cand-tags">
-              <span>${['INT8 神经重排 · < 1 ms', 'INT8 Rerank · < 1 ms', 'INT8 再順位 · < 1 ms'][idx]}</span>
-              <span class="hd-cand-mode">${['全拼 / 混输', 'CN+EN', '中英混在'][idx]}</span>
-            </span>
-          </div>
-          <div class="hd-cand-row">
-            <span class="hd-cand active"><em>1</em>Rust和Swift的接口</span>
-            <span class="hd-cand"><em>2</em>Rust和Swift的</span>
-            <span class="hd-cand"><em>3</em>Rust和Swift</span>
-            <span class="hd-cand"><em>4</em>Rust</span>
-          </div>
-        </div>
-        <div class="hd-spec-strip">
-          <div>
-            <strong>${['纯 Rust 独立自研路线', 'Pure-Rust From Scratch', '純 Rust 独自開発路線'][idx]}</strong>
-            <span>${['非第三方框架换壳 · 贯通 Win / Mac / Android / iOS', 'Not a wrapper · Win / Mac / Android / iOS', 'ラッパー不要 · Win / Mac / Android / iOS'][idx]}</span>
-          </div>
-          <div>
-            <strong>${['零账号四端 E2EE 同步', 'Zero-Account E2EE', '登録不要 E2EE 同期'][idx]}</strong>
-            <span>${['Argon2id + AES-256-GCM · 零广告零遥测', 'Argon2id + AES-256-GCM · Zero telemetry', 'Argon2id + AES-256-GCM · 広告計測ゼロ'][idx]}</span>
-          </div>
-        </div>`;
-    }
-  }
-
-  const mobPhone = $('#hero-mobile-phone');
-  const mobCap = $('#hero-mobile-caption');
-  if (mobPhone) {
-    const statusHtml = `<div class="hm-status" aria-hidden="true"><span>09:41</span><span class="hm-island"></span><span>5G</span></div>`;
-    if (heroMobMode === 'ja') {
-      mobPhone.innerHTML = `
-        ${statusHtml}
-        <div class="hm-chat">
-          <div class="hm-bubble incoming">週末の京都旅行、新幹線の予約できた？</div>
-          <div class="hm-bubble outgoing">はい、午前中の便を押さえました！</div>
-          <div class="hm-input-bar">きょうはいい<span class="hm-preedit">てんきですね</span><span class="hm-caret" aria-hidden="true"></span></div>
-        </div>
-        <div class="hm-keyboard" aria-hidden="true">
-          <div class="hm-cand-strip">
-            <span class="hm-c active">今日はいい天気ですね</span>
-            <span class="hm-c">今日はいい天気</span>
-            <span class="hm-chev">⌄</span>
-          </div>
-          <div class="hm-flick">
-            <span class="hf fn">戻す</span><span class="hf">あ</span><span class="hf hot">か<em>きくけこ</em></span><span class="hf">さ</span><span class="hf fn">⌫</span>
-            <span class="hf fn">←</span><span class="hf">た</span><span class="hf">な</span><span class="hf">は</span><span class="hf fn">空白</span>
-            <span class="hf fn">→</span><span class="hf">ま</span><span class="hf">や</span><span class="hf">ら</span><span class="hf fn">英字</span>
-            <span class="hf fn">123</span><span class="hf fn">゛゜小</span><span class="hf">わ</span><span class="hf">、。</span><span class="hf ret">確定</span>
-          </div>
-        </div>`;
-      if (mobCap) mobCap.textContent = [
-        '原生 12 キー・フリック入力（五瓣十字滑行 + ゛゜小 循环）· 72.8 万词',
-        'Authentic 12-Key Japanese Kana Flick (5-petal preview + dakuten cycling)',
-        '本格 12キー・フリック入力（5方向プレビュー＋濁点/小文字切替）',
-      ][idx];
-    } else if (heroMobMode === 'en') {
-      mobPhone.innerHTML = `
-        ${statusHtml}
-        <div class="hm-chat">
-          <div class="hm-bubble incoming">Can we finalize the release notes today?</div>
-          <div class="hm-bubble outgoing">Sure, I don't see any blockers at all.</div>
-          <div class="hm-input-bar">Let's ship it <span class="hm-preedit">tommorow</span><span class="hm-caret" aria-hidden="true"></span></div>
-        </div>
-        <div class="hm-keyboard" aria-hidden="true">
-          <div class="hm-en-bar">
-            <span class="hm-es lit">"tommorow"</span>
-            <span class="hm-es mid">tomorrow</span>
-            <span class="hm-es">tomorrow's</span>
-          </div>
-          <div class="hm-keys">
-            <div class="hm-row"><span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span>u</span><span>i</span><span>o</span><span>p</span></div>
-            <div class="hm-row r2"><span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span></div>
-            <div class="hm-row"><span class="fn">⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span class="fn">⌫</span></div>
-            <div class="hm-row"><span class="fn w1">123</span><span class="sp">space</span><span class="ai-key">AI</span><span class="ret">return</span></div>
-          </div>
-        </div>`;
-      if (mobCap) mobCap.textContent = [
-        '系统级三栏英语建议条 · 99.2% 纠错 · 空格纠错支持退格即时撤回',
-        'Native 3-slot English bar · 99.2% autocorrect · Instant Backspace undo',
-        '純正 3 枠英語サジェストバー · 99.2% 自動補正 · バックスペース即戻し',
-      ][idx];
-    } else {
-      mobPhone.innerHTML = `
-        ${statusHtml}
-        <div class="hm-chat">
-          <div class="hm-bubble incoming">${['周末天气不错，下午去公园散步吗？', 'Weather looks great—walk in the park?', '週末は晴れそうですね、公園へ行きませんか？'][idx]}</div>
-          <div class="hm-bubble outgoing">${['好呀，正好顺路买杯咖啡', 'Sounds good, coffee on the way!', 'いいですね、コーヒーも買いましょう'][idx]}</div>
-          <div class="hm-input-bar"><span>${['我们两点在', 'Meet at two ', '2時に'][idx]}</span><span class="hm-preedit">nmenk</span><span class="hm-caret" aria-hidden="true"></span></div>
-        </div>
-        <div class="hm-keyboard" aria-hidden="true">
-          <div class="hm-cand-strip">
-            <span class="hm-c active">南门口</span>
-            <span class="hm-c">南门</span>
-            <span class="hm-c">难</span>
-            <span class="hm-c">男</span>
-            <span class="hm-chev">⌄</span>
-          </div>
-          <div class="hm-keys">
-            <div class="hm-row"><span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span class="hot">u</span><span class="hot">i</span><span class="hot">o</span><span>p</span></div>
-            <div class="hm-row r2"><span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span></div>
-            <div class="hm-row"><span class="fn">⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span class="fn">⌫</span></div>
-            <div class="hm-row"><span class="fn w1">123</span><span class="sp">${['空格', 'space', '空白'][idx]}</span><span class="ai-key">AI</span><span class="ret">${['发送', 'Send', '送信'][idx]}</span></div>
-          </div>
-        </div>`;
-      if (mobCap) mobCap.textContent = [
-        '系统级单行顶栏 + < 0.05 ms 动态 26 键隐形触控热区 · 领先原生 +27.55%',
-        'System-grade single-row bar + < 0.05 ms adaptive 26-key hitboxes (+27.55%)',
-        'システム級単行バー ＋ 0.05ms 未満の動的 26 キー熱区（標準比 +27.55%）',
-      ][idx];
-    }
-  }
-
-  document.querySelectorAll('[data-hero-desk]').forEach((b) => {
-    b.setAttribute('aria-pressed', String(b.dataset.heroDesk === heroDeskMode));
-  });
-  document.querySelectorAll('[data-hero-mob]').forEach((b) => {
-    b.setAttribute('aria-pressed', String(b.dataset.heroMob === heroMobMode));
-  });
-}
-
-function renderBenchmarks() {
-  const idx = langIdx();
-  const ds = BENCH_DATASETS[activeBench] || BENCH_DATASETS.desktop;
-
-  const kpisEl = $('#bench-kpis');
-  if (kpisEl) {
-    kpisEl.innerHTML = ds.kpis.map((k) => `
-      <div class="bk-item">
-        <span class="bk-lbl">${k.lbl[idx]}</span>
-        <span class="bk-val">${k.val}</span>
-        <span class="bk-sub">${k.sub[idx]}</span>
-      </div>
-    `).join('');
-  }
-
-  const rows = (ds.expandable && !benchExpanded) ? ds.rows.slice(0, 6) : ds.rows;
-  const barsEl = $('#bench-bars');
-  if (barsEl) {
-    barsEl.innerHTML = rows.map((r) => `
-      <div class="bbar-row">
-        <div class="bbar-name">${r.name[idx]}<span class="bbar-n">${r.n}</span></div>
-        <div class="bbar-tracks">
-          <div class="bbar-track-line">
-            <div class="bbar-bg"><div class="bbar-fill xy" style="inline-size:${Math.max(2, r.xy)}%"></div></div>
-            <span class="bbar-pct">${r.xy.toFixed(r.xy % 1 === 0 ? 1 : 2)}%</span>
-          </div>
-          <div class="bbar-track-line">
-            <div class="bbar-bg"><div class="bbar-fill base" style="inline-size:${Math.max(2, r.base)}%"></div></div>
-            <span class="bbar-pct muted">${r.base.toFixed(r.base % 1 === 0 ? 1 : 2)}%</span>
-          </div>
-        </div>
-        <div class="bbar-delta-wrap">
-          <span class="bbar-delta${r.pos ? '' : ' neutral'}">${r.delta}</span>
-          <span class="bbar-cacc">${r.cacc}</span>
-        </div>
-      </div>
-    `).join('');
-  }
-
-  const expBtn = $('#bench-expand-btn');
-  if (expBtn) {
-    expBtn.hidden = !ds.expandable;
-    if (ds.expandable) {
-      expBtn.textContent = benchExpanded
-        ? ['收起至核心 6 类场景', 'Show top 6 categories', '主要 6 分類のみ表示'][idx]
-        : ['展开全部 12 类细分（含日常口语与专名实况）', 'Show all 12 categories (incl. casual chat & entities)', '全 12 分類をすべて表示（口語・固有名詞含む）'][idx];
-    }
-  }
-
-  document.querySelectorAll('#bench-tabs [role="tab"]').forEach((t) => {
-    const sel = t.dataset.bench === activeBench;
-    t.setAttribute('aria-selected', String(sel));
-    t.tabIndex = sel ? 0 : -1;
-  });
-}
-
-function renderDicts() {
-  const grid = $('#dict-grid');
-  if (!grid) return;
-  grid.innerHTML = EXTRA_DICTS.map(([name, id, lic]) => `
-    <div class="dict-pill-card">
-      <div class="dict-pill-head">
-        <strong>${name}</strong>
-        <span class="dict-pill-lic">${lic}</span>
-      </div>
-      <span class="dict-pill-id">${id}</span>
-    </div>
-  `).join('');
-}
-
-function renderSkins() {
-  const idx = langIdx();
-  const grid = $('#skin-grid');
-  if (!grid) return;
-  grid.innerHTML = SKINS.map((s) => `
-    <button type="button" class="skin-chip" data-skin="${s.id}" aria-pressed="${s.id === activeSkinId}">
-      <span class="skin-swatch" style="background:${s.bg};--sw-accent:${s.accent};"></span>
-      <span>${s.name[idx]}</span>
-    </button>
-  `).join('');
-  grid.querySelectorAll('.skin-chip').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      activeSkinId = btn.dataset.skin;
-      renderSkins();
-      renderPlayground();
-    });
-  });
-  const cur = SKINS.find((x) => x.id === activeSkinId) || SKINS[0];
-  const meta = $('#skin-current-meta');
-  if (meta) meta.textContent = `${cur.name[idx]} · ${cur.tagline[idx]}`;
-}
-
-function renderPlayground() {
-  const idx = langIdx();
-  const sc = SCENARIOS[activeScenario] || SCENARIOS.quanpin;
-  const sk = SKINS.find((x) => x.id === activeSkinId) || SKINS[0];
-
-  $('#mock-editor-text').textContent = sc.editor[idx];
-  const inlineEl = $('#mock-inline-preedit');
-  if (sc.kind === 'ja_bunsetsu' && activeDeviceView === 'desktop') {
-    inlineEl.innerHTML = `<span class="hd-clause active">${sc.clauses[0]}</span><span class="hd-clause">${sc.clauses[1]}</span>`;
-  } else {
-    inlineEl.textContent = sc.inline;
-  }
-  $('#stage-hint').textContent = sc.hint[idx];
-
-  const imeWin = $('#ime-preview');
-  const mobSim = $('#mobile-preview');
-  const isMob = activeDeviceView === 'mobile';
-  imeWin.hidden = isMob;
-  mobSim.hidden = !isMob;
-
-  if (!isMob) {
-    imeWin.style.background = sk.bg;
-    imeWin.style.border = `1.5px solid ${sk.border}`;
-    imeWin.style.borderRadius = `${sk.radius}px`;
-    imeWin.style.padding = '14px 18px';
-    imeWin.style.color = sk.text;
-    imeWin.style.boxShadow = sk.dark
-      ? '0 22px 44px -18px rgb(0 0 0 / 0.52)'
-      : '0 18px 38px -20px rgb(12 23 43 / 0.22)';
-
-    const preEl = $('#ime-preedit');
-    if (sc.kind === 'ja_bunsetsu') {
-      preEl.innerHTML = `<span style="background:${sk.hBg};color:${sk.hText};padding:2px 7px;border-radius:6px;border-bottom:2.5px solid ${sk.accent};margin-inline-end:4px;">${sc.clauses[0]}</span><span style="border-bottom:1.5px solid ${sk.label};padding-bottom:1px;">${sc.clauses[1]}</span>`;
-    } else {
-      preEl.textContent = sc.preedit;
-    }
-    $('#ime-fullpy').textContent = sc.fullpy;
-    $('#ime-fullpy').style.color = sk.label;
-    $('#ime-mode-badge').textContent = sc.mode;
-    $('#ime-mode-badge').style.color = sk.accent;
-    $('#ime-divider').style.background = sk.border;
-
-    const styleClass = sk.style === 'bar' ? 'style-bar' : sk.style === 'underline' ? 'style-underline' : '';
-    const activeIdx = sc.kind === 'en_3slot' ? 1 : 0;
-    $('#ime-cands').innerHTML = sc.cands.map((c, i) => `
-      <span class="ime-cand${i === activeIdx ? ` is-active ${styleClass}` : ''}"
-        style="${i === activeIdx
-          ? `background:${sk.hBg};color:${sk.hText};border-radius:${Math.max(4, sk.radius - 3)}px;font-weight:700;--cand-accent:${sk.accent};`
-          : `color:${sk.text};`}">
-        <span class="ime-cand-idx" style="color:${i === activeIdx ? (sk.hText === '#FFFFFF' ? '#FFFFFF' : sk.accent) : sk.label};">${i + 1}</span>
-        <span>${c.text}</span>
-        ${c.comment ? `<span class="ime-cand-comment">${c.comment}</span>` : ''}
-      </span>
-    `).join('');
-  } else {
-    const keyBg = sk.dark ? '#232d42' : '#ffffff';
-    const fnBg = sk.dark ? '#182133' : '#dbe3f0';
-    const kbBg = sk.dark ? '#0f1626' : '#e6ecf6';
-    const keyText = sk.dark ? '#eef4ff' : '#0c172b';
-
-    mobSim.style.background = kbBg;
-    mobSim.style.borderColor = sk.border;
-    const topEl = $('#mobile-sim-top');
-    topEl.style.background = sk.bg;
-    topEl.style.borderBottomColor = sk.border;
-    topEl.style.color = sk.text;
-    const chev = $('#mobile-sim-chevron');
-    chev.style.color = sk.label;
-
-    if (sc.kind === 'en_3slot') {
-      chev.hidden = true;
-      $('#mobile-sim-cands').innerHTML = `
-        <div class="ms-en-3slot">
-          <span class="ms-es" style="color:${sk.label};">${sc.cands[0].text}</span>
-          <span class="ms-es mid" style="background:${sk.accent};color:#FFFFFF;">${sc.cands[1].text}</span>
-          <span class="ms-es" style="color:${sk.text};">${sc.cands[2].text}</span>
-        </div>`;
-    } else {
-      chev.hidden = false;
-      const list = sc.mobCands || sc.cands;
-      $('#mobile-sim-cands').innerHTML = list.map((c, i) => `
-        <span class="mobile-sim-cand${i === 0 ? ' is-active' : ''}"
-          style="${i === 0 ? `background:${sk.hBg};color:${sk.hText};` : `color:${sk.text};`}">${c.text}</span>
-      `).join('');
-    }
-
-    if (sc.kind === 'ja_bunsetsu') {
-      const fkeys = [
-        ['戻す', 'fn'], ['あ', 'k'], ['か', 'hot'], ['さ', 'k'], ['⌫', 'fn'],
-        ['←', 'fn'], ['た', 'k'], ['な', 'k'], ['は', 'k'], ['空白', 'fn'],
-        ['→', 'fn'], ['ま', 'k'], ['や', 'k'], ['ら', 'k'], ['ローマ字', 'fn'],
-        ['123', 'fn'], ['゛゜小', 'fn'], ['わ', 'k'], ['、。', 'k'], ['確定', 'ret'],
-      ];
-      $('#mobile-sim-keys').innerHTML = `
-        <div class="ms-flick-grid">
-          ${fkeys.map(([lbl, t]) => {
-            const bg = t === 'ret' ? sk.accent : t === 'hot' ? sk.hBg : t === 'fn' ? fnBg : keyBg;
-            const fg = t === 'ret' ? '#FFFFFF' : t === 'hot' ? sk.hText : keyText;
-            const bd = t === 'hot' ? `outline:2px solid ${sk.accent};` : '';
-            return `<span class="ms-fkey" style="background:${bg};color:${fg};${bd}">${lbl}</span>`;
-          }).join('')}
-        </div>`;
-    } else {
-      const rows = [
-        ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
-        ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
-        ['⇧', 'z', 'x', 'c', 'v', 'b', 'n', 'm', '⌫'],
-      ];
-      $('#mobile-sim-keys').innerHTML = `
-        ${rows.map((row, ri) => `
-          <div class="mobile-sim-row${ri === 1 ? ' r2' : ''}">
-            ${row.map((k) => {
-              const isFn = k === '⇧' || k === '⌫';
-              return `<span class="ms-key${isFn ? ' sp w-wide' : ''}" style="background:${isFn ? fnBg : keyBg};color:${keyText};">${k}</span>`;
-            }).join('')}
-          </div>
-        `).join('')}
-        <div class="mobile-sim-row">
-          <span class="ms-key sp w-wide" style="background:${fnBg};color:${keyText};">123</span>
-          <span class="ms-key w-space" style="background:${keyBg};color:${sk.label};">${sc.kind === 'en_3slot' ? 'space' : ['空格', 'space', '空白'][idx]}</span>
-          <span class="ms-key w-ai" style="background:${sk.text};color:${sk.bg};">AI</span>
-          <span class="ms-key w-ret" style="background:${sk.accent};color:#FFFFFF;">${sc.kind === 'en_3slot' ? 'return' : ['发送', 'Send', '送信'][idx]}</span>
-        </div>`;
-    }
-  }
-
-  document.querySelectorAll('#scenario-tabs [role="tab"]').forEach((t) => {
-    const sel = t.dataset.scenario === activeScenario;
-    t.setAttribute('aria-selected', String(sel));
-    t.tabIndex = sel ? 0 : -1;
-  });
-  document.querySelectorAll('.device-btn').forEach((b) => {
-    b.setAttribute('aria-pressed', String(b.dataset.view === activeDeviceView));
-  });
-}
-
-function renderWorkflow() {
-  const idx = langIdx();
-  const wf = WORKFLOWS[activeFeature] || WORKFLOWS.common;
-  const wp = WORKFLOW_PANELS[activeFeature] || WORKFLOW_PANELS.common;
-  $('#workflow-title').textContent = wf.title[idx];
-  $('#workflow-description').textContent = wf.desc[idx];
-  $('#workflow-spec1').textContent = wf.spec1[idx];
-  $('#workflow-spec2').textContent = wf.spec2[idx];
-  $('#workflow-spec3').textContent = wf.spec3[idx];
-  $('#workflow-chrome-title').textContent = wf.chrome[idx];
-  $('#workflow-panel').setAttribute('aria-labelledby', `tab-${activeFeature}`);
-
-  const navLabels = [
-    ['多语方案', 'Multilingual', '多言語設定'],
-    ['外观主题', 'Appearance', '外観'],
-    ['词库同步', 'Dicts & Sync', '辞書と同期'],
-    ['私有 AI', 'Private AI', 'AI 変換'],
-  ];
-  const mock = $('#studio-ui-mock');
-  if (mock) {
-    mock.innerHTML = `
-      <div class="sm-sidebar" aria-hidden="true">
-        ${navLabels.map((nl, i) => `<div class="sm-nav-item${i === wp.nav ? ' active' : ''}">${nl[idx]}</div>`).join('')}
-        <div class="sm-sidebar-foot">${['纯 Rust 自研 · 零遥测', 'Pure Rust · Zero telemetry', '純 Rust 自研・計測なし'][idx]}</div>
-      </div>
-      <div class="sm-main">
-        <div class="sm-main-head">
-          <h4>${wp.head[idx]}</h4>
-          <span class="sm-badge">${wp.badge[idx]}</span>
-        </div>
-        <div class="sm-row-list">
-          ${wp.rows.map((r) => `
-            <div class="sm-row">
-              <div class="sm-row-text">
-                <strong>${r.t[idx]}</strong>
-                <span>${r.s[idx]}</span>
-              </div>
-              ${r.chip
-                ? `<span class="sm-val-chip">${r.chip[idx]}</span>`
-                : `<span class="sm-toggle${r.on ? '' : ' off'}" aria-hidden="true"></span>`}
-            </div>
-          `).join('')}
-        </div>
-      </div>`;
-  }
-
-  document.querySelectorAll('.workflow-tabs [role="tab"]').forEach((t) => {
-    const sel = t.dataset.feature === activeFeature;
-    t.setAttribute('aria-selected', String(sel));
-    t.tabIndex = sel ? 0 : -1;
-  });
-}
-
-function renderReleaseLine() {
-  const idx = langIdx();
-  const tag = hydratedTag;
-  const line = $('#hero-release-line');
-  if (line) {
-    line.textContent = idx === 1
-      ? `${tag} · Free Open Source / iOS $0.99`
-      : idx === 2
-        ? `${tag} · 無料公開 / iOS $0.99 買い切り`
-        : `${tag} · 免费开源 / iOS $0.99 买断`;
-  }
-  const cv = $('#hero-chrome-ver');
-  if (cv) cv.textContent = tag;
-  const winVer = $('#win-version');
-  if (winVer) {
-    winVer.textContent = `${tag} · x64 + x86 WoW64 · 热更新 Shim${hydratedSizes.win ? ` · ${hydratedSizes.win}` : ''}`;
-  }
-  const macVer = $('#mac-version');
-  if (macVer) {
-    macVer.textContent = `${tag} · Apple Silicon & Intel · 公证 DMG${hydratedSizes.mac ? ` · ${hydratedSizes.mac}` : ''}`;
-  }
-  const andVer = $('#android-version');
-  if (andVer) {
-    andVer.textContent = androidReleaseState === 'missing'
-      ? `${tag} · arm64-v8a`
-      : `${tag} · arm64-v8a · 16KB 持久签名${hydratedSizes.android ? ` · ${hydratedSizes.android}` : ''}`;
-  }
-}
-
 function applyLanguage() {
   document.documentElement.lang = LANG_ATTR[lang];
   const langBtn = $('#language');
   if (langBtn) langBtn.textContent = LANG_BTN[lang];
-  document.querySelectorAll('[data-zh]').forEach((el) => {
-    const val = el.getAttribute(`data-${lang}`);
-    if (!val) return;
-    if (el.tagName === 'H1') el.innerHTML = val;
+  const attr = `data-${lang}`;
+  $$(`[${attr}]`).forEach((el) => {
+    const val = el.getAttribute(attr);
+    if (val == null) return;
+    if (el.tagName === 'H1' && val.includes('<')) el.innerHTML = val;
     else el.textContent = val;
   });
   applyTheme();
-  renderHeroShowcase();
-  renderBenchmarks();
-  renderSkins();
+  renderHeroDesktop();
+  renderHeroMobile();
+  renderSkinGrid();
   renderPlayground();
-  renderWorkflow();
-  renderReleaseLine();
+  renderBenchmarks();
+  renderStudio();
+  renderDictGrid();
+  updateReleaseLine();
 }
 
-function wireTablist(selector, onPick) {
-  const tabs = Array.from(document.querySelectorAll(selector));
-  tabs.forEach((tab, i) => {
-    tab.addEventListener('click', () => onPick(tab));
-    tab.addEventListener('keydown', (e) => {
-      let next = -1;
-      if (e.key === 'ArrowRight') next = (i + 1) % tabs.length;
-      else if (e.key === 'ArrowLeft') next = (i - 1 + tabs.length) % tabs.length;
-      else if (e.key === 'Home') next = 0;
-      else if (e.key === 'End') next = tabs.length - 1;
-      if (next >= 0) {
-        e.preventDefault();
-        tabs[next].focus();
-        onPick(tabs[next]);
-      }
-    });
-  });
+function updateReleaseLine() {
+  const idx = langIdx();
+  const line = $('#hero-release-line');
+  if (line) {
+    line.textContent = [
+      `${hydratedTag} · 三端免费开源 / iOS $0.99`,
+      `${hydratedTag} · 3 OS Free Open Source / iOS $0.99`,
+      `${hydratedTag} · 3 端末無料 OSS / iOS $0.99`,
+    ][idx];
+  }
+  const hVer = $('#header-version');
+  if (hVer) hVer.textContent = hydratedTag;
+  const cVer = $('#hero-chrome-ver');
+  if (cVer) cVer.textContent = hydratedTag;
 }
 
-async function hydrateLatestRelease() {
-  try {
-    const res = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } });
-    if (!res.ok) return;
-    const rel = await res.json();
-    const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
-      ? rel.tag_name
-      : 'v1.4.0';
-    hydratedTag = tag;
-    const ver = tag.replace(/^v/, '');
-    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+/* ==================== Hero Dual-Device Showcase ==================== */
+function renderHeroDesktop() {
+  const idx = langIdx();
+  const body = $('#hero-desktop-body');
+  const badge = $('#hd-ime-badge');
+  if (!body) return;
 
-    const headerVer = $('#header-version');
-    if (headerVer) headerVer.textContent = `v${ver}`;
-
-    const findExact = (name) => assets.find((a) => typeof a?.name === 'string' && a.name === name);
-    const findAsset = (re) => assets.find((a) => typeof a?.name === 'string' && re.test(a.name));
-
-    const winSetup = findExact(`XingYuIME-${ver}-Setup-x64.exe`);
-    const winSha = findExact(`XingYuIME-${ver}-Setup-x64.exe.sha256`);
-    const winZip = findExact(`XingYuIME-${ver}-Windows-Portable-x64-x86.zip`);
-    const macDmg = findAsset(/^XingYuIME-.*macOS-Universal2-signed-notarized\.dmg$/i)
-      || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.dmg$/i);
-    const macZip = findAsset(/^XingYuIME-.*macOS-Universal2-signed-notarized\.zip$/i)
-      || findAsset(/^XingYuIME-.*macOS-Universal2-.*\.zip$/i);
-    const androidApk = findExact(`XingYuIME-${ver}-Android-arm64.apk`);
-    const androidSha = findExact(`XingYuIME-${ver}-Android-arm64.apk.sha256`);
-    const checksums = findExact('SHA256SUMS.txt');
-
-    const winSetupUrl = safeGitHubReleaseUrl(winSetup?.browser_download_url);
-    if (winSetup && winSetupUrl) {
-      hydratedSizes.win = `${(winSetup.size / (1024 * 1024)).toFixed(1)} MB`;
-      $('#dl-win-setup').href = winSetupUrl;
-      $('#hero-win-cta').href = winSetupUrl;
-    }
-    const winZipUrl = safeGitHubReleaseUrl(winZip?.browser_download_url);
-    if (winZipUrl) $('#dl-win-portable').href = winZipUrl;
-    const winShaUrl = safeGitHubReleaseUrl(winSha?.browser_download_url);
-    if (winShaUrl) $('#dl-win-sha').href = winShaUrl;
-
-    const androidUrl = safeGitHubReleaseUrl(androidApk?.browser_download_url);
-    const androidBtn = $('#dl-android');
-    const androidShaEl = $('#dl-android-sha');
-    if (androidApk && androidUrl) {
-      androidReleaseState = 'official';
-      hydratedSizes.android = `${(androidApk.size / (1024 * 1024)).toFixed(1)} MB`;
-      if (androidBtn) {
-        androidBtn.href = androidUrl;
-        androidBtn.removeAttribute('aria-disabled');
-      }
-      const androidShaUrl = safeGitHubReleaseUrl(androidSha?.browser_download_url);
-      if (androidShaEl) {
-        androidShaEl.hidden = !androidShaUrl;
-        if (androidShaUrl) androidShaEl.href = androidShaUrl;
-      }
-    } else {
-      androidReleaseState = 'missing';
-      if (androidBtn) {
-        androidBtn.removeAttribute('href');
-        androidBtn.setAttribute('aria-disabled', 'true');
-      }
-      if (androidShaEl) androidShaEl.hidden = true;
-    }
-
-    const macPrimary = macDmg || macZip;
-    const macUrl = safeGitHubReleaseUrl(macPrimary?.browser_download_url);
-    if (macPrimary && macUrl) {
-      hydratedSizes.mac = `${(macPrimary.size / (1024 * 1024)).toFixed(1)} MB`;
-      $('#dl-mac').href = macUrl;
-    }
-    const macZipUrl = safeGitHubReleaseUrl(macZip?.browser_download_url);
-    if (macZipUrl) $('#dl-mac-zip').href = macZipUrl;
-
-    const checksumsUrl = safeGitHubReleaseUrl(checksums?.browser_download_url);
-    const relPageUrl = safeGitHubReleaseUrl(rel.html_url);
-    $('#dl-checksums').href = checksumsUrl || relPageUrl || RELEASES_PAGE;
-    renderReleaseLine();
-  } catch {
-    $('#dl-checksums').href = RELEASES_PAGE;
+  if (heroDeskMode === 'voice') {
+    if (badge) badge.textContent = '语';
+    body.innerHTML = `
+      <div class="hd-editor-box">
+        <span>${['实时听写：', 'Live dictation: ', '音声入力：'][idx]}</span><span class="hd-inline-code">明天的 sprint review 改到下午三点，よろしくお願いします。</span><span class="hd-caret" aria-hidden="true"></span>
+      </div>
+      <div class="hd-cand-card">
+        <div class="voice-inline-row1">
+          <span class="v-track-pill">${MIC_SVG}<span>${['AI 语音', 'AI Voice', 'AI 音声'][idx]}</span></span>
+          <span class="v-var-pill">${['自动简繁', 'Auto CN/TW', '簡繁自動'][idx]}</span>
+          ${waveBarsHtml()}
+          <span class="v-timer">00:04</span>
+          <span class="v-commit-pill">${['上屏 ↵', 'Commit ↵', '確定 ↵'][idx]}</span>
+          <span class="v-close-pill" aria-hidden="true">×</span>
+        </div>
+        <div class="voice-inline-row2">
+          <span>${['Qwen3-ASR 1.7B · 100% 本地离线 · 中/英/日 + 22 方言', 'Qwen3-ASR 1.7B · 100% Offline · CN/EN/JA + 22 Dialects', 'Qwen3-ASR 1.7B · 完全オフライン · 日中英＋22 方言'][idx]}</span>
+          <span>${['全局热键 Ctrl+Alt+V · 无悬浮胶囊', 'Global Hotkey Ctrl+Alt+V · No Floating Pill', 'グローバルキー Ctrl+Alt+V · 候補窓内完結'][idx]}</span>
+        </div>
+      </div>
+      <p class="hd-footnote">${['点击候选框内置麦克风或按自由全局快捷键，候选框平滑原位变形为听写卡；基础单语（29–95 MB）与 AI 混输彻底分离。', 'Click the inline mic or press your global hotkey to morph the candidate box in-place — zero floating overlay.', '候補窓内マイクまたは自由ショートカットで原位変形。単言語モデルと AI 三言語を独立切替できます。'][idx]}</p>
+    `;
+  } else if (heroDeskMode === 'ja') {
+    if (badge) badge.textContent = 'あ';
+    body.innerHTML = `
+      <div class="hd-editor-box">
+        <span>${['朝のメモ：', 'Morning note: ', '朝のメモ：'][idx]}</span><span class="hd-clause-active">今日は</span><span class="hd-clause-other">いい天気ですね</span><span class="hd-caret" aria-hidden="true"></span>
+      </div>
+      <div class="hd-cand-card">
+        <div class="hd-cand-head">
+          <span class="hd-preedit-str">今日は │ いい天気ですね</span>
+          <span class="hd-head-tools">
+            <span class="hd-mode-chip">${['文節 1/2 · 0.11 ms', 'Clause 1/2 · 0.11 ms', '文節 1/2 · 0.11 ms'][idx]}</span>
+            <span class="hd-icon-btn" title="Inline Voice">${MIC_SVG}</span>
+          </span>
+        </div>
+        <div class="hd-cand-row">
+          <span class="hd-cand-item active"><span class="num">1</span>今日は<span class="hd-cand-tag">72.8万词</span></span>
+          <span class="hd-cand-item"><span class="num">2</span>きょうは</span>
+          <span class="hd-cand-item"><span class="num">3</span>キョウハ</span>
+          <span class="hd-cand-item"><span class="num">4</span>kyouha</span>
+        </div>
+      </div>
+      <p class="hd-footnote">${['72.8 万词形态学 + 2672×2672 词性矩阵：Shift+←/→ 动态伸缩文节，F6–F10 一键转假名，金标实测领先系统原生 +8.4%（27.5× 提速）。', '728k morphological lexicon + 2672×2672 POS matrix: Shift+←/→ resizes clauses, F6–F10 converts scripts; +8.4% over native at 27.5× speed.', '72.8 万語形態素＋品詞行列。Shift+←/→ 伸縮・F6〜F10 変換に対応し、OS 標準比 +8.4% 精度・27.5 倍高速。'][idx]}</p>
+    `;
+  } else {
+    if (badge) badge.textContent = '星';
+    body.innerHTML = `
+      <div class="hd-editor-box">
+        <span>${['项目同步：', 'Team sync: ', '進捗連絡：'][idx]}</span><span class="hd-inline-code">jintian de demo yijing fa gei tokyo team le otsukaresamadeshita</span><span class="hd-caret" aria-hidden="true"></span>
+      </div>
+      <div class="hd-cand-card">
+        <div class="hd-cand-head">
+          <span class="hd-preedit-str">jintian de demo yijing fa gei tokyo team le otsukaresamadeshita</span>
+          <span class="hd-head-tools">
+            <span class="hd-mode-chip">${['本机 AI · 127.0.0.1', 'Local AI · 127.0.0.1', '本機 AI · 127.0.0.1'][idx]}</span>
+            <span class="hd-icon-btn" title="Inline Voice">${MIC_SVG}<i class="ai-dot"></i></span>
+          </span>
+        </div>
+        <div class="hd-cand-row">
+          <span class="hd-cand-item active"><span class="num">1</span>今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした<span class="hd-cand-tag">AI 三语优选</span></span>
+          <span class="hd-cand-item"><span class="num">2</span>今天的 demo 已经发给 Tokyo team 了，お疲れ様</span>
+        </div>
+      </div>
+      <p class="hd-footnote">${['内置一键部署 7 款 0.8B–9B 离线本机 AI（免装 Ollama，127.0.0.1 隔离），搭配 11.17 MB 纯 Rust INT8 双向神经重排，中英日同句自然直出。', '1-click deploy 7 offline GGUF local AI models (0.8B–9B, zero Ollama, 127.0.0.1 isolated) alongside our 11.17 MB pure-Rust INT8 reranker.', '7 種のオフライン本機 AI をワンクリック導入（Ollama 不要・127.0.0.1 隔離）。日中英の同一文混在も自然に一発変換。'][idx]}</p>
+    `;
   }
 }
 
-$('#language')?.addEventListener('click', () => {
-  lang = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length];
-  try { localStorage.setItem('xingyu-site-lang', lang); } catch { /* ignore */ }
-  applyLanguage();
-});
+function renderHeroMobile() {
+  const idx = langIdx();
+  const phone = $('#hero-mobile-phone');
+  const cap = $('#hero-mobile-caption');
+  if (!phone) return;
 
-$('#theme-toggle')?.addEventListener('click', () => {
-  themeMode = THEMES[(THEMES.indexOf(themeMode) + 1) % THEMES.length];
-  try { localStorage.setItem('xingyu-site-theme', themeMode); } catch { /* ignore */ }
-  applyTheme();
-});
+  if (heroMobMode === 'ja') {
+    phone.innerHTML = `
+      <div class="hm-screen-top">きょうはいい<span class="hd-inline-code">てんきですね</span></div>
+      <div class="hm-kb-bar">
+        <span style="color:var(--accent)">今日はいい天気ですね</span>
+        <span style="color:var(--ink-muted)">今日はいい天気</span>
+      </div>
+      <div class="hm-flick-grid" aria-hidden="true">
+        <span class="hm-fk fn">戻す</span><span class="hm-fk">あ</span><span class="hm-fk active">か</span><span class="hm-fk">さ</span><span class="hm-fk fn">⌫</span>
+        <span class="hm-fk fn">←</span><span class="hm-fk">た</span><span class="hm-fk">な</span><span class="hm-fk">は</span><span class="hm-fk fn">→</span>
+        <span class="hm-fk fn">あA1</span><span class="hm-fk">ま</span><span class="hm-fk">や</span><span class="hm-fk">ら</span><span class="hm-fk fn">空白</span>
+        <span class="hm-fk fn">🌐</span><span class="hm-fk fn">゛゜小</span><span class="hm-fk">わ</span><span class="hm-fk">、。</span><span class="hm-fk active">確定</span>
+      </div>
+      <div class="hm-sysbar"><span>12 キー・フリック入力</span><span>${MIC_SVG}</span></div>
+    `;
+    if (cap) {
+      cap.textContent = [
+        '原生 12 键日语フリック（五瓣十字滑行 + 浊音小假名循环）与罗马字一键切换。',
+        'Authentic 12-Key Japanese Kana Flick with 5-way petals, dakuten cycle & Romaji toggle.',
+        '本格的な 12キー・フリック入力（濁点/小文字循環）とローマ字切替を標準搭載。',
+      ][idx];
+    }
+  } else if (heroMobMode === 'en') {
+    phone.innerHTML = `
+      <div class="hm-screen-top">See you <span class="hd-inline-code">tommorow</span> morning</div>
+      <div class="hm-en-slots">
+        <span>"tommorow"</span>
+        <span class="best">tomorrow</span>
+        <span>tomorrow's</span>
+      </div>
+      <div class="hm-keys-grid" aria-hidden="true">
+        <div class="hm-krow">${['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'].map((k) => `<span class="hm-k${k === 'O' ? ' hot' : ''}">${k}</span>`).join('')}</div>
+        <div class="hm-krow">${['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'].map((k) => `<span class="hm-k">${k}</span>`).join('')}</div>
+        <div class="hm-krow"><span class="hm-k wide">⇧</span>${['Z', 'X', 'C', 'V', 'B', 'N', 'M'].map((k) => `<span class="hm-k">${k}</span>`).join('')}<span class="hm-k wide">⌫</span></div>
+        <div class="hm-krow"><span class="hm-k wide">123</span><span class="hm-k" style="flex:4.2">English · Space</span><span class="hm-k wide">↵</span></div>
+      </div>
+      <div class="hm-sysbar"><span>120K 3-Slot · 99.2% Fix</span><span>${MIC_SVG}</span></div>
+    `;
+    if (cap) {
+      cap.textContent = [
+        '12 万词移动三栏英语：99.2% 错拼纠错、100% 缩略词补全、空格纠错退格秒撤。',
+        '120k Mobile 3-slot English: 99.2% typo fix, 100% contractions, instant Backspace undo.',
+        '12 万語モバイル英語 3 枠：99.2% 誤打補正・100% 短縮形・スペース確定後の即戻し。',
+      ][idx];
+    }
+  } else {
+    phone.innerHTML = `
+      <div class="hm-screen-top">帮我把这份 proposal 发给東京チーム。</div>
+      <div class="hm-kb-bar">
+        <div class="hm-seg"><span>${['单语', 'Base', '単言語'][idx]}</span><span class="on">${['AI 混输', 'AI Mixed', 'AI 混在'][idx]}</span></div>
+        <span style="color:var(--accent)">${['简繁自动 · LAN 1.7B', 'Auto CN/TW · LAN', '簡繁自動・LAN'][idx]}</span>
+      </div>
+      <div class="hm-voice-stage">
+        <div class="hm-wave-card">${waveBarsHtml()}</div>
+        <div class="hm-voice-status">${['正在离线聆听 · 00:03', 'Listening Offline · 00:03', 'オフライン認識中 · 00:03'][idx]}</div>
+        <div class="hm-voice-sub">${['方案 B 键盘原位展开 · 零悬浮胶囊 · 0 MB 直连 PC', 'Option B in-keyboard panel · Zero floating pill', 'キーボード原位展開・フローティング不要'][idx]}</div>
+        <div class="hm-voice-actions">
+          <span class="hm-action-sq">⌨</span>
+          <span class="hm-action-commit">${['完成并上屏', 'Commit Text', '確定して入力'][idx]}</span>
+          <span class="hm-action-sq">⌫</span>
+        </div>
+      </div>
+      <div class="hm-sysbar"><span>🌐 中 / EN / 日</span><span>${MIC_SVG}</span></div>
+    `;
+    if (cap) {
+      cap.textContent = [
+        '方案 B 原生内嵌语音：点击键盘右下角原生图标在键盘区原位展开，横竖屏零高度跳动。',
+        'Option B native voice: tap the bottom-corner mic to swap the keyboard area in-place with zero jump.',
+        '右下角の標準マイクからキーボード領域を原位切替。画面のガタつき・浮遊カプセルなし。',
+      ][idx];
+    }
+  }
+}
 
-document.querySelectorAll('[data-hero-desk]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    heroDeskMode = btn.dataset.heroDesk || 'mixed';
-    renderHeroShowcase();
+/* ==================== Playground & 13 Skins ==================== */
+function getSkin() {
+  return SKINS.find((s) => s.id === activeSkinId) || SKINS[0];
+}
+
+function renderSkinGrid() {
+  const idx = langIdx();
+  const grid = $('#skin-grid');
+  const meta = $('#skin-current-meta');
+  if (!grid) return;
+  const current = getSkin();
+  if (meta) meta.textContent = `${current.name[idx]} · ${current.tagline[idx]}`;
+  grid.innerHTML = SKINS.map((s) => `
+    <button type="button" class="skin-chip" data-skin="${s.id}" aria-pressed="${s.id === activeSkinId}">
+      <span class="skin-swatch" aria-hidden="true"><i style="background:${s.bg}"></i><i style="background:${s.accent}"></i></span>
+      <span>${s.name[idx]}</span>
+    </button>
+  `).join('');
+}
+
+function renderPlayground() {
+  const idx = langIdx();
+  const sc = SCENARIOS[activeScenario] || SCENARIOS.ai;
+  const skin = getSkin();
+
+  const edText = $('#mock-editor-text');
+  const edPre = $('#mock-inline-preedit');
+  if (edText) edText.textContent = sc.editor[idx];
+  if (edPre) edPre.textContent = sc.inline;
+
+  const hint = $('#stage-hint');
+  if (hint) hint.textContent = sc.hint[idx];
+
+  const deskEl = $('#ime-preview');
+  const mobEl = $('#mobile-preview');
+  if (!deskEl || !mobEl) return;
+
+  if (activeDeviceView === 'desktop') {
+    deskEl.hidden = false;
+    mobEl.hidden = true;
+    deskEl.style.background = skin.bg;
+    deskEl.style.borderColor = skin.border;
+    deskEl.style.color = skin.text;
+    deskEl.style.borderRadius = `${skin.radius}px`;
+
+    if (sc.kind === 'voice_inline') {
+      deskEl.innerHTML = `
+        <div class="voice-inline-row1">
+          <span class="v-track-pill" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'}">${MIC_SVG}<span>${['AI 语音', 'AI Voice', 'AI 音声'][idx]}</span></span>
+          <span class="v-var-pill" style="background:${skin.hBg};border-color:${skin.border};color:${skin.hText === 'transparent' ? skin.text : skin.hText}">${['自动简繁', 'Auto CN/TW', '自動判定'][idx]}</span>
+          ${waveBarsHtml(skin.accent)}
+          <span class="v-timer" style="color:${skin.accent}">00:04</span>
+          <span class="v-commit-pill" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'}">${['上屏 ↵', 'Commit ↵', '確定 ↵'][idx]}</span>
+          <span class="v-close-pill" style="background:${skin.hBg};color:${skin.label}">×</span>
+        </div>
+        <div class="voice-inline-row2" style="border-top-color:${skin.border};color:${skin.label}">
+          <span>${sc.fullpy}</span>
+          <span>${['离线实测 180 ms', '180 ms Offline', 'オフライン 180 ms'][idx]}</span>
+        </div>
+      `;
+    } else {
+      const candsHtml = sc.cands.map((c, i) => {
+        const isFirst = i === 0;
+        let sty = `color:${skin.text};`;
+        if (isFirst) {
+          if (skin.style === 'bar') sty = `background:${skin.hBg};color:${skin.hText};border-left:3.5px solid ${skin.accent};font-weight:700;`;
+          else if (skin.style === 'underline') sty = `color:${skin.hText};border-bottom:2.5px solid ${skin.accent};border-radius:0;font-weight:700;`;
+          else sty = `background:${skin.hBg};color:${skin.hText};font-weight:700;`;
+        }
+        return `<span class="ime-cand" style="${sty}">
+          <span class="lbl" style="color:${isFirst && skin.hText === '#FFFFFF' ? '#e5eeff' : skin.label}">${i + 1}</span>
+          <span>${c.text}</span>
+          ${c.comment ? `<span class="tag" style="background:${skin.accent}22;color:${skin.accent}">${c.comment}</span>` : ''}
+        </span>`;
+      }).join('');
+
+      deskEl.innerHTML = `
+        <div class="ime-top">
+          <div class="ime-preedit-wrap">
+            <span class="ime-preedit" style="color:${skin.accent}">${sc.preedit}</span>
+            <span class="ime-fullpy" style="color:${skin.label}">${sc.fullpy}</span>
+          </div>
+          <div class="hd-head-tools">
+            <span class="ime-mode-pill" style="background:${skin.accent}20;color:${skin.accent}">${sc.mode}</span>
+            <span class="hd-icon-btn" style="background:${skin.hBg};border-color:${skin.border};color:${skin.label}">${MIC_SVG}</span>
+          </div>
+        </div>
+        <div class="ime-divider" style="background:${skin.border}"></div>
+        <div class="ime-cands">${candsHtml}</div>
+      `;
+    }
+  } else {
+    deskEl.hidden = true;
+    mobEl.hidden = false;
+    mobEl.style.background = skin.bg;
+    mobEl.style.borderColor = skin.border;
+    mobEl.style.color = skin.text;
+
+    if (sc.kind === 'voice_inline') {
+      mobEl.innerHTML = `
+        <div class="hm-kb-bar" style="background:${skin.bg};border-bottom-color:${skin.border}">
+          <div class="hm-seg" style="background:${skin.hBg};border-color:${skin.border}">
+            <span style="color:${skin.label}">${['单语', 'Base', '単言語'][idx]}</span>
+            <span class="on" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'}">${['AI 混输', 'AI Mixed', 'AI 混在'][idx]}</span>
+          </div>
+          <span style="color:${skin.accent};font-size:0.8rem">LAN 1.7B</span>
+        </div>
+        <div class="hm-voice-stage" style="background:${skin.bg}">
+          <div class="hm-wave-card" style="background:${skin.hBg};border-color:${skin.accent}55">${waveBarsHtml(skin.accent)}</div>
+          <div class="hm-voice-status" style="color:${skin.text}">${['正在离线聆听 · 00:04', 'Listening Offline · 00:04', 'オフライン認識中 · 00:04'][idx]}</div>
+          <div class="hm-voice-sub" style="color:${skin.label}">${['方案 B 键盘原位展开 · 同步跟随当前皮肤', 'Option B embedded voice follows active skin', '現在のテーマに連動する原位展開パネル'][idx]}</div>
+          <div class="hm-voice-actions">
+            <span class="hm-action-sq" style="background:${skin.hBg};border-color:${skin.border};color:${skin.text}">⌨</span>
+            <span class="hm-action-commit" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'}">${['完成并上屏', 'Commit Text', '確定して入力'][idx]}</span>
+            <span class="hm-action-sq" style="background:${skin.hBg};border-color:${skin.border};color:${skin.text}">⌫</span>
+          </div>
+        </div>
+        <div class="hm-sysbar" style="background:${skin.bg};border-top-color:${skin.border};color:${skin.label}"><span>🌐 中 / EN / 日</span><span>${MIC_SVG}</span></div>
+      `;
+    } else if (sc.kind === 'ja_bunsetsu') {
+      const mCands = sc.mobCands || sc.cands;
+      mobEl.innerHTML = `
+        <div class="hm-kb-bar" style="background:${skin.bg};border-bottom-color:${skin.border}">
+          ${mCands.slice(0, 2).map((c, i) => `<span style="color:${i === 0 ? skin.accent : skin.label};font-weight:${i === 0 ? 800 : 600}">${c.text}</span>`).join('')}
+        </div>
+        <div class="hm-flick-grid" style="background:${skin.dark ? '#0a1120' : '#e6eef9'}">
+          ${['戻す', 'あ', 'か', 'さ', '⌫', '←', 'た', 'な', 'は', '→', 'あA1', 'ま', 'や', 'ら', '空白', '🌐', '゛゜小', 'わ', '、。', '確定'].map((k, i) => {
+            const isAct = k === 'か' || k === '確定';
+            const st = isAct
+              ? `background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'};border-color:${skin.accent}`
+              : `background:${skin.bg};color:${skin.text};border-color:${skin.border}`;
+            return `<span class="hm-fk" style="${st}">${k}</span>`;
+          }).join('')}
+        </div>
+        <div class="hm-sysbar" style="background:${skin.bg};border-top-color:${skin.border};color:${skin.label}"><span>12 キー・フリック</span><span>${MIC_SVG}</span></div>
+      `;
+    } else if (sc.kind === 'en_3slot') {
+      mobEl.innerHTML = `
+        <div class="hm-en-slots" style="background:${skin.bg};border-bottom-color:${skin.border}">
+          <span style="color:${skin.label}">${sc.cands[0].text}</span>
+          <span class="best" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'}">${sc.cands[1].text}</span>
+          <span style="color:${skin.label}">${sc.cands[2].text}</span>
+        </div>
+        <div class="hm-keys-grid" style="background:${skin.dark ? '#0a1120' : '#e6eef9'}">
+          ${[
+            ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+            ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'],
+            ['⇧', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '⌫'],
+          ].map((row) => `<div class="hm-krow">${row.map((k) => `<span class="hm-k" style="background:${skin.bg};color:${skin.text};border-color:${skin.border}">${k}</span>`).join('')}</div>`).join('')}
+          <div class="hm-krow">
+            <span class="hm-k wide" style="background:${skin.hBg};color:${skin.text};border-color:${skin.border}">123</span>
+            <span class="hm-k" style="flex:4;background:${skin.bg};color:${skin.accent};border-color:${skin.border}">English · 99.2%</span>
+            <span class="hm-k wide" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'};border-color:${skin.accent}">↵</span>
+          </div>
+        </div>
+        <div class="hm-sysbar" style="background:${skin.bg};border-top-color:${skin.border};color:${skin.label}"><span>🌐 中 / EN / 日</span><span>${MIC_SVG}</span></div>
+      `;
+    } else {
+      mobEl.innerHTML = `
+        <div class="hm-kb-bar" style="background:${skin.bg};border-bottom-color:${skin.border};justify-content:flex-start;gap:12px;overflow:hidden">
+          ${sc.cands.slice(0, 3).map((c, i) => `<span style="white-space:nowrap;color:${i === 0 ? skin.accent : skin.label};font-weight:${i === 0 ? 800 : 600}">${c.text}</span>`).join('')}
+        </div>
+        <div class="hm-keys-grid" style="background:${skin.dark ? '#0a1120' : '#e6eef9'}">
+          ${[
+            ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+            ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'],
+            ['⇧', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '⌫'],
+          ].map((row) => `<div class="hm-krow">${row.map((k) => `<span class="hm-k" style="background:${skin.bg};color:${skin.text};border-color:${skin.border}">${k}</span>`).join('')}</div>`).join('')}
+          <div class="hm-krow">
+            <span class="hm-k wide" style="background:${skin.hBg};color:${skin.text};border-color:${skin.border}">123</span>
+            <span class="hm-k" style="flex:4;background:${skin.bg};color:${skin.accent};border-color:${skin.border}">星语 · ${sc.mode}</span>
+            <span class="hm-k wide" style="background:${skin.accent};color:${skin.id === 'high_contrast' ? '#000' : '#fff'};border-color:${skin.accent}">↵</span>
+          </div>
+        </div>
+        <div class="hm-sysbar" style="background:${skin.bg};border-top-color:${skin.border};color:${skin.label}"><span>🌐 中 / EN / 日</span><span>${MIC_SVG}</span></div>
+      `;
+    }
+  }
+}
+
+/* ==================== Benchmarks ==================== */
+function renderBenchmarks() {
+  const idx = langIdx();
+  const ds = BENCH_DATASETS[activeBench] || BENCH_DATASETS.desktop;
+  const kpisEl = $('#bench-kpis');
+  const barsEl = $('#bench-bars');
+  const expBtn = $('#bench-expand-btn');
+  if (!kpisEl || !barsEl) return;
+
+  kpisEl.innerHTML = ds.kpis.map((k) => `
+    <div class="bench-kpi">
+      <div class="bench-kpi-lbl">${k.lbl[idx]}</div>
+      <div class="bench-kpi-val">${k.val}</div>
+      <div class="bench-kpi-sub">${k.sub[idx]}</div>
+    </div>
+  `).join('');
+
+  const visibleRows = ds.expandable && !benchExpanded ? ds.rows.slice(0, 6) : ds.rows;
+  barsEl.innerHTML = visibleRows.map((r) => `
+    <div class="bench-row">
+      <div class="bench-row-head">
+        <span>${r.name[idx]} <small style="color:var(--ink-muted);font-weight:600">(${r.n})</small></span>
+        <span class="bench-row-meta">
+          <span style="color:var(--accent)">${r.xy.toFixed(r.xy === 100 ? 1 : 2)}%</span>
+          <span style="color:var(--ink-muted)">vs ${r.base.toFixed(2)}%</span>
+          <span class="bench-delta ${r.pos ? 'pos' : 'neg'}">${r.delta}</span>
+          <span style="color:var(--ink-muted);font-size:0.82rem">${r.cacc}</span>
+        </span>
+      </div>
+      <div class="bench-track-pair" aria-hidden="true">
+        <div class="bench-track"><div class="bench-fill xy" style="width:${Math.max(2, Math.min(100, r.xy))}%"></div></div>
+        <div class="bench-track"><div class="bench-fill base" style="width:${Math.max(2, Math.min(100, r.base))}%"></div></div>
+      </div>
+    </div>
+  `).join('');
+
+  if (expBtn) {
+    expBtn.hidden = !ds.expandable;
+    if (ds.expandable) {
+      expBtn.textContent = benchExpanded
+        ? ['收起至前 6 项重点场景', 'Collapse to top 6 categories', '上位 6 分類に折りたたむ'][idx]
+        : ['展开全部 12 类细分（含日常口语与专名实况）', 'Show all 12 categories (incl. casual chat & entities)', '全 12 分類をすべて表示'][idx];
+    }
+  }
+}
+
+/* ==================== Studio Settings Visuals ==================== */
+function renderStudio() {
+  const idx = langIdx();
+  const wf = WORKFLOWS[activeFeature] || WORKFLOWS.voice;
+  const setTxt = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
+  setTxt('#workflow-chrome-title', wf.chrome[idx]);
+  setTxt('#workflow-title', wf.title[idx]);
+  setTxt('#workflow-description', wf.desc[idx]);
+  setTxt('#workflow-spec1', wf.spec1[idx]);
+  setTxt('#workflow-spec2', wf.spec2[idx]);
+  setTxt('#workflow-spec3', wf.spec3[idx]);
+
+  const panel = $('#workflow-panel');
+  if (panel) panel.setAttribute('aria-labelledby', `tab-${activeFeature}`);
+
+  const mock = $('#studio-ui-mock');
+  if (!mock) return;
+  mock.innerHTML = wf.rows.map((r) => `
+    <div class="sm-row">
+      <div>
+        <strong>${r.t[idx]}</strong>
+        <span>${r.s[idx]}</span>
+      </div>
+      ${r.kbd ? `<span class="sm-kbd">${r.kbd}</span>` : `<span class="sm-toggle">${r.toggle[idx]}</span>`}
+    </div>
+  `).join('');
+}
+
+function renderDictGrid() {
+  const grid = $('#dict-grid');
+  if (!grid) return;
+  grid.innerHTML = EXTRA_DICTS.map(([name, id, lic]) => `
+    <div class="dict-pill">
+      <strong>${name}</strong>
+      <span>${id} · ${lic}</span>
+    </div>
+  `).join('');
+}
+
+/* ==================== Accessible Tablist Controller (MWG Keyboard + until-found) ==================== */
+function bindTablist(containerSel, onSelect) {
+  const container = $(containerSel);
+  if (!container) return;
+  const tabs = () => Array.from(container.querySelectorAll('[role="tab"]'));
+
+  const activate = (tab, moveFocus = false) => {
+    tabs().forEach((t) => {
+      const sel = t === tab;
+      t.setAttribute('aria-selected', sel ? 'true' : 'false');
+      t.tabIndex = sel ? 0 : -1;
+    });
+    if (moveFocus) tab.focus();
+    onSelect(tab);
+  };
+
+  container.addEventListener('click', (e) => {
+    const tab = e.target.closest('[role="tab"]');
+    if (tab) activate(tab, false);
   });
-});
 
-document.querySelectorAll('[data-hero-mob]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    heroMobMode = btn.dataset.heroMob || 'cn';
-    renderHeroShowcase();
-  });
-});
-
-wireTablist('#bench-tabs [role="tab"]', (tab) => {
-  activeBench = tab.dataset.bench || 'desktop';
-  benchExpanded = false;
-  renderBenchmarks();
-});
-
-$('#bench-expand-btn')?.addEventListener('click', () => {
-  benchExpanded = !benchExpanded;
-  renderBenchmarks();
-});
-
-wireTablist('#scenario-tabs [role="tab"]', (tab) => {
-  activeScenario = tab.dataset.scenario || 'quanpin';
-  if (activeScenario === 'english') activeDeviceView = 'mobile';
-  renderPlayground();
-});
-
-document.querySelectorAll('.device-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    activeDeviceView = btn.dataset.view || 'desktop';
-    renderPlayground();
-  });
-});
-
-wireTablist('.workflow-tabs [role="tab"]', (tab) => {
-  activeFeature = tab.dataset.feature || 'common';
-  renderWorkflow();
-});
-
-document.querySelectorAll('#site-menu a').forEach((a) => {
-  a.addEventListener('click', () => {
-    const menu = $('#site-menu');
-    if (menu && typeof menu.hidePopover === 'function' && menu.matches(':popover-open')) {
-      menu.hidePopover();
+  container.addEventListener('keydown', (e) => {
+    const list = tabs();
+    const i = list.indexOf(document.activeElement);
+    if (i < 0) return;
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (i + 1) % list.length;
+    else if (e.key === 'ArrowLeft') next = (i - 1 + list.length) % list.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = list.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      activate(list[next], true);
     }
   });
-});
 
-renderDicts();
-applyLanguage();
-hydrateLatestRelease();
+  return activate;
+}
+
+function setAiVoicePanel(key) {
+  activeAiVoiceTab = key;
+  const pVoice = $('#av-panel-voice');
+  const pLocal = $('#av-panel-localai');
+  if (pVoice && pLocal) {
+    if (key === 'voice') {
+      pVoice.removeAttribute('hidden');
+      pLocal.setAttribute('hidden', 'until-found');
+    } else {
+      pLocal.removeAttribute('hidden');
+      pVoice.setAttribute('hidden', 'until-found');
+    }
+  }
+}
+
+/* ==================== Live GitHub Releases Hydration ==================== */
+function fmtMB(bytes) {
+  return bytes ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : '';
+}
+
+async function hydrateRelease() {
+  try {
+    const resp = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (!data || !data.tag_name) return;
+    hydratedTag = data.tag_name;
+    updateReleaseLine();
+
+    const assets = Array.isArray(data.assets) ? data.assets : [];
+    const findAsset = (re) => assets.find((a) => re.test(a.name || ''));
+
+    const winExe = findAsset(/Setup-x64\.exe$/i);
+    const winZip = findAsset(/Portable-x64\.zip$/i);
+    const winSha = findAsset(/Setup-x64\.exe\.sha256$/i);
+    const macDmg = findAsset(/macOS-Universal2-signed-notarized\.dmg$/i);
+    const macZip = findAsset(/macOS-Universal2-signed-notarized\.zip$/i);
+    const apk = findAsset(/Android-arm64\.apk$/i);
+    const apkSha = findAsset(/Android-arm64\.apk\.sha256$/i);
+    const sums = findAsset(/^SHA256SUMS\.txt$/i);
+
+    const setHref = (sel, asset) => {
+      const el = $(sel);
+      const url = asset && safeGitHubReleaseUrl(asset.browser_download_url);
+      if (el && url) {
+        el.href = url;
+        el.hidden = false;
+      }
+    };
+
+    setHref('#dl-win-setup', winExe);
+    setHref('#dl-win-portable', winZip);
+    setHref('#dl-win-sha', winSha);
+    setHref('#dl-mac', macDmg);
+    setHref('#dl-mac-zip', macZip);
+    setHref('#dl-android', apk);
+    setHref('#dl-android-sha', apkSha);
+    setHref('#dl-checksums', sums || { browser_download_url: data.html_url || RELEASES_PAGE });
+
+    const wMeta = $('#win-version');
+    if (wMeta && winExe) wMeta.textContent = `${hydratedTag} · x64 + x86 WoW64 · ${fmtMB(winExe.size)}`;
+    const mMeta = $('#mac-version');
+    if (mMeta && macDmg) mMeta.textContent = `${hydratedTag} · Apple Silicon & Intel · ${fmtMB(macDmg.size)}`;
+    const aMeta = $('#android-version');
+    if (aMeta && apk) aMeta.textContent = `${hydratedTag} · arm64-v8a · ${fmtMB(apk.size)}`;
+  } catch { /* Graceful fallback to static v1.4.0 links */ }
+}
+
+/* ==================== Init ==================== */
+document.addEventListener('DOMContentLoaded', () => {
+  // Language cycle
+  const langBtn = $('#language');
+  if (langBtn) {
+    langBtn.addEventListener('click', () => {
+      lang = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length];
+      try { localStorage.setItem('xingyu-site-lang', lang); } catch {}
+      applyLanguage();
+    });
+  }
+
+  // Theme cycle
+  const themeBtn = $('#theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      themeMode = THEMES[(THEMES.indexOf(themeMode) + 1) % THEMES.length];
+      try { localStorage.setItem('xingyu-site-theme', themeMode); } catch {}
+      applyTheme();
+    });
+  }
+
+  // Mobile popover nav close on click
+  const menu = $('#site-menu');
+  if (menu) {
+    menu.addEventListener('click', (e) => {
+      if (e.target.closest('a') && typeof menu.hidePopover === 'function' && menu.matches(':popover-open')) {
+        menu.hidePopover();
+      }
+    });
+  }
+
+  // Hero desktop & mobile switches
+  $$('[data-hero-desk]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      heroDeskMode = btn.dataset.heroDesk;
+      $$('[data-hero-desk]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      renderHeroDesktop();
+    });
+  });
+
+  $$('[data-hero-mob]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      heroMobMode = btn.dataset.heroMob;
+      $$('[data-hero-mob]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      renderHeroMobile();
+    });
+  });
+
+  // Playground tabs, device switch & skins
+  bindTablist('#scenario-tabs', (tab) => {
+    activeScenario = tab.dataset.scenario;
+    const panel = $('#scenario-tabpanel');
+    if (panel) panel.setAttribute('aria-labelledby', tab.id);
+    renderPlayground();
+  });
+
+  $$('.device-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeDeviceView = btn.dataset.view;
+      $$('.device-btn').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      renderPlayground();
+    });
+  });
+
+  const skinGrid = $('#skin-grid');
+  if (skinGrid) {
+    skinGrid.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-skin]');
+      if (!chip) return;
+      activeSkinId = chip.dataset.skin;
+      renderSkinGrid();
+      renderPlayground();
+    });
+  }
+
+  // Dual-Track Voice & Local AI tabs with hidden="until-found" + beforematch sync
+  const activateAv = bindTablist('#aivoice-tabs', (tab) => setAiVoicePanel(tab.dataset.av));
+  const pLocal = $('#av-panel-localai');
+  if (pLocal) {
+    pLocal.addEventListener('beforematch', () => {
+      const tab = $('#av-tab-localai');
+      if (tab && activateAv) activateAv(tab, false);
+    });
+  }
+  const pVoice = $('#av-panel-voice');
+  if (pVoice) {
+    pVoice.addEventListener('beforematch', () => {
+      const tab = $('#av-tab-voice');
+      if (tab && activateAv) activateAv(tab, false);
+    });
+  }
+
+  // Benchmarks tabs & expand
+  bindTablist('#bench-tabs', (tab) => {
+    activeBench = tab.dataset.bench;
+    benchExpanded = false;
+    renderBenchmarks();
+  });
+  const expBtn = $('#bench-expand-btn');
+  if (expBtn) {
+    expBtn.addEventListener('click', () => {
+      benchExpanded = !benchExpanded;
+      renderBenchmarks();
+    });
+  }
+
+  // Studio tabs
+  bindTablist('#studio-tabs', (tab) => {
+    activeFeature = tab.dataset.feature;
+    renderStudio();
+  });
+
+  applyLanguage();
+  hydrateRelease();
+});
