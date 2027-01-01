@@ -330,25 +330,44 @@ jobs:
           path: macos-staging
       - name: Developer ID Sign & Notarize (when Apple secrets are configured)
         env:
+          RELEASE_TAG: ${{ github.ref_name }}
           CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           NOTARY_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
           NOTARY_PASS: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           NOTARY_TEAM: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "ERROR: Invalid release tag '${RELEASE_TAG}'"
+            exit 1
+          fi
+          VER="${BASH_REMATCH[1]}"
           WORK_DIR="${RUNNER_TEMP}/macos-sign"
           mkdir -p "${WORK_DIR}"
           ditto -x -k macos-staging/XingYuIME-unsigned.zip "${WORK_DIR}"
           APP="${WORK_DIR}/XingYuIME.app"
           cp macos-staging/LICENSE macos-staging/THIRD_PARTY_NOTICES.md macos-staging/PRIVACY.md "${WORK_DIR}/"
 
-          if [[ -n "${CERT_P12_B64}" && -n "${SIGN_ID}" && -n "${NOTARY_ID}" && -n "${NOTARY_PASS}" && -n "${NOTARY_TEAM}" ]]; then
+          HAS_API_KEY=0
+          if [[ -n "${NOTARY_KEY_P8_B64}" && -n "${NOTARY_KEY_ID}" && -n "${NOTARY_ISSUER_ID}" ]]; then
+            HAS_API_KEY=1
+          fi
+          HAS_APPLE_ID=0
+          if [[ -n "${NOTARY_ID}" && -n "${NOTARY_PASS}" && -n "${NOTARY_TEAM}" ]]; then
+            HAS_APPLE_ID=1
+          fi
+
+          if [[ -n "${CERT_P12_B64}" && -n "${SIGN_ID}" && ( "${HAS_API_KEY}" -eq 1 || "${HAS_APPLE_ID}" -eq 1 ) ]]; then
             KEYCHAIN_PATH="${RUNNER_TEMP}/xingyu-signing.keychain-db"
             KEYCHAIN_PASS="$(uuidgen)"
             P12_PATH="${RUNNER_TEMP}/cert.p12"
-            trap 'rm -f "${P12_PATH}" "${RUNNER_TEMP}/notary-submit.zip"; security delete-keychain "${KEYCHAIN_PATH}" 2>/dev/null || true' EXIT
+            P8_PATH="${RUNNER_TEMP}/AuthKey.p8"
+            trap 'rm -f "${P12_PATH}" "${P8_PATH}" "${RUNNER_TEMP}/notary-submit.zip"; security delete-keychain "${KEYCHAIN_PATH}" 2>/dev/null || true' EXIT
             echo "${CERT_P12_B64}" | base64 --decode > "${P12_PATH}"
             security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
             security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
@@ -361,11 +380,59 @@ jobs:
               --sign "${SIGN_ID}" "${APP}"
             codesign --verify --deep --strict --verbose=2 "${APP}"
             ditto -c -k --keepParent "${APP}" "${RUNNER_TEMP}/notary-submit.zip"
-            xcrun notarytool submit "${RUNNER_TEMP}/notary-submit.zip" \
-              --apple-id "${NOTARY_ID}" --password "${NOTARY_PASS}" --team-id "${NOTARY_TEAM}" --wait
+
+            notarize_file() {
+              local target="$1"
+              if [[ "${HAS_API_KEY}" -eq 1 ]]; then
+                echo "${NOTARY_KEY_P8_B64}" | base64 --decode > "${P8_PATH}"
+                chmod 600 "${P8_PATH}"
+                xcrun notarytool submit "${target}" \
+                  --key "${P8_PATH}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}" --wait
+              else
+                xcrun notarytool submit "${target}" \
+                  --apple-id "${NOTARY_ID}" --password "${NOTARY_PASS}" --team-id "${NOTARY_TEAM}" --wait
+              fi
+            }
+
+            notarize_file "${RUNNER_TEMP}/notary-submit.zip"
             xcrun stapler staple "${APP}"
             spctl --assess --type exec --verbose=2 "${APP}"
+
+            # 1. Signed & notarized ZIP for in-app verified self-updater
             (cd "${WORK_DIR}" && zip -r -y "${GITHUB_WORKSPACE}/XingYuIME-macOS-Universal2-signed-notarized.zip" XingYuIME.app LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md)
+
+            # 2. Signed & notarized DMG installer with 1-click installer helper
+            DMG_STAGE="${WORK_DIR}/dmg_stage"
+            mkdir -p "${DMG_STAGE}"
+            cp -R "${APP}" "${DMG_STAGE}/XingYuIME.app"
+            cp "${WORK_DIR}/LICENSE" "${WORK_DIR}/THIRD_PARTY_NOTICES.md" "${WORK_DIR}/PRIVACY.md" "${DMG_STAGE}/"
+            cat > "${DMG_STAGE}/一键安装星语输入法.command" <<'INST_EOF'
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET_DIR="$HOME/Library/Input Methods"
+mkdir -p "${TARGET_DIR}"
+pkill -x XingYuIME 2>/dev/null || true
+sleep 0.5
+rm -rf "${TARGET_DIR}/XingYuIME.app.new"
+ditto "${SCRIPT_DIR}/XingYuIME.app" "${TARGET_DIR}/XingYuIME.app.new"
+rm -rf "${TARGET_DIR}/XingYuIME.app"
+mv "${TARGET_DIR}/XingYuIME.app.new" "${TARGET_DIR}/XingYuIME.app"
+xattr -dr com.apple.quarantine "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
+killall TextInputMenuAgent 2>/dev/null || true
+echo ""
+echo "✅ 星语输入法已安装至 ~/Library/Input Methods/XingYuIME.app"
+echo "首次安装请前往：系统设置 → 键盘 → 输入法 → 编辑 → 点击 + 添加「星语输入法」。"
+echo "（若已有旧版，切换输入法或注销重登后即刻生效。）"
+INST_EOF
+            chmod +x "${DMG_STAGE}/一键安装星语输入法.command"
+            DMG_OUT="${GITHUB_WORKSPACE}/XingYuIME-${VER}-macOS-Universal2-signed-notarized.dmg"
+            hdiutil create -volname "XingYu IME ${VER}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
+            codesign --force --timestamp --sign "${SIGN_ID}" "${DMG_OUT}"
+            notarize_file "${DMG_OUT}"
+            xcrun stapler staple "${DMG_OUT}"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "${DMG_OUT}"
           else
             (cd "${WORK_DIR}" && zip -r -y "${GITHUB_WORKSPACE}/XingYuIME-macOS-Universal2-unsigned.zip" XingYuIME.app LICENSE THIRD_PARTY_NOTICES.md PRIVACY.md)
           fi
@@ -373,7 +440,9 @@ jobs:
         with:
           name: release-macos
           if-no-files-found: error
-          path: XingYuIME-macOS-Universal2-*.zip
+          path: |
+            XingYuIME-macOS-Universal2-*.zip
+            XingYuIME-*-macOS-Universal2-signed-notarized.dmg
 
   publish-release:
     name: Create GitHub Release
@@ -406,6 +475,7 @@ jobs:
           win_zip="XingYuIME-${VER}-Windows-Portable-x64-x86.zip"
           android_apks=("XingYuIME-${VER}-Android-arm64.apk" "XingYuIME-${VER}-Android-arm64-community.apk")
           macos_zips=(XingYuIME-macOS-Universal2-signed-notarized.zip XingYuIME-macOS-Universal2-unsigned.zip)
+          macos_dmg="XingYuIME-${VER}-macOS-Universal2-signed-notarized.dmg"
 
           test -f "${win_setup}" || { echo "Missing ${win_setup}"; exit 1; }
           test -f "${win_zip}" || { echo "Missing ${win_zip}"; exit 1; }
@@ -418,8 +488,12 @@ jobs:
           (( ${#found_macos[@]} == 1 )) || { echo "Expected exactly 1 macOS Universal2 zip, found ${#found_macos[@]}"; exit 1; }
           macos_zip="${found_macos[0]}"
 
-          # REL01: Strict allowlist check — every downloaded file in release-assets must be one of the 4 exact final assets!
+          # REL01: Strict allowlist check — every downloaded file in release-assets must be one of the exact final assets!
           FINAL_FILES=("${win_setup}" "${win_zip}" "${android_apk}" "${macos_zip}")
+          if [[ "${macos_zip}" == *-signed-notarized.zip ]]; then
+            test -f "${macos_dmg}" || { echo "Missing notarized DMG ${macos_dmg}"; exit 1; }
+            FINAL_FILES+=("${macos_dmg}")
+          fi
           for entry in *; do
             allowed=0
             for ok in "${FINAL_FILES[@]}"; do
@@ -440,6 +514,12 @@ jobs:
           sha256sum -c "${win_setup}.sha256"
           sha256sum -c "${android_apk}.sha256"
           sha256sum -c "${macos_zip}.sha256"
+          EXTRA_ASSETS=()
+          if [[ -f "${macos_dmg}" ]]; then
+            sha256sum "${macos_dmg}" > "${macos_dmg}.sha256"
+            sha256sum -c "${macos_dmg}.sha256"
+            EXTRA_ASSETS+=("${macos_dmg}" "${macos_dmg}.sha256")
+          fi
 
           # CI01 + CI03 + REL03: Match Android & macOS update notes strictly to the actual signed vs unsigned assets.
           if [[ "${android_apk}" == *-community.apk ]]; then
@@ -480,4 +560,5 @@ jobs:
             "${win_zip}" \
             "${android_apk}" "${android_apk}.sha256" \
             "${macos_zip}" "${macos_zip}.sha256" \
+            "${EXTRA_ASSETS[@]}" \
             SHA256SUMS.txt
