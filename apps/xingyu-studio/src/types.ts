@@ -360,6 +360,109 @@ export interface AiHealthReport {
   detail: string;
 }
 
+export interface LocalHardwareInfo {
+  os: string;
+  arch: string;
+  total_ram_gb: number;
+  gpu_name: string;
+  gpu_vram_gb: number;
+  has_gpu_accel: boolean;
+  runtime_supported: boolean;
+  runtime_note: string;
+  recommended_model_id: string;
+}
+
+export interface LocalAiModelView {
+  id: string;
+  name: string;
+  tier_label: string;
+  category: "ime_specialist" | "general_trilingual" | string;
+  protocol: "unimetype-v3" | "openai-chat" | string;
+  params_label: string;
+  quant_label: string;
+  languages: string;
+  license: string;
+  size_bytes: number;
+  runtime_ram_min_gb: number;
+  runtime_ram_rec_gb: number;
+  min_system_ram_gb: number;
+  min_vram_gb: number;
+  cpu_friendly: boolean;
+  hardware_summary: string;
+  disk_summary: string;
+  speed_hint: string;
+  summary: string;
+  installed: boolean;
+  installed_bytes: number;
+  partial_bytes: number;
+  active: boolean;
+  fit: "recommended" | "supported" | "tight" | "insufficient" | string;
+  fit_label: string;
+}
+
+export interface LocalAiTaskProgress {
+  task_id: number;
+  phase: string;
+  busy: boolean;
+  target_model_id: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  percent: number;
+  mirror_used: string;
+}
+
+export interface LocalAiStatus {
+  hardware: LocalHardwareInfo;
+  runtime_installed: boolean;
+  runtime_path: string;
+  runtime_version: string;
+  runtime_disk_bytes: number;
+  total_disk_bytes: number;
+  local_ai_dir: string;
+  server_running: boolean;
+  server_healthy: boolean;
+  server_port: number;
+  server_endpoint: string;
+  server_backend: string;
+  active_model_id: string;
+  models: LocalAiModelView[];
+  task: LocalAiTaskProgress;
+}
+
+export interface LocalAiDeployResponse {
+  outcome: {
+    model_id: string;
+    model_name: string;
+    endpoint_url: string;
+    port: number;
+    backend: string;
+    status: LocalAiStatus;
+  };
+  settings: XingYuSettings;
+  settings_applied: boolean;
+  settings_warning: string | null;
+  reload_status: ReloadStatus;
+}
+
+export interface LocalAiActionResponse {
+  freed_bytes: number;
+  status: LocalAiStatus;
+  settings: XingYuSettings;
+  settings_disabled: boolean;
+  reload_status: ReloadStatus;
+}
+
+export interface LocalAiQuickTestResult {
+  ok: boolean;
+  text: string;
+  candidates: string[];
+  latency_ms: number;
+  model_id: string;
+  error: string | null;
+}
+
 export interface AppUpdateInfo {
   current_version: string;
   latest_version: string;

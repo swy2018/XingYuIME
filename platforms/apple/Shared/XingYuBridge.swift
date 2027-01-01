@@ -1431,4 +1431,51 @@ public final class XingYuEngine {
         }
         return decodeJsonDict(ptr)
     }
+
+    public func localAiStatus() -> [String: Any] {
+        guard let h = handle else { return [:] }
+        return decodeJsonDict(xingyu_local_ai_status_json(h))
+    }
+
+    public func localAiDeploy(modelId: String, mirrorMode: String = "auto", gpuMode: String = "auto") -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = modelId.withCString { mPtr in
+            mirrorMode.withCString { mirPtr in
+                gpuMode.withCString { gPtr in
+                    xingyu_local_ai_deploy_json(h, mPtr, mirPtr, gPtr)
+                }
+            }
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func localAiCancel() {
+        _ = xingyu_local_ai_cancel()
+    }
+
+    public func localAiStop() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_local_ai_stop_json(h))
+    }
+
+    public func localAiDeleteModel(_ modelId: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = modelId.withCString { cstr in
+            xingyu_local_ai_delete_model_json(h, cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func localAiUninstallRuntime() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_local_ai_uninstall_runtime_json(h))
+    }
+
+    public func localAiQuickTest(_ sampleInput: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = sampleInput.withCString { cstr in
+            xingyu_local_ai_quick_test_json(h, cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
 }

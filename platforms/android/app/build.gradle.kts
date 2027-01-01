@@ -14,8 +14,8 @@ android {
         }
         minSdk = 26
         targetSdk = 36
-        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1030099
-        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.3.0"
+        versionCode = (project.findProperty("xingyuVersionCode") as String?)?.toIntOrNull() ?: 1040099
+        versionName = (project.findProperty("xingyuVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

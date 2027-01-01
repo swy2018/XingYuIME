@@ -452,6 +452,25 @@ async fn patch_settings(
             .as_object_mut()
             .and_then(|obj| obj.remove("__webdav_cred_guard"))
             .and_then(|v| serde_json::from_value(v).ok());
+        // AI07: Bind AI endpoint origin and API token atomically so a stale URL/token edit from
+        // another window or queued patch can NEVER leak a local (`xy_local_*`) or foreign token across origins!
+        #[derive(serde::Deserialize)]
+        struct AiCredGuard {
+            expected_url: String,
+            sets_url: bool,
+        }
+        let ai_cred_guard: Option<AiCredGuard> = patch
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__ai_cred_guard"))
+            .and_then(|v| serde_json::from_value(v).ok());
+        let patch_sets_ai_url = patch
+            .get("ai")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("endpoint_url"));
+        let patch_sets_ai_token = patch
+            .get("ai")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("api_token"));
 
         let (saved, disk_auth_rev) =
             xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
@@ -477,6 +496,16 @@ async fn patch_settings(
                         );
                     }
                 }
+                if let Some(ref g) = ai_cred_guard {
+                    if !g.sets_url
+                        && !same_ai_url_origin(&core.settings.ai.endpoint_url, &g.expected_url)
+                    {
+                        return Err(
+                            "检测到 AI 网关地址已发生变更，已拒绝将旧来源的访问令牌绑定至新地址，请确认后重新输入"
+                                .into(),
+                        );
+                    }
+                }
                 let mut prev_settings = core.settings.clone();
                 let mut merged_val = serde_json::to_value(&prev_settings)
                     .map_err(|e| format!("序列化当前设置失败: {e}"))?;
@@ -485,10 +514,27 @@ async fn patch_settings(
                 // tuple-array sections, >2000 phrases, non-finite floats, and out-of-range timestamps!).
                 let merged_raw = serde_json::to_string(&merged_val)
                     .map_err(|e| format!("序列化合并后设置失败: {e}"))?;
-                let merged = xingyu_core::settings::parse_settings_json_strict_preserve_consent(
+                let mut merged = xingyu_core::settings::parse_settings_json_strict_preserve_consent(
                     &merged_raw,
                 )
                 .map_err(|e| format!("合并设置字段校验失败: {e}"))?;
+                // AI07: Changing AI endpoint_url to a different origin without specifying a new api_token
+                // automatically clears any prior token (blocking accidental local/cross-origin token leakage!)
+                if patch_sets_ai_url
+                    && !patch_sets_ai_token
+                    && !same_ai_url_origin(&prev_settings.ai.endpoint_url, &merged.ai.endpoint_url)
+                {
+                    merged.ai.api_token.clear();
+                }
+                // AI07 + AI02: Never allow saving a managed `xy_local_*` token paired with a non-loopback URL!
+                if xingyu_core::ai_client::normalize_api_token(&merged.ai.api_token)
+                    .starts_with("xy_local_")
+                    && !xingyu_core::ai_client::is_loopback_url(&merged.ai.endpoint_url)
+                {
+                    return Err(
+                        "安全拦截：本机 AI 专属令牌（xy_local_*）禁止绑定到非本机回环地址".into(),
+                    );
+                }
                 if let Some(base_phrases) = caller_phrases_baseline {
                     prev_settings.dict.custom_phrases = base_phrases;
                 }
@@ -773,13 +819,435 @@ fn detect_legacy_rime_dir() -> Option<PathBuf> {
     None
 }
 
+fn same_ai_url_origin(a: &str, b: &str) -> bool {
+    xingyu_core::ai_client::same_endpoint_origin(a, b)
+}
+
 #[tauri::command]
 async fn test_ai_health(
     state: State<'_, AppState>,
     endpoint_url: String,
     api_token: String,
 ) -> Result<AiHealthReport, String> {
+    let data_dir = state.data_dir.clone();
+    let ep_v = endpoint_url.clone();
+    let tok_v = api_token.clone();
+    if let Err(detail) = tauri::async_runtime::spawn_blocking(move || {
+        xingyu_core::local_ai::verify_managed_local_ai_request_target(&data_dir, &ep_v, &tok_v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        return Ok(AiHealthReport {
+            reachable: false,
+            latency_ms: 0,
+            detail,
+        });
+    }
     Ok(state.ai.health_check(&endpoint_url, &api_token).await)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalAiDeployResponse {
+    outcome: xingyu_core::local_ai::DeployOutcome,
+    settings: XingYuSettings,
+    settings_applied: bool,
+    settings_warning: Option<String>,
+    reload_status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalAiActionResponse {
+    freed_bytes: u64,
+    status: xingyu_core::local_ai::LocalAiStatus,
+    settings: XingYuSettings,
+    settings_disabled: bool,
+    reload_status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LocalAiQuickTestResult {
+    ok: bool,
+    text: String,
+    candidates: Vec<String>,
+    latency_ms: u64,
+    model_id: String,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn local_ai_status(
+    state: State<'_, AppState>,
+) -> Result<xingyu_core::local_ai::LocalAiStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        xingyu_core::local_ai::inspect_local_ai_status(&data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn local_ai_deploy(
+    state: State<'_, AppState>,
+    model_id: String,
+    mirror_mode: Option<String>,
+    gpu_mode: Option<String>,
+) -> Result<LocalAiDeployResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    let mir = mirror_mode.unwrap_or_else(|| "auto".to_string());
+    let gpu = gpu_mode.unwrap_or_else(|| "auto".to_string());
+
+    // AI06 + AI08: Acquire cross-process `LocalAiOpLock` BEFORE deploy, immediately publish `task_id`,
+    // and hold continuously through settings commit!
+    let data_dir_lock = data_dir.clone();
+    let op_lock = tauri::async_runtime::spawn_blocking(move || {
+        xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir_lock)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    op_lock.begin_deploy_progress(&model_id);
+
+    // AI10: Capture authoritative disk profile + AI settings baseline BEFORE download/deploy starts!
+    let data_dir_pre = data_dir.clone();
+    let core_arc_pre = core_arc.clone();
+    let (baseline_profile, baseline_ai) = tauri::async_runtime::spawn_blocking(move || {
+        xingyu_core::settings::with_settings_lock(
+            &data_dir_pre,
+            || -> Result<(String, xingyu_core::settings::AiSettings), String> {
+                let mut core = core_arc_pre.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取当前 AI 配置基线失败: {e}"))?;
+                Ok((
+                    core.active_profile_marker().to_string(),
+                    core.settings.ai.clone(),
+                ))
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let deploy_res = xingyu_core::local_ai::deploy_local_ai_async_with_lock(
+        &data_dir,
+        &model_id,
+        &mir,
+        &gpu,
+        &op_lock,
+    )
+    .await;
+
+    let outcome = match deploy_res {
+        Ok(o) => o,
+        Err(err) => {
+            // AI02: If deploy stopped a previous managed server before failing, disable stale managed config!
+            let dd_err = data_dir.clone();
+            let ca_err = core_arc.clone();
+            let base_ai = baseline_ai.clone();
+            let disabled = tauri::async_runtime::spawn_blocking(move || {
+                let _lock_keep = op_lock;
+                if xingyu_core::local_ai::active_local_ai_connection(&dd_err).is_none()
+                    && xingyu_core::ai_client::normalize_api_token(&base_ai.api_token)
+                        .starts_with("xy_local_")
+                {
+                    let changed = xingyu_core::settings::with_settings_lock(&dd_err, || {
+                        let mut core = ca_err.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                        if core.reload_from_disk_in_lock(false).is_ok()
+                            && core.settings.ai.endpoint_url == base_ai.endpoint_url
+                            && core.settings.ai.api_token == base_ai.api_token
+                        {
+                            let prev = core.settings.clone();
+                            core.settings.ai.enabled = false;
+                            core.settings.ai.api_token.clear();
+                            core.settings.ai.endpoint_url.clear();
+                            core.settings.ai.model_name.clear();
+                            core.settings.ai.model_label.clear();
+                            let _ = core.save_settings_from_prev_in_lock(&prev);
+                            return Ok::<bool, String>(true);
+                        }
+                        Ok::<bool, String>(false)
+                    })
+                    .unwrap_or(false);
+                    return changed;
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            if disabled {
+                let _ = tauri::async_runtime::spawn_blocking(notify_server_reload_status).await;
+            }
+            return Err(err);
+        }
+    };
+
+    // AI06 + AI10: Re-verify deployed instance identity & baseline strictly inside BOTH `op_lock` and `settings.lock`!
+    let endpoint = outcome.endpoint_url.clone();
+    let api_token = outcome.api_token.clone();
+    let mid = outcome.model_id.clone();
+    let mlabel = outcome.model_name.clone();
+    let outcome_v = outcome.clone();
+    let (settings_applied, settings_warning, saved) = tauri::async_runtime::spawn_blocking(move || {
+        let lock = op_lock;
+        xingyu_core::local_ai::verify_deployed_instance_active(&data_dir, &outcome_v, &lock)?;
+        let res = xingyu_core::settings::with_settings_lock(
+            &data_dir,
+            || -> Result<(bool, Option<String>, XingYuSettings), String> {
+                let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("写入本机 AI 配置前读取磁盘配置失败: {e}"))?;
+                if core.active_profile_marker() != baseline_profile
+                    || core.settings.ai != baseline_ai
+                {
+                    return Ok((
+                        false,
+                        Some("部署期间检测到您修改了自定义 AI 网关或切换了会话，已保留最新配置未覆盖（本机 AI 已启动并就绪）。".into()),
+                        core.settings.clone(),
+                    ));
+                }
+                let prev = core.settings.clone();
+                core.settings.ai.enabled = true;
+                core.settings.ai.endpoint_url = endpoint;
+                core.settings.ai.model_name = mid;
+                core.settings.ai.model_label = mlabel;
+                core.settings.ai.api_token = api_token;
+                if core.settings.ai.timeout_ms < 8000 {
+                    core.settings.ai.timeout_ms = 8000;
+                }
+                core.save_settings_from_prev_in_lock(&prev)
+                    .map_err(|e| format!("保存本机 AI 配置失败: {e}"))?;
+                Ok((true, None, core.settings.clone()))
+            },
+        );
+        drop(lock);
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let reload_status = if settings_applied {
+        tauri::async_runtime::spawn_blocking(notify_server_reload_status)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        "ok"
+    };
+    Ok(LocalAiDeployResponse {
+        outcome,
+        settings: saved,
+        settings_applied,
+        settings_warning,
+        reload_status,
+    })
+}
+
+#[tauri::command]
+async fn local_ai_cancel(task_id: Option<u64>) -> Result<bool, String> {
+    Ok(xingyu_core::local_ai::cancel_current_task(task_id))
+}
+
+fn disable_managed_ai_in_studio_locked(
+    core_arc: &Arc<Mutex<XingYuCore>>,
+    data_dir: &Path,
+    stopped: Option<&xingyu_core::local_ai::StoppedManagedEndpoint>,
+    deleted_model_id: Option<&str>,
+    runtime_uninstalled: bool,
+    _lock: &xingyu_core::local_ai::LocalAiOpLock,
+) -> Result<(bool, XingYuSettings), String> {
+    xingyu_core::settings::with_settings_lock(data_dir, || {
+        let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+        core.reload_from_disk_in_lock(false)
+            .map_err(|e| format!("停用本机 AI 配置前读取磁盘配置失败: {e}"))?;
+        let prev = core.settings.clone();
+        let changed = xingyu_core::local_ai::disable_matching_managed_ai_settings(
+            &mut core.settings,
+            stopped,
+            deleted_model_id,
+            runtime_uninstalled,
+        );
+        if changed {
+            core.save_settings_from_prev_in_lock(&prev)
+                .map_err(|e| format!("保存停用本机 AI 配置失败: {e}"))?;
+        }
+        Ok((changed, core.settings.clone()))
+    })
+}
+
+#[tauri::command]
+async fn local_ai_stop(state: State<'_, AppState>) -> Result<LocalAiActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op_lock = xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir)?;
+        let (_, stopped_info) =
+            xingyu_core::local_ai::stop_local_ai_with_lock(&data_dir, &op_lock)?;
+        let (settings_disabled, settings) = disable_managed_ai_in_studio_locked(
+            &core_arc,
+            &data_dir,
+            stopped_info.as_ref(),
+            None,
+            false,
+            &op_lock,
+        )?;
+        let status = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+        drop(op_lock);
+        let reload_status = if settings_disabled {
+            notify_server_reload_status()
+        } else {
+            "ok"
+        };
+        Ok(LocalAiActionResponse {
+            freed_bytes: 0,
+            status,
+            settings,
+            settings_disabled,
+            reload_status,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn local_ai_delete_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<LocalAiActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op_lock = xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir)?;
+        let (freed_bytes, stopped_info) =
+            xingyu_core::local_ai::delete_local_ai_model_with_lock(&data_dir, &model_id, &op_lock)?;
+        let (settings_disabled, settings) = disable_managed_ai_in_studio_locked(
+            &core_arc,
+            &data_dir,
+            stopped_info.as_ref(),
+            Some(&model_id),
+            false,
+            &op_lock,
+        )?;
+        let status = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+        drop(op_lock);
+        let reload_status = if settings_disabled {
+            notify_server_reload_status()
+        } else {
+            "ok"
+        };
+        Ok(LocalAiActionResponse {
+            freed_bytes,
+            status,
+            settings,
+            settings_disabled,
+            reload_status,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn local_ai_uninstall_runtime(
+    state: State<'_, AppState>,
+) -> Result<LocalAiActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let op_lock = xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir)?;
+        let (freed_bytes, stopped_info) =
+            xingyu_core::local_ai::uninstall_local_ai_runtime_with_lock(&data_dir, &op_lock)?;
+        let (settings_disabled, settings) = disable_managed_ai_in_studio_locked(
+            &core_arc,
+            &data_dir,
+            stopped_info.as_ref(),
+            None,
+            true,
+            &op_lock,
+        )?;
+        let status = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+        drop(op_lock);
+        let reload_status = if settings_disabled {
+            notify_server_reload_status()
+        } else {
+            "ok"
+        };
+        Ok(LocalAiActionResponse {
+            freed_bytes,
+            status,
+            settings,
+            settings_disabled,
+            reload_status,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn local_ai_quick_test(
+    state: State<'_, AppState>,
+    sample_input: Option<String>,
+) -> Result<LocalAiQuickTestResult, String> {
+    let data_dir = state.data_dir.clone();
+    let conn = tauri::async_runtime::spawn_blocking(move || {
+        xingyu_core::local_ai::active_local_ai_connection(&data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(conn) = conn else {
+        return Ok(LocalAiQuickTestResult {
+            ok: false,
+            text: String::new(),
+            candidates: Vec::new(),
+            latency_ms: 0,
+            model_id: String::new(),
+            error: Some("本机 AI 服务尚未运行或鉴权未就绪".into()),
+        });
+    };
+    let brand_case = state
+        .core
+        .lock()
+        .map(|c| c.settings.input.brand_case_autocorrect)
+        .unwrap_or(true);
+    let raw_code = sample_input
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "jintian de demo yijing fa gei tokyo team le otsukaresamadeshita".to_string()
+        });
+    let req = xingyu_core::ai_client::AiRequest {
+        raw_code,
+        mode: "mixed".into(),
+        input_mode: Some("quanpin".into()),
+        shuangpin_scheme: None,
+        context: None,
+        rejected_outputs: Vec::new(),
+        model_name: conn.model_id.clone(),
+        brand_case_autocorrect: brand_case,
+    };
+    match state
+        .ai
+        .convert(&conn.endpoint_url, &conn.api_token, 12000, req)
+        .await
+    {
+        Ok(res) => Ok(LocalAiQuickTestResult {
+            ok: true,
+            text: res.text,
+            candidates: res.candidates,
+            latency_ms: res.latency_ms,
+            model_id: conn.model_id,
+            error: None,
+        }),
+        Err(e) => Ok(LocalAiQuickTestResult {
+            ok: false,
+            text: String::new(),
+            candidates: Vec::new(),
+            latency_ms: 0,
+            model_id: conn.model_id,
+            error: Some(e.to_string()),
+        }),
+    }
 }
 
 #[tauri::command]
@@ -2399,6 +2867,13 @@ pub fn run() {
             export_personal_backup_file,
             import_personal_backup_file,
             test_ai_health,
+            local_ai_status,
+            local_ai_deploy,
+            local_ai_cancel,
+            local_ai_stop,
+            local_ai_delete_model,
+            local_ai_uninstall_runtime,
+            local_ai_quick_test,
             launch_direct2d_demo,
             reset_default_settings,
             list_extra_dicts,

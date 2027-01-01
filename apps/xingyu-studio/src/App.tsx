@@ -106,8 +106,19 @@ export default function App() {
   const failedAuthBumpRef = useRef<boolean>(false);
   const inFlightPatchesRef = useRef<Map<number, Record<string, unknown>>>(new Map());
   const nextInFlightPatchIdRef = useRef<number>(0);
+  const localAiOpBusyRef = useRef<boolean>(false);
   const unresolvedOpErrorRef = useRef<string | null>(null);
   const activeSaveErrorCountRef = useRef<number>(0);
+
+  const extractUrlOriginKey = (raw: string): string => {
+    const trimmed = (raw ?? "").trim();
+    try {
+      const u = new URL(trimmed);
+      return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}`;
+    } catch {
+      return trimmed.replace(/\/+$/, "");
+    }
+  };
 
   // BAR03-C + R4-22 + R9-04: Treat `skin_overrides` as whole-object replacement, preserve the EARLIEST
   // `__custom_phrases_baseline` AND earliest `__webdav_cred_guard` baseline (`expected_url`/`expected_username`)
@@ -158,6 +169,51 @@ export default function App() {
             sets_username: srcSetsUser,
           };
         }
+      } else if (k === "__ai_cred_guard" && v !== null && typeof v === "object") {
+        const nextG = v as { expected_url?: string; sets_url?: boolean };
+        const prevG = target[k] as { expected_url?: string; sets_url?: boolean } | undefined;
+        const srcAi =
+          src.ai !== null && typeof src.ai === "object"
+            ? (src.ai as Record<string, unknown>)
+            : null;
+        const srcSetsUrl = Boolean(nextG.sets_url || (srcAi && "endpoint_url" in srcAi));
+        const srcSetsToken = Boolean(srcAi && "api_token" in srcAi);
+        if (prevG && typeof prevG === "object") {
+          const prevOrigin = extractUrlOriginKey(prevG.expected_url ?? "");
+          const nextOrigin = extractUrlOriginKey(nextG.expected_url ?? "");
+          // AI07: NEVER overwrite a prior token's origin guard when merging a token-only edit
+          // or a cross-origin URL switch!
+          if (srcSetsUrl && srcSetsToken) {
+            target[k] = {
+              expected_url: nextG.expected_url ?? "",
+              sets_url: true,
+            };
+          } else if (srcSetsUrl) {
+            // Standalone URL switch onto an earlier token edit: clear the earlier token if origin changed!
+            if (prevOrigin !== nextOrigin && target.ai && typeof target.ai === "object") {
+              (target.ai as Record<string, unknown>).api_token = "";
+            }
+            target[k] = {
+              expected_url: nextG.expected_url ?? "",
+              sets_url: true,
+            };
+          } else if (srcSetsToken) {
+            target[k] = {
+              expected_url: nextG.expected_url ?? prevG.expected_url ?? "",
+              sets_url: Boolean(prevG.sets_url && prevOrigin === nextOrigin),
+            };
+          } else {
+            target[k] = {
+              expected_url: prevG.expected_url ?? nextG.expected_url ?? "",
+              sets_url: Boolean(prevG.sets_url),
+            };
+          }
+        } else {
+          target[k] = {
+            expected_url: nextG.expected_url ?? "",
+            sets_url: srcSetsUrl,
+          };
+        }
       } else if (k === "skin_overrides") {
         target[k] = v;
       } else if (
@@ -198,12 +254,61 @@ export default function App() {
         tgtGuard.sets_username = true;
       }
     }
+    const tgtAiGuard = target.__ai_cred_guard as
+      | { expected_url?: string; sets_url?: boolean }
+      | undefined;
+    const srcAiObj =
+      src.ai !== null && typeof src.ai === "object"
+        ? (src.ai as Record<string, unknown>)
+        : null;
+    if (srcAiObj && "endpoint_url" in srcAiObj && !("api_token" in srcAiObj)) {
+      const tgtAi =
+        target.ai !== null && typeof target.ai === "object"
+          ? (target.ai as Record<string, unknown>)
+          : null;
+      const newUrl = String(srcAiObj.endpoint_url ?? "");
+      const nextOrigin = extractUrlOriginKey(newUrl);
+      const hasPrevGuard = Boolean(
+        tgtAiGuard && typeof tgtAiGuard === "object" && typeof tgtAiGuard.expected_url === "string"
+      );
+      const prevGuardOrigin = hasPrevGuard
+        ? extractUrlOriginKey(tgtAiGuard!.expected_url ?? "")
+        : null;
+      if (hasPrevGuard && prevGuardOrigin !== nextOrigin && tgtAi) {
+        tgtAi.api_token = "";
+      }
+      if (tgtAiGuard && typeof tgtAiGuard === "object") {
+        // AI07: Only advance sets_url when token was cleared or origin matched; never disguise a stale token!
+        if (!hasPrevGuard || prevGuardOrigin === nextOrigin) {
+          tgtAiGuard.expected_url = newUrl;
+          tgtAiGuard.sets_url = true;
+        }
+      }
+    }
   };
 
-  // R9-04 + R11-01: Recompute `__webdav_cred_guard` flags & explicit URL/username targets from the FINAL
-  // merged `sync` payload right before dispatch. Drop guard if final payload touches neither username nor
-  // password (so standalone URL switches are never blocked by stale usernames on the previous host!).
+  // R9-04 + R11-01 + AI07: Recompute `__webdav_cred_guard` and `__ai_cred_guard` from the FINAL
+  // merged payload right before dispatch.
   const finalizeOutgoingPatch = (payload: Record<string, unknown>) => {
+    const aiG = payload.__ai_cred_guard as
+      | { expected_url?: string; sets_url?: boolean }
+      | undefined;
+    if (aiG && typeof aiG === "object") {
+      const aiObj =
+        payload.ai !== null && typeof payload.ai === "object"
+          ? (payload.ai as Record<string, unknown>)
+          : null;
+      const touchesToken = Boolean(aiObj && "api_token" in aiObj);
+      if (!touchesToken) {
+        delete payload.__ai_cred_guard;
+      } else {
+        const setsUrl = Boolean(aiObj && "endpoint_url" in aiObj);
+        payload.__ai_cred_guard = {
+          expected_url: setsUrl ? String(aiObj?.endpoint_url ?? "") : (aiG.expected_url ?? ""),
+          sets_url: setsUrl,
+        };
+      }
+    }
     const g = payload.__webdav_cred_guard as
       | {
           expected_url?: string;
@@ -234,21 +339,55 @@ export default function App() {
     };
   };
 
-  // BAR03-H: Overlay ALL uncommitted edits (failed -> queued in-flight -> debounced pending) on top of an
-  // authoritative base snapshot so UI NEVER drops newer queued edits or reverts to stale pre-focus state!
+  // BAR03-H + AI07: Overlay ALL uncommitted edits (failed -> queued in-flight -> debounced pending) on top of an
+  // authoritative base snapshot while STRICTLY isolating any token-only AI draft whose origin disagrees with the
+  // base snapshot's `endpoint_url` so origin-A's token can NEVER be combined with origin-B's URL in UI state!
   const overlayUncommittedEdits = (base: XingYuSettings): XingYuSettings => {
     const hasFailed = Object.keys(failedPatchRef.current).length > 0;
     const hasInFlight = inFlightPatchesRef.current.size > 0;
     const hasPending = Object.keys(pendingPatchRef.current).length > 0;
     if (!hasFailed && !hasInFlight && !hasPending) return base;
     const cloned = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
-    if (hasFailed) mergePlainPatch(cloned, failedPatchRef.current);
+    const applySafely = (patch: Record<string, unknown>) => {
+      const pAi =
+        patch.ai !== null && typeof patch.ai === "object"
+          ? (patch.ai as Record<string, unknown>)
+          : null;
+      const pGuard = patch.__ai_cred_guard as { expected_url?: string; sets_url?: boolean } | undefined;
+      const curAi = (cloned.ai as Record<string, unknown> | undefined) ?? {};
+      const curUrl = String(curAi.endpoint_url ?? "");
+      if (pAi && "api_token" in pAi && !("endpoint_url" in pAi)) {
+        const expectedUrl = pGuard?.expected_url ?? "";
+        if (!pGuard || extractUrlOriginKey(curUrl) !== extractUrlOriginKey(expectedUrl)) {
+          // AI07: Isolate conflicting token-only draft (including empty-origin drafts) from a different origin!
+          const filteredAi: Record<string, unknown> = { ...pAi };
+          delete filteredAi.api_token;
+          const filteredPatch: Record<string, unknown> = { ...patch, ai: filteredAi };
+          delete filteredPatch.__ai_cred_guard;
+          mergePlainPatch(cloned, filteredPatch);
+          return;
+        }
+      }
+      if (pAi && "endpoint_url" in pAi && !("api_token" in pAi)) {
+        const nextUrl = String(pAi.endpoint_url ?? "");
+        if (extractUrlOriginKey(curUrl) !== extractUrlOriginKey(nextUrl)) {
+          // AI07: Overlaying a URL-only patch from origin A onto a base snapshot carrying origin B's token
+          // MUST clear origin B's token so (urlA, tokB) can NEVER exist in UI state!
+          if (cloned.ai && typeof cloned.ai === "object") {
+            (cloned.ai as Record<string, unknown>).api_token = "";
+          }
+        }
+      }
+      mergePlainPatch(cloned, patch);
+    };
+    if (hasFailed) applySafely(failedPatchRef.current);
     for (const p of inFlightPatchesRef.current.values()) {
-      mergePlainPatch(cloned, p);
+      applySafely(p);
     }
-    if (hasPending) mergePlainPatch(cloned, pendingPatchRef.current);
+    if (hasPending) applySafely(pendingPatchRef.current);
     delete cloned.__custom_phrases_baseline;
     delete cloned.__webdav_cred_guard;
+    delete cloned.__ai_cred_guard;
     return cloned as unknown as XingYuSettings;
   };
 
@@ -1102,8 +1241,210 @@ export default function App() {
   const patchAdvanced = (patch: Partial<AdvancedSettings>) =>
     commitPatch({ advanced: patch }, (s) => ({ ...s, advanced: { ...s.advanced, ...patch } }), true);
 
-  const patchAi = (patch: Partial<AiSettings>) =>
-    commitPatch({ ai: patch }, (s) => ({ ...s, ai: { ...s.ai, ...patch } }));
+  const patchAi = (patch: Partial<AiSettings>) => {
+    // AI07: Block custom AI gateway edits while a one-click local AI deploy/stop/delete/uninstall is active,
+    // and atomically bind `endpoint_url` + `api_token` by origin so a cross-origin URL change NEVER keeps
+    // a stale `xy_local_*` or foreign Bearer token!
+    if (localAiOpBusyRef.current) {
+      showToast("本机 AI 部署或停服操作正在进行中，请等待完成后再修改网关配置", true);
+      return;
+    }
+    const curAi = settingsRef.current?.ai;
+    const effectivePatch: Partial<AiSettings> = { ...patch };
+    if (
+      "endpoint_url" in effectivePatch &&
+      !("api_token" in effectivePatch) &&
+      curAi &&
+      extractUrlOriginKey(effectivePatch.endpoint_url ?? "") !==
+        extractUrlOriginKey(curAi.endpoint_url ?? "")
+    ) {
+      effectivePatch.api_token = "";
+    }
+    const payload: Record<string, unknown> = { ai: effectivePatch };
+    if ("endpoint_url" in effectivePatch || "api_token" in effectivePatch) {
+      payload.__ai_cred_guard = {
+        expected_url:
+          ("endpoint_url" in effectivePatch ? effectivePatch.endpoint_url : curAi?.endpoint_url) ?? "",
+        sets_url: "endpoint_url" in effectivePatch,
+      };
+    }
+    const touchesEndpointOrToken = "endpoint_url" in effectivePatch || "api_token" in effectivePatch;
+    commitPatch(
+      payload,
+      (s) => ({ ...s, ai: { ...s.ai, ...effectivePatch } }),
+      touchesEndpointOrToken
+    );
+  };
+
+  // AI07: Apply settings returned by local AI lifecycle actions strictly inside `saveChainRef`,
+  // gated by `accountEpochRef` and `settingsSeqRef` (identical serialization to E2EE sync)!
+  const applyLocalAiCommittedSettings = async (
+    epoch: number,
+    preSettingsSeq: number,
+    nextSettings: XingYuSettings,
+    reloadStatus: import("./types").ReloadStatus
+  ) => {
+    if (epoch !== accountEpochRef.current) return;
+    const settingsMoved = settingsSeqRef.current !== preSettingsSeq;
+    ++settingsSeqRef.current;
+    const appliedSeq = settingsSeqRef.current;
+    const task = saveChainRef.current.then(async () => {
+      if (epoch !== accountEpochRef.current) return;
+      if (settingsMoved || settingsSeqRef.current !== appliedSeq) {
+        try {
+          const fresh = await api.getBootstrap();
+          if (epoch !== accountEpochRef.current || settingsSeqRef.current !== appliedSeq) return;
+          lastCommittedSettingsRef.current = fresh.settings;
+          lastCommittedAuthRevRef.current = fresh.e2ee_auth_rev;
+          const nextUi = overlayUncommittedEdits(fresh.settings);
+          settingsRef.current = nextUi;
+          setBoot((prev) =>
+            prev
+              ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(reloadStatus) }
+              : prev
+          );
+        } catch {
+          /* keep live UI state */
+        }
+      } else {
+        lastCommittedSettingsRef.current = nextSettings;
+        const nextUi = overlayUncommittedEdits(nextSettings);
+        settingsRef.current = nextUi;
+        setBoot((prev) =>
+          prev
+            ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(reloadStatus) }
+            : prev
+        );
+      }
+      updateLastReloadFailed(reloadStatus === "failed");
+    });
+    saveChainRef.current = task.catch(() => {});
+    await task;
+  };
+
+  // AI07: Flush all pending AI edits and verify committed `(endpoint_url, api_token)` match the user's
+  // click-time intent BEFORE transmitting any Bearer token in a health check!
+  const handleTestAiHealth = async (
+    clickedEndpoint: string,
+    clickedToken: string
+  ): Promise<import("./types").AiHealthReport> => {
+    const epoch = accountEpochRef.current;
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      return {
+        reachable: false,
+        latency_ms: 0,
+        detail: "账号切换后配置尚未刷新，已中止测速",
+      };
+    }
+    if (!(await flushPendingForE2ee(epoch))) {
+      return {
+        reachable: false,
+        latency_ms: 0,
+        detail: "保存 AI 配置失败或检测到来源冲突，已中止测速以防错误发送令牌",
+      };
+    }
+    const committed = lastCommittedSettingsRef.current?.ai;
+    if (
+      !committed ||
+      committed.endpoint_url !== clickedEndpoint ||
+      committed.api_token !== clickedToken
+    ) {
+      return {
+        reachable: false,
+        latency_ms: 0,
+        detail: "检测到点击后 AI 网关地址或令牌已变更，已中止测速，请确认页面后重试",
+      };
+    }
+    return api.testAiHealth(committed.endpoint_url, committed.api_token);
+  };
+
+  const handleLocalAiDeploy = async (
+    modelId: string,
+    mirrorMode: "auto" | "hf",
+    gpuMode: "auto" | "cpu"
+  ) => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      throw new Error("账号切换后配置尚未刷新，请先点击顶部重试加载最新配置");
+    }
+    const epoch = accountEpochRef.current;
+    // AI07: Drain ALL pending / in-flight / failed patches BEFORE launching deploy so a queued
+    // remote `endpoint_url` patch can NEVER flush after deploy and merge onto the new `xy_local_*` token!
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("部署前保存待提交配置失败或账号已切换，已中止部署以防配置错乱");
+    }
+    const preSettingsSeq = settingsSeqRef.current;
+    localAiOpBusyRef.current = true;
+    try {
+      const res = await api.localAiDeploy(modelId, mirrorMode, gpuMode);
+      await applyLocalAiCommittedSettings(epoch, preSettingsSeq, res.settings, res.reload_status);
+      return res;
+    } catch (err) {
+      // Refresh settings if deploy stopped a prior managed server before failing (AI02)
+      if (epoch === accountEpochRef.current) {
+        scheduleMismatchBootstrapRefresh(epoch);
+      }
+      throw err;
+    } finally {
+      localAiOpBusyRef.current = false;
+    }
+  };
+
+  const handleLocalAiStop = async () => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      throw new Error("账号切换后配置尚未刷新，请先点击顶部重试");
+    }
+    const epoch = accountEpochRef.current;
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("停服前保存待提交配置失败或账号已切换，已中止操作");
+    }
+    const preSettingsSeq = settingsSeqRef.current;
+    localAiOpBusyRef.current = true;
+    try {
+      const res = await api.localAiStop();
+      await applyLocalAiCommittedSettings(epoch, preSettingsSeq, res.settings, res.reload_status);
+      return res;
+    } finally {
+      localAiOpBusyRef.current = false;
+    }
+  };
+
+  const handleLocalAiDeleteModel = async (modelId: string) => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      throw new Error("账号切换后配置尚未刷新，请先点击顶部重试");
+    }
+    const epoch = accountEpochRef.current;
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("删除前保存待提交配置失败或账号已切换，已中止操作");
+    }
+    const preSettingsSeq = settingsSeqRef.current;
+    localAiOpBusyRef.current = true;
+    try {
+      const res = await api.localAiDeleteModel(modelId);
+      await applyLocalAiCommittedSettings(epoch, preSettingsSeq, res.settings, res.reload_status);
+      return res;
+    } finally {
+      localAiOpBusyRef.current = false;
+    }
+  };
+
+  const handleLocalAiUninstallRuntime = async () => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) {
+      throw new Error("账号切换后配置尚未刷新，请先点击顶部重试");
+    }
+    const epoch = accountEpochRef.current;
+    if (!(await flushPendingForE2ee(epoch))) {
+      throw new Error("卸载前保存待提交配置失败或账号已切换，已中止操作");
+    }
+    const preSettingsSeq = settingsSeqRef.current;
+    localAiOpBusyRef.current = true;
+    try {
+      const res = await api.localAiUninstallRuntime();
+      await applyLocalAiCommittedSettings(epoch, preSettingsSeq, res.settings, res.reload_status);
+      return res;
+    } finally {
+      localAiOpBusyRef.current = false;
+    }
+  };
 
   // BAR03-D / BAR03-H / APP01-D: Flush any accepted pending+failed patches (tracked in inFlightPatchesRef!)
   // BEFORE resetting defaults; freeze only at entry so accepted resets still drain cleanly before migration!
@@ -1983,7 +2324,11 @@ export default function App() {
           <AiPage
             settings={boot.settings}
             onPatchAi={patchAi}
-            onTestAi={api.testAiHealth}
+            onTestAi={handleTestAiHealth}
+            onDeployLocalAi={handleLocalAiDeploy}
+            onStopLocalAi={handleLocalAiStop}
+            onDeleteLocalAiModel={handleLocalAiDeleteModel}
+            onUninstallLocalAiRuntime={handleLocalAiUninstallRuntime}
           />
         )}
         {section === "ecosystem" && (

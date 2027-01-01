@@ -201,10 +201,55 @@ pub enum AiError {
 
 pub struct AiClient {
     http: reqwest::Client,
+    /// AI02: Dedicated no_proxy() client for loopback endpoints (127.0.0.0/8, ::1, localhost)
+    /// so system HTTP_PROXY / ALL_PROXY never intercepts local keystrokes or context.
+    http_loopback: reqwest::Client,
     generation: AtomicU64,
     last_fail_epoch: AtomicI64,
     cooldown_sec: i64,
     lru_cache: Mutex<VecDeque<(String, Vec<String>)>>,
+}
+
+pub fn same_endpoint_origin(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> Option<String> {
+        let u = reqwest::Url::parse(raw.trim()).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        let port = u.port_or_known_default().unwrap_or(0);
+        Some(format!(
+            "{}://{}:{}",
+            u.scheme().to_ascii_lowercase(),
+            host,
+            port
+        ))
+    };
+    match (norm(a), norm(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
+}
+
+pub fn is_loopback_url(endpoint_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(endpoint_url.trim()) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6
+                        .to_ipv4_mapped()
+                        .map(|v4| v4.is_loopback())
+                        .unwrap_or(false)
+            }
+        };
+    }
+    let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
 }
 
 impl AiClient {
@@ -222,12 +267,35 @@ impl AiClient {
                     .build()
                     .expect("reqwest client build")
             });
+        let http_loopback = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(800))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("reqwest loopback client build")
+            });
         Self {
             http,
+            http_loopback,
             generation: AtomicU64::new(0),
             last_fail_epoch: AtomicI64::new(0),
             cooldown_sec: 5,
             lru_cache: Mutex::new(VecDeque::with_capacity(MAX_AI_LRU_ENTRIES)),
+        }
+    }
+
+    #[inline]
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        if is_loopback_url(url) {
+            &self.http_loopback
+        } else {
+            &self.http
         }
     }
 
@@ -292,7 +360,8 @@ impl AiClient {
 
     fn parse_nbest_lines(raw_text: &str, brand_case: bool, is_cn_mixed: bool) -> Vec<String> {
         let mut out = Vec::new();
-        let trimmed = raw_text.trim();
+        let cleaned_raw = strip_think_blocks(raw_text);
+        let trimmed = cleaned_raw.trim();
         // Accept JSON array `["候選1", "候選2"]` or newline-separated lines
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
@@ -410,7 +479,7 @@ impl AiClient {
         let is_ollama_chat = path_lower.ends_with("/api/chat");
 
         let mut builder = self
-            .http
+            .client_for(&clean_url)
             .post(&clean_url)
             .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)));
         if !norm_token.is_empty() {
@@ -436,13 +505,13 @@ impl AiClient {
             } else {
                 let scheme_desc = match req.input_mode.as_deref() {
                     Some("shuangpin") => format!(
-                        "Chinese Shuangpin ({})",
+                        "Chinese Shuangpin ({}) / English / Japanese mixed input",
                         req.shuangpin_scheme.as_deref().unwrap_or("xiaohe")
                     ),
-                    _ => "Chinese Pinyin / mixed English".to_string(),
+                    _ => "Chinese Pinyin / English / Japanese Romaji mixed input".to_string(),
                 };
                 format!(
-                    "You are an ultra-concise IME decoder for {scheme_desc}. Convert the raw keystrokes into the top 1 to 3 most natural Chinese/English-mixed candidates (preserving exact tech brand casing like iPhone, GitHub, Docker, TestFlight). Output ONLY the candidates, one per line, with no numbering or explanation.{ctx_part}{rej_part}"
+                    "You are an ultra-concise IME decoder for {scheme_desc}. Convert the raw keystrokes into the top 1 to 3 most natural candidates (fluently mixing Chinese, properly cased English tech/brand words like iPhone, GitHub, Docker, Demo, and Japanese Kanji/Kana when Japanese romaji is present). Output ONLY the candidates, one per line, with no numbering, markdown, or explanation.{ctx_part}{rej_part}"
                 )
             };
             let model = if !req.model_name.trim().is_empty() {
@@ -450,8 +519,11 @@ impl AiClient {
             } else {
                 "gpt-4o-mini".to_string()
             };
-            let payload = if is_openai_chat {
-                serde_json::json!({
+            let use_unimetype_v3 = is_openai_chat && is_unimetype_model(&model);
+            let payload = if use_unimetype_v3 {
+                build_unimetype_v3_chat_payload(&model, &req)
+            } else if is_openai_chat {
+                let mut obj = serde_json::json!({
                     "model": model,
                     "temperature": 0.0,
                     "max_tokens": 128,
@@ -459,7 +531,11 @@ impl AiClient {
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": req.raw_code}
                     ]
-                })
+                });
+                if model.to_ascii_lowercase().contains("qwen3") {
+                    obj["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+                }
+                obj
             } else if is_ollama_chat {
                 serde_json::json!({
                     "model": model,
@@ -517,15 +593,24 @@ impl AiClient {
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if strip_think_blocks(content).trim() == "UNIMETYPE_NO_ALTERNATIVE" {
+                return Err(AiError::NoAlternative);
+            }
             cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
         } else if is_ollama_chat {
             let content = val
                 .pointer("/message/content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if strip_think_blocks(content).trim() == "UNIMETYPE_NO_ALTERNATIVE" {
+                return Err(AiError::NoAlternative);
+            }
             cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
         } else if is_ollama_gen {
             let content = val.get("response").and_then(|v| v.as_str()).unwrap_or("");
+            if strip_think_blocks(content).trim() == "UNIMETYPE_NO_ALTERNATIVE" {
+                return Err(AiError::NoAlternative);
+            }
             cands = Self::parse_nbest_lines(content, req.brand_case_autocorrect, is_cn_mixed);
         } else {
             // XingYu `/v1/convert` (supports both `text` and optional N-best `candidates: [...]`)
@@ -595,7 +680,10 @@ impl AiClient {
         let norm_token = normalize_api_token(api_token);
         let (is_convert_endpoint, health_url) = derive_health_check_target(&clean);
         let started = Instant::now();
-        let mut req = self.http.get(&health_url).timeout(Duration::from_secs(3));
+        let mut req = self
+            .client_for(&health_url)
+            .get(&health_url)
+            .timeout(Duration::from_secs(3));
         if !norm_token.is_empty() {
             req = req.bearer_auth(norm_token);
         }
@@ -629,7 +717,7 @@ impl AiClient {
                         brand_case_autocorrect: true,
                     };
                     let mut auth_req = self
-                        .http
+                        .client_for(&clean)
                         .post(&clean)
                         .timeout(Duration::from_secs(5))
                         .json(&probe_req);
@@ -729,6 +817,79 @@ fn derive_health_check_target(clean_url: &str) -> (bool, String) {
         .map(|base| format!("{base}/health"))
         .unwrap_or_else(|| clean_url.to_string());
     (is_convert, health_url)
+}
+
+pub fn is_unimetype_model(model_name: &str) -> bool {
+    let lower = model_name.trim().to_ascii_lowercase();
+    lower.contains("transliteration-")
+        || lower.contains("unimetype/transliteration")
+        || lower.contains("unimetype-convert")
+}
+
+/// Strips `<think>...</think>` reasoning spans (including unclosed trailing `<think>...`)
+/// so Qwen3 / Qwen3.5 reasoning outputs never leak into IME candidate text.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // Unclosed thinking block — drop remainder
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Builds the official zero-system-prompt `unimetype-convert-short-v3` OpenAI chat envelope.
+pub fn build_unimetype_v3_chat_payload(model: &str, req: &AiRequest) -> serde_json::Value {
+    let lower_model = model.to_ascii_lowercase();
+    let is_zh_only_specialist = lower_model.contains("3.5-zh") || lower_model.contains("-zh-");
+    let operation = if req.rejected_outputs.is_empty() {
+        "convert"
+    } else {
+        "reconvert"
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("operation".into(), serde_json::json!(operation));
+    body.insert("input".into(), serde_json::json!(req.raw_code));
+    if req.mode == "ja" {
+        body.insert("enabled_languages".into(), serde_json::json!(["english", "japanese"]));
+        body.insert("primary_language".into(), serde_json::json!("japanese"));
+        body.insert("japanese_output_style".into(), serde_json::json!("natural"));
+    } else if is_zh_only_specialist {
+        body.insert("enabled_languages".into(), serde_json::json!(["chinese", "english"]));
+        body.insert("primary_language".into(), serde_json::json!("chinese"));
+    } else {
+        body.insert(
+            "enabled_languages".into(),
+            serde_json::json!(["chinese", "english", "japanese"]),
+        );
+        body.insert("primary_language".into(), serde_json::json!("chinese"));
+        body.insert("japanese_output_style".into(), serde_json::json!("natural"));
+    }
+    if let Some(ctx) = req.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("context".into(), serde_json::json!(ctx));
+    }
+    if !req.rejected_outputs.is_empty() {
+        body.insert("rejected_outputs".into(), serde_json::json!(req.rejected_outputs));
+    }
+    let user_json = serde_json::to_string(&serde_json::Value::Object(body))
+        .unwrap_or_default()
+        .replace('<', "\\u003c");
+    serde_json::json!({
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 256,
+        "messages": [
+            {"role": "user", "content": user_json}
+        ]
+    })
 }
 
 impl Default for AiClient {
@@ -1120,5 +1281,54 @@ mod tests {
             derive_health_check_target("https://ai.example.com/custom?foo=1"),
             (false, "https://ai.example.com/custom?foo=1".to_string())
         );
+    }
+
+    #[test]
+    fn strip_think_blocks_and_unimetype_v3_protocol_work() {
+        assert_eq!(
+            strip_think_blocks("<think>\nlet me reason...\n</think>\n\n今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした").trim(),
+            "今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした"
+        );
+        assert_eq!(strip_think_blocks("你好<think>incomplete").trim(), "你好");
+        assert!(is_unimetype_model("transliteration-3.4-4b"));
+        assert!(is_unimetype_model("UnimeType/Transliteration-3.5-zh-9B"));
+        assert!(!is_unimetype_model("qwen3-4b"));
+
+        let req = AiRequest {
+            raw_code: "jintian de demo".into(),
+            mode: "mixed".into(),
+            input_mode: Some("quanpin".into()),
+            shuangpin_scheme: None,
+            context: Some("上一句<test>".into()),
+            rejected_outputs: vec!["旧候选".into()],
+            model_name: "transliteration-3.4-4b".into(),
+            brand_case_autocorrect: true,
+        };
+        let payload = build_unimetype_v3_chat_payload("transliteration-3.4-4b", &req);
+        let msgs = payload["messages"].as_array().expect("messages");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "user");
+        let content = msgs[0]["content"].as_str().expect("user json");
+        assert!(!content.contains('<'), "< must be escaped per short-v3 spec");
+        let parsed: serde_json::Value = serde_json::from_str(content).expect("valid json");
+        assert_eq!(parsed["operation"], "reconvert");
+        assert_eq!(parsed["primary_language"], "chinese");
+        assert_eq!(parsed["enabled_languages"], serde_json::json!(["chinese", "english", "japanese"]));
+        assert_eq!(parsed["rejected_outputs"], serde_json::json!(["旧候选"]));
+
+        // 3.5-zh specialist sends chinese+english only
+        let zh_payload = build_unimetype_v3_chat_payload("transliteration-3.5-zh-4b", &req);
+        let zh_parsed: serde_json::Value =
+            serde_json::from_str(zh_payload["messages"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(zh_parsed["enabled_languages"], serde_json::json!(["chinese", "english"]));
+
+        // AI02: Loopback proxy bypass detection
+        assert!(is_loopback_url("http://127.0.0.1:18791/v1/chat/completions"));
+        assert!(is_loopback_url("http://127.0.0.2:18791/health"));
+        assert!(is_loopback_url("http://[::1]:18791/v1/models"));
+        assert!(is_loopback_url("http://localhost:11434/api/chat"));
+        assert!(!is_loopback_url("http://192.168.1.10:18791/v1/chat/completions"));
+        assert!(!is_loopback_url("https://api.openai.com/v1/chat/completions"));
+        assert!(!is_loopback_url("http://localhost.evil.com/v1/chat/completions"));
     }
 }

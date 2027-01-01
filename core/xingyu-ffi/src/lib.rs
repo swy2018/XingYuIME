@@ -1796,7 +1796,7 @@ pub extern "C" fn xingyu_ai_health(handle: *mut XingYuHandle) -> *mut c_char {
         let Some(arc) = lookup_handle(handle) else {
             return ptr::null_mut();
         };
-        let (ai, url, token) = {
+        let (ai, data_dir, url, token) = {
             let Ok(core) = arc.lock() else {
                 return ptr::null_mut();
             };
@@ -1817,10 +1817,29 @@ pub extern "C" fn xingyu_ai_health(handle: *mut XingYuHandle) -> *mut c_char {
             }
             (
                 core.ai_client(),
+                core.data_dir.clone(),
                 core.settings.ai.endpoint_url.clone(),
                 core.settings.ai.api_token.clone(),
             )
         };
+        // AI02B: Enforce BOTH transport policy AND managed loopback instance ownership check
+        // AFTER releasing core lock and BEFORE sending Bearer token over the network!
+        if let Err(detail) = xingyu_core::ai_client::validate_ai_endpoint_transport(&url, &token) {
+            return to_c_json(&xingyu_core::ai_client::AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail,
+            });
+        }
+        if let Err(detail) =
+            xingyu_core::local_ai::verify_managed_local_ai_request_target(&data_dir, &url, &token)
+        {
+            return to_c_json(&xingyu_core::ai_client::AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail,
+            });
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
@@ -1833,6 +1852,444 @@ pub extern "C" fn xingyu_ai_health(handle: *mut XingYuHandle) -> *mut c_char {
             },
         };
         to_c_json(&report)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_status_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return ptr::null_mut();
+            }
+            core.data_dir.clone()
+        };
+        let st = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+        to_c_json(&st)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_deploy_json(
+    handle: *mut XingYuHandle,
+    model_id: *const c_char,
+    mirror_mode: *const c_char,
+    gpu_mode: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        // AI06 + AI09 + AI10: Read data_dir, acquire cross-process `LocalAiOpLock` FIRST, then capture
+        // authoritative baseline profile & AI settings INSIDE `op_lock` (strict FFI lock order:
+        // `LocalAiOpLock` -> `arc.lock()` -> `with_settings_lock`).
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            core.data_dir.clone()
+        };
+        let op_lock = match xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir) {
+            Ok(l) => l,
+            Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        };
+        let mid = cstr_arg(model_id);
+        let mir = cstr_arg(mirror_mode);
+        let gpu = cstr_arg(gpu_mode);
+        op_lock.begin_deploy_progress(&mid);
+        let (baseline_profile, baseline_ai) = {
+            let Ok(mut core) = arc.lock() else {
+                drop(op_lock);
+                return ptr::null_mut();
+            };
+            if core.closed {
+                drop(op_lock);
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            let reload_res = xingyu_core::settings::with_settings_lock(&data_dir, || {
+                core.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取当前 AI 配置基线失败: {e}"))
+            });
+            if let Err(e) = reload_res {
+                drop(op_lock);
+                return to_c_json(&serde_json::json!({"ok": false, "error": e}));
+            }
+            (
+                core.active_profile_marker().to_string(),
+                core.settings.ai.clone(),
+            )
+        };
+        match xingyu_core::local_ai::deploy_local_ai_blocking_with_lock(
+            &data_dir,
+            &mid,
+            &mir,
+            &gpu,
+            &op_lock,
+        ) {
+            Ok(outcome) => {
+                // AI06 + AI09 + AI10: Acquire `arc.lock()` OUTER -> `with_settings_lock` INNER while STILL
+                // holding `op_lock`, re-verify deployed instance identity, and check profile/AI baseline!
+                let save_res = (|| -> Result<(bool, Option<String>, xingyu_core::settings::XingYuSettings), String> {
+                    xingyu_core::local_ai::verify_deployed_instance_active(&data_dir, &outcome, &op_lock)?;
+                    let mut core = arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+                    if core.closed {
+                        return Err("引擎句柄已关闭".into());
+                    }
+                    xingyu_core::settings::with_settings_lock(&data_dir, || {
+                        core.reload_from_disk_in_lock(false)
+                            .map_err(|e| format!("提交本机 AI 配置前读取磁盘配置失败: {e}"))?;
+                        if core.active_profile_marker() != baseline_profile
+                            || core.settings.ai != baseline_ai
+                        {
+                            return Ok((
+                                false,
+                                Some("下载部署期间检测到 AI 网关配置或账号会话已变更，已保留您的最新网关设置（本机 AI 服务已就绪于回环端口，未覆盖现有网关）".into()),
+                                core.settings.clone(),
+                            ));
+                        }
+                        let prev = core.settings.clone();
+                        core.settings.ai.enabled = true;
+                        core.settings.ai.endpoint_url = outcome.endpoint_url.clone();
+                        core.settings.ai.model_name = outcome.model_id.clone();
+                        core.settings.ai.model_label = outcome.model_name.clone();
+                        core.settings.ai.api_token = outcome.api_token.clone();
+                        if core.settings.ai.timeout_ms < 8000 {
+                            core.settings.ai.timeout_ms = 8000;
+                        }
+                        core.save_settings_from_prev_in_lock(&prev)
+                            .map_err(|e| format!("保存 AI 配置失败: {e}"))?;
+                        Ok((true, None, core.settings.clone()))
+                    })
+                })();
+                drop(op_lock);
+                match save_res {
+                    Ok((applied, warning, saved)) => to_c_json(&serde_json::json!({
+                        "ok": true,
+                        "settings_applied": applied,
+                        "settings_warning": warning,
+                        "outcome": outcome,
+                        "settings": saved
+                    })),
+                    Err(e) => to_c_json(&serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                        "outcome": outcome
+                    })),
+                }
+            }
+            Err(e) => {
+                // AI02C: If deploy stopped a prior managed server before failing, clear the ENTIRE
+                // matching managed AI config (endpoint_url, api_token, model_name, model_label, enabled=false)!
+                if xingyu_core::local_ai::active_local_ai_connection(&data_dir).is_none()
+                    && xingyu_core::ai_client::normalize_api_token(&baseline_ai.api_token)
+                        .starts_with("xy_local_")
+                {
+                    if let Ok(mut core) = arc.lock() {
+                        if !core.closed {
+                            let _ = xingyu_core::settings::with_settings_lock(&data_dir, || {
+                                if core.reload_from_disk_in_lock(false).is_ok()
+                                    && core.settings.ai.endpoint_url == baseline_ai.endpoint_url
+                                    && core.settings.ai.api_token == baseline_ai.api_token
+                                {
+                                    let prev = core.settings.clone();
+                                    core.settings.ai.enabled = false;
+                                    core.settings.ai.api_token.clear();
+                                    core.settings.ai.endpoint_url.clear();
+                                    core.settings.ai.model_name.clear();
+                                    core.settings.ai.model_label.clear();
+                                    let _ = core.save_settings_from_prev_in_lock(&prev);
+                                }
+                                Ok::<(), String>(())
+                            });
+                        }
+                    }
+                }
+                drop(op_lock);
+                to_c_json(&serde_json::json!({"ok": false, "error": e}))
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_cancel() -> c_int {
+    ffi_int(|| {
+        if xingyu_core::local_ai::cancel_current_task(None) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+fn disable_managed_ai_in_ffi_locked(
+    arc: &Arc<Mutex<HandleSlot>>,
+    data_dir: &Path,
+    stopped: Option<&xingyu_core::local_ai::StoppedManagedEndpoint>,
+    deleted_model_id: Option<&str>,
+    runtime_uninstalled: bool,
+    _op_lock: &xingyu_core::local_ai::LocalAiOpLock,
+) -> Result<(bool, xingyu_core::settings::XingYuSettings), String> {
+    let mut core = arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
+    if core.closed {
+        return Err("引擎句柄已关闭".into());
+    }
+    xingyu_core::settings::with_settings_lock(data_dir, || {
+        core.reload_from_disk_in_lock(false)
+            .map_err(|e| format!("读取最新配置失败: {e}"))?;
+        let prev = core.settings.clone();
+        let changed = xingyu_core::local_ai::disable_matching_managed_ai_settings(
+            &mut core.settings,
+            stopped,
+            deleted_model_id,
+            runtime_uninstalled,
+        );
+        if changed {
+            core.save_settings_from_prev_in_lock(&prev)
+                .map_err(|e| format!("停用已停止的本机 AI 配置失败: {e}"))?;
+        }
+        Ok((changed, core.settings.clone()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_stop_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            core.data_dir.clone()
+        };
+        let op_lock = match xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir) {
+            Ok(l) => l,
+            Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        };
+        match xingyu_core::local_ai::stop_local_ai_with_lock(&data_dir, &op_lock) {
+            Ok((stopped, stopped_info)) => {
+                let dis_res = disable_managed_ai_in_ffi_locked(
+                    &arc,
+                    &data_dir,
+                    stopped_info.as_ref(),
+                    None,
+                    false,
+                    &op_lock,
+                );
+                let st = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+                drop(op_lock);
+                match dis_res {
+                    Ok((settings_disabled, saved)) => to_c_json(&serde_json::json!({
+                        "ok": true,
+                        "stopped": stopped,
+                        "settings_disabled": settings_disabled,
+                        "settings": saved,
+                        "status": st
+                    })),
+                    Err(e) => to_c_json(&serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                        "stopped": stopped,
+                        "status": st
+                    })),
+                }
+            }
+            Err(e) => {
+                drop(op_lock);
+                to_c_json(&serde_json::json!({"ok": false, "error": e}))
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_delete_model_json(
+    handle: *mut XingYuHandle,
+    model_id: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            core.data_dir.clone()
+        };
+        let mid = cstr_arg(model_id);
+        let op_lock = match xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir) {
+            Ok(l) => l,
+            Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        };
+        match xingyu_core::local_ai::delete_local_ai_model_with_lock(&data_dir, &mid, &op_lock) {
+            Ok((freed, stopped_info)) => {
+                let dis_res = disable_managed_ai_in_ffi_locked(
+                    &arc,
+                    &data_dir,
+                    stopped_info.as_ref(),
+                    Some(&mid),
+                    false,
+                    &op_lock,
+                );
+                let st = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+                drop(op_lock);
+                match dis_res {
+                    Ok((settings_disabled, saved)) => to_c_json(&serde_json::json!({
+                        "ok": true,
+                        "freed_bytes": freed,
+                        "settings_disabled": settings_disabled,
+                        "settings": saved,
+                        "status": st
+                    })),
+                    Err(e) => to_c_json(&serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                        "freed_bytes": freed,
+                        "status": st
+                    })),
+                }
+            }
+            Err(e) => {
+                drop(op_lock);
+                to_c_json(&serde_json::json!({"ok": false, "error": e}))
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_uninstall_runtime_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            core.data_dir.clone()
+        };
+        let op_lock = match xingyu_core::local_ai::LocalAiOpLock::try_acquire(&data_dir) {
+            Ok(l) => l,
+            Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        };
+        match xingyu_core::local_ai::uninstall_local_ai_runtime_with_lock(&data_dir, &op_lock) {
+            Ok((freed, stopped_info)) => {
+                let dis_res = disable_managed_ai_in_ffi_locked(
+                    &arc,
+                    &data_dir,
+                    stopped_info.as_ref(),
+                    None,
+                    true,
+                    &op_lock,
+                );
+                let st = xingyu_core::local_ai::inspect_local_ai_status(&data_dir);
+                drop(op_lock);
+                match dis_res {
+                    Ok((settings_disabled, saved)) => to_c_json(&serde_json::json!({
+                        "ok": true,
+                        "freed_bytes": freed,
+                        "settings_disabled": settings_disabled,
+                        "settings": saved,
+                        "status": st
+                    })),
+                    Err(e) => to_c_json(&serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                        "freed_bytes": freed,
+                        "status": st
+                    })),
+                }
+            }
+            Err(e) => {
+                drop(op_lock);
+                to_c_json(&serde_json::json!({"ok": false, "error": e}))
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_local_ai_quick_test_json(
+    handle: *mut XingYuHandle,
+    sample_input: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (ai, data_dir, brand_case) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (
+                core.ai_client(),
+                core.data_dir.clone(),
+                core.settings.input.brand_case_autocorrect,
+            )
+        };
+        let Some(conn) = xingyu_core::local_ai::active_local_ai_connection(&data_dir) else {
+            return to_c_json(&serde_json::json!({
+                "ok": false,
+                "error": "本机 AI 服务尚未运行或鉴权未就绪"
+            }));
+        };
+        let sample = cstr_arg(sample_input);
+        let raw_code = if sample.trim().is_empty() {
+            "jintian de demo yijing fa gei tokyo team le otsukaresamadeshita".to_string()
+        } else {
+            sample.trim().to_string()
+        };
+        let req = xingyu_core::ai_client::AiRequest {
+            raw_code,
+            mode: "mixed".into(),
+            input_mode: Some("quanpin".into()),
+            shuangpin_scheme: None,
+            context: None,
+            rejected_outputs: Vec::new(),
+            model_name: conn.model_id.clone(),
+            brand_case_autocorrect: brand_case,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match rt {
+            Ok(r) => match r.block_on(ai.convert(&conn.endpoint_url, &conn.api_token, 12000, req)) {
+                Ok(res) => to_c_json(&serde_json::json!({
+                    "ok": true,
+                    "text": res.text,
+                    "candidates": res.candidates,
+                    "latency_ms": res.latency_ms,
+                    "model_id": conn.model_id
+                })),
+                Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e.to_string()})),
+            },
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e.to_string()})),
+        }
     })
 }
 

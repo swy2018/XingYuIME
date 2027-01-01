@@ -109,6 +109,17 @@ char* xingyu_import_personal_backup_json(XingYuHandle* handle, const char* json_
 
 char* xingyu_trigger_ai(XingYuHandle* handle, const char* context_utf8);
 char* xingyu_ai_health(XingYuHandle* handle);
+char* xingyu_local_ai_status_json(XingYuHandle* handle);
+char* xingyu_local_ai_deploy_json(
+    XingYuHandle* handle,
+    const char* model_id,
+    const char* mirror_mode,
+    const char* gpu_mode);
+int xingyu_local_ai_cancel(void);
+char* xingyu_local_ai_stop_json(XingYuHandle* handle);
+char* xingyu_local_ai_delete_model_json(XingYuHandle* handle, const char* model_id);
+char* xingyu_local_ai_uninstall_runtime_json(XingYuHandle* handle);
+char* xingyu_local_ai_quick_test_json(XingYuHandle* handle, const char* sample_input);
 char* xingyu_sync_now(XingYuHandle* handle);
 char* xingyu_get_session_json(XingYuHandle* handle);
 char* xingyu_auth_register(

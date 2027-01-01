@@ -4,6 +4,7 @@ interface SwitchRowProps {
   title: string;
   description?: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (checked: boolean) => void;
 }
 
@@ -11,6 +12,7 @@ export const SwitchRow: React.FC<SwitchRowProps> = ({
   title,
   description,
   checked,
+  disabled = false,
   onChange,
 }) => {
   return (
@@ -24,6 +26,7 @@ export const SwitchRow: React.FC<SwitchRowProps> = ({
         role="switch"
         aria-checked={checked}
         aria-label={title}
+        disabled={disabled}
         className="toggle-btn"
         onClick={() => onChange(!checked)}
       >

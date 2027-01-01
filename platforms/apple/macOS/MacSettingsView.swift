@@ -123,6 +123,16 @@ struct MacSettingsView: View {
     @State private var aiDraftEditGen: UInt64 = 0
     @State private var aiBusy: Bool = false
     @State private var aiHealthText: String = ""
+    @State private var localAiStatus: [String: Any] = [:]
+    @State private var localAiDeployingId: String? = nil
+    @State private var localAiMutating: Bool = false
+    @State private var localAiMirrorMode: String = "auto"
+    @State private var localAiGpuMode: String = "auto"
+    @State private var localAiNotice: String = ""
+    @State private var localAiSample: String = "jintian de demo yijing fa gei tokyo team le otsukaresamadeshita"
+    @State private var localAiTestText: String = ""
+    @State private var localAiTestBusy: Bool = false
+    @State private var localAiPollGen: UInt64 = 0
     @State private var perAppStateMemory: Bool = true
     @State private var englishDefaultApps: [String] = []
     @State private var newEnglishApp: String = ""
@@ -1037,21 +1047,387 @@ struct MacSettingsView: View {
 
     // MARK: - Tab 5: AI & Per-App Compatibility
 
+    private func fmtBytes(_ n: Int64) -> String {
+        if n <= 0 { return "0 MB" }
+        let gb = Double(n) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 1.0 { return String(format: "%.2f GB", gb) }
+        return String(format: "%.1f MB", Double(n) / (1024.0 * 1024.0))
+    }
+
+    private func fmtSpeed(_ bps: Int64) -> String {
+        if bps <= 0 { return "" }
+        let mb = Double(bps) / (1024.0 * 1024.0)
+        if mb >= 1.0 { return String(format: "%.1f MB/s", mb) }
+        return String(format: "%.0f KB/s", Double(bps) / 1024.0)
+    }
+
+    private func refreshLocalAiStatus() {
+        let eng = engine
+        DispatchQueue.global(qos: .userInitiated).async {
+            let st = eng.localAiStatus()
+            DispatchQueue.main.async {
+                localAiStatus = st
+            }
+        }
+    }
+
+    private func startLocalAiPolling(gen: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+            guard localAiPollGen == gen else { return }
+            let eng = engine
+            DispatchQueue.global(qos: .utility).async {
+                let st = eng.localAiStatus()
+                let busy = ((st["task"] as? [String: Any])?["busy"] as? Bool) ?? false
+                DispatchQueue.main.async {
+                    guard localAiPollGen == gen else { return }
+                    localAiStatus = st
+                    if localAiDeployingId != nil || busy {
+                        startLocalAiPolling(gen: gen)
+                    }
+                }
+            }
+        }
+    }
+
+    private func deployLocalAiModel(_ modelId: String) {
+        guard localAiDeployingId == nil else { return }
+        localAiNotice = ""
+        localAiTestText = ""
+        localAiDeployingId = modelId
+        localAiPollGen &+= 1
+        let gen = localAiPollGen
+        startLocalAiPolling(gen: gen)
+        let eng = engine
+        let mir = localAiMirrorMode
+        let gpu = localAiGpuMode
+        // Drain any already-queued settings writes on settingsTxQueue before starting deploy
+        Self.settingsTxQueue.async {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = eng.localAiDeploy(modelId: modelId, mirrorMode: mir, gpuMode: gpu)
+                let fresh = eng.localAiStatus()
+                DispatchQueue.main.async {
+                    localAiPollGen &+= 1
+                    localAiDeployingId = nil
+                    localAiStatus = fresh
+                    if (res["ok"] as? Bool) == true {
+                        let out = (res["outcome"] as? [String: Any]) ?? [:]
+                        let name = (out["model_name"] as? String) ?? modelId
+                        let backend = (out["backend"] as? String) ?? "本机加速"
+                        let port = (out["port"] as? NSNumber)?.intValue ?? 18791
+                        let applied = (res["settings_applied"] as? Bool) ?? true
+                        let warning = (res["settings_warning"] as? String) ?? ""
+                        if !applied {
+                            localAiNotice = "⚠️ \(warning.isEmpty ? "本机 AI 已启动于 127.0.0.1:\(port)，但部署期间 AI 网关已变动，未覆盖新配置" : warning)"
+                        } else {
+                            localAiNotice = "✅ 已部署并启用「\(name)」（\(backend) · 127.0.0.1:\(port)），按 Tab 即可实时混输"
+                            loadFromEngine()
+                            NotificationCenter.default.post(
+                                name: .xingYuSettingsDidChange,
+                                object: nil,
+                                userInfo: ["needsDiskReload": true]
+                            )
+                        }
+                    } else {
+                        let err = (res["error"] as? String) ?? "未知错误"
+                        localAiNotice = err.contains("取消") ? "已取消下载（断点进度已保留，下次点击可续传）" : "❌ 部署失败：\(err)"
+                        loadFromEngine()
+                        NotificationCenter.default.post(
+                            name: .xingYuSettingsDidChange,
+                            object: nil,
+                            userInfo: ["needsDiskReload": true]
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private var aiTab: some View {
-        Form {
-            Section("中·英·日 AI 混输（按需 Tab 触发 · 默认关闭零联网）") {
+        let hw = (localAiStatus["hardware"] as? [String: Any]) ?? [:]
+        let task = (localAiStatus["task"] as? [String: Any]) ?? [:]
+        let models = (localAiStatus["models"] as? [[String: Any]]) ?? []
+        let serverRunning = (localAiStatus["server_running"] as? Bool) ?? false
+        let serverHealthy = (localAiStatus["server_healthy"] as? Bool) ?? false
+        let serverBackend = (localAiStatus["server_backend"] as? String) ?? ""
+        let activeModelId = (localAiStatus["active_model_id"] as? String) ?? ""
+        let runtimeInstalled = (localAiStatus["runtime_installed"] as? Bool) ?? false
+        let runtimeSupported = (hw["runtime_supported"] as? Bool) ?? true
+        let totalDisk = (localAiStatus["total_disk_bytes"] as? NSNumber)?.int64Value ?? 0
+        let taskBusy = (localAiDeployingId != nil) || localAiMutating || ((task["busy"] as? Bool) ?? false)
+        let taskId = (task["task_id"] as? NSNumber)?.uint64Value ?? 0
+        let taskMsg = (task["message"] as? String) ?? ""
+        let taskPct = (task["percent"] as? NSNumber)?.doubleValue ?? 0
+        let taskDl = (task["downloaded_bytes"] as? NSNumber)?.int64Value ?? 0
+        let taskTot = (task["total_bytes"] as? NSNumber)?.int64Value ?? 0
+        let taskSpd = (task["speed_bps"] as? NSNumber)?.int64Value ?? 0
+        let ramGb = (hw["total_ram_gb"] as? NSNumber)?.doubleValue ?? 0
+        let gpuName = (hw["gpu_name"] as? String) ?? "检测中..."
+        let runtimeNote = (hw["runtime_note"] as? String) ?? ""
+
+        return Form {
+            Section("一键下载并部署本机 AI（100% 离线 · 免装 Ollama · SHA-256 校验）") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ramGb > 0
+                             ? "本机配置：内存 \(String(format: "%.1f", ramGb)) GB · \(gpuName)"
+                             : "正在检测本机硬件配置...")
+                            .font(.subheadline.weight(.semibold))
+                        Text("引擎状态：\(runtimeInstalled ? "llama.cpp 已就绪" : "首次部署自动下载") · 已占空间 \(fmtBytes(totalDisk)) · 服务：\(serverRunning && serverHealthy ? "运行中 (\(serverBackend))" : "未运行")")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("刷新") { refreshLocalAiStatus() }
+                        .disabled(taskBusy)
+                }
+
+                Picker("下载源", selection: $localAiMirrorMode) {
+                    Text("自动加速镜像（中国大陆直连优先，失败回退 HF）").tag("auto")
+                    Text("HuggingFace 官方直连").tag("hf")
+                }
+                .disabled(taskBusy)
+
+                Picker("推理加速", selection: $localAiGpuMode) {
+                    Text("自动 Metal GPU 加速（异常自动回退 CPU）").tag("auto")
+                    Text("仅使用 CPU 运行").tag("cpu")
+                }
+                .disabled(taskBusy)
+
+                if taskBusy && !taskMsg.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(taskMsg).font(.caption.weight(.medium))
+                            Spacer()
+                            if taskTot > 0 {
+                                Text("\(fmtBytes(taskDl)) / \(fmtBytes(taskTot)) \(fmtSpeed(taskSpd))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                            if taskId > 0 {
+                                Button("取消") { engine.localAiCancel() }
+                                    .controlSize(.small)
+                            }
+                        }
+                        ProgressView(value: max(0.0, min(100.0, taskPct)), total: 100.0)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !localAiNotice.isEmpty {
+                    Text(localAiNotice)
+                        .font(.footnote)
+                        .foregroundColor(localAiNotice.hasPrefix("❌") ? .red : .secondary)
+                }
+
+                if serverRunning || runtimeInstalled {
+                    HStack(spacing: 10) {
+                        if serverRunning {
+                            Button("停止本机 AI") {
+                                guard !aiBusy, !localAiMutating else { return }
+                                localAiMutating = true
+                                let eng = engine
+                                Self.settingsTxQueue.async {
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let res = eng.localAiStop()
+                                        let st = eng.localAiStatus()
+                                        DispatchQueue.main.async {
+                                            localAiMutating = false
+                                            localAiStatus = st
+                                            if (res["ok"] as? Bool) == true {
+                                                let dis = (res["settings_disabled"] as? Bool) ?? false
+                                                localAiNotice = dis
+                                                    ? "已停止本机 AI 服务并自动停用本机网关配置（内存已释放）"
+                                                    : "已停止本机 AI 服务（内存已释放）"
+                                                if dis {
+                                                    loadFromEngine()
+                                                    NotificationCenter.default.post(
+                                                        name: .xingYuSettingsDidChange,
+                                                        object: nil,
+                                                        userInfo: ["needsDiskReload": true]
+                                                    )
+                                                }
+                                            } else {
+                                                localAiNotice = "❌ 停止失败：\((res["error"] as? String) ?? "未知错误")"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .disabled(taskBusy || aiBusy)
+                        }
+                        if runtimeInstalled {
+                            Button("卸载推理引擎") {
+                                guard !aiBusy, !localAiMutating else { return }
+                                localAiMutating = true
+                                let eng = engine
+                                Self.settingsTxQueue.async {
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let res = eng.localAiUninstallRuntime()
+                                        let st = eng.localAiStatus()
+                                        let freed = (res["freed_bytes"] as? NSNumber)?.int64Value ?? 0
+                                        DispatchQueue.main.async {
+                                            localAiMutating = false
+                                            localAiStatus = st
+                                            if (res["ok"] as? Bool) == true {
+                                                let dis = (res["settings_disabled"] as? Bool) ?? false
+                                                localAiNotice = "已卸载推理引擎（释放 \(fmtBytes(freed))，已下载模型已保留\(dis ? "，关联本机网关已停用" : "")）"
+                                                if dis {
+                                                    loadFromEngine()
+                                                    NotificationCenter.default.post(
+                                                        name: .xingYuSettingsDidChange,
+                                                        object: nil,
+                                                        userInfo: ["needsDiskReload": true]
+                                                    )
+                                                }
+                                            } else {
+                                                localAiNotice = "❌ 卸载失败：\((res["error"] as? String) ?? "未知错误")"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .disabled(taskBusy || aiBusy)
+                        }
+                    }
+                }
+
+                if serverRunning && serverHealthy {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("实时本机混输测试（当前模型：\(activeModelId)）")
+                            .font(.caption.weight(.semibold))
+                        HStack {
+                            TextField("输入中英日混输拼音或罗马音", text: $localAiSample)
+                            Button(localAiTestBusy ? "推理中..." : "实测转换") {
+                                localAiTestBusy = true
+                                localAiTestText = ""
+                                let sample = localAiSample
+                                let eng = engine
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    let res = eng.localAiQuickTest(sample)
+                                    DispatchQueue.main.async {
+                                        localAiTestBusy = false
+                                        if (res["ok"] as? Bool) == true {
+                                            let txt = (res["text"] as? String) ?? ""
+                                            let ms = (res["latency_ms"] as? NSNumber)?.intValue ?? 0
+                                            localAiTestText = "✅ [\(ms) ms] \(txt)"
+                                        } else {
+                                            localAiTestText = "❌ \((res["error"] as? String) ?? "推理失败")"
+                                        }
+                                    }
+                                }
+                            }
+                            .disabled(localAiTestBusy)
+                        }
+                        if !localAiTestText.isEmpty {
+                            Text(localAiTestText).font(.callout)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                ForEach(Array(models.enumerated()), id: \.offset) { _, m in
+                    let mid = (m["id"] as? String) ?? ""
+                    let name = (m["name"] as? String) ?? mid
+                    let params = (m["params_label"] as? String) ?? ""
+                    let quant = (m["quant_label"] as? String) ?? ""
+                    let langs = (m["languages"] as? String) ?? ""
+                    let hwSum = (m["hardware_summary"] as? String) ?? ""
+                    let diskSum = (m["disk_summary"] as? String) ?? ""
+                    let speedHint = (m["speed_hint"] as? String) ?? ""
+                    let summary = (m["summary"] as? String) ?? ""
+                    let fitLabel = (m["fit_label"] as? String) ?? ""
+                    let installed = (m["installed"] as? Bool) ?? false
+                    let active = (m["active"] as? Bool) ?? false
+                    let sizeBytes = (m["size_bytes"] as? NSNumber)?.int64Value ?? 0
+                    let ramMin = (m["runtime_ram_min_gb"] as? NSNumber)?.doubleValue ?? 0
+                    let ramRec = (m["runtime_ram_rec_gb"] as? NSNumber)?.doubleValue ?? 0
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(name)  [\(params) · \(quant)] · \(fitLabel)\(active ? " · 运行中" : (installed ? " · 已下载" : ""))")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(summary)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if installed {
+                                Button("删除") {
+                                    guard !aiBusy, !localAiMutating else { return }
+                                    localAiMutating = true
+                                    let eng = engine
+                                    Self.settingsTxQueue.async {
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            let res = eng.localAiDeleteModel(mid)
+                                            let st = eng.localAiStatus()
+                                            let freed = (res["freed_bytes"] as? NSNumber)?.int64Value ?? 0
+                                            DispatchQueue.main.async {
+                                                localAiMutating = false
+                                                localAiStatus = st
+                                                if (res["ok"] as? Bool) == true {
+                                                    let dis = (res["settings_disabled"] as? Bool) ?? false
+                                                    localAiNotice = "已删除「\(name)」，释放 \(fmtBytes(freed))\(dis ? "（关联本机网关已停用）" : "")"
+                                                    if dis {
+                                                        loadFromEngine()
+                                                        NotificationCenter.default.post(
+                                                            name: .xingYuSettingsDidChange,
+                                                            object: nil,
+                                                            userInfo: ["needsDiskReload": true]
+                                                        )
+                                                    }
+                                                } else {
+                                                    localAiNotice = "❌ 删除失败：\((res["error"] as? String) ?? "未知错误")"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .foregroundColor(.red)
+                                .disabled(taskBusy || aiBusy)
+                            }
+                            Button(active ? "已部署" : (installed ? "一键启动" : "下载并部署 (\(fmtBytes(sizeBytes)))")) {
+                                guard !aiBusy else { return }
+                                deployLocalAiModel(mid)
+                            }
+                            .disabled(taskBusy || aiBusy || active || !runtimeSupported)
+                        }
+                        Text("语种：\(langs) ｜ 所需配置：\(hwSum)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text("占用空间：\(diskSum) ｜ 运行内存：约 \(String(format: "%.1f–%.1f", ramMin, ramRec)) GB · \(speedHint)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !runtimeNote.isEmpty {
+                    Text(runtimeNote)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .onAppear {
+                if localAiStatus.isEmpty {
+                    refreshLocalAiStatus()
+                }
+            }
+
+            Section("自定义中·英·日 AI 混输网关（按需 Tab 触发 · 默认关闭零联网）") {
                 Toggle("启用 Tab 键触发 AI 混输", isOn: $aiEnabled)
+                    .disabled(aiBusy || taskBusy)
                     .onChange(of: aiEnabled) { _ in persistSettings() }
                 TextField("推理接口地址（支持 /v1/convert · OpenAI /chat/completions · Ollama）", text: $draftAiUrl)
-                    .disabled(aiBusy)
+                    .disabled(aiBusy || taskBusy)
                     .onChange(of: draftAiUrl) { _ in
                         if !isLoading { aiDraftEditGen &+= 1 }
                     }
                 TextField("模型名称（OpenAI / Ollama 协议必填，如 qwen2.5:7b / gpt-4o-mini）", text: $aiModelName)
-                    .disabled(aiBusy)
+                    .disabled(aiBusy || taskBusy)
                     .onChange(of: aiModelName) { _ in persistSettings() }
                 SecureField("API Token（仅本地保存）", text: $draftAiToken)
-                    .disabled(aiBusy)
+                    .disabled(aiBusy || taskBusy)
                     .onChange(of: draftAiToken) { newVal in
                         if !isLoading {
                             aiDraftEditGen &+= 1
@@ -1065,10 +1441,12 @@ struct MacSettingsView: View {
                         }
                     }
                 Toggle("发送近 32 字本机已上屏上文提升 AI 语义准确度（默认关，本地脱敏）", isOn: $aiSendContext)
+                    .disabled(aiBusy || taskBusy)
                     .onChange(of: aiSendContext) { _ in persistSettings() }
                 HStack {
                     Text("请求超时 \(Int(aiTimeoutMs)) ms").frame(width: 130, alignment: .leading)
                     Slider(value: $aiTimeoutMs, in: 1500...20000, step: 500)
+                        .disabled(aiBusy || taskBusy)
                         .onChange(of: aiTimeoutMs) { _ in persistSettings() }
                 }
                 HStack {
@@ -1077,7 +1455,7 @@ struct MacSettingsView: View {
                             aiHealthText = msg ?? (ok ? "✅ 已保存" : "❌ 保存配置失败")
                         }
                     }
-                    .disabled(aiBusy)
+                    .disabled(aiBusy || taskBusy)
                     Button("检测连通性") {
                         saveAiDraftWithOriginGuard(holdBusyOnSuccess: true) { ok, msg in
                             guard ok else {
@@ -1098,7 +1476,7 @@ struct MacSettingsView: View {
                             }
                         }
                     }
-                    .disabled(aiBusy)
+                    .disabled(aiBusy || taskBusy)
                     if !aiHealthText.isEmpty {
                         Text(aiHealthText).font(.footnote).foregroundColor(.secondary)
                     }

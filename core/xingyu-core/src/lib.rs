@@ -7,6 +7,7 @@ pub mod extra_dicts;
 pub mod ja_dict;
 pub mod ja_engine;
 pub mod lm_store;
+pub mod local_ai;
 pub mod neural_reranker;
 pub mod phrases;
 pub mod prefs;
@@ -6214,6 +6215,7 @@ impl XingYuCore {
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
         let timeout = self.settings.ai.timeout_ms;
+        let data_dir = self.data_dir.clone();
         let ai = self.ai_client();
         let overlay = self.ai_overlay.clone();
         let rev_ctr = self.state_revision.clone();
@@ -6226,7 +6228,21 @@ impl XingYuCore {
             rev_ctr.fetch_add(1, Ordering::AcqRel);
         }
         rt.spawn(async move {
-            let res = ai.convert_with_gen(&url, &token, timeout, req, my_gen).await;
+            // AI02: Before sending any keystrokes, context, or Bearer token to a managed local AI
+            // endpoint (`xy_local_*`), verify live managed process identity & loopback port ownership!
+            let url_v = url.clone();
+            let tok_v = token.clone();
+            let managed_check = tokio::task::spawn_blocking(move || {
+                crate::local_ai::verify_managed_local_ai_request_target(&data_dir, &url_v, &tok_v)
+            })
+            .await;
+            let res = match managed_check {
+                Ok(Ok(())) => ai.convert_with_gen(&url, &token, timeout, req, my_gen).await,
+                Ok(Err(msg)) => Err(crate::ai_client::AiError::Http(msg)),
+                Err(e) => Err(crate::ai_client::AiError::Http(format!(
+                    "本机 AI 归属校验异常: {e}"
+                ))),
+            };
             let wake_rev = {
                 let Ok(mut st) = overlay.lock() else {
                     return;
@@ -6304,6 +6320,8 @@ impl XingYuCore {
         };
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
+        // AI02: Verify managed local AI instance & port ownership before sending user input or token!
+        crate::local_ai::verify_managed_local_ai_request_target(&self.data_dir, &url, &token)?;
         let timeout = self.settings.ai.timeout_ms;
         let ai = self.ai_client();
         let rt = self.runtime().map_err(|e| format!("初始化 AI 运行时失败: {e}"))?;
@@ -6331,6 +6349,15 @@ impl XingYuCore {
         let url = self.settings.ai.endpoint_url.clone();
         let token = self.settings.ai.api_token.clone();
         if let Err(detail) = ai_client::validate_ai_endpoint_transport(&url, &token) {
+            return AiHealthReport {
+                reachable: false,
+                latency_ms: 0,
+                detail,
+            };
+        }
+        if let Err(detail) =
+            crate::local_ai::verify_managed_local_ai_request_target(&self.data_dir, &url, &token)
+        {
             return AiHealthReport {
                 reachable: false,
                 latency_ms: 0,

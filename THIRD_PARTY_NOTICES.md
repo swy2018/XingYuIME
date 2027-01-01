@@ -57,6 +57,12 @@ All required copyright notices and license texts for distributed dependencies ar
 - **Usage**: Optional dynamic runtime (`libloading`) on Windows desktop when users deploy a full local `librime` runtime. XingYu IME's pure-Rust `BuiltinEngine` works independently on Windows, Android, macOS, iOS, and iPadOS with zero `librime` dependency.
 - **Japanese Romaji Reference**: `jaroomaji` schema conventions (BSD-3-Clause).
 
+## 3.1 Optional One-Click Local AI Runtime & Open-Weight GGUF Models (`core/xingyu-core/src/local_ai.rs`)
+Neither `llama.cpp` binaries nor GGUF model weights are bundled in XingYu IME installers; users on Windows and macOS may optionally download and deploy them on demand via Settings (`SHA-256` verified):
+- **Inference Runtime**: `ggml-org/llama.cpp` (`llama-server`, release `b13879`) — https://github.com/ggml-org/llama.cpp (**MIT License**).
+- **Optional IME Transliteration Models**: `UnimeType/Transliteration-3.0-{0.8B,2B}-GGUF`, `UnimeType/Transliteration-3.4-4B-GGUF`, `UnimeType/Transliteration-3.5-zh-{4B,9B}-GGUF` — https://huggingface.co/UnimeType (**Apache License 2.0**).
+- **Optional General Multilingual Models**: `Qwen/Qwen3-{4B,8B}-GGUF` — https://huggingface.co/Qwen (**Apache License 2.0**).
+
 ## 4. Platform, Frontend & Font Dependencies
 - **Desktop Studio UI (`apps/xingyu-studio`)**: `Tauri 2` (Apache-2.0 OR MIT), `React` (MIT), `Vite` (MIT), `Lucide Icons` (ISC; Feather-derived icons MIT).
 - **Android Platform (`platforms/android`)**: `AndroidX Core / AppCompat`, `Google Material Components` (Apache-2.0).

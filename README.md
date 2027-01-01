@@ -54,10 +54,26 @@
 
 | 工程支柱 | 纯 Rust 从零自研能力边界 |
 |---|---|
-| **01 · 端侧 AI 神经重排 × 100% 本地自我进化** | 44 万+ 开源中文词条与 107 万+ 统计 N-gram 之上叠加 **11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（`XYNR v1`，`11.35M` 参数，零 Python/外部推理框架依赖）**。本地自我进化自动学习新短语与退格改错，严格隐私清洗器隔离密码与凭据；可选按需私有 AI 混输（默认关闭，按 `Tab` 或移动端 `AI` 键触发，离机前自动 PII 脱敏）。 |
+| **01 · 端侧 AI 神经重排 × 一键部署本机 AI × 100% 本地自我进化** | 44 万+ 开源中文词条与 107 万+ 统计 N-gram 之上叠加 **11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（`XYNR v1`，`11.35M` 参数）**。桌面端（Windows / macOS）新增**一键下载并部署 100% 离线本机 AI**（免装 Ollama/Python，SHA-256 校验，7 款 0.8B–9B Apache-2.0 模型按硬件自动推荐，Vulkan/Metal GPU 加速与首帧预热，仅监听 `127.0.0.1` + 独立随机 Bearer 令牌）；并支持本地自我进化与自定义私有 AI 网关（默认关闭，按 `Tab` 显式触发）。 |
 | **02 · 全功能四端日语形态学引擎（72.8 万词）** | 编译开源形态学全词库（**728,656 词条 · 415,751 读音 · 2672×2672 词性转移矩阵 · 8,227 语境预测触发器 · 739 读音纠错**）为零拷贝 `XYJA` 包。**桌面端（Windows / macOS）**支持完整文节切分（`Space` 进入文节、`←/→` 切换文节、`Shift+←/→` 动态伸缩边界、`F6–F10` 全半角与原始罗马字转换，Direct2D 与 AppKit 原生高亮当前文节）；**移动端（Android / iOS）**配备真正原生 **12 キー・フリック入力（五瓣十字滑行、连按循环、`゛゜小` 浊音小假名循环）** 与一键切换罗马字全键盘。 |
 | **03 · 全功能移动端英语内核（12 万词三栏）** | 仅在 Android / iOS 启用（桌面 Windows / macOS 保持纯直通无打扰）。零拷贝 `XYEN` 包内含 **120,000 英语词条、237k SymSpell 索引、72k 二元/三元语境搭配**。提供系统级三栏建议条（`"原文"` ｜ **智能主纠错** ｜ 次选补全）、QWERTY 物理键盘邻近加权纠错（99.2%）、缩略词自动补全（100%）、空格/标点纠错后**退格即时撤回**、智能尾空格、空闲三栏语境次词预测，以及密码/URL/邮箱/OTP 敏感栏硬隔离。 |
 | **04 · 零账号四端 E2EE 同步 × 双端分规范工程** | 免注册官方账号，默认关闭，开启后通过 **Argon2id + AES-256-GCM** 经本地同步文件夹 / HTTPS WebDAV / 局域网双向同步，iPhone & iPad 同步支持 **Apple 原生 iCloud KVS**。桌面端提供双输入框预览、全套自定义快捷键、小键盘网址邮箱补全、Windows 永久 Shim 免重启热更新与 macOS Universal2；移动端提供系统级单行交互、`< 0.05 ms` 动态 26 键隐形热区、九宫格 T9 / 26 键秒切与 13 套精调主题。 |
+
+---
+
+## 桌面端一键下载并部署本机 AI（7 款开源模型配置与空间对照）
+
+Windows（Studio 设置中心 →「AI 混输引擎」）与 macOS（原生设置 →「AI 混输」）均已支持**一键下载并部署 100% 离线本机 AI**，自动检测本机内存与显卡并推荐最适档位，内置官方 `llama.cpp b13879` 引擎（约 `0.11 GB`，支持国内加速镜像、断点续传、SHA-256 强校验与 Vulkan / Metal GPU 加速；Intel Mac 支持自动识别 Homebrew `llama-server`），可随时一键停止释放显存或彻底删除回收全部磁盘空间：
+
+| 模型名称（Apache-2.0 · Q4_K_M） | 定位与适用语种 | 所需硬件配置 | 占用空间（模型 / 含引擎总计） | 运行内存 / 显存 | 预期响应速度 |
+|---|---|---|---|---|---|
+| **星语专精轻量 0.8B** (`Transliteration-3.0-0.8B`) | 超轻极速 · 中/英/日（12 语） | 8 GB 内存 · 纯 CPU / 轻薄本核显 | 0.50 GB / 约 **0.61 GB** | 0.9–1.2 GB | 约 80–180 ms |
+| **星语专精平衡 2B** (`Transliteration-3.0-2B`) | 轻巧平衡 · 中/英/日（12 语） | 8–16 GB 内存 · 2 GB+ 显存 / 8 GB M 系列 Mac | 1.20 GB / 约 **1.31 GB** | 1.8–2.3 GB | 约 120–240 ms |
+| **多语全能推荐 4B（默认推荐）** (`Transliteration-3.4-4B`) | 12 语全能标杆 · 中/英/日 + 欧亚 9 语 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Apple Silicon | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 约 180–350 ms |
+| **中英极致专精 4B** (`Transliteration-3.5-zh-4B`) | 中英高速 · 中文 + 代码 / URL | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Apple Silicon | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 约 150–260 ms |
+| **通用三语混输 Qwen3-4B** (`Qwen3-4B`) | 通用三语 · 同句中英日混输直出 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Apple Silicon | 2.33 GB / 约 **2.44 GB** | 3.2–3.8 GB | 约 200–400 ms |
+| **通用三语旗舰 Qwen3-8B** (`Qwen3-8B`) | 旗舰三语 · 复杂术语与跨语种敬语 | 8 GB+ 独显 / 16–24 GB+ Apple Silicon | 4.68 GB / 约 **4.79 GB** | 6.0–6.8 GB | 约 250–500 ms |
+| **中英旗舰精度 9B** (`Transliteration-3.5-zh-9B`) | 中英精度天花板 · 比肩云端大模型 | 8–12 GB+ 独显 / 24 GB+ Apple Silicon | 5.29 GB / 约 **5.40 GB** | 6.8–7.5 GB | 约 300–550 ms |
 
 ---
 
@@ -104,7 +120,7 @@ cmake -S platforms/windows -B platforms/windows/build_x64 -A x64 && cmake --buil
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.3.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.0
 ```
 
 ---

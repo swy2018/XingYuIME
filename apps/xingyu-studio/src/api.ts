@@ -5,6 +5,10 @@ import type {
   BootstrapState,
   E2eeSyncReport,
   ExtraDictStatus,
+  LocalAiActionResponse,
+  LocalAiDeployResponse,
+  LocalAiQuickTestResult,
+  LocalAiStatus,
   MigrationOutcome,
   PrefRecord,
   SaveOutcome,
@@ -44,6 +48,17 @@ export const api = {
     }, XingYuSettings, PrefRecord[]]> | null>("import_personal_backup_file", { replaceSettings }),
   testAiHealth: (endpointUrl: string, apiToken: string) =>
     invoke<AiHealthReport>("test_ai_health", { endpointUrl, apiToken }),
+  localAiStatus: () => invoke<LocalAiStatus>("local_ai_status"),
+  localAiDeploy: (modelId: string, mirrorMode: string, gpuMode: string) =>
+    invoke<LocalAiDeployResponse>("local_ai_deploy", { modelId, mirrorMode, gpuMode }),
+  localAiCancel: (taskId?: number) => invoke<boolean>("local_ai_cancel", { taskId: taskId ?? null }),
+  localAiStop: () => invoke<LocalAiActionResponse>("local_ai_stop"),
+  localAiDeleteModel: (modelId: string) =>
+    invoke<LocalAiActionResponse>("local_ai_delete_model", { modelId }),
+  localAiUninstallRuntime: () =>
+    invoke<LocalAiActionResponse>("local_ai_uninstall_runtime"),
+  localAiQuickTest: (sampleInput?: string) =>
+    invoke<LocalAiQuickTestResult>("local_ai_quick_test", { sampleInput: sampleInput ?? null }),
   launchDirect2dDemo: () => invoke<string>("launch_direct2d_demo"),
   listExtraDicts: () => invoke<ExtraDictStatus[]>("list_extra_dicts"),
   installExtraDict: (dictId: string) =>

@@ -267,9 +267,9 @@ const SCENARIOS = {
       { text: '今天的 demo 已经发给 Tokyo team 了，お疲れ様', comment: '' },
     ],
     hint: [
-      '默认完全关闭；仅在主动按下 Tab 或移动端 AI 键时，将当前输入串脱敏后发往自托管网关、OpenAI 兼容接口或本地 Ollama。',
-      'Off by default; press Tab or the mobile AI key to call your own gateway, OpenAI-compatible API, or local Ollama with PII scrubbing.',
-      '初期オフ。Tab / AI キー押下時のみ PII 除去付きで自ホスト・OpenAI 互換・Ollama へ接続します。',
+      '支持在设置中心一键下载并部署 7 款 0.8B–9B 开源本机离线 AI（免装 Ollama/Python，按硬件自动推荐并支持 GPU 加速），也可手动接入自托管或 OpenAI 兼容网关；默认关闭，按 Tab 显式触发。',
+      '1-click download & deploy 7 open-weight local AI models (0.8B–9B, zero Ollama/Python, GPU-accelerated) right inside Settings, or plug in any OpenAI-compatible gateway; off by default until you press Tab.',
+      '設定画面から 7 種のローカル AI（0.8B〜9B・Ollama不要・GPU加速）をワンクリック導入、または自ホスト API 接続が可能。初期オフ・Tab 押下時のみ動作します。',
     ],
   },
 };
@@ -338,16 +338,16 @@ const WORKFLOWS = {
     spec3: ['零账号四端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 4 端末 E2EE 同期（初期オフ・手動実行）'],
   },
   ai: {
-    chrome: ['星语设置中心 · 按需私有 AI 混输', 'XingYu Studio — Opt-in Private AI', 'XingYu Studio — プライベート AI'],
-    title: ['按需私有 AI 混输，离机前自动脱敏', 'Opt-in private AI with pre-dispatch PII scrubbing', 'オンデマンド AI と送信前ローカル PII 除去'],
+    chrome: ['星语设置中心 · 一键本机 AI 部署与私有网关', 'XingYu Studio — 1-Click Local AI & Private Gateway', 'XingYu Studio — ワンクリック本機 AI 導入'],
+    title: ['一键下载并部署本机 AI，7 款开源模型按硬件推荐', '1-click local AI deployment across 7 open models', '7 種のオープンモデルをワンクリックで本機導入'],
     desc: [
-      '默认完全关闭、日常打字零联网；仅在主动按下 Tab 或移动端 AI 键时，将当前输入串发往自托管推理网关、OpenAI 兼容接口或本地 Ollama，离机前自动剔除敏感信息。',
-      'Disabled by default with zero background traffic. Triggered strictly via Tab or the mobile AI key to call your own gateway, OpenAI-compatible API, or local Ollama with automatic PII scrubbing.',
-      '初期オフで常時オフライン動作。Tab / AI キー押下時のみ自ホスト・OpenAI 互換・Ollama へ送信前 PII 除去付きで接続します。',
+      '免装 Ollama、Docker 或 Python，自动检测本机内存与显卡并推荐最适模型（0.8B–9B 共 7 款 Apache-2.0 模型，占用 0.61–5.40 GB）。全程 SHA-256 校验、仅监听本机回环端口与独立随机令牌，同时也完全兼容外部 OpenAI / Ollama 网关。',
+      'Zero Ollama, Docker, or Python required. Detects your RAM/GPU automatically to recommend the best fit across 7 Apache-2.0 models (0.8B–9B, 0.61–5.40 GB). SHA-256 verified with isolated 127.0.0.1 loopback + per-deploy Bearer auth, plus custom gateway support.',
+      'Ollama や Python は不要。メモリと GPU を自動検出し 7 種の Apache-2.0 モデル（0.8B〜9B、0.61〜5.40 GB）から最適モデルを推奨。SHA-256 検証・127.0.0.1 隔離と独自トークンで安全稼働し、外部ゲートウェイにも対応。',
     ],
-    spec1: ['兼容 OpenAI 协议、本地 Ollama 与自托管推理服务', 'Supports OpenAI-compatible APIs, local Ollama, and custom gateways', 'OpenAI 互換・ローカル Ollama・自ホスト API に対応'],
-    spec2: ['AI API 密钥严格仅留本机，永不写入同步密文或备份文件', 'AI API keys stay strictly on-device and never enter sync vaults', 'AI キーは端末内限定・同期やバックアップから完全除外'],
-    spec3: ['内置本地缓存与亚毫秒纯 Rust 离线引擎兜底，断网依旧流畅', 'Local LRU cache + sub-ms pure-Rust offline fallback keep typing instant', 'ローカルキャッシュ＋純 Rust オフライン代替で断線時も快適'],
+    spec1: ['7 款模型（0.8B / 2B / 4B 全能 / 4B 中英 / Qwen3-4B / Qwen3-8B / 9B 旗舰）明示配置与空间', '7 curated models (0.8B to 9B) with transparent hardware & disk requirements', '0.8B〜9B 全 7 モデルに必要スペックと容量を明示'],
+    spec2: ['国内加速镜像 + HF 自动回退 · 断点续传 · Vulkan/Metal GPU 加速与首帧预热', 'Mirror + HF fallback · Resumable downloads · Vulkan/Metal GPU + shader warmup', '高速ミラー自動切替・レジューム対応・Vulkan/Metal 加速＆事前ウォームアップ'],
+    spec3: ['仅监听 127.0.0.1 回环 + 每次部署随机 Bearer 令牌 + 离机前 PII 脱敏，一键停服删模型', '127.0.0.1 loopback + per-deploy random Bearer token + 1-click stop & cleanup', '127.0.0.1 隔離＋毎回ランダムトークン＋ワンクリック停止/完全削除'],
   },
 };
 
@@ -387,13 +387,13 @@ const WORKFLOW_PANELS = {
   },
   ai: {
     nav: 3,
-    head: ['按需私有 AI 混输', 'Opt-In Private AI', 'オンデマンド AI'],
-    badge: ['默认关闭 · 离机脱敏', 'Off by Default', '初期オフ・PII 除去'],
+    head: ['一键下载并部署本机 AI（100% 离线）', '1-Click Local AI Deploy (100% Offline)', 'ワンクリック本機 AI 導入（完全オフライン）'],
+    badge: ['7 款模型 · SHA-256 校验', '7 Models · SHA-256', '7モデル・SHA-256'],
     rows: [
-      { t: ['显式按键按需触发', 'Explicit Key Trigger Only', '明示キー押下時のみ動作'], s: ['日常打字 100% 离线，仅在按下 Tab 或 AI 键时请求', '100% offline unless you explicitly press Tab or AI key', '普段は完全オフライン、Tab / AI 押下時のみ接続'], on: false },
-      { t: ['自托管与开源接口兼容', 'OpenAI-Compatible & Ollama', 'OpenAI 互換・Ollama 対応'], s: ['直连个人自建网关、OpenAI 协议接口或本机 Ollama', 'Connect to your own gateway, OpenAI API, or local Ollama', '自ホスト API やローカル Ollama に直接接続'], chip: ['自建 / Ollama', 'Custom / Ollama', '自ホスト / Ollama'] },
-      { t: ['离机前本地 PII 脱敏', 'Pre-Dispatch PII Scrubbing', '送信前ローカル PII 除去'], s: ['自动剔除密钥、手机号、证件与银行卡号，API Key 永不同步', 'Redacts secrets, phones, IDs & cards; keys never sync', '機密・電話番号・カード番号を送信前に自動除去'], on: true },
-      { t: ['本地缓存与纯 Rust 离线引擎兜底', 'Local Cache & Offline Fallback', 'ローカルキャッシュ＆オフライン代替'], s: ['网络波动或断网时自动毫秒级无缝回退离线候选', 'Instant sub-ms fallback to offline core if unreachable', '通信不可時も即座にオフライン変換へ切替'], on: true },
+      { t: ['本机硬件自动检测与分档推荐', 'Auto Hardware & Fit Detection', 'ハードウェア自動判定・推奨'], s: ['自动识别内存、独显 VRAM 或 Apple Silicon 统一内存，推荐最流畅模型', 'Detects RAM, discrete VRAM, or Apple Silicon unified memory automatically', 'RAM・GPU VRAM・Apple Silicon 統一メモリを自動判定'], chip: ['推荐 4B (2.66 GB)', 'Rec: 4B (2.66 GB)', '推奨 4B (2.66 GB)'] },
+      { t: ['免装 Ollama · 一键下载并启动 GPU 加速', 'Zero Ollama · Vulkan / Metal GPU', 'Ollama 不要・GPU 加速起動'], s: ['自动拉取官方 llama.cpp 与 GGUF 权重，断点续传、首帧预热，异常回退 CPU', 'Fetches verified llama.cpp + GGUF with resume, warmup & CPU fallback', '検証済み llama.cpp と GGUF を自動導入・事前ウォームアップ'], on: true },
+      { t: ['127.0.0.1 回环隔离与实时实测条', 'Loopback Auth & Live Test Strip', '127.0.0.1 隔離＆即時テスト'], s: ['独立随机 Bearer 令牌、绕过系统代理，一键停服释显存或彻底删模型', 'Random per-deploy Bearer token, no-proxy loopback & 1-click cleanup', '毎回ランダムトークン・プロキシ迂回・ワンクリック停止/削除'], chip: ['125 ms 实测', '125 ms Live', '125 ms 実測'] },
+      { t: ['同时兼容自建网关 / Ollama / OpenAI', 'Custom Gateway & PII Scrubbing', '外部 API ＆ PII 自動除去'], s: ['可随时切换外部推理网关，离机前自动脱敏密钥、手机号与证件号', 'Switch to any external gateway anytime with local PII scrubbing', '外部ゲートウェイへ随時切替可能・送信前 PII 自動除去'], on: true },
     ],
   },
 };
@@ -408,7 +408,7 @@ let activeScenario = 'ai';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.3.0';
+let hydratedTag = 'v1.4.0';
 let hydratedSizes = { win: '', android: '', mac: '' };
 let androidReleaseState = 'unknown';
 
@@ -963,7 +963,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.3.0';
+      : 'v1.4.0';
     hydratedTag = tag;
     const ver = tag.replace(/^v/, '');
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
