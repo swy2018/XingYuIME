@@ -441,25 +441,25 @@ jobs:
             cp -R "${APP}" "${DMG_STAGE}/XingYuIME.app"
             cp "${WORK_DIR}/LICENSE" "${WORK_DIR}/THIRD_PARTY_NOTICES.md" "${WORK_DIR}/PRIVACY.md" "${DMG_STAGE}/"
             cat > "${DMG_STAGE}/一键安装星语输入法.command" <<'INST_EOF'
-#!/bin/bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-TARGET_DIR="$HOME/Library/Input Methods"
-mkdir -p "${TARGET_DIR}"
-pkill -x XingYuIME 2>/dev/null || true
-sleep 0.5
-rm -rf "${TARGET_DIR}/XingYuIME.app.new"
-ditto "${SCRIPT_DIR}/XingYuIME.app" "${TARGET_DIR}/XingYuIME.app.new"
-rm -rf "${TARGET_DIR}/XingYuIME.app"
-mv "${TARGET_DIR}/XingYuIME.app.new" "${TARGET_DIR}/XingYuIME.app"
-xattr -dr com.apple.quarantine "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
-killall TextInputMenuAgent 2>/dev/null || true
-echo ""
-echo "✅ 星语输入法已安装至 ~/Library/Input Methods/XingYuIME.app"
-echo "首次安装请前往：系统设置 → 键盘 → 输入法 → 编辑 → 点击 + 添加「星语输入法」。"
-echo "（若已有旧版，切换输入法或注销重登后即刻生效。）"
-INST_EOF
+          #!/bin/bash
+          set -euo pipefail
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+          TARGET_DIR="$HOME/Library/Input Methods"
+          mkdir -p "${TARGET_DIR}"
+          pkill -x XingYuIME 2>/dev/null || true
+          sleep 0.5
+          rm -rf "${TARGET_DIR}/XingYuIME.app.new"
+          ditto "${SCRIPT_DIR}/XingYuIME.app" "${TARGET_DIR}/XingYuIME.app.new"
+          rm -rf "${TARGET_DIR}/XingYuIME.app"
+          mv "${TARGET_DIR}/XingYuIME.app.new" "${TARGET_DIR}/XingYuIME.app"
+          xattr -dr com.apple.quarantine "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${TARGET_DIR}/XingYuIME.app" 2>/dev/null || true
+          killall TextInputMenuAgent 2>/dev/null || true
+          echo ""
+          echo "✅ 星语输入法已安装至 ~/Library/Input Methods/XingYuIME.app"
+          echo "首次安装请前往：系统设置 → 键盘 → 输入法 → 编辑 → 点击 + 添加「星语输入法」。"
+          echo "（若已有旧版，切换输入法或注销重登后即刻生效。）"
+          INST_EOF
             chmod +x "${DMG_STAGE}/一键安装星语输入法.command"
             DMG_OUT="${GITHUB_WORKSPACE}/XingYuIME-${VER}-macOS-Universal2-signed-notarized.dmg"
             hdiutil create -volname "XingYu IME ${VER}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
