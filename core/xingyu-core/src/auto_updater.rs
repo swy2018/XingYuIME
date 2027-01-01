@@ -169,8 +169,8 @@ pub fn is_dict_update_due(state: &AutoUpdateState, settings: &XingYuSettings, no
 }
 
 pub fn is_model_update_due(state: &AutoUpdateState, settings: &XingYuSettings, now_ms: i64) -> bool {
-    // B10: Mobile only bundles Track A offline voice (updated with app binary); skip desktop model auto-check!
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    // iOS has no local voice/AI model downloads; Windows, macOS, and Android verify/repair installed models daily.
+    if cfg!(target_os = "ios") {
         return false;
     }
     if !settings.advanced.auto_update_models {
@@ -183,7 +183,7 @@ pub fn is_model_update_due(state: &AutoUpdateState, settings: &XingYuSettings, n
 pub fn inspect_auto_update_status(data_dir: &Path, settings: &XingYuSettings) -> AutoUpdateStatusView {
     let st = load_auto_update_state(data_dir);
     let now = now_epoch_ms();
-    let models_supported = !cfg!(any(target_os = "android", target_os = "ios"));
+    let models_supported = !cfg!(target_os = "ios");
     AutoUpdateStatusView {
         app_supported: is_app_update_supported(),
         auto_update_app: is_app_update_supported() && settings.advanced.auto_update_app,
@@ -478,17 +478,79 @@ where
 
     let now = now_epoch_ms();
 
-    // AND07 / B10: Mobile platforms only ship built-in Track A voice models (no local Track B downloads).
-    if cfg!(any(target_os = "android", target_os = "ios")) {
-        let base_specs: Vec<_> = VOICE_MODEL_CATALOG
+    // Mobile platforms:
+    // - iOS does not bundle or download local voice models.
+    // - Android downloads lightweight Track A base models on demand inside the app (never Track B local models),
+    //   so daily model checks verify/repair ONLY base models the user has actually downloaded.
+    if cfg!(target_os = "ios") {
+        let summary = "当前平台无需本地语音模型更新".to_string();
+        let summary_c = summary.clone();
+        let _ = mutate_auto_update_state(data_dir, |st| {
+            st.last_model_update_ms = now;
+            st.last_model_summary = summary_c;
+        });
+        on_progress(AssetUpdateProgress {
+            kind: "models".to_string(),
+            current_index: 0,
+            total: 0,
+            current_name: String::new(),
+            percent: 100.0,
+            stage: "done".to_string(),
+            message: summary.clone(),
+        });
+        return Ok(AssetUpdateReport {
+            kind: "models".to_string(),
+            checked: 0,
+            updated: 0,
+            up_to_date: 0,
+            failed: 0,
+            updated_ids: Vec::new(),
+            errors: Vec::new(),
+            summary,
+            checked_at_ms: now,
+        });
+    }
+
+    if cfg!(target_os = "android") {
+        let installed_base: Vec<_> = VOICE_MODEL_CATALOG
             .iter()
-            .filter(|s| s.track == VoiceTrack::Base)
+            .filter(|s| s.track == VoiceTrack::Base && voice_asr::has_voice_model_install_trace(data_dir, s))
             .collect();
-        let total = base_specs.len();
+        let total = installed_base.len();
+        if total == 0 {
+            let summary = "当前尚未下载基础离线语音模型，无需更新".to_string();
+            let summary_c = summary.clone();
+            let _ = mutate_auto_update_state(data_dir, |st| {
+                st.last_model_update_ms = now;
+                st.last_model_summary = summary_c;
+            });
+            on_progress(AssetUpdateProgress {
+                kind: "models".to_string(),
+                current_index: 0,
+                total: 0,
+                current_name: String::new(),
+                percent: 100.0,
+                stage: "done".to_string(),
+                message: summary.clone(),
+            });
+            return Ok(AssetUpdateReport {
+                kind: "models".to_string(),
+                checked: 0,
+                updated: 0,
+                up_to_date: 0,
+                failed: 0,
+                updated_ids: Vec::new(),
+                errors: Vec::new(),
+                summary,
+                checked_at_ms: now,
+            });
+        }
+        let mut updated = 0usize;
         let mut up_to_date = 0usize;
         let mut failed = 0usize;
+        let mut updated_ids = Vec::new();
         let mut errors = Vec::new();
-        for (idx, spec) in base_specs.iter().enumerate() {
+        for (idx, spec) in installed_base.iter().enumerate() {
             on_progress(AssetUpdateProgress {
                 kind: "models".to_string(),
                 current_index: idx + 1,
@@ -496,19 +558,50 @@ where
                 current_name: spec.name.to_string(),
                 percent: ((idx as f32 * 100.0) / total.max(1) as f32).clamp(0.0, 95.0),
                 stage: "checking".to_string(),
-                message: format!("正在校验内置语音模型「{}」({}/{})…", spec.name, idx + 1, total),
+                message: format!("正在校验已下载语音模型「{}」({}/{})…", spec.name, idx + 1, total),
             });
             if voice_asr::verify_voice_model_integrity(data_dir, spec) {
                 up_to_date += 1;
             } else {
-                failed += 1;
-                errors.push(format!("{}: 内置模型文件缺失，请在应用中重新释放或覆盖安装", spec.name));
+                on_progress(AssetUpdateProgress {
+                    kind: "models".to_string(),
+                    current_index: idx + 1,
+                    total,
+                    current_name: spec.name.to_string(),
+                    percent: (((idx as f32 + 0.5) * 100.0) / total.max(1) as f32).clamp(0.0, 98.0),
+                    stage: "updating".to_string(),
+                    message: format!("正在更新/修复语音模型「{}」…", spec.name),
+                });
+                match voice_asr::repair_voice_model_files_only_async(
+                    data_dir,
+                    spec.id,
+                    &settings.voice.download_source,
+                    &settings.voice.gpu_mode,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        updated += 1;
+                        updated_ids.push(spec.id.to_string());
+                    }
+                    Ok(false) => {
+                        up_to_date += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("{}: {}", spec.name, e));
+                    }
+                }
             }
         }
-        let summary = if failed == 0 {
-            format!("全部 {up_to_date} 套内置基础语音模型完整可用")
+        let summary = if updated > 0 && failed == 0 {
+            format!("已更新/修复 {updated} 套基础语音模型，{up_to_date} 套已是最新")
+        } else if updated > 0 {
+            format!("已更新 {updated} 套语音模型，{up_to_date} 套最新，{failed} 套失败")
+        } else if failed > 0 {
+            format!("检查 {total} 套已下载基础语音模型：{up_to_date} 套正常，{failed} 套失败")
         } else {
-            format!("检查 {total} 套内置基础语音模型：{up_to_date} 套正常，{failed} 套不完整")
+            format!("全部 {up_to_date} 套已下载基础语音模型完整可用")
         };
         let summary_c = summary.clone();
         let _ = mutate_auto_update_state(data_dir, |st| {
@@ -527,10 +620,10 @@ where
         return Ok(AssetUpdateReport {
             kind: "models".to_string(),
             checked: total,
-            updated: 0,
+            updated,
             up_to_date,
             failed,
-            updated_ids: Vec::new(),
+            updated_ids,
             errors,
             summary,
             checked_at_ms: now,
@@ -815,7 +908,7 @@ mod tests {
         assert!(is_dict_update_due(&st, &s, now));
         assert_eq!(
             is_model_update_due(&st, &s, now),
-            !cfg!(any(target_os = "android", target_os = "ios"))
+            !cfg!(target_os = "ios")
         );
 
         let recent = AutoUpdateState {

@@ -674,6 +674,63 @@ object XingYuCoreHolder {
                             runCatching { onDictsUpdated?.invoke(refreshed) }
                         }
                     }
+
+                    // VA01: Re-read live auto_update_models after dict sweep and verify/repair downloaded Track A
+                    // base voice models on Android (serialized with manual voice download/delete via voiceDeployLock).
+                    val liveStatus = runCatching { JSONObject(XingYuNative.autoUpdateStatusJson(handle)) }.getOrNull()
+                    val autoModels = liveStatus?.optBoolean("auto_update_models", true) == true
+                    val modelsDue = liveStatus?.optBoolean("models_due", false) == true
+                    if (autoModels && modelsDue) {
+                        val acquired = synchronized(voiceDeployLock) {
+                            if (voiceModelBusy) {
+                                false
+                            } else {
+                                voiceModelBusy = true
+                                voiceDownloading = false
+                                true
+                            }
+                        }
+                        if (acquired) {
+                            var modelCheckOk = false
+                            var modelCheckSummary = ""
+                            try {
+                                val mRes = runCatching {
+                                    JSONObject(XingYuNative.updateInstalledModelsJson(handle))
+                                }.getOrNull()
+                                val report = mRes?.optJSONObject("report")
+                                val failedCnt = report?.optInt("failed", 0) ?: 0
+                                val updatedCnt = report?.optInt("updated", 0) ?: 0
+                                modelCheckOk = mRes?.optBoolean("ok", false) == true && failedCnt == 0
+                                modelCheckSummary = report?.optString("summary")?.takeIf { it.isNotBlank() }
+                                    ?: mRes?.optString("error")?.takeIf { it.isNotBlank() }
+                                    ?: if (modelCheckOk) "已下载语音模型校验完成" else "语音模型校验失败"
+                                if (updatedCnt > 0) {
+                                    AndroidVoiceEngine.withModelLifecycleLock {
+                                        AndroidVoiceEngine.unloadCachedRecognizerLocked()
+                                    }
+                                    notifySettingsUpdated(appCtx, inProcess = true)
+                                }
+                            } finally {
+                                val finalMsg = synchronized(voiceDeployLock) {
+                                    voiceModelBusy = false
+                                    if (modelCheckSummary.isNotBlank()) {
+                                        voiceOpMessage = modelCheckSummary
+                                    }
+                                    voiceOpMessage
+                                }
+                                emitVoiceUi(
+                                    VoiceDeployUiEvent(
+                                        busy = false,
+                                        downloading = false,
+                                        message = finalMsg,
+                                        pct = 0,
+                                        indeterminate = false,
+                                        finishedOk = modelCheckOk,
+                                    )
+                                )
+                            }
+                        }
+                    }
                 } finally {
                     scheduledAutoUpdateRunning.set(false)
                 }
@@ -1038,8 +1095,10 @@ object XingYuCoreHolder {
             )
         )
         voiceModelExecutor.execute {
-            AndroidVoiceEngine.unloadCachedRecognizer()
-            val res = runCatching { JSONObject(XingYuNative.voiceDeleteModelJson(handle, modelId)) }.getOrNull()
+            val res = AndroidVoiceEngine.withModelLifecycleLock {
+                AndroidVoiceEngine.unloadCachedRecognizerLocked()
+                runCatching { JSONObject(XingYuNative.voiceDeleteModelJson(handle, modelId)) }.getOrNull()
+            }
             val ok = res?.optBoolean("ok", false) == true
             val msg = if (ok) "已删除 $modelName 并释放空间" else "删除失败"
             synchronized(voiceDeployLock) {
@@ -1053,6 +1112,63 @@ object XingYuCoreHolder {
                     downloading = false,
                     message = msg,
                     pct = 0,
+                    indeterminate = false,
+                    finishedOk = ok,
+                )
+            )
+        }
+        return true
+    }
+
+    fun startManualVoiceModelsUpdate(handle: Long, context: Context): Boolean {
+        synchronized(voiceDeployLock) {
+            if (voiceModelBusy || handle == 0L) return false
+            voiceModelBusy = true
+            voiceDownloading = false
+            voiceOpMessage = "正在校验已下载语音模型…"
+            voiceLastIndeterminate = true
+        }
+        emitVoiceUi(
+            VoiceDeployUiEvent(
+                busy = true,
+                downloading = false,
+                message = voiceOpMessage,
+                pct = 0,
+                indeterminate = true,
+            )
+        )
+        val appCtx = context.applicationContext
+        voiceModelExecutor.execute {
+            val res = runCatching { JSONObject(XingYuNative.updateInstalledModelsJson(handle)) }.getOrNull()
+            val report = res?.optJSONObject("report")
+            val failed = report?.optInt("failed", 0) ?: 0
+            val ok = res?.optBoolean("ok", false) == true && failed == 0
+            val updated = report?.optInt("updated", 0) ?: 0
+            if (updated > 0) {
+                AndroidVoiceEngine.withModelLifecycleLock {
+                    AndroidVoiceEngine.unloadCachedRecognizerLocked()
+                }
+                notifySettingsUpdated(appCtx, inProcess = true)
+            }
+            val msg = report?.optString("summary")?.takeIf { it.isNotBlank() }
+                ?: res?.optString("error")?.takeIf { it.isNotBlank() }
+                ?: if (ok) "已下载语音模型校验完成" else "模型校验失败"
+            synchronized(voiceDeployLock) {
+                voiceModelBusy = false
+                voiceOpMessage = msg
+                voiceLastIndeterminate = false
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching {
+                    android.widget.Toast.makeText(appCtx, msg, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            emitVoiceUi(
+                VoiceDeployUiEvent(
+                    busy = false,
+                    downloading = false,
+                    message = msg,
+                    pct = 100,
                     indeterminate = false,
                     finishedOk = ok,
                 )

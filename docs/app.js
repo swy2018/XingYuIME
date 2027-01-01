@@ -381,7 +381,7 @@
             <div class="pg-ime-cands">
               <span class="pg-cand is-first">下午三点会议室见，资料已经发到群里了。</span>
             </div>
-            <p class="pg-note">${t({ zh: 'Android 内置基础三语离线语音，横竖屏原位展开零跳动；高级多语语音通过远程或局域网桌面接入。', en: 'Android ships built-in trilingual offline voice expanding in place with zero layout jump; optional AI voice uses remote/LAN relay.', ja: 'Android は内蔵オフライン三言語音声をキーボード内に展開。上位音声はリモート／LAN 中継で利用できます。' })}</p>
+            <p class="pg-note">${t({ zh: 'Android 应用内按需下载轻量基础三语离线语音（保持 ~50 MB 精简安装包），横竖屏原位展开零跳动；并配备单行系统底栏、纯内存剪贴板与 Android 11+ 系统自动填充内联。', en: 'Android downloads lightweight trilingual offline voice on demand (keeping the APK ~50 MB) with in-place dictation, a single-row system chin, in-memory clipboard, and Android 11+ Inline Autofill.', ja: 'Android は軽量三言語オフライン音声をアプリ内から必要に応じて導入（約 50 MB の軽量 APK を維持）。1 行ボトムバー、メモリ内クリップボード、Android 11+ Inline Autofill にも対応します。' })}</p>
           </div>
         `;
       }

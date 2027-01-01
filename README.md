@@ -17,7 +17,7 @@
 
 ---
 
-> **升级提示**：从 `v1.4.0` 及更早版本升级时，由于 `v1.4.5` 起内置基础三语离线语音（安装包约 227–304 MiB，高于旧版应用内更新器的体积上限），请直接从 [GitHub Releases](https://github.com/swy2018/XingYuIME/releases/latest) 下载最新安装程序 / DMG / APK 覆盖安装，个人词库与设置将完整保留；`v1.4.5` 起内置更新器已同步放宽体积上限以支持后续平滑自更新。
+> **升级提示**：**Windows / macOS** 从 `v1.4.0` 及更早版本升级时，由于 `v1.4.5` 起桌面安装包内置基础三语离线语音（约 255–304 MiB，高于旧版应用内更新器的体积上限），请直接从 [GitHub Releases](https://github.com/swy2018/XingYuIME/releases/latest) 下载最新安装程序 / DMG 覆盖安装（个人词库与设置完整保留）；**Android** 保持精简 APK（约 50 MiB，基础三语离线语音改在应用内按需下载），支持从所有旧版直接在应用内一键 OTA 覆盖更新。
 
 ## 核心特性
 
@@ -41,13 +41,13 @@
 
 ![星语输入法离线语音听写与桌面本机 AI 架构](docs/assets/showcase-v145-voice-ai.webp)
 
-- **基础中 / 英 / 日三语离线语音直接内置（Windows / macOS / Android）**：无需额外下载配置，随当前语言模式自动启用，自带智能标点，且随简繁体设置自动输出对应中文。
+- **基础中 / 英 / 日三语离线语音（桌面内置 · 安卓按需）**：Windows 与 macOS 安装包直接内置开箱即用；Android 在应用内按需下载轻量基础三语（保持约 50 MB 精简安装包并兼容全版本应用内 OTA 更新），随当前语言模式自动启用，自带智能标点与简繁自适应。
 - **原生内嵌交互，无悬浮遮挡**：桌面端直接内嵌于候选窗并支持自定义全局快捷键（支持点按与按住说话）；Android 端在键盘区域原位展开听写面板，横竖屏零跳动。
 - **桌面端可选高级 AI 多语与方言听写**：按需下载支持中英日同句混说、22 种中文方言以及大陆普通话与台湾国语自适应的本地语音模型；Android 端保持轻量化，仅通过远程或局域网接口接入高级 AI 语音。
 
 | 语音模型档位 | 适用平台与能力 | 硬件要求 | 占用空间 | 协议 |
 |---|---|---|---|---|
-| **基础三语离线语音（中 / 英 / 日）** | Win / macOS / Android 内置 · 开箱即用，自动标点（Powered by Moonshine AI） | 任意 CPU / 手机 | 已内置 | MIT / Moonshine Community License |
+| **基础三语离线语音（中 / 英 / 日）** | Win / macOS 安装包内置 · Android 应用内按需下载（保持精简 APK），自动标点（Powered by Moonshine AI） | 任意 CPU / 手机 | 桌面已内置 · 安卓按需 | MIT / Moonshine Community License |
 | **AI 轻量五语听写 (SenseVoice)** | 桌面可选 · 中 / 英 / 日 / 韩 / 粤离线识别 | 4 GB+ 内存 · 纯 CPU | 158 MB | MIT |
 | **AI 多语方言轻巧版 (Qwen3-ASR 0.6B ONNX)** | 桌面可选 · 30 语 + 22 方言，纯 CPU 通用 | 8 GB+ 内存 · 纯 CPU | 838 MB | Apache-2.0 |
 | **AI 多语方言 GPU 轻享版 (Qwen3-ASR 0.6B Q8)** | 桌面可选 · Vulkan / Metal GPU 加速 | 2 GB+ 显存 / 8 GB+ Apple Silicon | 0.95 GB | Apache-2.0 |
@@ -59,8 +59,9 @@
 - **中文输入**：44 万+ 核心词库叠加 11.17 MB 纯 Rust INT8 双向神经重排器；开箱支持全拼、8 套主流双拼（小鹤、自然码、智能 ABC、紫光、拼音加加、国标等）、11 组模糊音、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`），以及 23 套开源专业扩展词库（支持批量勾选下载、更新与删除，并支持本地导入 `.dict.yaml / .txt / .tsv`）。
 - **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端提供原生 **12 键假名滑行输入（フリック入力）** 与罗马字全键盘一键切换。
 - **全功能移动端英语（12 万词三栏）**：Android 与 iOS 配备系统级三栏建议条、键盘物理邻近加权纠错、缩略词自动补全、空格纠错后退格即时撤回、空闲语境预测，以及 `< 0.05 ms` 动态隐形触控热区（桌面英文保持原生直通，完美适配代码编辑器与终端）。
+- **全功能移动端体验（单行底栏 · 内存剪贴板 · 自动填充内联）**：Android 键盘下方严格保留系统原生单行底栏，在系统收起键与切换键之间集成常用状态与快捷入口；Android 与 iOS 均提供一键粘贴与纯内存剪贴板历史（不落盘、不同步、不学习）；Android 11+ 原生支持官方 Inline Autofill 协议，无需申请短信权限即可在键盘顶栏无缝承接密码管理器（如 Bitwarden）与系统短信验证码。
 - **高负载低延迟与全屏游戏适配**：采用异步词库重编译、零冗余内存驻留与低延迟按键通道，在系统高 CPU / 内存占用下依然稳定响应；Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景屏蔽 Emoji 候选，告别方块乱码。
-- **全自动平滑更新（可随时关闭）**：Windows、macOS 与 Android 默认每 8 小时检查一次软件本体更新（检测到新版本后弹窗确认，并在取消前自动下载安装并实时显示进度条），已安装的扩展词库与桌面端已装模型默认每日自动检查更新；所有自动更新开关均可在设置中随时关闭或手动触发（iPhone & iPad 版遵循 App Store 规范，仅提供扩展词库更新）。
+- **全自动平滑更新（可随时关闭）**：Windows、macOS 与 Android 默认每 8 小时检查一次软件本体更新（检测到新版本后弹窗确认，并在取消前自动下载安装并实时显示进度条），已安装的扩展词库与已装语音/AI 模型默认每日自动检查更新；所有自动更新开关均可在设置中随时关闭或手动触发（iPhone & iPad 版遵循 App Store 规范，仅提供扩展词库更新）。
 
 ### 4. 离线隐私主权
 
@@ -132,7 +133,6 @@ cargo build --workspace --release --locked
 ### 2. Android APK
 ```bash
 rustup target add aarch64-linux-android
-bash scripts/stage_voice_builtin.sh android platforms/android/app/src/main/assets/voice_builtin
 # 将 NDK_BIN 替换为本机 Android NDK LLVM prebuilt bin 目录（Linux: linux-x86_64，macOS: darwin-x86_64）
 NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"

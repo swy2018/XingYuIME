@@ -605,6 +605,14 @@ pub fn voice_model_dir(data_dir: &Path, model_id: &str) -> PathBuf {
     voice_root(data_dir).join("models").join(model_id)
 }
 
+/// Platform policy: Desktop (Windows / macOS) bundles Track A base voice models inside the installer/app;
+/// Android downloads lightweight Track A base models on demand inside the app so the APK stays compact (~50 MB)
+/// and remains compatible with all existing in-app OTA updaters.
+#[inline]
+pub const fn is_base_voice_builtin_on_platform() -> bool {
+    !cfg!(any(target_os = "android", target_os = "ios"))
+}
+
 /// Ordered candidate roots for bundled read-only built-in Track A voice models & verified sherpa-onnx runtime:
 /// - Windows install/portable: `<exe_dir>/voice_builtin`
 /// - macOS bundle: `XingYuIME.app/Contents/Resources/voice_builtin` (and `<exe_dir>/voice_builtin`)
@@ -808,8 +816,14 @@ pub fn ensure_voice_model_ready_dir(data_dir: &Path, spec: &VoiceModelSpec) -> R
                 return Ok(dest);
             }
         }
+        if is_base_voice_builtin_on_platform() {
+            return Err(format!(
+                "内置基础语音模型「{}」缺失或校验失败，请检查应用安装目录中的内置语音资源",
+                spec.name
+            ));
+        }
         return Err(format!(
-            "内置基础语音模型「{}」缺失或校验失败，请检查应用安装目录中的内置语音资源",
+            "基础语音模型「{}」尚未下载，请先在「设置 → AI 与语音」中按需下载",
             spec.name
         ));
     }
@@ -1935,7 +1949,7 @@ pub async fn deploy_voice_model_async(
     let spec = find_voice_model(model_id)
         .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
     if cfg!(any(target_os = "android", target_os = "ios")) && spec.track == VoiceTrack::Ai {
-        return Err("移动端仅内置基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
+        return Err("移动端支持按需下载轻量基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
     }
     let task_id = begin_voice_task(model_id, &format!("准备部署「{}」…", spec.name))?;
     // R701 + R801: Track exact `(pid, pid_start_id)` and any process cleanup failure OUTSIDE the async block
@@ -2269,7 +2283,7 @@ pub async fn deploy_voice_model_async(
 pub fn delete_voice_model(data_dir: &Path, model_id: &str) -> Result<u64, String> {
     let spec = find_voice_model(model_id)
         .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
-    if spec.track == VoiceTrack::Base {
+    if spec.track == VoiceTrack::Base && is_base_voice_builtin_on_platform() {
         return Err("基础单语语音模型为内置核心组件，不可卸载".to_string());
     }
     // B08 + UP01: Hold `.voice_srv.lock` (if LlamaServerAsr) AND per-model `.voice_model_<id>.lock`
@@ -2295,6 +2309,15 @@ pub fn delete_voice_model(data_dir: &Path, model_id: &str) -> Result<u64, String
     let mut freed = dir_size_bytes(&dir);
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("删除语音模型目录失败: {e}"))?;
+    }
+    // On mobile (where base models are on-demand), also clear any legacy staged `data_dir/voice_builtin/models/<id>` copy.
+    if spec.track == VoiceTrack::Base && !is_base_voice_builtin_on_platform() {
+        let legacy_staged = data_dir.join("voice_builtin").join("models").join(model_id);
+        if legacy_staged.exists() {
+            freed = freed.saturating_add(dir_size_bytes(&legacy_staged));
+            fs::remove_dir_all(&legacy_staged)
+                .map_err(|e| format!("删除旧版内置语音目录失败: {e}"))?;
+        }
     }
     // R308: Also remove any leftover download cache archive/part files for this model!
     let cache_dir = voice_root(data_dir).join("downloads");
@@ -2328,12 +2351,12 @@ pub async fn repair_voice_model_files_only_async(
     let spec = find_voice_model(model_id)
         .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
     if cfg!(any(target_os = "android", target_os = "ios")) && spec.track == VoiceTrack::Ai {
-        return Err("移动端仅内置基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
+        return Err("移动端支持按需下载轻量基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
     }
     let prefer_cpu = gpu_mode.eq_ignore_ascii_case("cpu");
 
-    // Track A built-in model: prefer offline re-extraction from verified bundled archive if writable copy is damaged
-    if spec.track == VoiceTrack::Base {
+    // Track A built-in model on desktop: prefer offline re-extraction from verified bundled archive if writable copy is damaged
+    if spec.track == VoiceTrack::Base && is_base_voice_builtin_on_platform() {
         if verify_voice_model_integrity(data_dir, spec) {
             return Ok(false);
         }
@@ -2621,15 +2644,15 @@ pub fn inspect_voice_status(data_dir: &Path, settings: &VoiceSettings) -> VoiceS
     let mut total_disk = llama_rt_bytes;
     let mut models = Vec::with_capacity(VOICE_MODEL_CATALOG.len());
     for spec in VOICE_MODEL_CATALOG {
-        let builtin = spec.track == VoiceTrack::Base;
+        let builtin = spec.track == VoiceTrack::Base && is_base_voice_builtin_on_platform();
         let resolved_dir = resolve_voice_model_dir(data_dir, spec);
-        // VOICE01 + VOICE03: Track A built-in models verify cryptographic manifest (cached by dir metadata
+        // VOICE01 + VOICE03: Track A models verify cryptographic manifest (cached by dir metadata
         // fingerprint so repeated polls take <0.1ms instead of re-hashing ~776 MB!) without double-resolving!
-        let installed = if builtin {
+        let installed = if spec.track == VoiceTrack::Base {
             let expected_arch_sha = spec.files.first().map(|f| f.sha256);
             (is_voice_model_dir_valid(&resolved_dir, spec)
                 && verify_voice_model_manifest(&resolved_dir, expected_arch_sha))
-                || find_verified_bundled_model_archive_cached(data_dir, spec).is_some()
+                || (builtin && find_verified_bundled_model_archive_cached(data_dir, spec).is_some())
         } else {
             is_voice_model_dir_valid(&resolved_dir, spec)
         };

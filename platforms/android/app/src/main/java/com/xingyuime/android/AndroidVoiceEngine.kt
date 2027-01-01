@@ -556,6 +556,21 @@ object AndroidVoiceEngine {
         return out
     }
 
+    /**
+     * VA03: Serializes model load, unload, and disk deletion under the single `builtinStageLock`
+     * (preserving strict lock ordering `builtinStageLock -> recognizerLock`) so a concurrent dictation
+     * can never reload a model between cache eviction and on-disk deletion.
+     */
+    fun <T> withModelLifecycleLock(block: () -> T): T = synchronized(builtinStageLock) { block() }
+
+    fun unloadCachedRecognizerLocked() {
+        synchronized(recognizerLock) {
+            runCatching { cachedRecognizer?.release() }
+            cachedRecognizer = null
+            cachedModelId = ""
+        }
+    }
+
     fun unloadCachedRecognizer() {
         synchronized(recognizerLock) {
             runCatching { cachedRecognizer?.release() }
@@ -582,29 +597,33 @@ object AndroidVoiceEngine {
         if (modelId !in allowedBuiltinVoiceModels) {
             error("请先在「设置 → AI 与语音」中配置局域网中继或远程语音接口")
         }
-        val builtinDir = File(File(dataDir, "voice_builtin"), "models/$modelId")
-        if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
-            return builtinDir
-        }
-        // Staged built-in copy is missing or failed full SHA-256 check: force verified re-extraction from APK assets!
-        val ctx = appContextRef
-        if (ctx != null) {
-            restageBuiltinModelsLocked(
-                appCtx = ctx,
-                dataDir = dataDir,
-                targetModelIds = setOf(modelId),
-                forceRestage = true,
-            )
-            if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
-                return builtinDir
-            }
-        }
-        // Fallback to user-repaired directory ONLY if it also passes full SHA-256 manifest verification!
+        // Prefer user-downloaded Track A model directory (with full SHA-256 manifest verification)
         val userDir = File(File(File(dataDir, "voice_asr"), "models"), modelId)
         if (isModelDirValid(userDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
             return userDir
         }
-        error("离线语音组件校验失败或尚未就绪，请在设置中修复语音资源")
+        // Also accept any verified staged copy if present (e.g. local dev builds)
+        val builtinDir = File(File(dataDir, "voice_builtin"), "models/$modelId")
+        if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
+            return builtinDir
+        }
+        val ctx = appContextRef
+        if (ctx != null) {
+            val hasBundled = runCatching { ctx.assets.list("voice_builtin/models")?.contains(modelId) == true }
+                .getOrDefault(false)
+            if (hasBundled) {
+                restageBuiltinModelsLocked(
+                    appCtx = ctx,
+                    dataDir = dataDir,
+                    targetModelIds = setOf(modelId),
+                    forceRestage = true,
+                )
+                if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
+                    return builtinDir
+                }
+            }
+        }
+        error("基础语音模型尚未下载，请先在「星语输入法 → AI 与语音」中按需下载")
     }
 
     /**

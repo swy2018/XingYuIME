@@ -180,9 +180,15 @@ jobs:
             fi
           done
           echo "Verified ${#KT_FNS[@]}/${#KT_FNS[@]} exact JNI FUNC exports in libxingyu_ffi.so"
-          bash scripts/stage_voice_builtin.sh android platforms/android/app/src/main/assets/voice_builtin
+          rm -rf platforms/android/app/src/main/assets/voice_builtin
           (cd platforms/android && gradle assembleRelease --no-daemon -PxingyuVersionName="${VER}" -PxingyuVersionCode="${VER_CODE}")
           RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          APK_BYTES="$(stat -c%s "${RAW_APK}")"
+          echo "Android unsigned APK size: ${APK_BYTES} bytes"
+          if (( APK_BYTES > 100 * 1024 * 1024 )); then
+            echo "FAIL: Android APK (${APK_BYTES} bytes) exceeds 100 MiB OTA compatibility budget!"
+            exit 1
+          fi
           ZIP_LIST="$(unzip -l "${RAW_APK}")"
           grep -Fq "lib/arm64-v8a/libxingyu_ffi.so" <<< "${ZIP_LIST}"
           grep -Fq "assets/THIRD_PARTY_NOTICES.md" <<< "${ZIP_LIST}"
@@ -270,6 +276,12 @@ jobs:
           "${APKSIGNER}" verify --verbose "dist-android/${APK_NAME}"
           SIGN_ALIGN_OUT="$("${ZIPALIGN}" -c -P 16 -v 4 "dist-android/${APK_NAME}")"
           grep -Fq "Verification successful" <<< "${SIGN_ALIGN_OUT}"
+          FINAL_APK_BYTES="$(stat -c%s "dist-android/${APK_NAME}")"
+          echo "Final signed Android APK size: ${FINAL_APK_BYTES} bytes"
+          if (( FINAL_APK_BYTES > 100 * 1024 * 1024 )); then
+            echo "FAIL: Final signed Android APK (${FINAL_APK_BYTES} bytes) exceeds 100 MiB OTA compatibility budget!"
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-android

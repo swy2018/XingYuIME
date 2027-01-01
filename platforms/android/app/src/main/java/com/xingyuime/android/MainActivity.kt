@@ -3396,7 +3396,7 @@ class MainActivity : AppCompatActivity() {
         })
         container.addView(permRow)
 
-        // Track A: Built-in Monolingual Base Dictation (no selection, no uninstall)
+        // Track A: On-demand lightweight Monolingual Base Dictation (keeps APK ~50 MB for OTA upgrades)
         container.addView(makeSwitchRow("启用基础离线听写（中 / 英 / 日）", voiceObj.optBoolean("base_enabled", true)) { v ->
             XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
             saveSettingsPatch { root ->
@@ -3404,44 +3404,79 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Mobile Voice Policy: ONLY built-in Track A monolingual models (`base_zh` / `base_en` / `base_ja`)
-        // are rendered locally on Android; local Track B models (`ai_sensevoice` / `ai_qwen3_*`) are desktop-only!
-        val allowedBuiltinIds = setOf("base_zh", "base_en", "base_ja")
-        fun addBuiltinTrackARow(m: JSONObject) {
+        // Mobile Voice Policy: ONLY lightweight Track A monolingual models (`base_zh` / `base_en` / `base_ja`)
+        // are downloadable on Android; desktop-only local Track B models (`ai_sensevoice` / `ai_qwen3_*`) remain remote-only!
+        val allowedBaseIds = setOf("base_zh", "base_en", "base_ja")
+        fun addTrackABaseRow(m: JSONObject) {
             val mid = m.optString("id")
-            if (mid !in allowedBuiltinIds) return
+            if (mid !in allowedBaseIds) return
             val name = m.optString("name", mid)
             val installed = m.optBoolean("installed", false)
+            val diskBytes = m.optLong("disk_bytes", 0L)
+            val damaged = !installed && diskBytes > 0L
+            val totalBytes = m.optLong("total_size_bytes", 0L)
+            val sizeText = if (totalBytes > 0L) "（${formatUpdateMb(totalBytes)}）" else ""
 
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(6), 0, dp(4))
             }
+            val statusLabel = when {
+                installed -> "$name$sizeText · 已就绪"
+                damaged -> "$name · 已损坏（占 ${formatUpdateMb(diskBytes)}）"
+                else -> "$name$sizeText · 未下载"
+            }
             val infoTv = TextView(this).apply {
-                text = "$name · " + if (installed) "已内置" else "资源待修复"
+                text = statusLabel
                 setTextColor(colorTextPrimary())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             row.addView(infoTv)
 
-            if (!installed) {
-                val repairBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "准备中…" else "修复资源", primary = false) {
+            if (installed) {
+                val delBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "处理中…" else "删除", primary = false, danger = true) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(72), dp(34)) }
+                row.addView(delBtn)
+            } else if (damaged) {
+                val repairBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "处理中…" else "修复", primary = true) {
                     if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
                     val preEditGen = XingYuCoreHolder.voiceSettingsEditGen.get()
                     if (XingYuCoreHolder.startVoiceModelDeploy(h, mid, name, false, preEditGen)) {
                         voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
                     }
-                }.apply { layoutParams = LinearLayout.LayoutParams(dp(84), dp(34)) }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)).apply { marginEnd = dp(6) }
+                }
+                val delBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "…" else "删除", primary = false, danger = true) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)) }
                 row.addView(repairBtn)
+                row.addView(delBtn)
+            } else {
+                val dlBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "下载中…" else "下载", primary = true) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    val preEditGen = XingYuCoreHolder.voiceSettingsEditGen.get()
+                    if (XingYuCoreHolder.startVoiceModelDeploy(h, mid, name, false, preEditGen)) {
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(72), dp(34)) }
+                row.addView(dlBtn)
             }
             container.addView(row)
         }
 
         for (i in 0 until modelsArr.length()) {
             val m = modelsArr.optJSONObject(i) ?: continue
-            if (m.optString("track") == "base") addBuiltinTrackARow(m)
+            if (m.optString("track") == "base") addTrackABaseRow(m)
         }
 
         // Track B: Remote / LAN Relay ONLY on Android (never render desktop local AI voice models!)
@@ -3547,7 +3582,7 @@ class MainActivity : AppCompatActivity() {
         val voiceObj = settingsJson.optJSONObject("voice") ?: JSONObject().also { settingsJson.put("voice", it) }
 
         val vCard = makeCard("语音听写")
-        vCard.addView(makeSubtitle("已内置中、英、日离线语音。如需多语混输或方言识别，请配置局域网中继或远程语音接口。"))
+        vCard.addView(makeSubtitle("支持按需下载轻量级中 / 英 / 日基础离线语音（保持安装包精简）；如需多语混输或方言识别，请配置局域网中继或远程语音接口。"))
 
         val vStatusTv = makeSubtitle(XingYuCoreHolder.voiceOpMessage)
         vStatusTv.visibility = if (XingYuCoreHolder.voiceOpMessage.isNotEmpty() || XingYuCoreHolder.voiceModelBusy) View.VISIBLE else View.GONE
@@ -4459,6 +4494,30 @@ class MainActivity : AppCompatActivity() {
                 adv.put("auto_update_dicts", v)
             }
         })
+        autoCard.addView(makeSwitchRow("每天自动校验并更新已下载语音模型", advObj.optBoolean("auto_update_models", true)) { v ->
+            saveSettingsPatch { root ->
+                val adv = root.optJSONObject("advanced") ?: JSONObject().also { root.put("advanced", it) }
+                adv.put("auto_update_models", v)
+            }
+        })
+        autoCard.addView(makeActionButton(
+            if (XingYuCoreHolder.voiceModelBusy) "语音模型处理中…" else "立即校验并更新已下载语音模型",
+            primary = false,
+        ) {
+            val h = nativeHandle
+            if (h == 0L || XingYuCoreHolder.voiceModelBusy) {
+                toast("当前有语音模型任务正在进行，请稍候")
+                return@makeActionButton
+            }
+            if (XingYuCoreHolder.startManualVoiceModelsUpdate(h, this)) {
+                toast("已开始校验已下载的语音模型")
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38),
+            ).apply { topMargin = dp(6) }
+        })
         contentContainer.addView(autoCard)
 
         // 2. Reset Defaults Card
@@ -4525,7 +4584,7 @@ class MainActivity : AppCompatActivity() {
         // 3. Privacy & Open-Source Statement Card
         val card = makeCard("隐私与许可")
         card.addView(makeSubtitle(
-            "• 本地优先、零遥测：日常打字、词库联想、个人词频记忆与内置语音识别均在设备本地离线完成，无需注册账号。\n\n" +
+            "• 本地优先、零遥测：日常打字、词库联想、个人词频记忆与本地离线语音识别均在设备本地离线完成，无需注册账号。\n\n" +
                 "• 密码与隐私隔离：在密码及敏感输入栏自动停用组词、学习、联想与 AI 功能，并切换为安全 26 键直输。\n\n" +
                 "• 按需联网：仅在您主动使用在线 AI、触发端到端加密同步、下载扩展词库或检查更新时发起网络请求；API 密钥与同步凭据仅存于本机。\n\n" +
                 "• 版权与许可：$credit · Copyright © 2026 Wanyan Su。本软件采用 Apache-2.0 开源协议发布，第三方组件与词库致谢见随附的 THIRD_PARTY_NOTICES.md。"

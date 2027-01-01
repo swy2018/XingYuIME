@@ -66,9 +66,9 @@ Neither `llama.cpp` binaries nor GGUF model weights are bundled in XingYu IME in
 ## 3.2 Built-in Base Trilingual Voice & Optional AI Voice-to-Text Engine (`core/xingyu-core/src/voice_asr.rs`, `platforms/android/app/src/main/java/com/xingyuime/android/AndroidVoiceEngine.kt`)
 Powered by Moonshine AI.
 
-Free and open-source Windows, macOS, and Android releases bundle the `sherpa-onnx` `v2.0.4` runtime and the Track A Moonshine v2 base models (`base_zh`, `base_en`, `base_ja`) directly inside the package for out-of-the-box offline dictation (the paid iPhone & iPad App Store edition does **not** bundle Moonshine models). Track B advanced AI voice models are optional on-demand desktop downloads with compile-time pinned `SHA-256` verification:
+Free and open-source Windows and macOS releases bundle the `sherpa-onnx` `v2.0.4` runtime and the Track A Moonshine v2 base models (`base_zh`, `base_en`, `base_ja`) directly inside the package for out-of-the-box offline dictation; the free and open-source Android release bundles the `sherpa-onnx` `v2.0.4` AAR runtime and downloads optional Track A Moonshine v2 base models on demand inside the app with compile-time pinned `SHA-256` verification to keep the APK compact (the paid iPhone & iPad App Store edition does **not** bundle or download Moonshine models). Track B advanced AI voice models are optional on-demand desktop downloads with compile-time pinned `SHA-256` verification:
 - **Speech Inference Runtime (`sherpa-onnx` `v2.0.4`)**: `k2-fsa/sherpa-onnx` — https://github.com/k2-fsa/sherpa-onnx (**Apache License 2.0**; statically linked with ONNX Runtime MIT on Android via `sherpa-onnx-static-link-onnxruntime-2.0.4.aar` and bundled via dynamic C API on Windows/macOS).
-- **Track A · Built-in Monolingual Base Models (Bundled on Windows / macOS / Android)**:
+- **Track A · Monolingual Base Models (Bundled on Windows / macOS; On-Demand In-App Download on Android)**:
   - **English (`sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27`)**: Useful Sensors, Inc. (dba Moonshine AI) / `k2-fsa/sherpa-onnx` — **MIT License**.
   - **Chinese (`sherpa-onnx-moonshine-base-zh-quantized-2026-02-27`) & Japanese (`sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27`)**: Moonshine AI Ltd. / `k2-fsa/sherpa-onnx` — **Moonshine AI Community License Agreement** (Last Updated June 15, 2025; royalty-free for research, non-commercial, and limited commercial use under USD $1,000,000 annual revenue).
   - **Required Attribution Notice**: *This Moonshine AI Model is licensed under the Moonshine AI Community License, Copyright © Moonshine AI Ltd. All Rights Reserved*. **Powered by Moonshine AI.** (Full license text reproduced verbatim in Section 6 below.)
@@ -78,7 +78,7 @@ Free and open-source Windows, macOS, and Android releases bundle the `sherpa-onn
 
 ## 4. Platform, Frontend & Font Dependencies
 - **Desktop Studio UI (`apps/xingyu-studio`)**: `Tauri 2` (Apache-2.0 OR MIT), `React` (MIT), `Vite` (MIT), `Lucide Icons` (ISC; Feather-derived icons MIT).
-- **Android Platform (`platforms/android`)**: `AndroidX Core / AppCompat`, `Google Material Components` (Apache-2.0), `k2-fsa/sherpa-onnx` `2.0.4` Android AAR (Apache-2.0; ONNX Runtime MIT).
+- **Android Platform (`platforms/android`)**: `AndroidX Core / AppCompat / Autofill (1.1.0)`, `Google Material Components` (Apache-2.0), `k2-fsa/sherpa-onnx` `2.0.4` Android AAR (Apache-2.0; ONNX Runtime MIT).
 - **Fonts**: XingYu IME defaults to each operating system's native system font (`Microsoft YaHei UI` on Windows, Apple SF / PingFang on macOS/iOS/iPadOS, Roboto / Noto Sans CJK on Android) and bundles zero proprietary or copyrighted fonts in the repository. On Windows, XingYu Server optionally loads a user-installed `Twemoji.Mozilla.ttf` (Twemoji graphics CC-BY-4.0, font build Apache-2.0) when present locally for color national flag emoji rendering.
 
 ## 5. Direct Rust Workspace Crates (Generated from `Cargo.lock` Resolve Graph)

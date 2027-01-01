@@ -20,13 +20,16 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -37,6 +40,9 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestion
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
@@ -48,6 +54,13 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.inline.InlinePresentationSpec
+import androidx.annotation.RequiresApi
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.common.ImageViewStyle
+import androidx.autofill.inline.common.TextViewStyle
+import androidx.autofill.inline.common.ViewStyle
+import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
@@ -215,6 +228,17 @@ class XingYuImeService : InputMethodService() {
     private lateinit var predictionStrip: LinearLayout
     private var predictionHairline: View? = null
     private var predictionHideBtn: TextView? = null
+    // Android 11+ (API 30+) Official Inline Autofill strip (Bitwarden / password managers / system SMS OTP — zero READ_SMS permission!)
+    private var inlineAutofillBar: LinearLayout? = null
+    private var inlineAutofillScroll: HorizontalScrollView? = null
+    private var inlineAutofillStrip: LinearLayout? = null
+    private var inlineAutofillPinnedSlot: LinearLayout? = null
+    private var inlineAutofillHairline: View? = null
+    private var inlineAutofillHideBtn: TextView? = null
+    private var inlineAutofillGen: Long = 0L
+    private var hasActiveInlineSuggestions: Boolean = false
+    private var lastAutofillFieldKey: String? = null
+    private var inflatedInlineAutofillSlots: MutableList<Pair<Boolean, View>?> = ArrayList()
     // Single integrated bottom navigation chin bar (lives INSIDE Android's single 44dp system nav bar row,
     // centered cleanly between SystemUI's bottom-left ⌄ and bottom-right ⌨ — packed with live status & quick tools!)
     private var bottomChinBar: LinearLayout? = null
@@ -829,7 +853,25 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
+    private fun computeAutofillFieldKey(info: EditorInfo?): String? {
+        if (info == null) return null
+        return "${info.packageName.orEmpty()}|${info.fieldId}|${info.inputType}|${isPasswordInput(info)}"
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        val nextKey = computeAutofillFieldKey(attribute)
+        if (!restarting || nextKey != lastAutofillFieldKey) {
+            // AF02: Clear stale inline autofill suggestions whenever switching fields or sensitivity
+            // even when Android sets restarting=true on a reused InputConnection!
+            clearInlineAutofillSuggestions(refreshTop = false)
+        }
+        lastAutofillFieldKey = nextKey
+        super.onStartInput(attribute, restarting)
+    }
+
     override fun onFinishInput() {
+        lastAutofillFieldKey = null
+        clearInlineAutofillSuggestions(refreshTop = false)
         cancelVoiceOverlay()
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
@@ -842,6 +884,8 @@ class XingYuImeService : InputMethodService() {
 
     override fun onDestroy() {
         serviceDestroyed = true
+        lastAutofillFieldKey = null
+        clearInlineAutofillSuggestions(refreshTop = false)
         runCatching {
             clipboardManagerRef?.removePrimaryClipChangedListener(primaryClipListener)
             clipboardManagerRef = null
@@ -953,6 +997,10 @@ class XingYuImeService : InputMethodService() {
 
         topHeaderBar.addView(toolbarScroll)
         topHeaderBar.addView(predictionBar)
+        val afBar = buildInlineAutofillBar()
+        inlineAutofillBar = afBar
+        topHeaderBar.addView(afBar)
+        syncInlineAutofillViewsIntoBar()
         topHeaderBar.addView(composingContainer)
         topHeaderBar.addView(enSuggestionBar)
         topHeaderBar.addView(expandedHeaderBar)
@@ -1308,6 +1356,9 @@ class XingYuImeService : InputMethodService() {
             shiftState = 0
         }
         shiftIsAuto = false
+        if (finishingInput) {
+            clearInlineAutofillSuggestions(refreshTop = false)
+        }
         if (voiceOverlayActive || voiceTranscribing) {
             cancelVoiceOverlay()
         }
@@ -1718,9 +1769,11 @@ class XingYuImeService : InputMethodService() {
         topHeaderBar.setBackgroundColor(Color.TRANSPARENT)
         val hairlineColor = ColorUtils.setAlphaComponent(skin.dividerColor, 150)
         predictionHairline?.setBackgroundColor(hairlineColor)
+        inlineAutofillHairline?.setBackgroundColor(hairlineColor)
         composingHairline?.setBackgroundColor(hairlineColor)
         expandedHeaderHairline?.setBackgroundColor(hairlineColor)
         predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
+        inlineAutofillHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
         expandedCollapseBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 210))
         styleExpandedHeaderTabs()
         updateTopVoiceMicStyle()
@@ -2074,6 +2127,241 @@ class XingYuImeService : InputMethodService() {
         predictionHideBtn = hideBtn
         bar.addView(hideBtn)
         return bar
+    }
+
+    private fun buildInlineAutofillBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(14))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        scroll.addView(strip)
+        inlineAutofillScroll = scroll
+        inlineAutofillStrip = strip
+        bar.addView(scroll)
+
+        val pinned = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(2), 0, dp(2), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        inlineAutofillPinnedSlot = pinned
+        bar.addView(pinned)
+
+        val hairline = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(0.5f).coerceAtLeast(1), dp(22))
+        }
+        inlineAutofillHairline = hairline
+        bar.addView(hairline)
+
+        val hideBtn = TextView(this).apply {
+            text = "⌄"
+            typeface = Typeface.DEFAULT
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            contentDescription = "收起键盘"
+            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            setOnClickListener {
+                performHaptic(it)
+                requestHideSelf(0)
+            }
+        }
+        inlineAutofillHideBtn = hideBtn
+        bar.addView(hideBtn)
+        return bar
+    }
+
+    private fun clearInlineAutofillSuggestions(refreshTop: Boolean) {
+        inlineAutofillGen += 1L
+        hasActiveInlineSuggestions = false
+        inflatedInlineAutofillSlots.clear()
+        inlineAutofillStrip?.removeAllViews()
+        inlineAutofillPinnedSlot?.let {
+            it.removeAllViews()
+            it.visibility = View.GONE
+        }
+        inlineAutofillBar?.visibility = View.GONE
+        if (refreshTop && ::topHeaderBar.isInitialized) {
+            renderTopArea()
+        }
+    }
+
+    private fun syncInlineAutofillViewsIntoBar() {
+        val strip = inlineAutofillStrip ?: return
+        val pinned = inlineAutofillPinnedSlot ?: return
+        strip.removeAllViews()
+        pinned.removeAllViews()
+        var pinnedCount = 0
+        var totalCount = 0
+        for (entry in inflatedInlineAutofillSlots) {
+            if (entry == null) continue
+            val (isPinned, view) = entry
+            (view.parent as? ViewGroup)?.removeView(view)
+            // AF01: Preserve exact pixel dimensions supplied by InlineSuggestion.inflate() on the SurfaceView!
+            // Overwriting width with WRAP_CONTENT can collapse InlineContentView to 0px inside HorizontalScrollView.
+            val prevLp = view.layoutParams
+            val w = prevLp?.width?.takeIf { it > 0 } ?: ViewGroup.LayoutParams.WRAP_CONTENT
+            val h = prevLp?.height?.takeIf { it > 0 } ?: dp(36)
+            val lp = LinearLayout.LayoutParams(w, h).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setMargins(dp(4), 0, dp(4), 0)
+            }
+            view.layoutParams = lp
+            if (isPinned) {
+                pinned.addView(view)
+                pinnedCount += 1
+            } else {
+                strip.addView(view)
+            }
+            totalCount += 1
+        }
+        pinned.visibility = if (pinnedCount > 0) View.VISIBLE else View.GONE
+        hasActiveInlineSuggestions = totalCount > 0
+        inlineAutofillScroll?.scrollTo(0, 0)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        if (serviceDestroyed) return null
+        return runCatching {
+            val chipBg = if (skin.isDark) {
+                ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.16f)
+            } else {
+                Color.WHITE
+            }
+            // AF04: Guarantee >= 4.5:1 WCAG AA contrast for BOTH title and subtitle against actual chipBg across all 13 skins!
+            val titleColor = if (ColorUtils.calculateContrast(skin.textColor, chipBg) >= 4.5) {
+                skin.textColor
+            } else if (skin.isDark) {
+                Color.WHITE
+            } else {
+                Color.parseColor("#0F172A")
+            }
+            val blendedSub = ColorUtils.blendARGB(skin.labelColor, titleColor, 0.55f)
+            val subtitleColor = when {
+                ColorUtils.calculateContrast(skin.labelColor, chipBg) >= 4.5 -> skin.labelColor
+                ColorUtils.calculateContrast(blendedSub, chipBg) >= 4.5 -> blendedSub
+                else -> titleColor
+            }
+            val chipIcon = Icon.createWithResource(this, R.drawable.bg_inline_autofill_chip)
+                .setTint(chipBg)
+            val stylesBuilder = UiVersions.newStylesBuilder()
+            val chipStyle = InlineSuggestionUi.newStyleBuilder()
+                .setSingleIconChipStyle(
+                    ViewStyle.Builder()
+                        .setBackground(chipIcon)
+                        .setPadding(dp(8), dp(2), dp(8), dp(2))
+                        .build()
+                )
+                .setChipStyle(
+                    ViewStyle.Builder()
+                        .setBackground(chipIcon)
+                        .setPadding(dp(10), dp(2), dp(10), dp(2))
+                        .build()
+                )
+                .setStartIconStyle(
+                    ImageViewStyle.Builder()
+                        .setLayoutMargin(0, 0, dp(4), 0)
+                        .build()
+                )
+                .setTitleStyle(
+                    TextViewStyle.Builder()
+                        .setTextColor(titleColor)
+                        .setTextSize(13.5f)
+                        .build()
+                )
+                .setSubtitleStyle(
+                    TextViewStyle.Builder()
+                        .setTextColor(subtitleColor)
+                        .setTextSize(11.5f)
+                        .build()
+                )
+                .setEndIconStyle(
+                    ImageViewStyle.Builder()
+                        .setLayoutMargin(dp(4), 0, 0, 0)
+                        .build()
+                )
+                .build()
+            stylesBuilder.addStyle(chipStyle)
+            val spec = InlinePresentationSpec.Builder(
+                Size(dp(44), dp(32)),
+                Size(dp(260), dp(38)),
+            )
+                .setStyle(stylesBuilder.build())
+                .build()
+            InlineSuggestionsRequest.Builder(listOf(spec))
+                .setMaxSuggestionCount(6)
+                .build()
+        }.getOrNull()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        if (serviceDestroyed) return false
+        val suggestions = response.inlineSuggestions.take(6)
+        inlineAutofillGen += 1L
+        val reqGen = inlineAutofillGen
+        inflatedInlineAutofillSlots = MutableList(suggestions.size) { null }
+        hasActiveInlineSuggestions = false
+        inlineAutofillStrip?.removeAllViews()
+        inlineAutofillPinnedSlot?.let {
+            it.removeAllViews()
+            it.visibility = View.GONE
+        }
+        // AF03: Always hide inlineAutofillBar & restore default top bar immediately on clearing,
+        // so if every async inflate() fails or returns null the top bar never remains blank!
+        inlineAutofillBar?.visibility = View.GONE
+        if (::topHeaderBar.isInitialized) {
+            renderTopArea()
+        }
+        if (suggestions.isEmpty()) {
+            return true
+        }
+        val inflateSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36))
+        suggestions.forEachIndexed { idx, suggestion ->
+            val isPinned = runCatching { suggestion.info.isPinned }.getOrDefault(false)
+            runCatching {
+                suggestion.inflate(this, inflateSize, mainExecutor) { contentView ->
+                    if (serviceDestroyed || reqGen != inlineAutofillGen) return@inflate
+                    if (contentView != null && idx < inflatedInlineAutofillSlots.size) {
+                        inflatedInlineAutofillSlots[idx] = isPinned to contentView
+                        hasActiveInlineSuggestions = true
+                        if (inlineAutofillBar != null) {
+                            syncInlineAutofillViewsIntoBar()
+                            if (::topHeaderBar.isInitialized) {
+                                renderTopArea()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private fun isClipSensitive(clip: android.content.ClipData?): Boolean {
@@ -3494,6 +3782,7 @@ class XingYuImeService : InputMethodService() {
             enSuggestionBar.visibility = View.GONE
             expandedHeaderBar.visibility = View.GONE
             accentPopupStrip.visibility = View.GONE
+            inlineAutofillBar?.visibility = View.GONE
             voiceOverlayBar?.visibility = View.VISIBLE
             styleVoiceDictationHeader()
             updateTopVoiceMicStyle()
@@ -3523,6 +3812,7 @@ class XingYuImeService : InputMethodService() {
             if (quickMenuOpen && inlineAccentTarget == null) {
                 if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
                 if (enSuggestionBar.visibility != View.GONE) enSuggestionBar.visibility = View.GONE
+                if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
                 if (toolbarScroll.visibility != View.VISIBLE) toolbarScroll.visibility = View.VISIBLE
                 styleToolbarBadges(snap)
             } else {
@@ -3530,8 +3820,17 @@ class XingYuImeService : InputMethodService() {
                 if (inlineAccentTarget != null) {
                     if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
                     if (enSuggestionBar.visibility != View.GONE) enSuggestionBar.visibility = View.GONE
+                    if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
+                } else if (hasActiveInlineSuggestions && inlineAutofillBar != null) {
+                    // Android 11+ Inline Autofill (Bitwarden / password managers / system SMS OTP)
+                    // Takes priority in the top bar — including inside password fields (`sensitiveField == true`)!
+                    if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
+                    if (enSuggestionBar.visibility != View.GONE) enSuggestionBar.visibility = View.GONE
+                    if (inlineAutofillBar?.visibility != View.VISIBLE) inlineAutofillBar?.visibility = View.VISIBLE
+                    inlineAutofillHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
                 } else if (!sensitiveField && snap?.isAsciiMode == true && canUseMobileEnComposing() && nextWordPredictionEnabled) {
                     // iOS-native 3-slot English contextual next-word prediction bar (`you | we | they`)
+                    if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
                     if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
                     if (enSuggestionBar.visibility != View.VISIBLE) enSuggestionBar.visibility = View.VISIBLE
                     val enPreds = snap.nextWordPredictions.take(3).ifEmpty { listOf("I", "The", "Hi") }
@@ -3542,6 +3841,7 @@ class XingYuImeService : InputMethodService() {
                         boundRev = currentRevision,
                     )
                 } else {
+                    if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
                     if (enSuggestionBar.visibility != View.GONE) enSuggestionBar.visibility = View.GONE
                     if (predictionBar.visibility != View.VISIBLE) predictionBar.visibility = View.VISIBLE
                     val dynamicPreds = if (!sensitiveField && nextWordPredictionEnabled && snap != null) {
@@ -3571,6 +3871,7 @@ class XingYuImeService : InputMethodService() {
             if (enSuggestionBar.visibility != View.GONE) enSuggestionBar.visibility = View.GONE
             if (expandedHeaderBar.visibility != View.GONE) expandedHeaderBar.visibility = View.GONE
             if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
+            if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
             if (toolbarScroll.visibility != View.VISIBLE) toolbarScroll.visibility = View.VISIBLE
             styleToolbarBadges(snap)
             updateQuickMenuToggleStyle()
@@ -3578,6 +3879,7 @@ class XingYuImeService : InputMethodService() {
         }
         if (toolbarScroll.visibility != View.GONE) toolbarScroll.visibility = View.GONE
         if (predictionBar.visibility != View.GONE) predictionBar.visibility = View.GONE
+        if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
 
         // iOS-Native 3-Slot Mobile English Composing Bar (`"literal"` | primary autocorrect/completion | secondary)
         val s = snap!!
