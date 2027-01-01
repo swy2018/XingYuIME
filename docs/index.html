@@ -199,13 +199,13 @@
       <div class="playground-shell">
         <div class="scenario-head">
           <div class="scenario-bar" role="tablist" aria-label="多语言输入场景预览" id="scenario-tabs">
-            <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼整句" data-en="Quanpin" data-ja="全拼文変換">全拼整句</button>
+            <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="ai" data-zh="私有 AI 混输" data-en="Private AI" data-ja="プライベート AI">私有 AI 混输</button>
+            <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="quanpin" data-zh="全拼整句" data-en="Quanpin" data-ja="全拼文変換">全拼整句</button>
             <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语 · 文节 / 12 键" data-en="JP Bunsetsu / Flick" data-ja="日本語・文節/12キー">日语 · 文节 / 12 键</button>
             <button type="button" role="tab" id="scenario-tab-english" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="english" data-zh="移动英语三栏" data-en="Mobile EN 3-Slot" data-ja="モバイル英語3枠">移动英语三栏</button>
             <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="双拼尾声母" data-en="Shuangpin" data-ja="双拼変換">双拼尾声母</button>
             <button type="button" role="tab" id="scenario-tab-mixed" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="mixed" data-zh="中英与网址邮箱" data-en="Mixed &amp; Email" data-ja="中英・メール">中英与网址邮箱</button>
             <button type="button" role="tab" id="scenario-tab-special" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="special" data-zh="正体·人名·拆字" data-en="TW · Name · Radical" data-ja="正体・人名・部首">正体·人名·拆字</button>
-            <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="私有 AI 混输" data-en="Private AI" data-ja="プライベート AI">私有 AI 混输</button>
           </div>
           <div class="device-switch" role="group" aria-label="预览终端形态">
             <button type="button" class="device-btn" id="view-desktop" aria-pressed="true" data-view="desktop" data-zh="桌面候选窗" data-en="Desktop Bar" data-ja="デスクトップ">桌面候选窗</button>
@@ -213,7 +213,7 @@
           </div>
         </div>
 
-        <div class="stage-canvas" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-quanpin">
+        <div class="stage-canvas" id="scenario-tabpanel" role="tabpanel" aria-labelledby="scenario-tab-ai">
           <div class="mock-editor" aria-hidden="true">
             <span class="mock-editor-text" id="mock-editor-text"></span><span class="mock-inline-preedit" id="mock-inline-preedit"></span><span class="mock-caret"></span>
           </div>
@@ -301,8 +301,8 @@
             <p data-zh="日常输入自动记忆个人新词（OOV 习惯记忆 70% → 100%）与退格改错习惯（0% → 80%），只读编辑器上下文永不污染学习库，随时可单条遗忘或一键清空。内置 23 套合规开源百科/学科词库与四端本地词表导入；私有 AI 混输默认关闭，仅主动按下 Tab 或移动端 AI 键时在本地完成 PII 脱敏后发往自建网关或本地 Ollama。" data-en="Learns new phrases (70% → 100%) and backspace corrections (0% → 80%) strictly from confirmed typing — never from read-only editor text — with per-word forget across all 4 platforms. Ships 23 open-source specialty dicts plus local import; Private AI stays off by default until Tab or the mobile AI key sends PII-scrubbed text to your own gateway or local Ollama." data-ja="確定済みの打鍵のみから新語（70% → 100%）と修正（0% → 80%）をローカル学習し、読み取り専用のエディタ文脈は一切辞書へ記録しません。23 種の専門辞書や任意オンデマンド AI（送信前 PII 除去付）も統合。">日常输入自动记忆个人新词（OOV 习惯记忆 70% → 100%）与退格改错习惯（0% → 80%），只读编辑器上下文永不污染学习库，随时可单条遗忘或一键清空。内置 23 套合规开源百科/学科词库与四端本地词表导入；私有 AI 混输默认关闭，仅主动按下 Tab 或移动端 AI 键时在本地完成 PII 脱敏后发往自建网关或本地 Ollama。</p>
           </div>
           <div class="ai-example-card" aria-hidden="true">
-            <div class="ai-in">bang wo ba zhe duan hui yi ji yao zheng li cheng dai ban qing dan</div>
-            <div class="ai-out"><span>帮我把这段会议纪要整理成待办清单</span><em>AI</em></div>
+            <div class="ai-in">jintian de demo yijing fa gei tokyo team le otsukaresamadeshita</div>
+            <div class="ai-out"><span>今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした</span><em>AI</em></div>
           </div>
         </article>
       </div>

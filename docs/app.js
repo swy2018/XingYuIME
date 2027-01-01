@@ -258,11 +258,14 @@ const SCENARIOS = {
   },
   ai: {
     mode: 'AI',
-    editor: ['整理待办：', 'Action items: ', 'タスク整理：'],
-    inline: 'bang wo ba zhe duan hui yi ji yao zheng li cheng dai ban qing dan',
-    preedit: 'bang wo ba zhe duan hui yi ji yao zheng li cheng dai ban qing dan',
-    fullpy: '[按需私有 AI · 离机前 PII 脱敏]',
-    cands: [{ text: '帮我把这段会议纪要整理成待办清单', comment: 'AI 优选' }, { text: '帮我把这段会议纪要整理成待办', comment: '' }],
+    editor: ['三语混输：', 'Trilingual AI: ', '日中英混在：'],
+    inline: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
+    preedit: 'jintian de demo yijing fa gei tokyo team le otsukaresamadeshita',
+    fullpy: '[按需私有 AI · 中/英/日三语混输 · 离机前 PII 脱敏]',
+    cands: [
+      { text: '今天的 Demo 已经发给 Tokyo team 了，お疲れ様でした', comment: 'AI 三语优选' },
+      { text: '今天的 demo 已经发给 Tokyo team 了，お疲れ様', comment: '' },
+    ],
     hint: [
       '默认完全关闭；仅在主动按下 Tab 或移动端 AI 键时，将当前输入串脱敏后发往自托管网关、OpenAI 兼容接口或本地 Ollama。',
       'Off by default; press Tab or the mobile AI key to call your own gateway, OpenAI-compatible API, or local Ollama with PII scrubbing.',
@@ -401,7 +404,7 @@ let heroDeskMode = 'mixed';
 let heroMobMode = 'cn';
 let activeBench = 'desktop';
 let benchExpanded = false;
-let activeScenario = 'quanpin';
+let activeScenario = 'ai';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
