@@ -2702,6 +2702,13 @@ pub struct BuiltinEngine {
     loaded_extra_sig: String,
     /// Mobile (Android/iOS) continuous candidate stream (up to 160 items, zero pagination) vs Desktop paginated (5..=9).
     continuous_candidates: bool,
+    /// Mobile-only English composing & iOS-native 3-slot autocorrect/prediction (strictly `false` on Desktop PC/macOS!).
+    mobile_en_composing: bool,
+    /// Immediate Backspace autocorrect undo state: `(raw_typed, corrected_word, trailing_sep)`.
+    last_en_autocorrect: Option<(String, String, String)>,
+    /// Desktop Japanese Bunsetsu (文節) clause conversion state (`Space` -> segment, `Shift+Left/Right` -> resize).
+    ja_clauses: Vec<crate::ja_engine::JaClause>,
+    ja_active_clause: Option<usize>,
     /// R29-08: Active profile marker bound when this engine's userdb was loaded so stale handles can
     /// NEVER flush old account words into a newly switched same-directory sandbox profile!
     profile_marker: String,
@@ -2980,6 +2987,10 @@ impl BuiltinEngine {
             loaded_extra_stats: HashMap::new(),
             loaded_extra_sig: String::new(),
             continuous_candidates: false,
+            mobile_en_composing: false,
+            last_en_autocorrect: None,
+            ja_clauses: Vec::new(),
+            ja_active_clause: None,
             profile_marker,
         }
     }
@@ -5850,8 +5861,7 @@ impl BuiltinEngine {
             || (!raw.is_empty() && raw.bytes().next().is_some_and(|b| b.is_ascii_uppercase()))
         {
             if raw_low.is_empty() {
-                // D12: Mobile English mode commits letters directly without filling `raw_buffer`.
-                // Returning neutral weights avoids biasing mid-word taps toward word-initial letters.
+                // D12: Returning neutral weights when empty avoids biasing word-initial taps.
                 return [0.5f32; 26];
             }
             // Extract trailing alpha stem
@@ -5860,6 +5870,11 @@ impl BuiltinEngine {
                 .next()
                 .unwrap_or("");
             if !stem.is_empty() {
+                if self.is_ascii_mode && self.mobile_en_composing {
+                    if let Some(en_store) = crate::en_engine::EnStore::global() {
+                        return en_store.next_key_weights(stem);
+                    }
+                }
                 if let Some(store) = lm {
                     let hits = store.lookup_en_prefix(stem, 32);
                     for (disp, _, freq) in hits {
@@ -6672,10 +6687,29 @@ impl BuiltinEngine {
     }
 
     /// Read-only mobile editor context sync (`textBeforeCursor`) for contextual multi-word predictions
-    /// (e.g. `三区11号楼二` -> `楼 / 单元 / 号 / 层 / 室 / 会议室`). NEVER writes to user_freq/user_bigrams!
+    /// (e.g. `三区11号楼二` -> `楼 / 单元 / 号 / 层 / 室 / 会议室`, English `How are ` -> `you / we / they`).
+    /// NEVER writes to user_freq/user_bigrams!
     pub fn set_editor_context(&mut self, text_before: &str) -> bool {
         let mut next_ctx = String::new();
-        if !self.ephemeral_no_learn && !self.is_ascii_mode && !self.accent_mode {
+        if !self.ephemeral_no_learn && !self.accent_mode && self.is_ascii_mode && self.mobile_en_composing {
+            let clean = text_before.trim_end_matches('\u{200B}');
+            let low = clean.to_ascii_lowercase();
+            let has_secret_or_url = low.contains("://")
+                || low.contains("www.")
+                || low.contains('@')
+                || low.contains("token=")
+                || low.contains("password=")
+                || low.contains("secret=");
+            if !clean.is_empty() && !has_secret_or_url {
+                let line = clean.rsplit(['\n', '\r']).next().unwrap_or("");
+                let total_chars = line.chars().count();
+                next_ctx = if total_chars > 64 {
+                    line.chars().skip(total_chars - 64).collect()
+                } else {
+                    line.to_string()
+                };
+            }
+        } else if !self.ephemeral_no_learn && !self.is_ascii_mode && !self.accent_mode {
             let trimmed = text_before.trim_end_matches('\u{200B}');
             let has_secret_or_url = trimmed.contains("://")
                 || trimmed.to_ascii_lowercase().contains("token=")
@@ -6769,6 +6803,265 @@ impl BuiltinEngine {
         self.continuous_candidates
     }
 
+    pub fn set_mobile_en_composing(&mut self, enabled: bool) {
+        if self.mobile_en_composing == enabled {
+            return;
+        }
+        self.mobile_en_composing = enabled;
+        if !enabled && self.is_ascii_mode {
+            self.raw_buffer.clear();
+            self.last_en_autocorrect = None;
+            self.page_no = 0;
+            self.highlighted_index = 0;
+        }
+    }
+
+    pub fn mobile_en_composing(&self) -> bool {
+        self.mobile_en_composing
+    }
+
+    #[inline]
+    pub fn is_en_composing_active(&self) -> bool {
+        self.is_ascii_mode && self.mobile_en_composing && !self.ephemeral_no_learn && !self.accent_mode
+    }
+
+    #[inline]
+    pub fn is_ja_clause_mode(&self) -> bool {
+        self.is_ja_mode && !self.ja_clauses.is_empty()
+    }
+
+    pub fn ja_active_clause_reading(&self) -> Option<String> {
+        if !self.is_ja_mode || self.ja_clauses.is_empty() {
+            return None;
+        }
+        let idx = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+        Some(self.ja_clauses[idx].reading.clone())
+    }
+
+    pub fn enter_ja_clause_mode(&mut self) -> bool {
+        if !self.is_ja_mode || self.is_ascii_mode || self.raw_buffer.is_empty() {
+            return false;
+        }
+        let hira = crate::ja_engine::romaji_to_hiragana_ex(&self.raw_buffer, true);
+        if hira.is_empty() {
+            return false;
+        }
+        let clauses = crate::ja_engine::segment_into_bunsetsu_with_raw(&self.raw_buffer, &hira, &self.user_freq);
+        if clauses.is_empty() {
+            return false;
+        }
+        self.ja_clauses = clauses;
+        self.ja_active_clause = Some(0);
+        self.page_no = 0;
+        self.highlighted_index = 0;
+        true
+    }
+
+    pub fn exit_ja_clause_mode(&mut self) {
+        self.ja_clauses.clear();
+        self.ja_active_clause = None;
+    }
+
+    /// Apply F6–F10 script conversion directly to the active Bunsetsu clause (Desktop Japanese mode).
+    /// JA02: F9/F10 recovers the exact original Romaji slice for the active clause (`kyou` -> `ｋｙｏｕ` / `kyou`)!
+    /// JA03: Syncs `page_no` & `highlighted_index` with actual `clause.selected` so UI & Enter commit match 1:1!
+    pub fn ja_apply_fkey_to_active_clause(&mut self, keycode: i32, cycle: u8, page_size: usize) -> bool {
+        if !self.is_ja_mode || self.ja_clauses.is_empty() {
+            return false;
+        }
+        let page_size = page_size.clamp(5, 9);
+        let active = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+        let start_ch: usize = self.ja_clauses[..active]
+            .iter()
+            .map(|c| c.reading.chars().count())
+            .sum();
+        let clause_len = self.ja_clauses[active].reading.chars().count();
+        let fkey_input = if keycode == 0xFFC6 || keycode == 0xFFC7 {
+            let rom = crate::ja_engine::romaji_slice_for_hira_range(
+                &self.raw_buffer,
+                start_ch,
+                start_ch + clause_len,
+            );
+            if !rom.is_empty() {
+                rom.to_string()
+            } else {
+                self.ja_clauses[active].reading.clone()
+            }
+        } else {
+            self.ja_clauses[active].reading.clone()
+        };
+        let Some((converted, _)) = crate::ja_engine::apply_ja_fkey_convert(&fkey_input, keycode, cycle) else {
+            return false;
+        };
+        let clause = &mut self.ja_clauses[active];
+        if let Some(pos) = clause.candidates.iter().position(|c| c == &converted) {
+            clause.selected = pos;
+        } else {
+            clause.candidates.insert(0, converted);
+            clause.selected = 0;
+        }
+        self.page_no = clause.selected / page_size;
+        self.highlighted_index = clause.selected % page_size;
+        true
+    }
+
+    /// Direct Hiragana input for mobile 12-key Kana Flick (`12キー・フリック入力`).
+    /// JA06: Returns `false` when buffer is at 64-char capacity so mobile can safely commit & continue without dropping kana!
+    pub fn ja_input_kana(&mut self, kana: &str) -> bool {
+        if !self.is_ja_mode || self.is_ascii_mode || self.accent_mode || kana.is_empty() {
+            return false;
+        }
+        if !self.ja_clauses.is_empty() {
+            self.ja_clauses.clear();
+            self.ja_active_clause = None;
+        }
+        if self.raw_buffer.chars().count() + kana.chars().count() > 64 {
+            return false;
+        }
+        self.raw_buffer.push_str(kana);
+        self.page_no = 0;
+        self.highlighted_index = 0;
+        true
+    }
+
+    /// Cycle dakuten / handakuten / small kana (`゛゜小`) on the last Hiragana character of the active buffer.
+    pub fn ja_toggle_dakuten(&mut self) -> bool {
+        if !self.is_ja_mode || self.is_ascii_mode || self.accent_mode || self.raw_buffer.is_empty() {
+            return false;
+        }
+        if !self.ja_clauses.is_empty() {
+            self.ja_clauses.clear();
+            self.ja_active_clause = None;
+        }
+        let hira = crate::ja_engine::romaji_to_hiragana_ex(&self.raw_buffer, false);
+        let mut chars: Vec<char> = hira.chars().collect();
+        let Some(&last) = chars.last() else {
+            return false;
+        };
+        let Some(next_ch) = crate::ja_engine::toggle_kana_dakuten_small(last) else {
+            return false;
+        };
+        *chars.last_mut().unwrap() = next_ch;
+        self.raw_buffer = chars.into_iter().collect();
+        self.page_no = 0;
+        self.highlighted_index = 0;
+        true
+    }
+
+    /// Immediate Backspace undo after mobile English Space/punct autocorrect: returns `(chars_to_delete, restored_raw)`
+    /// and learns the user's intentional literal so it won't be auto-corrected again!
+    pub fn en_undo_autocorrect(&mut self, learn_freq: bool) -> Option<(usize, String)> {
+        if !self.is_en_composing_active() || !self.raw_buffer.is_empty() {
+            return None;
+        }
+        let (raw_typed, corrected, sep) = self.last_en_autocorrect.take()?;
+        let del_chars = corrected.chars().count() + sep.chars().count();
+        if learn_freq && crate::en_engine::is_learnable_en_word(&raw_typed) {
+            let _ = self.record_freq_delta(&raw_typed, 2, true);
+            self.maybe_enqueue_async_flush();
+        }
+        Some((del_chars, raw_typed))
+    }
+
+    fn extract_en_word_from(src: &str) -> Option<String> {
+        let trimmed = src.trim_end();
+        if trimmed.is_empty() || matches!(trimmed.as_bytes().last(), Some(b'.' | b'!' | b'?')) {
+            return None;
+        }
+        let tok = trimmed
+            .split_whitespace()
+            .next_back()?
+            .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'');
+        if tok.is_empty() {
+            None
+        } else {
+            Some(tok.to_ascii_lowercase())
+        }
+    }
+
+    /// Read-only context word for predictions (allowed to inspect `editor_context` without learning from it).
+    fn extract_prev_en_word(&self) -> Option<String> {
+        let src = if !self.editor_context.is_empty() {
+            self.editor_context.as_str()
+        } else {
+            self.last_committed_word.as_str()
+        };
+        Self::extract_en_word_from(src)
+    }
+
+    fn record_en_word_commit(&mut self, word: &str, learn_freq: bool, learn_new_word: bool, freq_delta: u32) {
+        if self.ephemeral_no_learn || word.is_empty() {
+            return;
+        }
+        // PR01: NEVER learn personal bigrams from read-only `editor_context`! Use ONLY a confirmed learnable prior commit!
+        let prev_en = if self.last_committed_learnable {
+            Self::extract_en_word_from(&self.last_committed_word)
+        } else {
+            None
+        };
+        let prev_ms = self.last_committed_ms;
+        let learnable = crate::en_engine::is_learnable_en_word(word);
+        let curr_ms = if learnable && learn_freq {
+            self.record_freq_delta(word, freq_delta, true).unwrap_or_else(|| {
+                chrono::Utc::now()
+                    .timestamp_millis()
+                    .max(self.evolution.cleared_at_ms)
+                    .clamp(1, crate::evolution::MAX_VALID_EPOCH_MS)
+            })
+        } else {
+            chrono::Utc::now()
+                .timestamp_millis()
+                .max(self.evolution.cleared_at_ms)
+                .clamp(1, crate::evolution::MAX_VALID_EPOCH_MS)
+        };
+        if learnable && learn_freq && learn_new_word {
+            if let Some(prev) = prev_en {
+                if crate::en_engine::is_learnable_en_word(&prev) {
+                    self.record_bigram(&prev, word, true, true, prev_ms, curr_ms);
+                }
+            }
+        }
+        self.last_committed_word = word.to_string();
+        self.last_committed_ms = curr_ms;
+        self.last_committed_learnable = learnable && learn_freq && learn_new_word;
+        self.editor_context.clear();
+        if !self.recent_context.is_empty() && !self.recent_context.ends_with(' ') {
+            self.recent_context.push(' ');
+        }
+        self.recent_context.push_str(word);
+        self.recent_context.push(' ');
+        let total = self.recent_context.chars().count();
+        if total > 48 {
+            self.recent_context = self.recent_context.chars().skip(total - 48).collect();
+        }
+        self.maybe_enqueue_async_flush();
+    }
+
+    fn commit_ja_clauses(&mut self, settings: &XingYuSettings) -> String {
+        let clauses = std::mem::take(&mut self.ja_clauses);
+        self.ja_active_clause = None;
+        let full: String = clauses.iter().map(|c| c.current_text()).collect();
+        for c in &clauses {
+            let surf = c.current_text();
+            if !surf.is_empty() {
+                self.record_external_commit_inner(
+                    surf,
+                    settings.input.learn_freq,
+                    settings.input.learn_new_word,
+                    false,
+                );
+            }
+        }
+        if clauses.len() > 1 && !full.is_empty() && full.len() <= MAX_USER_FREQ_KEY_BYTES {
+            let _ = self.record_freq(&full, settings.input.learn_freq);
+        }
+        self.maybe_enqueue_async_flush();
+        self.raw_buffer.clear();
+        self.page_no = 0;
+        self.highlighted_index = 0;
+        full
+    }
+
     pub fn has_prediction_context(&self) -> bool {
         !self.last_committed_word.is_empty() || !self.recent_context.is_empty() || !self.editor_context.is_empty()
     }
@@ -6832,6 +7125,9 @@ impl BuiltinEngine {
         self.highlighted_index = 0;
         self.partial_syls.clear();
         self.partial_text.clear();
+        self.ja_clauses.clear();
+        self.ja_active_clause = None;
+        self.last_en_autocorrect = None;
         self.exit_accent_mode();
     }
 
@@ -6844,6 +7140,8 @@ impl BuiltinEngine {
         // inserting or triggering LRU/min-count eviction!
         let key = if self.is_ja_mode {
             word.to_string()
+        } else if self.is_ascii_mode {
+            word.to_ascii_lowercase()
         } else {
             to_simplified_lookup_key(word)
         };
@@ -7038,14 +7336,24 @@ impl BuiltinEngine {
         {
             return;
         }
-        let lang = if self.is_ja_mode { "ja" } else { "cn" };
+        let lang = if self.is_ja_mode {
+            "ja"
+        } else if self.is_ascii_mode {
+            "en"
+        } else {
+            "cn"
+        };
         let prev_key = if self.is_ja_mode {
             prev.to_string()
+        } else if self.is_ascii_mode {
+            prev.to_ascii_lowercase()
         } else {
             to_simplified_lookup_key(prev)
         };
         let next_key = if self.is_ja_mode {
             next.to_string()
+        } else if self.is_ascii_mode {
+            next.to_ascii_lowercase()
         } else {
             to_simplified_lookup_key(next)
         };
@@ -7524,6 +7832,10 @@ impl BuiltinEngine {
         if trimmed.is_empty() {
             return String::new();
         }
+        if self.is_ascii_mode && self.mobile_en_composing {
+            self.record_en_word_commit(trimmed, learn_freq, learn_new_word, 1);
+            return trimmed.to_string();
+        }
         self.record_external_commit(trimmed, learn_freq, learn_new_word);
         trimmed.to_string()
     }
@@ -7687,11 +7999,18 @@ impl BuiltinEngine {
         };
         if !settings.input.next_word_prediction
             || self.ephemeral_no_learn
-            || self.is_ascii_mode
             || self.accent_mode
             || !self.raw_buffer.is_empty()
-            || active_ctx.is_empty()
         {
+            return Vec::new();
+        }
+        if self.is_ascii_mode {
+            if !self.mobile_en_composing {
+                return Vec::new();
+            }
+            return crate::en_engine::predict_next_en_words(active_ctx, &self.user_bigrams, 3);
+        }
+        if active_ctx.is_empty() {
             return Vec::new();
         }
         let prev = if !self.last_committed_word.is_empty() {
@@ -7817,12 +8136,20 @@ impl BuiltinEngine {
             }
         }
 
-        // 2. Language-isolated curated built-in continuations (PR01/PR02)
+        // 2. Language-isolated curated & Mozc built-in continuations (PR01/PR02)
         if self.is_ja_mode {
             for sfx in &ctx_suffixes {
                 if let Some(list) = builtin_bigrams_ja().get(sfx.as_str()) {
                     for &w in *list {
                         let _ = push_pred(&mut out, &mut seen, w);
+                    }
+                }
+            }
+            if out.len() < max_preds {
+                for w in crate::ja_engine::lookup_ja_context_preds(active_ctx) {
+                    let _ = push_pred(&mut out, &mut seen, &w);
+                    if out.len() >= max_preds {
+                        break;
                     }
                 }
             }
@@ -9835,8 +10162,53 @@ impl BuiltinEngine {
         let full_len = self.raw_buffer.len();
         let inp = &settings.input;
 
+        if self.is_en_composing_active() {
+            let prev_en = self.extract_prev_en_word();
+            let bar = crate::en_engine::build_en_suggestions(
+                &self.raw_buffer,
+                prev_en.as_deref(),
+                &self.user_freq,
+            );
+            let items = bar
+                .items
+                .into_iter()
+                .map(|it| {
+                    (
+                        CandidateItem {
+                            text: it.text,
+                            comment: String::new(),
+                            kind: it.kind.to_string(),
+                            is_pinned: false,
+                        },
+                        full_len,
+                    )
+                })
+                .collect();
+            return (self.raw_buffer.clone(), items, Vec::new(), None);
+        }
+
         if self.is_ja_mode {
-            // PERF01: Delegate to independent lazy Japanese IME module (compound DP + predictive + frequency ranking)
+            if !self.ja_clauses.is_empty() {
+                let active = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+                let preedit: String = self.ja_clauses.iter().map(|c| c.current_text()).collect();
+                let items = self.ja_clauses[active]
+                    .candidates
+                    .iter()
+                    .map(|text| {
+                        (
+                            CandidateItem {
+                                text: text.clone(),
+                                comment: String::new(),
+                                kind: "native".into(),
+                                is_pinned: false,
+                            },
+                            full_len,
+                        )
+                    })
+                    .collect();
+                return (preedit, items, Vec::new(), None);
+            }
+            // PERF01: Delegate to independent lazy Japanese IME module (655k Mozc Viterbi + predictive + frequency ranking)
             let (hira_preedit, out) =
                 crate::ja_dict::build_ja_candidates(&self.raw_buffer, inp.emoji_enabled, &self.user_freq);
             let items = out
@@ -10603,7 +10975,7 @@ impl BuiltinEngine {
     ) -> (bool, Option<String>) {
         let is_release = (mask & (1 << 30)) != 0;
         let ctrl = (mask & (1 << 2)) != 0;
-        let _shift = (mask & (1 << 0)) != 0;
+        let shift = (mask & (1 << 0)) != 0;
         let alt = (mask & (1 << 3)) != 0;
 
         if is_release {
@@ -10650,11 +11022,290 @@ impl BuiltinEngine {
             return (true, None);
         }
 
+        // Mobile-only English composing & iOS-native 3-slot autocorrect (Desktop stays direct passthrough!)
+        if self.is_en_composing_active() {
+            if ctrl || alt {
+                return (false, None);
+            }
+            match keycode {
+                0xFF1B => {
+                    if !self.raw_buffer.is_empty() {
+                        self.raw_buffer.clear();
+                        self.page_no = 0;
+                        self.highlighted_index = 0;
+                        return (true, None);
+                    }
+                    self.last_en_autocorrect = None;
+                    return (false, None);
+                }
+                0xFF08 => {
+                    if !self.raw_buffer.is_empty() {
+                        self.raw_buffer.pop();
+                        self.page_no = 0;
+                        self.highlighted_index = 0;
+                        return (true, None);
+                    }
+                    return (false, None);
+                }
+                0x20 | 0xFF0D => {
+                    if self.raw_buffer.is_empty() {
+                        self.last_en_autocorrect = None;
+                        return (false, None);
+                    }
+                    let raw = std::mem::take(&mut self.raw_buffer);
+                    let prev_en = self.extract_prev_en_word();
+                    let bar = crate::en_engine::build_en_suggestions(
+                        &raw,
+                        prev_en.as_deref(),
+                        &self.user_freq,
+                    );
+                    let chosen = if bar.autocorrect_armed {
+                        bar.items
+                            .get(bar.highlighted_index)
+                            .map(|it| it.text.clone())
+                            .unwrap_or_else(|| raw.clone())
+                    } else {
+                        raw.clone()
+                    };
+                    let sep = if keycode == 0x20 { " " } else { "" };
+                    self.record_en_word_commit(
+                        &chosen,
+                        settings.input.learn_freq,
+                        settings.input.learn_new_word,
+                        1,
+                    );
+                    if chosen != raw {
+                        self.last_en_autocorrect = Some((raw, chosen.clone(), sep.to_string()));
+                    } else {
+                        self.last_en_autocorrect = None;
+                    }
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                    return (true, Some(format!("{chosen}{sep}")));
+                }
+                _ => {}
+            }
+            if (0x21..=0x7E).contains(&keycode) {
+                let ch = (keycode as u8) as char;
+                if ch.is_ascii_alphabetic() || (ch == '\'' && !self.raw_buffer.is_empty()) {
+                    // EN06: At 48-byte composing cap, auto-commit literal prefix and start fresh with `ch` (zero dropped letters!)
+                    if self.raw_buffer.len() >= 48 {
+                        let committed = std::mem::take(&mut self.raw_buffer);
+                        self.last_en_autocorrect = None;
+                        self.reset_prediction_context();
+                        self.raw_buffer.push(ch);
+                        self.page_no = 0;
+                        self.highlighted_index = 0;
+                        return (true, Some(committed));
+                    }
+                    self.raw_buffer.push(ch);
+                    self.last_en_autocorrect = None;
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                    return (true, None);
+                }
+                if !self.raw_buffer.is_empty() {
+                    let raw = std::mem::take(&mut self.raw_buffer);
+                    let is_autocorrect_punct = matches!(ch, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '"');
+                    let chosen = if is_autocorrect_punct {
+                        let prev_en = self.extract_prev_en_word();
+                        let bar = crate::en_engine::build_en_suggestions(
+                            &raw,
+                            prev_en.as_deref(),
+                            &self.user_freq,
+                        );
+                        if bar.autocorrect_armed {
+                            bar.items
+                                .get(bar.highlighted_index)
+                                .map(|it| it.text.clone())
+                                .unwrap_or_else(|| raw.clone())
+                        } else {
+                            raw.clone()
+                        }
+                    } else {
+                        raw.clone()
+                    };
+                    if is_autocorrect_punct {
+                        self.record_en_word_commit(
+                            &chosen,
+                            settings.input.learn_freq,
+                            settings.input.learn_new_word,
+                            1,
+                        );
+                        if chosen != raw {
+                            self.last_en_autocorrect = Some((raw, chosen.clone(), ch.to_string()));
+                        } else {
+                            self.last_en_autocorrect = None;
+                        }
+                        if matches!(ch, '.' | '!' | '?') {
+                            self.recent_context.push(ch);
+                        }
+                    } else {
+                        self.last_en_autocorrect = None;
+                        self.reset_prediction_context();
+                    }
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                    return (true, Some(format!("{chosen}{ch}")));
+                }
+                self.last_en_autocorrect = None;
+            }
+            return (false, None);
+        }
+
         if self.is_ascii_mode || ctrl || alt {
             return (false, None);
         }
 
         let page_size = settings.input.page_size.clamp(5, 9) as usize;
+
+        // Desktop Japanese Bunsetsu (文節) Clause Conversion Mode (`Space` -> cycle, `Left/Right` -> clause,
+        // `Shift+Left/Right` -> resize boundary, `Enter` -> commit all, `Esc` -> back to Hiragana!)
+        if self.is_ja_mode && !self.ja_clauses.is_empty() {
+            // JA04: Reuse `keypad_keycode_to_ascii` (incl. macOS 0xFFBD `=`) + handle keypad Enter (0xFF8D)!
+            let eff_kc = if keycode == 0xFF8D {
+                0xFF0D
+            } else if let Some(ch) = crate::keypad_keycode_to_ascii(keycode) {
+                ch as i32
+            } else {
+                keycode
+            };
+            let active = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+            match eff_kc {
+                0xFF1B => {
+                    // Escape returns to Hiragana live editing (2nd Escape clears buffer)
+                    self.ja_clauses.clear();
+                    self.ja_active_clause = None;
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                    return (true, None);
+                }
+                0xFF08 => {
+                    // Backspace exits clause mode and removes 1 char
+                    self.ja_clauses.clear();
+                    self.ja_active_clause = None;
+                    self.raw_buffer.pop();
+                    self.page_no = 0;
+                    self.highlighted_index = 0;
+                    return (true, None);
+                }
+                0xFF0D => {
+                    let committed = self.commit_ja_clauses(settings);
+                    return (true, Some(committed));
+                }
+                0xFF51 => {
+                    // Left or Shift+Left
+                    if shift {
+                        if crate::ja_engine::resize_bunsetsu_clause_with_raw(
+                            &self.raw_buffer,
+                            &mut self.ja_clauses,
+                            active,
+                            -1,
+                            &self.user_freq,
+                        ) {
+                            self.page_no = 0;
+                            self.highlighted_index = 0;
+                        }
+                    } else if active > 0 {
+                        let next_a = active - 1;
+                        self.ja_active_clause = Some(next_a);
+                        let sel = self.ja_clauses[next_a].selected;
+                        self.page_no = sel / page_size;
+                        self.highlighted_index = sel % page_size;
+                    }
+                    return (true, None);
+                }
+                0xFF53 => {
+                    // Right or Shift+Right
+                    if shift {
+                        if crate::ja_engine::resize_bunsetsu_clause_with_raw(
+                            &self.raw_buffer,
+                            &mut self.ja_clauses,
+                            active,
+                            1,
+                            &self.user_freq,
+                        ) {
+                            self.page_no = 0;
+                            self.highlighted_index = 0;
+                        }
+                    } else if active + 1 < self.ja_clauses.len() {
+                        let next_a = active + 1;
+                        self.ja_active_clause = Some(next_a);
+                        let sel = self.ja_clauses[next_a].selected;
+                        self.page_no = sel / page_size;
+                        self.highlighted_index = sel % page_size;
+                    }
+                    return (true, None);
+                }
+                0x20 | 0xFF54 => {
+                    // Space / Down: cycle next candidate for active clause
+                    let c = &mut self.ja_clauses[active];
+                    if !c.candidates.is_empty() {
+                        c.selected = (c.selected + 1) % c.candidates.len();
+                        self.page_no = c.selected / page_size;
+                        self.highlighted_index = c.selected % page_size;
+                    }
+                    return (true, None);
+                }
+                0xFF52 => {
+                    // Up: cycle previous candidate for active clause
+                    let c = &mut self.ja_clauses[active];
+                    if !c.candidates.is_empty() {
+                        c.selected = if c.selected == 0 {
+                            c.candidates.len() - 1
+                        } else {
+                            c.selected - 1
+                        };
+                        self.page_no = c.selected / page_size;
+                        self.highlighted_index = c.selected % page_size;
+                    }
+                    return (true, None);
+                }
+                0xFF55 => {
+                    // PageUp
+                    if self.page_no > 0 {
+                        self.page_no -= 1;
+                        self.highlighted_index = 0;
+                        let sel = self.page_no * page_size;
+                        let c = &mut self.ja_clauses[active];
+                        if sel < c.candidates.len() {
+                            c.selected = sel;
+                        }
+                    }
+                    return (true, None);
+                }
+                0xFF56 => {
+                    // PageDown
+                    let c = &mut self.ja_clauses[active];
+                    if (self.page_no + 1) * page_size < c.candidates.len() {
+                        self.page_no += 1;
+                        self.highlighted_index = 0;
+                        c.selected = self.page_no * page_size;
+                    }
+                    return (true, None);
+                }
+                _ => {
+                    // Typing a new letter in clause mode auto-commits current converted sentence & starts new reading;
+                    // JA04: Printable ASCII punctuation/digits (including normalized keypad digits/operators!) auto-commit + append!
+                    if (0x21..=0x7E).contains(&eff_kc) {
+                        let ch = (eff_kc as u8) as char;
+                        if ch.is_ascii_alphabetic() {
+                            let committed = self.commit_ja_clauses(settings);
+                            self.raw_buffer.push(ch);
+                            return (true, Some(committed));
+                        }
+                        let mut committed = self.commit_ja_clauses(settings);
+                        let tail = self
+                            .map_punctuation_for_commit(ch)
+                            .unwrap_or_else(|| ch.to_string());
+                        committed.push_str(&tail);
+                        self.reset_prediction_context();
+                        return (true, Some(committed));
+                    }
+                    return (true, None);
+                }
+            }
+        }
 
         if !self.raw_buffer.is_empty() {
             let total_len = || -> usize {
@@ -11043,6 +11694,43 @@ impl BuiltinEngine {
             }
             return None;
         }
+        if self.is_en_composing_active() {
+            let (_, all, _, _) = self.build_all_candidates(settings);
+            if let Some((chosen, _)) = all.get(index) {
+                let out = chosen.text.clone();
+                let delta = if index == 0 { 2 } else { 1 };
+                self.record_en_word_commit(
+                    &out,
+                    settings.input.learn_freq,
+                    settings.input.learn_new_word,
+                    delta,
+                );
+                self.raw_buffer.clear();
+                self.last_en_autocorrect = None;
+                self.page_no = 0;
+                self.highlighted_index = 0;
+                return Some(out);
+            }
+            return None;
+        }
+        if self.is_ja_mode && !self.ja_clauses.is_empty() {
+            let active = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+            let page_size = settings.input.page_size.clamp(5, 9) as usize;
+            if index < self.ja_clauses[active].candidates.len() {
+                self.ja_clauses[active].selected = index;
+                if active + 1 < self.ja_clauses.len() {
+                    let next_a = active + 1;
+                    self.ja_active_clause = Some(next_a);
+                    let sel = self.ja_clauses[next_a].selected;
+                    self.page_no = sel / page_size;
+                    self.highlighted_index = sel % page_size;
+                    return None;
+                }
+                let committed = self.commit_ja_clauses(settings);
+                return Some(committed);
+            }
+            return None;
+        }
         // UI02: Direct validated absolute index from unified snapshot source mapping
         let (_, all, _, _) = self.build_all_candidates(settings);
         if let Some((chosen, consumed)) = all.get(index) {
@@ -11425,6 +12113,18 @@ impl BuiltinEngine {
         let schema_id = self.current_schema_id();
         let (preedit, all, t9_syllables, raw_fallback_idx) = self.build_all_candidates(settings);
 
+        // Mobile English 3-slot bar & Japanese Bunsetsu clause mode (JA03) preserve exact native candidate indices
+        // without whole-buffer pin/delete/custom-phrase shuffling so `clause.selected` == UI highlight == Enter commit 1:1!
+        if self.is_en_composing_active() || (self.is_ja_mode && !self.ja_clauses.is_empty()) {
+            let mut cands = Vec::with_capacity(all.len());
+            let mut srcs = Vec::with_capacity(all.len());
+            for (idx, (item, _)) in all.into_iter().enumerate() {
+                cands.push(item);
+                srcs.push(CandidateSource::Rime(idx));
+            }
+            return (preedit, cands, srcs, Vec::new());
+        }
+
         // UI02 / UI02B: Combine native candidates + custom phrases FIRST (binding custom phrases
         // to `CandidateSource::CustomPhrase` full-code consumption), THEN apply user pin/delete/reorder
         // prefs uniformly across the combined list so pinning `对` on `dui` ranks #1 ahead of `✅`!
@@ -11537,6 +12237,10 @@ impl BuiltinEngine {
                     is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
+                    is_en_composing: false,
+                    en_autocorrect_armed: false,
+                    ja_clauses: Vec::new(),
+                    ja_active_clause: -1,
                     chaifen_active: false,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
                     raw_input: "/ac".into(),
@@ -11575,6 +12279,10 @@ impl BuiltinEngine {
                     is_full_shape: self.is_full_shape,
                     is_traditional: self.is_traditional,
                     is_ja_mode: self.is_ja_mode,
+                    is_en_composing: false,
+                    en_autocorrect_armed: false,
+                    ja_clauses: Vec::new(),
+                    ja_active_clause: -1,
                     chaifen_active: false,
                     preedit: String::new(),
                     raw_input: String::new(),
@@ -11605,12 +12313,23 @@ impl BuiltinEngine {
 
         // Mobile continuous mode delivers ALL candidates (up to 160) in one stream for infinite vertical/horizontal scroll;
         // Desktop keeps clean pagination (`page_size = 5..=9`).
+        // JA03: In Bunsetsu clause mode, derive page_no & highlighted_index directly from active clause's `selected`
+        // so live page_size changes (e.g. 5 -> 9) ALWAYS keep UI highlight and Enter commit 100% synchronized!
+        let ja_clause_selected = if self.is_ja_mode && !self.ja_clauses.is_empty() && !merged_cands.is_empty() {
+            let act = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1);
+            Some(self.ja_clauses[act].selected.min(merged_cands.len() - 1))
+        } else {
+            None
+        };
         let (eff_page_no, start, end, is_last_page) = if self.continuous_candidates {
             (0usize, 0usize, merged_cands.len(), true)
         } else {
             // UI01: Clamp page_no to valid last page whenever deletions shrink the candidate list!
             let max_page = merged_cands.len().saturating_sub(1) / page_size;
-            let eff_page_no = self.page_no.min(max_page);
+            let eff_page_no = ja_clause_selected
+                .map(|sel| sel / page_size)
+                .unwrap_or(self.page_no)
+                .min(max_page);
             let start = eff_page_no.saturating_mul(page_size);
             let end = start.saturating_add(page_size).min(merged_cands.len());
             let is_last_page = end >= merged_cands.len();
@@ -11652,9 +12371,32 @@ impl BuiltinEngine {
             candidate_next_words.push(merged_cands.get(abs_i + 1).map(|c| c.text.clone()));
         }
 
-        let hi = self
-            .highlighted_index
-            .min(candidates.len().saturating_sub(1));
+        let is_en_composing = self.is_en_composing_active() && !self.raw_buffer.is_empty();
+        let en_autocorrect_armed = is_en_composing
+            && candidates
+                .get(1)
+                .is_some_and(|c| c.kind == "en_autocorrect");
+        let hi = if is_en_composing {
+            if en_autocorrect_armed { 1 } else { 0 }
+        } else if let Some(sel) = ja_clause_selected {
+            let local_sel = sel.saturating_sub(start);
+            local_sel.min(candidates.len().saturating_sub(1))
+        } else {
+            self.highlighted_index
+                .min(candidates.len().saturating_sub(1))
+        };
+        let (ja_clauses, ja_active_clause) = if self.is_ja_mode && !self.ja_clauses.is_empty() {
+            let act = self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1) as i32;
+            (
+                self.ja_clauses
+                    .iter()
+                    .map(|c| c.current_text().to_string())
+                    .collect(),
+                act,
+            )
+        } else {
+            (Vec::new(), -1)
+        };
 
         let final_preedit = if preedit.is_empty() {
             self.raw_buffer.clone()
@@ -11663,7 +12405,8 @@ impl BuiltinEngine {
         };
         let cursor_pos = final_preedit.len() as i32;
 
-        let is_raw_passthrough = !self.raw_buffer.is_empty()
+        let is_raw_passthrough = !is_en_composing
+            && !self.raw_buffer.is_empty()
             && settings.input.url_email_completion
             && !crate::is_mixed_tech_sentence(&self.raw_buffer)
             && crate::is_active_url_email_or_ident(
@@ -11681,6 +12424,10 @@ impl BuiltinEngine {
                 is_full_shape: self.is_full_shape,
                 is_traditional: self.is_traditional,
                 is_ja_mode: self.is_ja_mode,
+                is_en_composing,
+                en_autocorrect_armed,
+                ja_clauses,
+                ja_active_clause,
                 chaifen_active: self.chaifen_on,
                 preedit: final_preedit,
                 raw_input: self.raw_buffer.clone(),

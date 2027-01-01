@@ -486,6 +486,113 @@ pub extern "C" fn xingyu_set_ephemeral_mode(handle: *mut XingYuHandle, enabled: 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn xingyu_set_mobile_en_composing(handle: *mut XingYuHandle, enabled: c_int) -> c_int {
+    ffi_int(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return 0;
+        };
+        let Ok(mut core) = arc.lock() else {
+            return 0;
+        };
+        if core.closed {
+            return 0;
+        }
+        core.set_mobile_en_composing(enabled != 0);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_ja_input_kana(
+    handle: *mut XingYuHandle,
+    kana_utf8: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        let kana = cstr_arg(kana_utf8);
+        let ok = core.ja_input_kana(kana);
+        let (rev, snap) = core.snapshot_atomic();
+        to_c_json(&ActionReply {
+            ok,
+            error: None,
+            revision: rev,
+            shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+            cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+            snapshot: snap,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_ja_toggle_dakuten(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        let ok = core.ja_toggle_dakuten();
+        let (rev, snap) = core.snapshot_atomic();
+        to_c_json(&ActionReply {
+            ok,
+            error: None,
+            revision: rev,
+            shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+            cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+            snapshot: snap,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_en_undo_autocorrect(handle: *mut XingYuHandle) -> *mut c_char {
+    #[derive(serde::Serialize)]
+    struct EnUndoReply {
+        ok: bool,
+        delete_chars: usize,
+        restored: String,
+        revision: u64,
+        snapshot: Option<xingyu_core::rime_engine::CompositionSnapshot>,
+    }
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        let res = core.en_undo_autocorrect();
+        let (rev, snap) = core.snapshot_atomic();
+        let (ok, delete_chars, restored) = match res {
+            Some((n, s)) => (true, n, s),
+            None => (false, 0, String::new()),
+        };
+        to_c_json(&EnUndoReply {
+            ok,
+            delete_chars,
+            restored,
+            revision: rev,
+            snapshot: snap,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn xingyu_get_state_revision(handle: *mut XingYuHandle) -> u64 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(arc) = lookup_handle(handle) else {

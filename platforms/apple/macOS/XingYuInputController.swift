@@ -411,6 +411,10 @@ final class XingYuInputController: IMKInputController {
                snap.modeBadge != "颜",
                !snap.rawInput.hasPrefix("/ywz") {
                 let textToCommit: String = {
+                    // JA07: Preserve active converted Bunsetsu clauses on blur/deactivate instead of dumping raw Romaji!
+                    if !snap.jaClauses.isEmpty {
+                        return snap.jaClauses.joined()
+                    }
                     if let first = snap.candidates.first,
                        first.kind == "ja_convert",
                        !first.text.isEmpty {
@@ -646,7 +650,8 @@ final class XingYuInputController: IMKInputController {
         let renderedRev = (AppDelegate.candidatePanel.presentedSnapshot != nil) ? AppDelegate.candidatePanel.presentedRevision : lastRevision
         let noCtrlAlt = (mask & ((1 << 2) | (1 << 3))) == 0
         if noCtrlAlt, let snap = renderedSnap, snap.isComposing {
-            if keycode == 0x20 { // Space / Shift+Space -> select rendered highlighted candidate at rendered revision
+            // JA01: In Japanese mode, route plain Space to Rust core so Bunsetsu clause entry/cycling works natively!
+            if keycode == 0x20 && !(snap.isJaMode && (mask & 1) == 0) { // Space / Shift+Space -> select rendered highlighted candidate at rendered revision
                 if !snap.candidates.isEmpty {
                     let hi = min(max(0, snap.highlightedIndex), snap.candidates.count - 1)
                     let res = AppDelegate.sharedEngine.selectCandidate(index: hi, revision: renderedRev)
@@ -1184,10 +1189,27 @@ final class XingYuInputController: IMKInputController {
             }
             if !inlineText.isEmpty {
                 wasComposing = true
-                let marked = NSAttributedString(
-                    string: inlineText,
-                    attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
-                )
+                let marked: NSAttributedString
+                if snap.isJaMode && !snap.jaClauses.isEmpty && snap.jaActiveClause >= 0 {
+                    let attr = NSMutableAttributedString()
+                    for (ci, seg) in snap.jaClauses.enumerated() {
+                        let isAct = (ci == snap.jaActiveClause)
+                        var segAttrs: [NSAttributedString.Key: Any] = [
+                            .underlineStyle: isAct ? NSUnderlineStyle.thick.rawValue : NSUnderlineStyle.single.rawValue,
+                            .markedClauseSegment: ci,
+                        ]
+                        if isAct {
+                            segAttrs[.underlineColor] = NSColor.controlAccentColor
+                        }
+                        attr.append(NSAttributedString(string: seg, attributes: segAttrs))
+                    }
+                    marked = attr
+                } else {
+                    marked = NSAttributedString(
+                        string: inlineText,
+                        attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
+                    )
+                }
                 client.setMarkedText(
                     marked,
                     selectionRange: NSRange(location: min(relIdx, utf16Len), length: 0),

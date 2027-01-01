@@ -40,6 +40,17 @@ All required copyright notices and license texts for distributed dependencies ar
 - **Upstream Source**: Open Chinese Convert (**OpenCC**) `STCharacters.txt` & `TWVariants.txt` and Taiwan phrase conventions — https://github.com/BYVoid/OpenCC
 - **License**: **Apache License 2.0** (see root `LICENSE` for full Apache-2.0 license text).
 
+## 2.1 Zero-Copy Japanese Morphological Language Pack (`shared/dicts/xingyu_ja.xyja`)
+- **Upstream Source**: Google **Mozc** OSS Japanese Dictionary (`dictionary00..09.txt`, `connection_single_column.txt`, `single_kanji.tsv`, `reading_correction.tsv`) — https://github.com/google/mozc
+- **License**: **BSD-3-Clause** (`Copyright 2010-2025, Google Inc.`)
+- **Modifications Made**: Filtered and compiled into a zero-copy read-only binary pack (`xingyu_ja.xyja`, 655k+ entries, quantized 2672×2672 POS morphological connection matrix, single-kanji readings, reading corrections, and Japanese contextual predictions) via `tools/build_xyja.py`.
+
+## 2.2 Zero-Copy Mobile English Language Pack (`shared/dicts/xingyu_en.xyen`)
+- **Upstream Sources**:
+  - **AOSP LatinIME** `en_US_wordlist.combined.gz` — https://android.googlesource.com/platform/packages/inputmethods/LatinIME (**Apache License 2.0**).
+  - **SymSpell** (`wolfgarbe/SymSpell`) `frequency_dictionary_en_82_765.txt` & `frequency_bigramdictionary_en_243_342.txt` — https://github.com/wolfgarbe/SymSpell (**MIT License**, Copyright (c) 2021 Wolf Garbe).
+- **Modifications Made**: Fused and compiled into a zero-copy read-only binary pack (`xingyu_en.xyen`, 120k English words, contraction/typo shortcuts, SymSpell 1-delete inverted index, and English bigrams/trigrams) via `tools/build_xyen.py`.
+
 ## 3. Optional Desktop Rime Runtime Integration (`core/xingyu-core/src/rime_engine.rs`)
 - **Upstream Project**: `librime` (Rime Input Method Engine) — https://github.com/rime/librime
 - **License**: **BSD-3-Clause**

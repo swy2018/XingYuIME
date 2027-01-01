@@ -91,6 +91,10 @@ pub enum CandidateSource {
     SpecialOverlay(String),
 }
 
+fn default_ja_active_clause() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositionSnapshot {
     pub schema_id: String,
@@ -102,6 +106,14 @@ pub struct CompositionSnapshot {
     pub is_full_shape: bool,
     pub is_traditional: bool,
     pub is_ja_mode: bool,
+    #[serde(default)]
+    pub is_en_composing: bool,
+    #[serde(default)]
+    pub en_autocorrect_armed: bool,
+    #[serde(default)]
+    pub ja_clauses: Vec<String>,
+    #[serde(default = "default_ja_active_clause")]
+    pub ja_active_clause: i32,
     #[serde(default)]
     pub chaifen_active: bool,
     pub preedit: String,
@@ -1220,6 +1232,10 @@ impl RimeEngine {
                     is_full_shape: false,
                     is_traditional: false,
                     is_ja_mode: false,
+                    is_en_composing: false,
+                    en_autocorrect_armed: false,
+                    ja_clauses: Vec::new(),
+                    ja_active_clause: -1,
                     chaifen_active: false,
                     preedit: String::new(),
                     raw_input: String::new(),
@@ -1297,6 +1313,10 @@ impl RimeEngine {
                     is_full_shape,
                     is_traditional,
                     is_ja_mode,
+                    is_en_composing: false,
+                    en_autocorrect_armed: false,
+                    ja_clauses: Vec::new(),
+                    ja_active_clause: -1,
                     chaifen_active: false,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
                     raw_input: "/ac".into(),
@@ -1497,6 +1517,10 @@ impl RimeEngine {
                     is_full_shape,
                     is_traditional,
                     is_ja_mode,
+                    is_en_composing: false,
+                    en_autocorrect_armed: false,
+                    ja_clauses: Vec::new(),
+                    ja_active_clause: -1,
                     chaifen_active: self.get_option("chaifen_switch"),
                     preedit: raw_code.clone(),
                     raw_input: raw_code.clone(),
@@ -1531,6 +1555,10 @@ impl RimeEngine {
                 is_full_shape,
                 is_traditional,
                 is_ja_mode,
+                is_en_composing: false,
+                en_autocorrect_armed: false,
+                ja_clauses: Vec::new(),
+                ja_active_clause: -1,
                 chaifen_active: self.get_option("chaifen_switch"),
                 preedit,
                 raw_input: raw_code,

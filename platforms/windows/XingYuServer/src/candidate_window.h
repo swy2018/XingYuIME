@@ -84,6 +84,8 @@ struct RenderState {
     bool chaifen_active = false;
     bool ai_loading = false;
     std::wstring ai_status;
+    std::vector<std::wstring> ja_clauses;
+    int ja_active_clause = -1;
     std::vector<CandidateView> candidates;
 };
 

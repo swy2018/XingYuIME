@@ -25,6 +25,10 @@ int xingyu_clear_composition(XingYuHandle* handle);
 
 int xingyu_set_wake_callback(XingYuHandle* handle, XingYuWakeCallback cb, void* userdata);
 int xingyu_set_ephemeral_mode(XingYuHandle* handle, int enabled);
+int xingyu_set_mobile_en_composing(XingYuHandle* handle, int enabled);
+char* xingyu_ja_input_kana(XingYuHandle* handle, const char* kana_utf8);
+char* xingyu_ja_toggle_dakuten(XingYuHandle* handle);
+char* xingyu_en_undo_autocorrect(XingYuHandle* handle);
 int xingyu_flush_user_freq(XingYuHandle* handle);
 char* xingyu_list_extra_dicts_json(XingYuHandle* handle);
 char* xingyu_install_extra_dict(XingYuHandle* handle, const char* dict_id);

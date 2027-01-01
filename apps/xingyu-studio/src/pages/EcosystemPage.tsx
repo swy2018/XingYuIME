@@ -35,25 +35,25 @@ function studioCreditLabel(): string {
 const PLATFORMS = [
   {
     name: "Windows 10 / 11",
-    stack: "x64 + x86 双架构 TSF · Direct2D 候选窗 · 离线整句/专业日语 F6–F10 · 纯本地存储 · SHA-256 自更新",
+    stack: "纯 Rust 自研内核 + x64/x86 双架构热更新 TSF · Direct2D 候选窗 · 离线神经整句 / 72.8 万词日语文节切分 & F6–F10 · SHA-256 自更新",
     status: "免费开源",
     ready: true,
   },
   {
     name: "Android 9 – 16",
-    stack: "arm64-v8a (16KB 页对齐) · 26键/九宫格 T9 · 联想词预测/空格移光标/单手模式 · 纯本地存储 · SHA-256 自更新",
+    stack: "纯 Rust arm64-v8a (16KB 页对齐) · 26键/九宫格 T9 · 原生 12 键日语フリック · 12 万词英语三栏纠错 · 动态热区 · SHA-256 自更新",
     status: "免费开源",
     ready: true,
   },
   {
     name: "iPhone & iPad",
-    stack: "iOS / iPadOS 16+ · 26键/九宫格 T9 · 联想预测/空格移光标 · 原生 iCloud 自动同步（免账号登录）",
+    stack: "iOS / iPadOS 16+ · 纯 Rust 离线内核 · 26键/九宫格 T9 · 12 键日语フリック · 英语三栏纠错 · 原生 iCloud 与四端 E2EE 同步",
     status: "App Store · $0.99",
     ready: true,
   },
   {
     name: "macOS 13+",
-    stack: "Universal2 (Apple Silicon + Intel) · InputMethodKit · 离线整句/专业日语 F6–F10 · 纯本地存储 · Apple 公证自更新",
+    stack: "Universal2 (Apple Silicon + Intel) · InputMethodKit · 离线神经整句 / 72.8 万词日语文节切分 & F6–F10 · Apple 公证自更新",
     status: "免费开源",
     ready: true,
   },
@@ -80,9 +80,9 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">五端生态与版本更新</h1>
+          <h1 className="page-title">四端生态与版本更新</h1>
           <p className="page-desc">
-            一套 Rust 核心贯通桌面与移动五端：Windows / macOS / Android 免费开源，iPhone / iPad 前往 App Store 买断下载，全端零广告零遥测。
+            纯 Rust 从零自研新一代 AI 多语言输入法，独立引擎路线贯通桌面与移动四端（简繁中 / 英 / 日全功能混输）：Windows / macOS / Android 免费开源，iPhone / iPad 前往 App Store 买断下载，全端零广告零遥测。
           </p>
         </div>
       </div>
@@ -154,7 +154,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Globe size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">五端统一架构</h2>
+            <h2 className="card-title">四端统一架构</h2>
           </div>
           <span className="badge badge-accent">共享 xingyu-core</span>
         </div>
@@ -216,7 +216,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
               许可协议与第三方署名
             </div>
             <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 6 }}>
-              {studioCreditLabel()} · Copyright © 2026 Wanyan Su。Windows / macOS / Android 与核心引擎以 Apache-2.0 协议永久免费开源，iOS / iPadOS 版在 App Store 以 $0.99 一次性买断分发；全端严格保留万象词库（CC-BY-4.0）及全部第三方许可声明。
+              {studioCreditLabel()} · Copyright © 2026 Wanyan Su。纯 Rust 从零自研跨平台引擎，Windows / macOS / Android 与核心源码以 Apache-2.0 协议永久免费开源，iOS / iPadOS 版在 App Store 以 $0.99 一次性买断分发；全端完整保留全部开源词库与第三方许可声明（详见 THIRD_PARTY_NOTICES.md）。
             </p>
           </div>
         </div>

@@ -43,7 +43,7 @@ interface AppearancePageProps {
 }
 
 const FONT_OPTIONS = [
-  { value: "system", label: "系统默认字体（推荐 · 五端自适应）" },
+  { value: "system", label: "系统默认字体（推荐 · 四端自适应）" },
   { value: "Microsoft YaHei UI", label: "微软雅黑 UI (Windows)" },
   { value: "DengXian", label: "等线 DengXian" },
   { value: "Noto Sans SC", label: "思源黑体 Noto Sans SC" },

@@ -496,7 +496,7 @@ pub fn normalize_bigram_key(k: &str) -> Option<String> {
     let mut parts = k.split('\t');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(lang), Some(prev), Some(next), None)
-            if (lang == "cn" || lang == "ja")
+            if (lang == "cn" || lang == "ja" || lang == "en")
                 && !prev.is_empty()
                 && !next.is_empty()
                 && prev.len() <= MAX_LEARNABLE_WORD_BYTES

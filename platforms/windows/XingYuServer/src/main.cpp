@@ -584,6 +584,12 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
     if (auto* v = snap->Get("highlighted_index")) st.highlighted_index = static_cast<int>(v->AsNumber(0));
     if (auto* v = snap->Get("ai_loading")) st.ai_loading = v->AsBool(false);
     if (auto* v = snap->Get("ai_status")) st.ai_status = Utf8ToWide(v->AsString());
+    if (auto* v = snap->Get("ja_active_clause")) st.ja_active_clause = static_cast<int>(v->AsNumber(-1));
+    if (auto* arr_val = snap->Get("ja_clauses"); arr_val && arr_val->IsArray()) {
+        for (const auto& c : std::get<JsonArray>(arr_val->data)) {
+            st.ja_clauses.push_back(Utf8ToWide(c.AsString()));
+        }
+    }
 
     if (auto* arr_val = snap->Get("candidates"); arr_val && arr_val->IsArray()) {
         const auto& arr = std::get<JsonArray>(arr_val->data);

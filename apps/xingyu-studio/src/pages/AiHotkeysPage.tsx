@@ -67,7 +67,7 @@ export const AiHotkeysPage: React.FC<AiHotkeysPageProps> = ({
           <div>
             <h2 className="card-title">中英日 AI 混输网关</h2>
             <p className="card-subtitle">
-              推荐连接到自托管 NAS、本机 Ollama 或 OpenAI 兼容推理服务（例如 http://127.0.0.1:18790/v1/convert），五端共用。
+              推荐连接到自托管 NAS、本机 Ollama 或 OpenAI 兼容推理服务（例如 http://127.0.0.1:18790/v1/convert），四端共用。
             </p>
           </div>
           {report && (

@@ -15,7 +15,9 @@ use crate::{
     xingyu_get_snapshot_json, xingyu_import_custom_dict, xingyu_import_personal_backup_json,
     xingyu_install_extra_dict, xingyu_list_extra_dicts_json, xingyu_open, xingyu_process_key_ex,
     xingyu_reload_settings, xingyu_remove_extra_dict, xingyu_select_candidate_rev,
-    xingyu_set_ephemeral_mode, xingyu_shift_tap, xingyu_sync_now, xingyu_test_e2ee_webdav,
+    xingyu_en_undo_autocorrect, xingyu_ja_input_kana, xingyu_ja_toggle_dakuten,
+    xingyu_set_ephemeral_mode, xingyu_set_mobile_en_composing, xingyu_shift_tap, xingyu_sync_now,
+    xingyu_test_e2ee_webdav,
     xingyu_toggle_mode, xingyu_trigger_ai, xingyu_update_settings_json,
 };
 use jni::JNIEnv;
@@ -77,6 +79,12 @@ fn try_jstr_to_cstring(env: &mut JNIEnv, s: JString) -> Result<CString, ()> {
 }
 
 fn cptr_to_jstring(env: &mut JNIEnv, ptr: *mut c_char) -> jstring {
+    if env.exception_check().unwrap_or(true) {
+        if !ptr.is_null() {
+            xingyu_free_string(ptr);
+        }
+        return std::ptr::null_mut();
+    }
     if ptr.is_null() {
         return env
             .new_string("{}")
@@ -575,6 +583,51 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_clearLearnedData(
     handle: jlong,
 ) -> jstring {
     let ptr = xingyu_clear_learned_data(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_setMobileEnComposing(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    enabled: jboolean,
+) -> jint {
+    xingyu_set_mobile_en_composing(handle as *mut XingYuHandle, if enabled != 0 { 1 } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_jaInputKana(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    kana: JString,
+) -> jstring {
+    // JNI01: Use exception-safe try_jstr_to_cstring so pending JNI exceptions never abort ART inside NewStringUTF!
+    let Ok(k) = try_jstr_to_cstring(&mut env, kana) else {
+        return std::ptr::null_mut();
+    };
+    let ptr = xingyu_ja_input_kana(handle as *mut XingYuHandle, k.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_jaToggleDakuten(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = xingyu_ja_toggle_dakuten(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_enUndoAutocorrect(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = xingyu_en_undo_autocorrect(handle as *mut XingYuHandle);
     cptr_to_jstring(&mut env, ptr)
 }
 

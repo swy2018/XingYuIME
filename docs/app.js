@@ -1,4 +1,4 @@
-/* 星语输入法 · XingYu IME — Starlight Porcelain Interactive Script
+/* 星语输入法 · XingYu IME — Next-Gen Pure-Rust Multilingual AI Interactive Script
    Copyright (c) 2026 Wanyan Su · Apache-2.0 */
 
 const REPO = 'swy2018/XingYuIME';
@@ -17,7 +17,7 @@ const THEME_LABEL = {
   auto: ['自动', 'Auto', '自動'],
 };
 
-/* Verified zero-3-gram-leakage paired benchmarks (100% offline, n=9,350 & n=265) */
+/* Verified Zero-Leakage Paired Benchmarks across CN, JP, EN, & Local Self-Evolution (100% Offline) */
 const BENCH_DATASETS = {
   desktop: {
     kpis: [
@@ -58,24 +58,74 @@ const BENCH_DATASETS = {
       {
         lbl: ['整句首选 Top-1（移动同源）', 'Sentence Top-1 (Mobile)', '文変換 Top-1（モバイル）'],
         val: '64.53%',
-        sub: ['基线 36.98% · <strong>+27.55%</strong>（Top-9 71.70%）', 'Baseline 36.98% · <strong>+27.55%</strong> (Top-9 71.70%)', '基準 36.98% · <strong>+27.55%</strong>（Top-9 71.70%）'],
+        sub: ['系统原生 36.98% · <strong>+27.55%</strong>（Top-9 71.70%）', 'Native 36.98% · <strong>+27.55%</strong> (Top-9 71.70%)', '標準 36.98% · <strong>+27.55%</strong>（Top-9 71.70%）'],
       },
       {
         lbl: ['逐字准确率 CharAcc', 'Character Accuracy', '文字単位精度'],
         val: '78.51%',
-        sub: ['基线 56.43% · <strong>+22.08%</strong>', 'Baseline 56.43% · <strong>+22.08%</strong>', '基準 56.43% · <strong>+22.08%</strong>'],
+        sub: ['系统原生 56.43% · <strong>+22.08%</strong>', 'Native 56.43% · <strong>+22.08%</strong>', '標準 56.43% · <strong>+22.08%</strong>'],
       },
       {
         lbl: ['单方独胜比（Only-Wins）', 'Head-to-Head Wins', '単独勝利比'],
         val: '7.08×',
-        sub: ['星语独胜 <strong>85</strong> vs 基线 12', 'XingYu <strong>85</strong> vs Baseline 12', '星語 <strong>85</strong> vs 基準 12'],
+        sub: ['星语独胜 <strong>85</strong> vs 原生 12', 'XingYu <strong>85</strong> vs Native 12', '星語 <strong>85</strong> vs 標準 12'],
       },
     ],
     expandable: false,
     rows: [
       { name: ['移动同源整句 Top-1', 'Mobile Paired Top-1', 'モバイル同源 Top-1'], n: 'n = 265', xy: 64.53, base: 36.98, delta: '+27.55%', pos: true, cacc: 'Top-9: 71.70%' },
-      { name: ['移动同源逐字准确率', 'Mobile Character Accuracy', 'モバイル文字精度'], n: 'n = 265', xy: 78.51, base: 56.43, delta: '+22.08%', pos: true, cacc: '100% 离线引擎' },
-      { name: ['双端独胜胜率占比', 'Head-to-Head Win Share', '単独勝利シェア'], n: '85 : 12', xy: 87.63, base: 12.37, delta: '7.08×', pos: true, cacc: '系统级单行交互' },
+      { name: ['移动同源逐字准确率', 'Mobile Character Accuracy', 'モバイル文字精度'], n: 'n = 265', xy: 78.51, base: 56.43, delta: '+22.08%', pos: true, cacc: '100% 纯离线内核' },
+      { name: ['双端独胜胜率占比', 'Head-to-Head Win Share', '単独勝利シェア'], n: '85 : 12', xy: 87.63, base: 12.37, delta: '7.08×', pos: true, cacc: '动态 26 键热区' },
+    ],
+  },
+  ja: {
+    kpis: [
+      {
+        lbl: ['金标整句 Top-1（VS 系统原生）', 'Gold Sentence Top-1 (VS Native)', '評価集文変換 Top-1（VS 標準）'],
+        val: '75.3%',
+        sub: ['系统原生 66.9% · <strong>+8.4%</strong>（Top-3 87.4%）', 'Native 66.9% · <strong>+8.4%</strong> (Top-3 87.4%)', '標準 66.9% · <strong>+8.4%</strong>（Top-3 87.4%）'],
+      },
+      {
+        lbl: ['日常 / 敬语 / 地名 Top-1', 'Everyday &amp; Keigo Top-1', '日常・敬語・地名 Top-1'],
+        val: '87.5%',
+        sub: ['系统原生 75.0% · <strong>+12.5%</strong>（Top-5 96.6%）', 'Native 75.0% · <strong>+12.5%</strong> (Top-5 96.6%)', '標準 75.0% · <strong>+12.5%</strong>（Top-5 96.6%）'],
+      },
+      {
+        lbl: ['整句解码延迟 p50', 'Median Conversion Latency', '変換レイテンシ p50'],
+        val: '0.11 ms',
+        sub: ['系统原生 3.03 ms · <strong>27.5× 提速</strong>', 'Native 3.03 ms · <strong>27.5× Faster</strong>', '標準 3.03 ms · <strong>27.5× 高速</strong>'],
+      },
+    ],
+    expandable: false,
+    rows: [
+      { name: ['标准形态学金标全句 Top-1', 'Morphological Gold Top-1', '標準評価集 全文 Top-1'], n: 'n = 523', xy: 75.3, base: 66.9, delta: '+8.4%', pos: true, cacc: 'Top-3: 87.4%' },
+      { name: ['日常 / 敬语 / 片假名 / 车站 Top-1', 'Everyday / Keigo / Katakana', '日常・敬語・駅名 Top-1'], n: 'n = 88', xy: 87.5, base: 75.0, delta: '+12.5%', pos: true, cacc: 'Top-5: 96.6%' },
+      { name: ['72.8 万词零拷贝速度优势', 'Sub-ms Conversion Speedup', '72.8万語 ゼロコピー応答'], n: 'p50 / p95', xy: 96.4, base: 3.6, delta: '27.5×', pos: true, cacc: '0.11 ms vs 3.03 ms' },
+    ],
+  },
+  en: {
+    kpis: [
+      {
+        lbl: ['真实触屏错拼纠错（VS 系统原生）', 'Real Mobile Typo Fix (VS Native)', 'モバイル誤打補正（VS 標準）'],
+        val: '99.2%',
+        sub: ['系统原生 96.1% · <strong>+3.1%</strong>（127 / 128）', 'Native 96.1% · <strong>+3.1%</strong> (127 / 128)', '標準 96.1% · <strong>+3.1%</strong>（127 / 128）'],
+      },
+      {
+        lbl: ['缩略词与规范大小写', 'Contractions &amp; Casing', '短縮形・大文字補正'],
+        val: '100.0%',
+        sub: ['系统原生 87.2% · <strong>+12.8%</strong>（39 / 39）', 'Native 87.2% · <strong>+12.8%</strong> (39 / 39)', '標準 87.2% · <strong>+12.8%</strong>（39 / 39）'],
+      },
+      {
+        lbl: ['纠错延迟 p50 &amp; 零误改率', 'Median Latency &amp; Zero FP', '補正遅延＆誤補正ゼロ率'],
+        val: '0.30 ms',
+        sub: ['比原生快 <strong>6.8×</strong> · 122 有效词 <strong>100% 零误改</strong>', '<strong>6.8×</strong> faster · <strong>100%</strong> zero false positives', '<strong>6.8×</strong> 高速 · 122語 <strong>誤補正 0%</strong>'],
+      },
+    ],
+    expandable: false,
+    rows: [
+      { name: ['真实手滑 / 漏字 / 邻键错拼纠错', 'Real Mobile Typo Autocorrect', '実打鍵タイプミス補正'], n: 'n = 128', xy: 99.2, base: 96.1, delta: '+3.1%', pos: true, cacc: '127/128 vs 123/128' },
+      { name: ['缩略词自动补全与大小写 (dont→don\'t)', 'Contractions & Proper Casing', '短縮形・大文字自動補正'], n: 'n = 39', xy: 100.0, base: 87.2, delta: '+12.8%', pos: true, cacc: '39/39 vs 34/39' },
+      { name: ['有效常用词与技术品牌零误改', 'Zero False-Positive Valid Words', '有効語・技術ブランド保護'], n: 'n = 122', xy: 100.0, base: 97.5, delta: '0 误改', pos: true, cacc: '语境次词 Top-3: 100%' },
     ],
   },
   evo: {
@@ -93,14 +143,14 @@ const BENCH_DATASETS = {
       {
         lbl: ['离线核心基础内存占用', 'Offline Core Base RSS', 'オフライン基本メモリ'],
         val: '4.91 MB',
-        sub: ['密码 / API Key / 链接 <strong>0 泄露</strong>', 'Secrets / Keys / URLs <strong>0 Leaks</strong>', '機密・キー・URL <strong>漏洩 0 件</strong>'],
+        sub: ['密码 / OTP / API Key <strong>0 泄露</strong>', 'Secrets / OTP / Keys <strong>0 Leaks</strong>', '機密・OTP・キー <strong>漏洩 0 件</strong>'],
       },
     ],
     expandable: false,
     rows: [
       { name: ['OOV 新短语学习后 Top-1', 'OOV Recall (After vs Before)', 'OOV 新語記憶（学習前後）'], n: '20 / 20', xy: 100.0, base: 70.0, delta: '+30.0%', pos: true, cacc: '100% 本地闭环' },
       { name: ['退格重打纠错命中率', 'Retype Correction Hit Rate', '修正再変換ヒット率'], n: '8 / 10', xy: 80.0, base: 0.0, delta: '+80.0%', pos: true, cacc: '支持单条遗忘' },
-      { name: ['敏感凭据与 PII 拦截率', 'PII & Credential Block Rate', '機密文字列ブロック率'], n: '0 Leaks', xy: 100.0, base: 0.0, delta: '0 泄露', pos: true, cacc: '纯中文隐私清洗' },
+      { name: ['敏感凭据、OTP 与 PII 拦截率', 'PII, OTP & Credential Block Rate', '機密文字列ブロック率'], n: '0 Leaks', xy: 100.0, base: 0.0, delta: '0 泄露', pos: true, cacc: '只读上下文不学习' },
     ],
   },
 };
@@ -121,19 +171,50 @@ const SKINS = [
   { id: 'high_contrast', name: ['高对比护眼', 'High Contrast', 'ハイコントラスト'], tagline: ['WCAG AAA 级反差', 'WCAG AAA contrast', 'WCAG AAA 準拠'], bg: '#000000', border: '#FFFFFF', text: '#FFFFFF', label: '#E2E8F0', hBg: '#FDE047', hText: '#000000', accent: '#FDE047', radius: 6, style: 'pill', dark: true },
 ];
 
-/* 100% Universal Everyday Typing Scenarios */
+/* 100% Universal Everyday Multilingual Scenarios */
 const SCENARIOS = {
   quanpin: {
     mode: '全',
     editor: ['下班以后，', 'After work today, ', '仕事が終わったら、'],
     inline: 'jintianxwuqukandianying',
     preedit: "jin'tian'x'wu'qu'kan'dian'ying",
-    fullpy: '[全拼整句 · INT8 重排]',
+    fullpy: '[全拼整句 · INT8 神经重排]',
     cands: [{ text: '今天下午去看电影', comment: '' }, { text: '今天下午去看', comment: '' }, { text: '今天下午', comment: '' }, { text: '今天', comment: '' }, { text: '今', comment: '' }],
     hint: [
-      '全拼默认开箱即用，支持超级简拼与长短句神经重排，无需翻页即可首选直出。',
-      'Out-of-the-box Quanpin combines shorthand matching with INT8 neural reranking for accurate full-sentence output.',
-      '標準全拼は略語と INT8 ニューラル再順位を統合し、長文も先頭候補から一発変換します。',
+      '全拼默认开箱即用，44 万+ 词库叠加 11.17 MB 纯 Rust INT8 双向神经重排，长短句首选直出。',
+      'Out-of-the-box Quanpin unites 440k+ entries with our 11.17 MB pure-Rust INT8 bidirectional neural reranker.',
+      '標準全拼は 44 万語辞書と 11.17 MB 純 Rust INT8 神経再順位を統合し、長文も先頭候補から一発変換します。',
+    ],
+  },
+  japanese: {
+    mode: '日',
+    kind: 'ja_bunsetsu',
+    editor: ['朝の挨拶：', 'Morning note: ', '朝のメモ：'],
+    inline: 'kyouhaiitenkidesune',
+    clauses: ['今日は', 'いい天気ですね'],
+    activeClause: 0,
+    preedit: '今日は | いい天気ですね',
+    fullpy: '[文節 1/2 · Shift+←/→ 伸縮 · F6–F10]',
+    cands: [{ text: '今日は', comment: '文節 1' }, { text: 'きょうは', comment: 'F6 ひら' }, { text: 'キョウハ', comment: 'F7 カタ' }, { text: 'kyouha', comment: 'F10 半英' }],
+    mobCands: [{ text: '今日はいい天気ですね' }, { text: '今日はいい天気' }, { text: 'きょうはいい天気' }],
+    hint: [
+      '72.8 万词形态学 + 2672×2672 品词矩阵：桌面端按空格进入文节切分（Shift+←/→ 伸缩、F6–F10 转假名/罗马字）；移动端切换到「移动键盘」即可预览原生 12 键フリック！',
+      '728k morphological entries + 2672×2672 POS matrix: Space enters Desktop Bunsetsu resizing (Shift+Left/Right, F6–F10); toggle Mobile Keyboard above to preview authentic 12-Key Kana Flick!',
+      '72.8 万語形態素＋品詞連接行列。PC では文節変換・Shift+←/→ 伸縮・F6〜F10、上部の「モバイル」切替で本格 12キー・フリック入力をプレビューできます。',
+    ],
+  },
+  english: {
+    mode: 'EN',
+    kind: 'en_3slot',
+    editor: ['Project update: ', 'Project update: ', 'プロジェクト連絡：'],
+    inline: 'tommorow',
+    preedit: 'tommorow',
+    fullpy: '[移动端 12 万词三栏纠错 · 99.2% · 桌面保持直通]',
+    cands: [{ text: '"tommorow"', comment: '原文' }, { text: 'tomorrow', comment: '智能纠错' }, { text: "tomorrow's", comment: '补全' }],
+    hint: [
+      '专为 Android / iOS 打造的 12 万词三栏英语引擎（桌面英文维持纯直通）：QWERTY 物理距离加权纠错 99.2%、缩略词 100%、空格纠错后按退格立刻还原原文。',
+      '120k Mobile English engine on Android & iOS (desktop stays pure passthrough): 99.2% QWERTY-proximity autocorrect, 100% contractions, instant Backspace undo, and idle context prediction.',
+      'Android / iOS 専用の 12 万語英語 3 枠エンジン（PC 英数は完全スルー）：QWERTY 近接補正 99.2%、短縮形 100%、スペース確定直後のバックスペース即戻しに対応。',
     ],
   },
   shuangpin: {
@@ -162,30 +243,17 @@ const SCENARIOS = {
       'メインキーとテンキーの数字・記号がそのままメール/URL 補完へ連動し、学習辞書へは一切保存されません。',
     ],
   },
-  partial: {
-    mode: '词',
-    editor: ['会议纪要定稿于', 'Meeting notes finalized for ', '議事録の確定日：'],
-    inline: 'mingtian',
-    preedit: "ming'tian",
-    fullpy: '[桌面端 [ / ] 以词定字]',
-    cands: [{ text: '明天', comment: '[ 明 / ] 天' }, { text: '名片', comment: '' }, { text: '鸣笛', comment: '' }, { text: '命途', comment: '' }, { text: '明', comment: '' }],
-    hint: [
-      '桌面端按 [ 选词首字、按 ] 选词尾字，轻松输入生僻单字；移动端则以系统级单行交互呈现干净候选条。',
-      'On desktop, press [ for the first character or ] for the last character of a word; mobile keeps a clean single-row candidate strip.',
-      'デスクトップでは [ / ] で語頭・語尾の単字確定が可能。モバイルはすっきりした単行候補バーを維持します。',
-    ],
-  },
   special: {
     mode: '特',
-    editor: ['数词与拆字示例：', 'Numerals & radicals: ', '漢数字と部首逆引き：'],
+    editor: ['正体与拆字示例：', 'Traditional & radicals: ', '台湾正体・部首逆引き：'],
     inline: 'Uhuohuo',
     preedit: "Uhuo'huo",
-    fullpy: '[Shift+U 拆字 / Ctrl+Shift+R 人名]',
-    cands: [{ text: '炎', comment: '火·火' }, { text: '焱', comment: '火·火·火' }, { text: '一百二十五', comment: '中文数词' }, { text: '张伟', comment: '人名模式' }, { text: '陈明', comment: '人名模式' }],
+    fullpy: '[Ctrl+Shift+F 台湾正体 / Shift+U 拆字]',
+    cands: [{ text: '炎', comment: '火·火' }, { text: '焱', comment: '火·火·火' }, { text: '軟體工程', comment: '台湾正体' }, { text: '张伟', comment: '人名模式' }, { text: '一百二十五', comment: '中文数词' }],
     hint: [
-      'Shift+U 偏旁拆字反查生僻字，Ctrl+Shift+R 开启中文人名模式，并完整支持中文数词与量词精准直出。',
-      'Shift+U looks up rare Hanzi by components, Ctrl+Shift+R enters Chinese Name Mode, plus crisp numeral & quantifier decoding.',
-      'Shift+U の部首逆引き、Ctrl+Shift+R の人名モード、正確な漢数字変換を標準搭載。',
+      'Ctrl+Shift+F 一键切换台湾正体，Shift+U 偏旁拆字反查生僻字，Ctrl+Shift+R 开启人名模式，并完整支持中文数词与量词精准直出。',
+      'Ctrl+Shift+F switches to Taiwan Traditional, Shift+U looks up Hanzi by components, Ctrl+Shift+R enters Name Mode, plus crisp numeral decoding.',
+      'Ctrl+Shift+F の台湾正体、Shift+U の部首逆引き、Ctrl+Shift+R の人名モード、正確な漢数字変換を標準搭載。',
     ],
   },
   ai: {
@@ -201,22 +269,8 @@ const SCENARIOS = {
       '初期オフ。Tab / AI キー押下時のみ PII 除去付きで自ホスト・OpenAI 互換・Ollama へ接続します。',
     ],
   },
-  japanese: {
-    mode: '日',
-    editor: ['出張予定：', 'Travel note: ', '出張予定：'],
-    inline: 'tokyoshinkansen',
-    preedit: 'tokyoshinkansen',
-    fullpy: '[とうきょうしんかんせん · F6–F10]',
-    cands: [{ text: '東京新幹線', comment: '複合変換' }, { text: 'とうきょうしんかんせん', comment: 'F6 ひら' }, { text: 'トウキョウシンカンセン', comment: 'F7 カタ' }, { text: '軟體工程', comment: '台湾正体' }],
-    hint: [
-      'Ctrl+Shift+J 进入专业日语模式，支持复合罗马音分词、小假名与 F6–F10 全半角转换；Ctrl+Shift+F 一键切换台湾正体。',
-      'Ctrl+Shift+J enables Pro Japanese with compound Romaji segmentation and F6–F10 script conversion; Ctrl+Shift+F switches to Taiwan Traditional.',
-      'Ctrl+Shift+J で複合ローマ字・F6〜F10 対応の日本語モード、Ctrl+Shift+F で台湾正体へ即時切替。',
-    ],
-  },
 };
 
-/* Exact 23 built-in commercial-safe open-source dictionaries from core/xingyu-core/src/extra_dicts.rs */
 const EXTRA_DICTS = [
   ['化学词库', 'huaxue', 'CC-BY-4.0'],
   ['医学词库', 'yixue', 'CC-BY-4.0'],
@@ -245,33 +299,30 @@ const EXTRA_DICTS = [
 
 const WORKFLOWS = {
   common: {
-    img: 'studio-common',
-    chrome: ['星语设置中心 · 输入方案与快捷键', 'XingYu Studio — Input Schemes', 'XingYu Studio — 入力方式'],
-    title: ['全拼与八大双拼一键热切，全端自由改键', 'Quanpin & 8 Shuangpin schemes with custom hotkeys', '全拼・8種双拼の即時切替と自由なショートカット'],
+    chrome: ['星语设置中心 · 多语言方案与快捷键', 'XingYu Studio — Multilingual & Hotkeys', 'XingYu Studio — 多言語・ショートカット'],
+    title: ['中/繁/英/日全功能一键热切，全端自由改键', 'Full CN/TW/EN/JP switching with custom hotkeys', '中・繁・英・日の即時切替と自由なショートカット'],
     desc: [
-      '默认全拼开箱即用，内置全部 8 套主流双拼与 11 组模糊音容错；Windows 与 macOS 均支持自由定制快捷键，全屏应用与终端自动智能兼容。',
-      'Out-of-the-box Quanpin plus 8 built-in Shuangpin layouts, 11 fuzzy Pinyin pairs, fully customizable desktop hotkeys, and smart fullscreen/terminal handling.',
-      '標準全拼に加え 8 種の双拼配列と 11 組のあいまい音を内蔵。Windows / macOS 両対応のカスタムショートカットを備えます。',
+      '一套纯 Rust 核心原生统一全拼、8 套主流双拼、台湾正体与 72.8 万词形态学日语（桌面文节切分 + 移动 12 键フリック）；Windows 与 macOS 均支持自由定制快捷键，升级后免重启生效。',
+      'One pure-Rust core unifies Quanpin, 8 Shuangpin schemes, Taiwan Traditional, and 728k morphological Japanese (Desktop Bunsetsu + Mobile 12-key Flick) with customizable hotkeys and hot-swap upgrades.',
+      '純 Rust コアで全拼・8種双拼・台湾正体・72.8万語日本語（PC 文節＋モバイル 12キーフリック）を統一。カスタムショートカットと再起動不要ホット更新に対応。',
     ],
-    spec1: ['全拼简拼 · 8 套主流双拼 · 小键盘数字与网址邮箱直通', 'Quanpin shorthand · 8 Shuangpin schemes · numpad URL/email completion', '全拼略語・8種双拼・テンキーでのメール/URL 補完'],
-    spec2: ['Windows 永久 Shim 热更新，覆盖升级后旧窗口免重启生效', 'Windows hot-swap Shim upgrades running apps without restart', 'Windows 常駐 Shim により起動中アプリの再起動なしで更新反映'],
-    spec3: ['科技品牌大小写规范、中文数词量词与终端默认英文切回', 'Tech brand casing, Chinese numerals & terminal auto-English', '技術ブランド補正・漢数字・ターミナル自動英数'],
+    spec1: ['全拼 / 8 套双拼 · 72.8 万词日语（文节 & 12 键フリック）· 12 万词移动英语三栏', 'Quanpin / 8 SP · 728k JP (Bunsetsu & Flick) · 120k Mobile EN', '全拼・8種双拼・72.8万語日本語・12万語モバイル英語'],
+    spec2: ['Windows 永久 Shim 免重启热更新 · macOS Universal2 双态模板图标', 'Windows hot-swap Shim · macOS Universal2 dual-state icons', 'Windows 再起動不要更新・macOS 公証 Universal2'],
+    spec3: ['桌面英文纯直通兼容终端与 IDE，移动端智能三栏纠错与退格撤回', 'Pure passthrough EN on desktop for coding; 3-slot autocorrect on mobile', 'PC 英数はコーディング向け完全スルー・モバイルは 3 枠補正'],
   },
   appearance: {
-    img: 'studio-appearance',
     chrome: ['星语设置中心 · 外观与悬浮栏', 'XingYu Studio — Appearance & Floating Bar', 'XingYu Studio — 外観とテーマ'],
     title: ['13 套内置主题与 1:1 实时预览', '13 built-in themes with 1:1 live preview', '13 種の内蔵テーマと 1:1 リアルタイムプレビュー'],
     desc: [
-      '覆盖青瓷浅蓝、雾霭纯白、宣纸朱印、星夜深蓝与 WCAG AAA 高对比共 13 套主题，支持微调圆角、字重、间距并 1:1 实时同步至原生候选窗。',
-      'Thirteen light, dark, paper, and WCAG AAA high-contrast skins with live tuning of radius, typography, and spacing synced 1:1 to native candidate windows.',
-      '青磁ブルー・純白・和紙・星夜ダーク・WCAG AAA 高コントラストまで 13 種を内蔵。微調整が即座に候補窓へ反映されます。',
+      '覆盖青瓷浅蓝、雾霭纯白、宣纸朱印、星夜深蓝与 WCAG AAA 高对比共 13 套主题，支持微调圆角、字重、间距并 1:1 实时同步至原生候选窗与文节高亮样式。',
+      'Thirteen light, dark, paper, and WCAG AAA high-contrast skins with live tuning of radius, typography, and spacing synced 1:1 to native candidate windows and Bunsetsu underlines.',
+      '青磁ブルー・純白・和紙・星夜ダーク・WCAG AAA 高コントラストまで 13 種を内蔵。微調整が即座に候補窓と文節ハイライトへ反映されます。',
     ],
-    spec1: ['支持跟随系统深浅色自动切换与保存个人自定义配色', 'Follows OS Light/Dark appearance · Save custom skin presets', 'OS 外観連動・カスタム配色保存'],
+    spec1: ['跟随系统深浅色自动切换 · 保存个人自定义配色方案', 'Follows OS Light/Dark appearance · Save custom skin presets', 'OS 外観連動・カスタム配色保存'],
     spec2: ['悬停候选词一键置顶、隐去或恢复默认排序', 'Hover any candidate to pin, hide, or reset ordering', '候補ホバーで固定・非表示・初期化'],
     spec3: ['全屏专注与游戏场景自动隐藏悬浮状态条，零打扰', 'Auto-hides floating status bar in fullscreen apps', '全画面アプリ時はフローティングバーを自動非表示'],
   },
   dict: {
-    img: 'studio-dict',
     chrome: ['星语设置中心 · 词库、自进化与 E2EE 同步', 'XingYu Studio — Dicts, Evolution & E2EE', 'XingYu Studio — 辞書・自己進化・E2EE'],
     title: ['23 套开源专业词库、本地自进化与 E2EE 同步', '23 open-source dicts, self-evolution & E2EE sync', '23 種の専門辞書・自己進化・E2EE 同期'],
     desc: [
@@ -280,11 +331,10 @@ const WORKFLOWS = {
       '23 種の専門辞書を任意導入でき、全 4 端末でローカル辞書取込に対応。自己進化の個別忘却や登録不要 E2EE 同期も一画面で完結。',
     ],
     spec1: ['23 套开源词库（CC-BY-4.0 / Unlicense / MIT）+ .dict.yaml / .txt / .tsv 导入', '23 open-source dicts + local .dict.yaml / .txt / .tsv import', '23 種の専門辞書＋ローカル辞書インポート'],
-    spec2: ['本地自我进化纯中文脱敏清洗，随时单条遗忘或一键清空', 'On-device self-evolution with pure-CJK PII filter, forgettable & clearable', 'ローカル自己進化は機密除外済・個別忘却＆全消去対応'],
+    spec2: ['本地自我进化隔离只读上下文与敏感词，随时单条遗忘或一键清空', 'Local self-evolution isolates read-only context & secrets, forgettable anytime', 'ローカル自己進化は機密＆読取文脈除外済・個別忘却対応'],
     spec3: ['零账号四端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 4 端末 E2EE 同期（初期オフ・手動実行）'],
   },
   ai: {
-    img: 'studio-ai',
     chrome: ['星语设置中心 · 按需私有 AI 混输', 'XingYu Studio — Opt-in Private AI', 'XingYu Studio — プライベート AI'],
     title: ['按需私有 AI 混输，离机前自动脱敏', 'Opt-in private AI with pre-dispatch PII scrubbing', 'オンデマンド AI と送信前ローカル PII 除去'],
     desc: [
@@ -294,19 +344,68 @@ const WORKFLOWS = {
     ],
     spec1: ['兼容 OpenAI 协议、本地 Ollama 与自托管推理服务', 'Supports OpenAI-compatible APIs, local Ollama, and custom gateways', 'OpenAI 互換・ローカル Ollama・自ホスト API に対応'],
     spec2: ['AI API 密钥严格仅留本机，永不写入同步密文或备份文件', 'AI API keys stay strictly on-device and never enter sync vaults', 'AI キーは端末内限定・同期やバックアップから完全除外'],
-    spec3: ['内置本地缓存与亚毫秒离线引擎兜底，断网依旧流畅', 'Local LRU cache + sub-ms offline fallback keep typing instant offline', 'ローカルキャッシュ＋オフラインエンジンで断線時も快適'],
+    spec3: ['内置本地缓存与亚毫秒纯 Rust 离线引擎兜底，断网依旧流畅', 'Local LRU cache + sub-ms pure-Rust offline fallback keep typing instant', 'ローカルキャッシュ＋純 Rust オフライン代替で断線時も快適'],
+  },
+};
+
+const WORKFLOW_PANELS = {
+  common: {
+    nav: 0,
+    head: ['多语言方案与快捷键', 'Multilingual & Hotkeys', '多言語・ショートカット'],
+    badge: ['纯 Rust 自研内核', 'Pure-Rust Core', '純 Rust コア'],
+    rows: [
+      { t: ['中文方案（简中 / 台湾正体）', 'Chinese (SC / Taiwan Trad)', '中国語（簡体・台湾正体）'], s: ['全拼默认开箱即用，内置 8 套主流双拼与 11 组模糊音', 'Quanpin + 8 built-in Shuangpin schemes + 11 fuzzy pairs', '全拼＋8種の双拼＋11組あいまい音を内蔵'], chip: ['全拼 / 8 双拼', 'Quanpin / 8 SP', '全拼 / 8双拼'] },
+      { t: ['全功能日语（72.8 万词形态学）', 'Full Japanese (728k Morph)', 'フル日本語（72.8万語）'], s: ['桌面文节切分 & Shift+←/→ 伸缩 · 移动原生 12 键フリック', 'Desktop Bunsetsu & F6–F10 · Mobile 12-Key Kana Flick', 'PC 文節伸縮＆F6〜F10・モバイル 12キーフリック'], on: true },
+      { t: ['移动端全功能英语（12 万词三栏）', 'Mobile English (120k 3-Slot)', 'モバイル英語（12万語3枠）'], s: ['99.2% 错拼纠错 · 空格纠错退格秒撤 · 桌面保持纯直通', '99.2% autocorrect · Backspace undo · Pure passthrough on PC', '99.2% 自動補正・即戻し・PC 英数は完全スルー'], on: true },
+      { t: ['全端自定义快捷键 & 热更新核心', 'Custom Hotkeys & Hot-Swap Core', 'カスタムキー＆ホット更新'], s: ['Shift 切中英 · 独立 Caps Lock · Windows 旧窗口免重启生效', 'Shift CN/EN · Independent Caps · No-restart Windows upgrades', 'Shift 切替・独立 Caps Lock・再起動不要アップデート'], chip: ['Shift · Caps', 'Shift · Caps', 'Shift · Caps'] },
+    ],
+  },
+  appearance: {
+    nav: 1,
+    head: ['外观、主题与悬浮栏', 'Appearance & Floating Bar', '外観・テーマ・ステータスバー'],
+    badge: ['13 套内置主题', '13 Built-in Skins', '13 種内蔵テーマ'],
+    rows: [
+      { t: ['默认主题风格', 'Active Theme', '適用テーマ'], s: ['青瓷浅蓝（品牌蓝白），支持跟随系统深浅色自动切换', 'Porcelain Blue default; auto-follows OS light/dark mode', '青磁ブルー標準・OS 外観自動連動'], chip: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'] },
+      { t: ['候选窗 1:1 实时预览', '1:1 Live Candidate Preview', '1:1 リアルタイムプレビュー'], s: ['字号、圆角、文节高亮与边框样式修改后毫秒同步', 'Typography, radius & Bunsetsu highlights sync instantaneously', 'サイズ・角丸・文節ハイライトを即時反映'], on: true },
+      { t: ['候选项悬停快捷操作', 'Hover Pin & Hide Controls', 'ホバー固定・非表示'], s: ['一键置顶常用词、隐去误选词或恢复默认排序', 'Pin favorites, hide unwanted candidates, or reset anytime', '固定・非表示・初期化をワンクリックで'], on: true },
+      { t: ['全屏专注自动隐藏悬浮条', 'Auto-Hide in Fullscreen Apps', '全画面時の自動非表示'], s: ['全屏观影、演示或游戏场景零打扰', 'Zero distraction in fullscreen presentations & games', '全画面表示やゲーム時に自動で非表示'], on: true },
+    ],
+  },
+  dict: {
+    nav: 2,
+    head: ['词库、本地自进化与 E2EE 同步', 'Dictionaries, Evolution & E2EE', '辞書・自己進化・E2EE 同期'],
+    badge: ['100% 离线零遥测', '100% Offline', '完全オフライン'],
+    rows: [
+      { t: ['零拷贝四合一语言包与 INT8 神经重排', 'Zero-Copy Packs & INT8 Rerank', 'ゼロコピー辞書＆INT8 再順位'], s: ['XYLM 中文 + XYJA 日语 + XYEN 英语 + 11.17 MB INT8，零脏堆内存', 'XYLM + XYJA + XYEN + 11.17 MB INT8 · Zero dirty heap bloat', '日中英ゼロコピー辞書＋11.17 MB INT8・常駐 4.91 MB'], on: true },
+      { t: ['本地自我进化管理', 'On-Device Self-Evolution', 'ローカル自己進化管理'], s: ['严格隔离密码/OTP/只读上下文 · 支持单条遗忘与一键清空', 'Isolates secrets/OTP/read-only context · Forget or clear anytime', '機密・OTP・読取文脈除外・個別忘却＆全消去'], chip: ['单条遗忘 / 清空', 'Forget / Clear', '個別忘却 / 初期化'] },
+      { t: ['23 套开源专业词库 + 本地导入', '23 Open-Source Dicts + Import', '23 種専門辞書＋ローカル取込'], s: ['支持 .dict.yaml / .txt / .tsv，纯词表自动注音', 'Install on demand or import .dict.yaml / .txt / .tsv', '任意追加＆標準形式インポート対応'], chip: ['23 套可选', '23 Available', '23 種対応'] },
+      { t: ['零账号四端 E2EE 双向同步', 'Zero-Account 4-Platform E2EE', '登録不要 4 端末 E2EE 同期'], s: ['Argon2id + AES-256-GCM · 文件夹 / WebDAV / 局域网', 'Argon2id + AES-256-GCM · Folder / WebDAV / LAN', 'Argon2id + AES-256-GCM・手動実行'], on: false },
+    ],
+  },
+  ai: {
+    nav: 3,
+    head: ['按需私有 AI 混输', 'Opt-In Private AI', 'オンデマンド AI'],
+    badge: ['默认关闭 · 离机脱敏', 'Off by Default', '初期オフ・PII 除去'],
+    rows: [
+      { t: ['显式按键按需触发', 'Explicit Key Trigger Only', '明示キー押下時のみ動作'], s: ['日常打字 100% 离线，仅在按下 Tab 或 AI 键时请求', '100% offline unless you explicitly press Tab or AI key', '普段は完全オフライン、Tab / AI 押下時のみ接続'], on: false },
+      { t: ['自托管与开源接口兼容', 'OpenAI-Compatible & Ollama', 'OpenAI 互換・Ollama 対応'], s: ['直连个人自建网关、OpenAI 协议接口或本机 Ollama', 'Connect to your own gateway, OpenAI API, or local Ollama', '自ホスト API やローカル Ollama に直接接続'], chip: ['自建 / Ollama', 'Custom / Ollama', '自ホスト / Ollama'] },
+      { t: ['离机前本地 PII 脱敏', 'Pre-Dispatch PII Scrubbing', '送信前ローカル PII 除去'], s: ['自动剔除密钥、手机号、证件与银行卡号，API Key 永不同步', 'Redacts secrets, phones, IDs & cards; keys never sync', '機密・電話番号・カード番号を送信前に自動除去'], on: true },
+      { t: ['本地缓存与纯 Rust 离线引擎兜底', 'Local Cache & Offline Fallback', 'ローカルキャッシュ＆オフライン代替'], s: ['网络波动或断网时自动毫秒级无缝回退离线候选', 'Instant sub-ms fallback to offline core if unreachable', '通信不可時も即座にオフライン変換へ切替'], on: true },
+    ],
   },
 };
 
 let lang = 'zh';
 let themeMode = 'light';
+let heroDeskMode = 'mixed';
+let heroMobMode = 'cn';
 let activeBench = 'desktop';
 let benchExpanded = false;
 let activeScenario = 'quanpin';
 let activeDeviceView = 'desktop';
 let activeSkinId = 'porcelain_slate_light';
 let activeFeature = 'common';
-let hydratedTag = 'v1.2.5';
+let hydratedTag = 'v1.3.0';
 let hydratedSizes = { win: '', android: '', mac: '' };
 let androidReleaseState = 'unknown';
 
@@ -337,6 +436,173 @@ function applyTheme() {
   else root.setAttribute('data-theme', themeMode);
   const btn = $('#theme-toggle');
   if (btn) btn.textContent = THEME_LABEL[themeMode][langIdx()];
+}
+
+function renderHeroShowcase() {
+  const idx = langIdx();
+  const deskBody = $('#hero-desktop-body');
+  const badge = $('#hd-ime-badge');
+  if (deskBody) {
+    if (heroDeskMode === 'ja') {
+      if (badge) badge.textContent = 'あ';
+      deskBody.innerHTML = `
+        <p class="hd-doc-muted">${['72.8 万词形态学全功能日语 · 桌面文节切分（0.11 ms）', '728k-entry morphological Japanese · Desktop Bunsetsu (0.11 ms)', '72.8万語形態素フル日本語 · デスクトップ文節変換（0.11 ms）'][idx]}</p>
+        <p class="hd-doc-line">
+          <span>${['出張メモ：', 'Travel note: ', '出張メモ：'][idx]}</span><span class="hd-clause active">今日は</span><span class="hd-clause">いい天気ですね</span><span class="hd-caret" aria-hidden="true"></span>
+        </p>
+        <div class="hd-cand-window">
+          <div class="hd-cand-top">
+            <span class="hd-cand-py"><span class="hd-cl-pill">今日は</span><span class="hd-cl-rest">いい天気ですね</span></span>
+            <span class="hd-cand-tags">
+              <span>${['Shift+←/→ 伸缩文节 · F6–F10', 'Shift+←/→ Resize · F6–F10', 'Shift+←/→ 伸縮 · F6–F10'][idx]}</span>
+              <span class="hd-cand-mode">${['文節 1/2', 'Clause 1/2', '文節 1/2'][idx]}</span>
+            </span>
+          </div>
+          <div class="hd-cand-row">
+            <span class="hd-cand active"><em>1</em>今日は</span>
+            <span class="hd-cand"><em>2</em>きょうは</span>
+            <span class="hd-cand"><em>3</em>キョウハ</span>
+            <span class="hd-cand"><em>4</em>kyouha</span>
+          </div>
+        </div>
+        <div class="hd-spec-strip">
+          <div>
+            <strong>${['超越系统原生日语', 'Beats Native JP IME', '標準 IME を上回る精度'][idx]}</strong>
+            <span>${['金标 +8.4% · 日常 +12.5% · 27.5× 提速', 'Gold +8.4% · Everyday +12.5% · 27.5× faster', '評価集 +8.4% · 日常 +12.5% · 27.5× 高速'][idx]}</span>
+          </div>
+          <div>
+            <strong>${['四端零拷贝形态学引擎', '4-Platform Zero-Copy', '4 端末ゼロコピー'][idx]}</strong>
+            <span>${['728,656 词条 · 2672×2672 品词矩阵', '728,656 entries · 2672×2672 POS matrix', '728,656 語 · 2672×2672 品詞行列'][idx]}</span>
+          </div>
+        </div>`;
+    } else {
+      if (badge) badge.textContent = '星';
+      deskBody.innerHTML = `
+        <p class="hd-doc-muted">${['纯 Rust 从零自研 · 多语言混输 · 11.17 MB INT8 端侧重排', 'Pure Rust from scratch · Multilingual · 11.17 MB INT8 rerank', '純 Rust 独自開発 · 多言語混在 · 11.17 MB INT8 再順位'][idx]}</p>
+        <p class="hd-doc-line">
+          <span>${['今天上午已经把 ', 'This morning we shipped ', '今朝のうちに '][idx]}</span><span class="hd-inline-comp">RustheSwiftdejiekou</span><span class="hd-caret" aria-hidden="true"></span>
+        </p>
+        <div class="hd-cand-window">
+          <div class="hd-cand-top">
+            <span class="hd-cand-py">Rust'he'Swift'de'jie'kou</span>
+            <span class="hd-cand-tags">
+              <span>${['INT8 神经重排 · < 1 ms', 'INT8 Rerank · < 1 ms', 'INT8 再順位 · < 1 ms'][idx]}</span>
+              <span class="hd-cand-mode">${['全拼 / 混输', 'CN+EN', '中英混在'][idx]}</span>
+            </span>
+          </div>
+          <div class="hd-cand-row">
+            <span class="hd-cand active"><em>1</em>Rust和Swift的接口</span>
+            <span class="hd-cand"><em>2</em>Rust和Swift的</span>
+            <span class="hd-cand"><em>3</em>Rust和Swift</span>
+            <span class="hd-cand"><em>4</em>Rust</span>
+          </div>
+        </div>
+        <div class="hd-spec-strip">
+          <div>
+            <strong>${['纯 Rust 独立自研路线', 'Pure-Rust From Scratch', '純 Rust 独自開発路線'][idx]}</strong>
+            <span>${['非第三方框架换壳 · 贯通 Win / Mac / Android / iOS', 'Not a wrapper · Win / Mac / Android / iOS', 'ラッパー不要 · Win / Mac / Android / iOS'][idx]}</span>
+          </div>
+          <div>
+            <strong>${['零账号四端 E2EE 同步', 'Zero-Account E2EE', '登録不要 E2EE 同期'][idx]}</strong>
+            <span>${['Argon2id + AES-256-GCM · 零广告零遥测', 'Argon2id + AES-256-GCM · Zero telemetry', 'Argon2id + AES-256-GCM · 広告計測ゼロ'][idx]}</span>
+          </div>
+        </div>`;
+    }
+  }
+
+  const mobPhone = $('#hero-mobile-phone');
+  const mobCap = $('#hero-mobile-caption');
+  if (mobPhone) {
+    const statusHtml = `<div class="hm-status" aria-hidden="true"><span>09:41</span><span class="hm-island"></span><span>5G</span></div>`;
+    if (heroMobMode === 'ja') {
+      mobPhone.innerHTML = `
+        ${statusHtml}
+        <div class="hm-chat">
+          <div class="hm-bubble incoming">週末の京都旅行、新幹線の予約できた？</div>
+          <div class="hm-bubble outgoing">はい、午前中の便を押さえました！</div>
+          <div class="hm-input-bar">きょうはいい<span class="hm-preedit">てんきですね</span><span class="hm-caret" aria-hidden="true"></span></div>
+        </div>
+        <div class="hm-keyboard" aria-hidden="true">
+          <div class="hm-cand-strip">
+            <span class="hm-c active">今日はいい天気ですね</span>
+            <span class="hm-c">今日はいい天気</span>
+            <span class="hm-chev">⌄</span>
+          </div>
+          <div class="hm-flick">
+            <span class="hf fn">戻す</span><span class="hf">あ</span><span class="hf hot">か<em>きくけこ</em></span><span class="hf">さ</span><span class="hf fn">⌫</span>
+            <span class="hf fn">←</span><span class="hf">た</span><span class="hf">な</span><span class="hf">は</span><span class="hf fn">空白</span>
+            <span class="hf fn">→</span><span class="hf">ま</span><span class="hf">や</span><span class="hf">ら</span><span class="hf fn">英字</span>
+            <span class="hf fn">123</span><span class="hf fn">゛゜小</span><span class="hf">わ</span><span class="hf">、。</span><span class="hf ret">確定</span>
+          </div>
+        </div>`;
+      if (mobCap) mobCap.textContent = [
+        '原生 12 キー・フリック入力（五瓣十字滑行 + ゛゜小 循环）· 72.8 万词',
+        'Authentic 12-Key Japanese Kana Flick (5-petal preview + dakuten cycling)',
+        '本格 12キー・フリック入力（5方向プレビュー＋濁点/小文字切替）',
+      ][idx];
+    } else if (heroMobMode === 'en') {
+      mobPhone.innerHTML = `
+        ${statusHtml}
+        <div class="hm-chat">
+          <div class="hm-bubble incoming">Can we finalize the release notes today?</div>
+          <div class="hm-bubble outgoing">Sure, I don't see any blockers at all.</div>
+          <div class="hm-input-bar">Let's ship it <span class="hm-preedit">tommorow</span><span class="hm-caret" aria-hidden="true"></span></div>
+        </div>
+        <div class="hm-keyboard" aria-hidden="true">
+          <div class="hm-en-bar">
+            <span class="hm-es lit">"tommorow"</span>
+            <span class="hm-es mid">tomorrow</span>
+            <span class="hm-es">tomorrow's</span>
+          </div>
+          <div class="hm-keys">
+            <div class="hm-row"><span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span>u</span><span>i</span><span>o</span><span>p</span></div>
+            <div class="hm-row r2"><span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span></div>
+            <div class="hm-row"><span class="fn">⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span class="fn">⌫</span></div>
+            <div class="hm-row"><span class="fn w1">123</span><span class="sp">space</span><span class="ai-key">AI</span><span class="ret">return</span></div>
+          </div>
+        </div>`;
+      if (mobCap) mobCap.textContent = [
+        '系统级三栏英语建议条 · 99.2% 纠错 · 空格纠错支持退格即时撤回',
+        'Native 3-slot English bar · 99.2% autocorrect · Instant Backspace undo',
+        '純正 3 枠英語サジェストバー · 99.2% 自動補正 · バックスペース即戻し',
+      ][idx];
+    } else {
+      mobPhone.innerHTML = `
+        ${statusHtml}
+        <div class="hm-chat">
+          <div class="hm-bubble incoming">${['周末天气不错，下午去公园散步吗？', 'Weather looks great—walk in the park?', '週末は晴れそうですね、公園へ行きませんか？'][idx]}</div>
+          <div class="hm-bubble outgoing">${['好呀，正好顺路买杯咖啡', 'Sounds good, coffee on the way!', 'いいですね、コーヒーも買いましょう'][idx]}</div>
+          <div class="hm-input-bar"><span>${['我们两点在', 'Meet at two ', '2時に'][idx]}</span><span class="hm-preedit">nmenk</span><span class="hm-caret" aria-hidden="true"></span></div>
+        </div>
+        <div class="hm-keyboard" aria-hidden="true">
+          <div class="hm-cand-strip">
+            <span class="hm-c active">南门口</span>
+            <span class="hm-c">南门</span>
+            <span class="hm-c">难</span>
+            <span class="hm-c">男</span>
+            <span class="hm-chev">⌄</span>
+          </div>
+          <div class="hm-keys">
+            <div class="hm-row"><span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span class="hot">u</span><span class="hot">i</span><span class="hot">o</span><span>p</span></div>
+            <div class="hm-row r2"><span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span></div>
+            <div class="hm-row"><span class="fn">⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span class="fn">⌫</span></div>
+            <div class="hm-row"><span class="fn w1">123</span><span class="sp">${['空格', 'space', '空白'][idx]}</span><span class="ai-key">AI</span><span class="ret">${['发送', 'Send', '送信'][idx]}</span></div>
+          </div>
+        </div>`;
+      if (mobCap) mobCap.textContent = [
+        '系统级单行顶栏 + < 0.05 ms 动态 26 键隐形触控热区 · 领先原生 +27.55%',
+        'System-grade single-row bar + < 0.05 ms adaptive 26-key hitboxes (+27.55%)',
+        'システム級単行バー ＋ 0.05ms 未満の動的 26 キー熱区（標準比 +27.55%）',
+      ][idx];
+    }
+  }
+
+  document.querySelectorAll('[data-hero-desk]').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b.dataset.heroDesk === heroDeskMode));
+  });
+  document.querySelectorAll('[data-hero-mob]').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b.dataset.heroMob === heroMobMode));
+  });
 }
 
 function renderBenchmarks() {
@@ -437,7 +703,12 @@ function renderPlayground() {
   const sk = SKINS.find((x) => x.id === activeSkinId) || SKINS[0];
 
   $('#mock-editor-text').textContent = sc.editor[idx];
-  $('#mock-inline-preedit').textContent = sc.inline;
+  const inlineEl = $('#mock-inline-preedit');
+  if (sc.kind === 'ja_bunsetsu' && activeDeviceView === 'desktop') {
+    inlineEl.innerHTML = `<span class="hd-clause active">${sc.clauses[0]}</span><span class="hd-clause">${sc.clauses[1]}</span>`;
+  } else {
+    inlineEl.textContent = sc.inline;
+  }
   $('#stage-hint').textContent = sc.hint[idx];
 
   const imeWin = $('#ime-preview');
@@ -456,7 +727,12 @@ function renderPlayground() {
       ? '0 22px 44px -18px rgb(0 0 0 / 0.52)'
       : '0 18px 38px -20px rgb(12 23 43 / 0.22)';
 
-    $('#ime-preedit').textContent = sc.preedit;
+    const preEl = $('#ime-preedit');
+    if (sc.kind === 'ja_bunsetsu') {
+      preEl.innerHTML = `<span style="background:${sk.hBg};color:${sk.hText};padding:2px 7px;border-radius:6px;border-bottom:2.5px solid ${sk.accent};margin-inline-end:4px;">${sc.clauses[0]}</span><span style="border-bottom:1.5px solid ${sk.label};padding-bottom:1px;">${sc.clauses[1]}</span>`;
+    } else {
+      preEl.textContent = sc.preedit;
+    }
     $('#ime-fullpy').textContent = sc.fullpy;
     $('#ime-fullpy').style.color = sk.label;
     $('#ime-mode-badge').textContent = sc.mode;
@@ -464,12 +740,13 @@ function renderPlayground() {
     $('#ime-divider').style.background = sk.border;
 
     const styleClass = sk.style === 'bar' ? 'style-bar' : sk.style === 'underline' ? 'style-underline' : '';
+    const activeIdx = sc.kind === 'en_3slot' ? 1 : 0;
     $('#ime-cands').innerHTML = sc.cands.map((c, i) => `
-      <span class="ime-cand${i === 0 ? ` is-active ${styleClass}` : ''}"
-        style="${i === 0
+      <span class="ime-cand${i === activeIdx ? ` is-active ${styleClass}` : ''}"
+        style="${i === activeIdx
           ? `background:${sk.hBg};color:${sk.hText};border-radius:${Math.max(4, sk.radius - 3)}px;font-weight:700;--cand-accent:${sk.accent};`
           : `color:${sk.text};`}">
-        <span class="ime-cand-idx" style="color:${i === 0 ? (sk.hText === '#FFFFFF' ? '#FFFFFF' : sk.accent) : sk.label};">${i + 1}</span>
+        <span class="ime-cand-idx" style="color:${i === activeIdx ? (sk.hText === '#FFFFFF' ? '#FFFFFF' : sk.accent) : sk.label};">${i + 1}</span>
         <span>${c.text}</span>
         ${c.comment ? `<span class="ime-cand-comment">${c.comment}</span>` : ''}
       </span>
@@ -486,33 +763,64 @@ function renderPlayground() {
     topEl.style.background = sk.bg;
     topEl.style.borderBottomColor = sk.border;
     topEl.style.color = sk.text;
-    $('#mobile-sim-chevron').style.color = sk.label;
-    $('#mobile-sim-cands').innerHTML = sc.cands.map((c, i) => `
-      <span class="mobile-sim-cand${i === 0 ? ' is-active' : ''}"
-        style="${i === 0 ? `background:${sk.hBg};color:${sk.hText};` : `color:${sk.text};`}">${c.text}</span>
-    `).join('');
+    const chev = $('#mobile-sim-chevron');
+    chev.style.color = sk.label;
 
-    const rows = [
-      ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
-      ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
-      ['⇧', 'z', 'x', 'c', 'v', 'b', 'n', 'm', '⌫'],
-    ];
-    $('#mobile-sim-keys').innerHTML = `
-      ${rows.map((row, ri) => `
-        <div class="mobile-sim-row${ri === 1 ? ' r2' : ''}">
-          ${row.map((k) => {
-            const isFn = k === '⇧' || k === '⌫';
-            return `<span class="ms-key${isFn ? ' sp w-wide' : ''}" style="background:${isFn ? fnBg : keyBg};color:${keyText};">${k}</span>`;
+    if (sc.kind === 'en_3slot') {
+      chev.hidden = true;
+      $('#mobile-sim-cands').innerHTML = `
+        <div class="ms-en-3slot">
+          <span class="ms-es" style="color:${sk.label};">${sc.cands[0].text}</span>
+          <span class="ms-es mid" style="background:${sk.accent};color:#FFFFFF;">${sc.cands[1].text}</span>
+          <span class="ms-es" style="color:${sk.text};">${sc.cands[2].text}</span>
+        </div>`;
+    } else {
+      chev.hidden = false;
+      const list = sc.mobCands || sc.cands;
+      $('#mobile-sim-cands').innerHTML = list.map((c, i) => `
+        <span class="mobile-sim-cand${i === 0 ? ' is-active' : ''}"
+          style="${i === 0 ? `background:${sk.hBg};color:${sk.hText};` : `color:${sk.text};`}">${c.text}</span>
+      `).join('');
+    }
+
+    if (sc.kind === 'ja_bunsetsu') {
+      const fkeys = [
+        ['戻す', 'fn'], ['あ', 'k'], ['か', 'hot'], ['さ', 'k'], ['⌫', 'fn'],
+        ['←', 'fn'], ['た', 'k'], ['な', 'k'], ['は', 'k'], ['空白', 'fn'],
+        ['→', 'fn'], ['ま', 'k'], ['や', 'k'], ['ら', 'k'], ['ローマ字', 'fn'],
+        ['123', 'fn'], ['゛゜小', 'fn'], ['わ', 'k'], ['、。', 'k'], ['確定', 'ret'],
+      ];
+      $('#mobile-sim-keys').innerHTML = `
+        <div class="ms-flick-grid">
+          ${fkeys.map(([lbl, t]) => {
+            const bg = t === 'ret' ? sk.accent : t === 'hot' ? sk.hBg : t === 'fn' ? fnBg : keyBg;
+            const fg = t === 'ret' ? '#FFFFFF' : t === 'hot' ? sk.hText : keyText;
+            const bd = t === 'hot' ? `outline:2px solid ${sk.accent};` : '';
+            return `<span class="ms-fkey" style="background:${bg};color:${fg};${bd}">${lbl}</span>`;
           }).join('')}
-        </div>
-      `).join('')}
-      <div class="mobile-sim-row">
-        <span class="ms-key sp w-wide" style="background:${fnBg};color:${keyText};">123</span>
-        <span class="ms-key w-space" style="background:${keyBg};color:${sk.label};">${['空格', 'space', '空白'][idx]}</span>
-        <span class="ms-key w-ai" style="background:${sk.text};color:${sk.bg};">AI</span>
-        <span class="ms-key w-ret" style="background:${sk.accent};color:#FFFFFF;">${['发送', 'Send', '送信'][idx]}</span>
-      </div>
-    `;
+        </div>`;
+    } else {
+      const rows = [
+        ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
+        ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
+        ['⇧', 'z', 'x', 'c', 'v', 'b', 'n', 'm', '⌫'],
+      ];
+      $('#mobile-sim-keys').innerHTML = `
+        ${rows.map((row, ri) => `
+          <div class="mobile-sim-row${ri === 1 ? ' r2' : ''}">
+            ${row.map((k) => {
+              const isFn = k === '⇧' || k === '⌫';
+              return `<span class="ms-key${isFn ? ' sp w-wide' : ''}" style="background:${isFn ? fnBg : keyBg};color:${keyText};">${k}</span>`;
+            }).join('')}
+          </div>
+        `).join('')}
+        <div class="mobile-sim-row">
+          <span class="ms-key sp w-wide" style="background:${fnBg};color:${keyText};">123</span>
+          <span class="ms-key w-space" style="background:${keyBg};color:${sk.label};">${sc.kind === 'en_3slot' ? 'space' : ['空格', 'space', '空白'][idx]}</span>
+          <span class="ms-key w-ai" style="background:${sk.text};color:${sk.bg};">AI</span>
+          <span class="ms-key w-ret" style="background:${sk.accent};color:#FFFFFF;">${sc.kind === 'en_3slot' ? 'return' : ['发送', 'Send', '送信'][idx]}</span>
+        </div>`;
+    }
   }
 
   document.querySelectorAll('#scenario-tabs [role="tab"]').forEach((t) => {
@@ -524,53 +832,6 @@ function renderPlayground() {
     b.setAttribute('aria-pressed', String(b.dataset.view === activeDeviceView));
   });
 }
-
-const WORKFLOW_PANELS = {
-  common: {
-    nav: 0,
-    head: ['常规输入与快捷键', 'General & Hotkeys', '基本設定・ショートカット'],
-    badge: ['即时热生效', 'Live Reload', '即時反映'],
-    rows: [
-      { t: ['拼音方案', 'Input Scheme', '入力方式'], s: ['全拼默认开箱即用，一键切换 8 套主流双拼', 'Quanpin + 8 built-in Shuangpin schemes', '全拼＋8種の双拼を即時切替'], chip: ['全拼 / 8 套双拼', 'Quanpin / 8 SP', '全拼 / 8種双拼'] },
-      { t: ['小键盘数字与网址邮箱直通', 'Numpad URL & Email Completion', 'テンキーでのメール/URL 補完'], s: ['主键盘与右侧小键盘数字标点无缝进入输入框并自动补全', 'Main & numpad digits enter URL/email completion seamlessly', 'メインキー・テンキー両対応で自動補完'], on: true },
-      { t: ['全端自定义快捷键', 'Customizable Desktop Hotkeys', 'カスタムショートカット'], s: ['Shift 切中英 · 独立 Caps Lock · 自由改键防冲突', 'Shift CN/EN · Independent Caps Lock · Rebindable', 'Shift 切替・独立 Caps Lock・自由割当'], chip: ['Shift · Caps', 'Shift · Caps', 'Shift · Caps'] },
-      { t: ['Windows 免重启热更新核心', 'Windows Hot-Swap Shim Core', 'Windows ホットスワップ更新'], s: ['覆盖升级后，已打开的浏览器与编辑器窗口自动生效', 'Running apps pick up upgrades automatically without restart', '起動中アプリの再起動不要で更新反映'], on: true },
-    ],
-  },
-  appearance: {
-    nav: 1,
-    head: ['外观、主题与悬浮栏', 'Appearance & Floating Bar', '外観・テーマ・ステータスバー'],
-    badge: ['13 套内置主题', '13 Built-in Skins', '13 種内蔵テーマ'],
-    rows: [
-      { t: ['默认主题风格', 'Active Theme', '適用テーマ'], s: ['跟随系统深浅色自动切换，或锁定喜爱的配色', 'Auto-follows OS light/dark or locks your favorite palette', 'OS 外観連動または任意テーマ固定'], chip: ['青瓷浅蓝', 'Porcelain Blue', '青磁ブルー'] },
-      { t: ['候选窗 1:1 实时预览', '1:1 Live Candidate Preview', '1:1 リアルタイムプレビュー'], s: ['字号、圆角、边框与高亮样式修改后毫秒同步至原生窗口', 'Typography, radius & highlight sync instantaneously', 'サイズ・角丸・ハイライトを即時反映'], on: true },
-      { t: ['候选项悬停快捷操作', 'Hover Pin & Hide Controls', 'ホバー固定・非表示'], s: ['一键置顶常用词、隐去误选词或恢复默认排序', 'Pin favorites, hide unwanted candidates, or reset anytime', '固定・非表示・初期化をワンクリックで'], on: true },
-      { t: ['全屏专注自动隐藏悬浮条', 'Auto-Hide in Fullscreen Apps', '全画面時の自動非表示'], s: ['全屏观影、演示或游戏场景零打扰', 'Zero distraction in fullscreen presentations & games', '全画面表示やゲーム時に自動で非表示'], on: true },
-    ],
-  },
-  dict: {
-    nav: 2,
-    head: ['词库、本地自进化与 E2EE 同步', 'Dictionaries, Evolution & E2EE', '辞書・自己進化・E2EE 同期'],
-    badge: ['100% 离线零遥测', '100% Offline', '完全オフライン'],
-    rows: [
-      { t: ['纯 Rust INT8 双向神经重排', 'Pure-Rust INT8 Neural Reranker', '純 Rust INT8 神経再順位'], s: ['11.17 MB 内置权重 · 44 万+ 词库 · 4.91 MB 基础内存', '11.17 MB built-in weights · 440k+ lexicon · 4.91 MB RSS', '11.17 MB 内蔵・44万語辞書・常駐 4.91 MB'], on: true },
-      { t: ['本地自我进化管理', 'On-Device Self-Evolution', 'ローカル自己進化管理'], s: ['纯中文隐私清洗 · 支持单条精准遗忘与一键清空', 'Pure-CJK scrubbing · Forget single words or clear all', '純 CJK フィルタ・個別忘却＆全消去'], chip: ['单条遗忘 / 清空', 'Forget / Clear', '個別忘却 / 初期化'] },
-      { t: ['23 套开源专业词库 + 本地导入', '23 Open-Source Dicts + Import', '23 種専門辞書＋ローカル取込'], s: ['支持 .dict.yaml / .txt / .tsv，纯词表自动注音', 'Install on demand or import .dict.yaml / .txt / .tsv', '任意追加＆標準形式インポート対応'], chip: ['23 套可选', '23 Available', '23 種対応'] },
-      { t: ['零账号四端 E2EE 双向同步', 'Zero-Account 4-Platform E2EE', '登録不要 4 端末 E2EE 同期'], s: ['Argon2id + AES-256-GCM · 文件夹 / WebDAV / 局域网', 'Argon2id + AES-256-GCM · Folder / WebDAV / LAN', 'Argon2id + AES-256-GCM・手動実行'], on: false },
-    ],
-  },
-  ai: {
-    nav: 3,
-    head: ['按需私有 AI 混输', 'Opt-In Private AI', 'オンデマンド AI'],
-    badge: ['默认关闭 · 离机脱敏', 'Off by Default', '初期オフ・PII 除去'],
-    rows: [
-      { t: ['显式按键按需触发', 'Explicit Key Trigger Only', '明示キー押下時のみ動作'], s: ['日常打字 100% 离线，仅在按下 Tab 或 AI 键时请求', '100% offline unless you explicitly press Tab or AI key', '普段は完全オフライン、Tab / AI 押下時のみ接続'], on: false },
-      { t: ['自托管与开源接口兼容', 'OpenAI-Compatible & Ollama', 'OpenAI 互換・Ollama 対応'], s: ['直连个人自建网关、OpenAI 协议接口或本机 Ollama', 'Connect to your own gateway, OpenAI API, or local Ollama', '自ホスト API やローカル Ollama に直接接続'], chip: ['自建 / Ollama', 'Custom / Ollama', '自ホスト / Ollama'] },
-      { t: ['离机前本地 PII 脱敏', 'Pre-Dispatch PII Scrubbing', '送信前ローカル PII 除去'], s: ['自动剔除密钥、手机号、证件与银行卡号，API Key 永不同步', 'Redacts secrets, phones, IDs & cards; keys never sync', '機密・電話番号・カード番号を送信前に自動除去'], on: true },
-      { t: ['本地缓存与离线引擎兜底', 'Local Cache & Offline Fallback', 'ローカルキャッシュ＆オフライン代替'], s: ['网络波动或断网时自动毫秒级无缝回退离线候选', 'Instant sub-ms fallback to offline core if unreachable', '通信不可時も即座にオフライン変換へ切替'], on: true },
-    ],
-  },
-};
 
 function renderWorkflow() {
   const idx = langIdx();
@@ -585,17 +846,17 @@ function renderWorkflow() {
   $('#workflow-panel').setAttribute('aria-labelledby', `tab-${activeFeature}`);
 
   const navLabels = [
-    ['输入方案', 'Schemes', '入力方式'],
-    ['外观与悬浮栏', 'Appearance', '外観'],
-    ['词库与同步', 'Dicts & Sync', '辞書と同期'],
-    ['私有 AI 混输', 'Private AI', 'AI 変換'],
+    ['多语方案', 'Multilingual', '多言語設定'],
+    ['外观主题', 'Appearance', '外観'],
+    ['词库同步', 'Dicts & Sync', '辞書と同期'],
+    ['私有 AI', 'Private AI', 'AI 変換'],
   ];
   const mock = $('#studio-ui-mock');
   if (mock) {
     mock.innerHTML = `
       <div class="sm-sidebar" aria-hidden="true">
         ${navLabels.map((nl, i) => `<div class="sm-nav-item${i === wp.nav ? ' active' : ''}">${nl[idx]}</div>`).join('')}
-        <div class="sm-sidebar-foot">${['纯本地隐私架构 · 零遥测', 'Local-first · Zero telemetry', 'ローカル完結・計測なし'][idx]}</div>
+        <div class="sm-sidebar-foot">${['纯 Rust 自研 · 零遥测', 'Pure Rust · Zero telemetry', '純 Rust 自研・計測なし'][idx]}</div>
       </div>
       <div class="sm-main">
         <div class="sm-main-head">
@@ -615,8 +876,7 @@ function renderWorkflow() {
             </div>
           `).join('')}
         </div>
-      </div>
-    `;
+      </div>`;
   }
 
   document.querySelectorAll('.workflow-tabs [role="tab"]').forEach((t) => {
@@ -632,10 +892,10 @@ function renderReleaseLine() {
   const line = $('#hero-release-line');
   if (line) {
     line.textContent = idx === 1
-      ? `${tag} · Verified Auto-Update / App Store`
+      ? `${tag} · Free Open Source / iOS $0.99`
       : idx === 2
-        ? `${tag} · 検証済アップデート / App Store`
-        : `${tag} · 校验自更新 / App Store`;
+        ? `${tag} · 無料公開 / iOS $0.99 買い切り`
+        : `${tag} · 免费开源 / iOS $0.99 买断`;
   }
   const cv = $('#hero-chrome-ver');
   if (cv) cv.textContent = tag;
@@ -666,6 +926,7 @@ function applyLanguage() {
     else el.textContent = val;
   });
   applyTheme();
+  renderHeroShowcase();
   renderBenchmarks();
   renderSkins();
   renderPlayground();
@@ -699,7 +960,7 @@ async function hydrateLatestRelease() {
     const rel = await res.json();
     const tag = typeof rel.tag_name === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(rel.tag_name)
       ? rel.tag_name
-      : 'v1.2.5';
+      : 'v1.3.0';
     hydratedTag = tag;
     const ver = tag.replace(/^v/, '');
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
@@ -786,6 +1047,20 @@ $('#theme-toggle')?.addEventListener('click', () => {
   applyTheme();
 });
 
+document.querySelectorAll('[data-hero-desk]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    heroDeskMode = btn.dataset.heroDesk || 'mixed';
+    renderHeroShowcase();
+  });
+});
+
+document.querySelectorAll('[data-hero-mob]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    heroMobMode = btn.dataset.heroMob || 'cn';
+    renderHeroShowcase();
+  });
+});
+
 wireTablist('#bench-tabs [role="tab"]', (tab) => {
   activeBench = tab.dataset.bench || 'desktop';
   benchExpanded = false;
@@ -799,6 +1074,7 @@ $('#bench-expand-btn')?.addEventListener('click', () => {
 
 wireTablist('#scenario-tabs [role="tab"]', (tab) => {
   activeScenario = tab.dataset.scenario || 'quanpin';
+  if (activeScenario === 'english') activeDeviceView = 'mobile';
   renderPlayground();
 });
 

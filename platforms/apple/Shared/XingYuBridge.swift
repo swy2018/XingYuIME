@@ -34,6 +34,10 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let isFullShape: Bool
     public let isTraditional: Bool
     public let isJaMode: Bool
+    public let isEnComposing: Bool
+    public let enAutocorrectArmed: Bool
+    public let jaClauses: [String]
+    public let jaActiveClause: Int
     public let chaifenActive: Bool
     public let preedit: String
     public let rawInput: String
@@ -62,6 +66,10 @@ public struct CompositionSnapshot: Codable, Equatable {
         case isFullShape = "is_full_shape"
         case isTraditional = "is_traditional"
         case isJaMode = "is_ja_mode"
+        case isEnComposing = "is_en_composing"
+        case enAutocorrectArmed = "en_autocorrect_armed"
+        case jaClauses = "ja_clauses"
+        case jaActiveClause = "ja_active_clause"
         case chaifenActive = "chaifen_active"
         case preedit
         case rawInput = "raw_input"
@@ -92,6 +100,10 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.isFullShape = (try? c.decode(Bool.self, forKey: .isFullShape)) ?? false
         self.isTraditional = try c.decode(Bool.self, forKey: .isTraditional)
         self.isJaMode = try c.decode(Bool.self, forKey: .isJaMode)
+        self.isEnComposing = (try? c.decode(Bool.self, forKey: .isEnComposing)) ?? false
+        self.enAutocorrectArmed = (try? c.decode(Bool.self, forKey: .enAutocorrectArmed)) ?? false
+        self.jaClauses = (try? c.decode([String].self, forKey: .jaClauses)) ?? []
+        self.jaActiveClause = (try? c.decode(Int.self, forKey: .jaActiveClause)) ?? -1
         self.chaifenActive = (try? c.decode(Bool.self, forKey: .chaifenActive)) ?? false
         self.preedit = try c.decode(String.self, forKey: .preedit)
         self.rawInput = try c.decode(String.self, forKey: .rawInput)
@@ -1296,6 +1308,56 @@ public final class XingYuEngine {
     public func setEphemeralMode(_ enabled: Bool) {
         guard let h = handle else { return }
         _ = xingyu_set_ephemeral_mode(h, enabled ? 1 : 0)
+    }
+
+    public func setMobileEnComposing(_ enabled: Bool) {
+        guard let h = handle else { return }
+        _ = xingyu_set_mobile_en_composing(h, enabled ? 1 : 0)
+    }
+
+    public func jaInputKana(_ kana: String) -> KeyResult {
+        guard let h = handle else { return KeyResult() }
+        return kana.withCString { cstr in
+            decodeKeyResult(xingyu_ja_input_kana(h, cstr))
+        }
+    }
+
+    public func jaToggleDakuten() -> KeyResult {
+        guard let h = handle else { return KeyResult() }
+        return decodeKeyResult(xingyu_ja_toggle_dakuten(h))
+    }
+
+    public struct EnUndoResult: Codable {
+        public let ok: Bool
+        public let deleteChars: Int
+        public let restored: String
+        public let revision: UInt64
+        public let snapshot: CompositionSnapshot?
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case deleteChars = "delete_chars"
+            case restored, revision, snapshot
+        }
+
+        public init(ok: Bool = false, deleteChars: Int = 0, restored: String = "", revision: UInt64 = 0, snapshot: CompositionSnapshot? = nil) {
+            self.ok = ok
+            self.deleteChars = deleteChars
+            self.restored = restored
+            self.revision = revision
+            self.snapshot = snapshot
+        }
+    }
+
+    public func enUndoAutocorrect() -> EnUndoResult {
+        guard let h = handle else { return EnUndoResult() }
+        guard let ptr = xingyu_en_undo_autocorrect(h) else { return EnUndoResult() }
+        defer { xingyu_free_string(ptr) }
+        guard let data = String(cString: ptr).data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(EnUndoResult.self, from: data) else {
+            return EnUndoResult()
+        }
+        return parsed
     }
 
     @discardableResult

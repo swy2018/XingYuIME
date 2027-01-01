@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7faff">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#081020">
-  <meta name="description" content="星语输入法（XingYu IME）由 Wanyan Su 构建：一套纯 Rust 离线核心贯通四端，融合 44 万+ 商业级离线词库、11.17 MB INT8 双向神经重排、100% 本地自我进化与零账号四端 E2EE 同步，全程零广告、零遥测。">
-  <title>星语输入法 · XingYu IME — 静谧蓝白 · 纯 Rust 离线四端三语输入法</title>
+  <meta name="description" content="星语输入法（XingYu IME）由 Wanyan Su 纯 Rust 从零自研：新一代跨平台四端 AI 多语言输入法，支持简繁中、全功能 72.8 万词日语（桌面文节切分 + 移动 12 键フリック）与 12 万词移动端三栏英语纠错，全语种实测全面领先竞品，零广告零遥测。">
+  <title>星语输入法 · XingYu IME — 新一代纯 Rust 自研 AI 多语言四端输入法</title>
   <link rel="icon" type="image/webp" href="assets/xingyu-icon.webp">
   <link rel="icon" type="image/png" href="assets/xingyu-icon.png">
   <link rel="stylesheet" href="font.css">
@@ -32,17 +32,17 @@
           <img src="assets/xingyu-icon.png" width="32" height="32" alt="">
         </picture>
         <span class="brand-name" data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力法">星语输入法</span>
-        <span class="brand-ver" id="header-version">v1.2.5</span>
+        <span class="brand-ver" id="header-version">v1.3.0</span>
       </a>
 
       <nav class="site-nav" aria-label="主导航">
         <ul id="site-menu" class="site-menu" popover="auto">
-          <li><a href="#benchmarks" data-zh="实测对比" data-en="Benchmarks" data-ja="実測比較">实测对比</a></li>
-          <li><a href="#playground" data-zh="在线体验" data-en="Interactive" data-ja="オンライン体験">在线体验</a></li>
-          <li><a href="#capabilities" data-zh="核心能力" data-en="Capabilities" data-ja="コア機能">核心能力</a></li>
+          <li><a href="#benchmarks" data-zh="全语种实测" data-en="Benchmarks" data-ja="全言語実測">全语种实测</a></li>
+          <li><a href="#playground" data-zh="多语在线试打" data-en="Interactive" data-ja="多言語体験">多语在线试打</a></li>
+          <li><a href="#capabilities" data-zh="纯 Rust 引擎" data-en="Pure-Rust Core" data-ja="純 Rust コア">纯 Rust 引擎</a></li>
           <li><a href="#studio" data-zh="设置中心" data-en="Studio" data-ja="設定センター">设置中心</a></li>
           <li><a href="#privacy" data-zh="E2EE 与隐私" data-en="E2EE &amp; Privacy" data-ja="E2EE・保護">E2EE 与隐私</a></li>
-          <li><a href="#download" data-zh="官方下载" data-en="Download" data-ja="ダウンロード">官方下载</a></li>
+          <li><a href="#download" data-zh="四端下载" data-en="Download" data-ja="ダウンロード">四端下载</a></li>
           <li><a href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">GitHub</a></li>
         </ul>
       </nav>
@@ -70,11 +70,11 @@
     <section class="hero-band" id="top">
       <div class="shell hero-inner">
         <div class="hero-header">
-          <h1 data-zh="静谧专注，<br><span class='hero-accent'>离线直出整句。</span>" data-en="Quiet focus,<br><span class='hero-accent'>offline precision out.</span>" data-ja="静謐な集中、<br><span class='hero-accent'>完全オフラインで文変換。</span>">
-            静谧专注，<br><span class="hero-accent">离线直出整句。</span>
+          <h1 data-zh="新一代 AI 输入法，<br><span class='hero-accent'>纯 Rust 自研多语混输。</span>" data-en="Next-gen AI keyboard,<br><span class='hero-accent'>pure-Rust multilingual.</span>" data-ja="次世代 AI 入力法、<br><span class='hero-accent'>純 Rust 独自開発マルチリンガル。</span>">
+            新一代 AI 输入法，<br><span class="hero-accent">纯 Rust 自研多语混输。</span>
           </h1>
-          <p class="hero-lead" data-zh="一套纯 Rust 离线核心贯通 Windows、macOS、Android、iPhone 与 iPad。融合 44 万+ 成熟商业级词库、11.17 MB INT8 双向神经重排、100% 本地自我进化与免账号四端 E2EE 同步，全程零广告、零遥测。" data-en="One pure-Rust offline engine across Windows, macOS, Android, iPhone, and iPad — uniting a 440k+ commercial-grade lexicon, an 11.17 MB INT8 bidirectional neural reranker, 100% on-device self-evolution, and zero-account 4-platform E2EE sync." data-ja="単一の純 Rust オフラインコアで Windows・macOS・Android・iPhone・iPad を貫通。44万語超の辞書、11.17 MB INT8 ニューラル再順位、100% ローカル自己進化、アカウント不要 E2EE 同期を広告・テレメトリゼロで実現。">
-            一套纯 Rust 离线核心贯通 Windows、macOS、Android、iPhone 与 iPad。融合 44 万+ 成熟商业级词库、11.17 MB INT8 双向神经重排、100% 本地自我进化与免账号四端 E2EE 同步，全程零广告、零遥测。
+          <p class="hero-lead" data-zh="坚持纯 Rust 从零自研跨平台引擎路线（非第三方框架换壳），一套离线核心原生贯通 Windows、macOS、Android 与 iPhone / iPad 四端。集成 11.17 MB INT8 双向神经重排、72.8 万词形态学全功能日语（桌面文节 + 移动 12 键フリック）与 12 万词移动三栏英语纠错，全语种实测全面领先竞品。" data-en="Engineered from scratch in pure Rust (never a wrapper around legacy IME frameworks), powering Windows, macOS, Android, and iPhone &amp; iPad from one zero-copy offline core. Unites an 11.17 MB INT8 neural reranker, 728k-entry full Japanese (Desktop Bunsetsu + Mobile 12-key Flick), and 120k Mobile English 3-slot autocorrect — outperforming native and market-leading keyboards across every language." data-ja="既存フレームワークのラッパーではなく、純 Rust で一から独自開発したクロスプラットフォーム 4 端末コア。11.17 MB INT8 神経再順位、72.8万語形態素解析フル日本語（デスクトップ文節変換＋モバイル 12キー・フリック）、12万語モバイル英語 3枠自動補正を完全オフライン・広告ゼロで実現。">
+            坚持纯 Rust 从零自研跨平台引擎路线（非第三方框架换壳），一套离线核心原生贯通 Windows、macOS、Android 与 iPhone / iPad 四端。集成 11.17 MB INT8 双向神经重排、72.8 万词形态学全功能日语（桌面文节 + 移动 12 键フリック）与 12 万词移动三栏英语纠错，全语种实测全面领先竞品。
           </p>
 
           <div class="hero-actions">
@@ -86,149 +86,89 @@
               <span data-zh="全部四端下载" data-en="All 4 Platforms" data-ja="全 4 プラットフォーム">全部四端下载</span>
             </a>
             <a class="hero-text-link" href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">
-              <span data-zh="浏览 GitHub 源码" data-en="Browse GitHub" data-ja="GitHub を見る">浏览 GitHub 源码</span>
+              <span data-zh="浏览纯 Rust 源码" data-en="Browse Pure-Rust Source" data-ja="純 Rust ソースを見る">浏览纯 Rust 源码</span>
               <span aria-hidden="true">→</span>
             </a>
           </div>
         </div>
 
-        <!-- Crisp Vector Flagship Dual-Device Showcase (Universal Examples, Retina Crisp, Light/Dark & i18n Aware) -->
-        <div class="showcase-frame hero-showcase" aria-label="星语输入法桌面端与移动端实景界面展示">
+        <!-- Flagship Dual-Device Interactive Showcase: Desktop Multilingual + Bunsetsu × Mobile CN / 12-Key JP Flick / 3-Slot EN -->
+        <div class="showcase-frame hero-showcase" aria-label="星语输入法桌面端与移动端多语言实景界面展示">
           <div class="showcase-chrome">
             <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="chrome-title" data-zh="星语输入法 · 桌面双输入框商业级规范 × 移动系统级单行键盘与动态触控热区" data-en="XingYu IME — Desktop Dual-Box Spec × System-Grade Mobile Bar &amp; Dynamic Hitboxes" data-ja="星語入力法 — デスクトップ二重入力仕様 × モバイル単行バー＆動的熱区">星语输入法 · 桌面双输入框商业级规范 × 移动系统级单行键盘与动态触控热区</span>
-            <span class="chrome-ver" id="hero-chrome-ver">v1.2.5</span>
+            <span class="chrome-title" data-zh="纯 Rust 四端统一引擎 · 桌面双输入框 &amp; 日语文节切分 × 移动中文热区 / 12 键フリック / 英语三栏" data-en="Pure-Rust 4-Platform Core — Desktop Dual-Box &amp; JP Bunsetsu × Mobile CN / 12-Key Flick / 3-Slot EN" data-ja="純 Rust 4端末コア — デスクトップ文節変換 × モバイル中国語熱区 / 12キーフリック / 英語3枠">纯 Rust 四端统一引擎 · 桌面双输入框 &amp; 日语文节切分 × 移动中文热区 / 12 键フリック / 英语三栏</span>
+            <span class="chrome-ver" id="hero-chrome-ver">v1.3.0</span>
           </div>
 
           <div class="hero-stage-grid">
-            <!-- Left: Desktop Dual-Box Showcase -->
+            <!-- Left: Desktop Multi-Language Showcase with live CN+EN / JP Bunsetsu switch -->
             <div class="hero-desktop-pane">
-              <div class="hd-menubar" aria-hidden="true">
+              <div class="hd-menubar">
                 <div class="hd-menu-left">
-                  <span class="hd-app-dot"></span>
-                  <span data-zh="项目周报.md" data-en="Weekly_Notes.md" data-ja="週次レポート.md">项目周报.md</span>
-                </div>
-                <div class="hd-menu-right">
-                  <span class="hd-ime-badge">星</span>
-                  <span class="hd-status-pill" data-zh="纯 Rust 离线 · 4.91 MB RSS" data-en="Pure Rust Offline · 4.91 MB RSS" data-ja="純 Rust オフライン · 4.91 MB">纯 Rust 离线 · 4.91 MB RSS</span>
-                </div>
-              </div>
-
-              <div class="hd-doc-body">
-                <p class="hd-doc-muted" data-zh="跨端研发同步纪要 · 零云端依赖 · 本地自进化已开启" data-en="Cross-platform engineering notes · 100% offline · Local self-evolution on" data-ja="クロスプラットフォーム開発記録 · 完全オフライン · 自己進化オン">跨端研发同步纪要 · 零云端依赖 · 本地自进化已开启</p>
-                <p class="hd-doc-line">
-                  <span data-zh="今天上午已经把 " data-en="This morning we wrapped up " data-ja="今朝のうちに ">今天上午已经把 </span><span class="hd-inline-comp">PythonheRustdejiekou</span><span class="hd-caret" aria-hidden="true"></span>
-                </p>
-
-                <!-- Authentic Porcelain Slate Light Candidate Bar -->
-                <div class="hd-cand-window">
-                  <div class="hd-cand-top">
-                    <span class="hd-cand-py">Python'he'Rust'de'jie'kou</span>
-                    <span class="hd-cand-tags">
-                      <span data-zh="INT8 神经重排 · &lt; 1 ms" data-en="INT8 Rerank · &lt; 1 ms" data-ja="INT8 再順位 · &lt; 1 ms">INT8 神经重排 · &lt; 1 ms</span>
-                      <span class="hd-cand-mode" data-zh="全拼 / 中英" data-en="CN+EN" data-ja="中英混在">全拼 / 中英</span>
-                    </span>
-                  </div>
-                  <div class="hd-cand-row">
-                    <span class="hd-cand active"><em>1</em>Python和Rust的接口</span>
-                    <span class="hd-cand"><em>2</em>Python和Rust的</span>
-                    <span class="hd-cand"><em>3</em>Python和Rust</span>
-                    <span class="hd-cand"><em>4</em>Python</span>
+                  <span class="hd-app-dot" aria-hidden="true"></span>
+                  <div class="hero-mini-switch" role="group" aria-label="桌面演示语言">
+                    <button type="button" class="hms-btn" data-hero-desk="mixed" aria-pressed="true" data-zh="中英混输" data-en="CN + EN" data-ja="中英混在">中英混输</button>
+                    <button type="button" class="hms-btn" data-hero-desk="ja" aria-pressed="false" data-zh="日语文节" data-en="JP Bunsetsu" data-ja="日本語文節">日语文节</button>
                   </div>
                 </div>
-
-                <div class="hd-spec-strip">
-                  <div>
-                    <strong data-zh="双端分离规范" data-en="Dual-Spec UX" data-ja="端末別ネイティブ仕様">双端分离规范</strong>
-                    <span data-zh="Windows 热更新 Shim · macOS Universal2" data-en="Win hot-swap Shim · macOS Universal2" data-ja="Win ホット更新 · macOS 公証済">Windows 热更新 Shim · macOS Universal2</span>
-                  </div>
-                  <div>
-                    <strong data-zh="四端 E2EE 同步" data-en="4-Platform E2EE" data-ja="4 端末 E2EE 同期">四端 E2EE 同步</strong>
-                    <span data-zh="Argon2id + AES-256-GCM · 零账号" data-en="Argon2id + AES-256-GCM · Zero Account" data-ja="Argon2id + AES-256-GCM · 登録不要">Argon2id + AES-256-GCM · 零账号</span>
-                  </div>
+                <div class="hd-menu-right" aria-hidden="true">
+                  <span class="hd-ime-badge" id="hd-ime-badge">星</span>
+                  <span class="hd-status-pill" id="hd-status-pill" data-zh="纯 Rust 自研 · 4.91 MB" data-en="Pure Rust · 4.91 MB" data-ja="純 Rust · 4.91 MB">纯 Rust 自研 · 4.91 MB</span>
                 </div>
               </div>
+
+              <div class="hd-doc-body" id="hero-desktop-body"></div>
             </div>
 
-            <!-- Right: Mobile System-Grade Keyboard & Dynamic 26-Key Hitbox Showcase -->
+            <!-- Right: Mobile Flagship Switchable Showcase (CN Adaptive Hitbox / JP 12-Key Flick / EN 3-Slot Autocorrect) -->
             <div class="hero-mobile-pane">
-              <div class="hm-phone">
-                <div class="hm-status" aria-hidden="true">
-                  <span>09:41</span>
-                  <span class="hm-island"></span>
-                  <span>5G</span>
-                </div>
-                <div class="hm-chat">
-                  <div class="hm-bubble incoming" data-zh="周末天气不错，下午去公园散步吗？" data-en="Weather looks great this weekend—walk in the park?" data-ja="週末は晴れそうですね、公園を散歩しませんか？">周末天气不错，下午去公园散步吗？</div>
-                  <div class="hm-bubble outgoing" data-zh="好呀，正好顺路买杯咖啡" data-en="Sounds good, let's grab coffee on the way" data-ja="いいですね、途中でコーヒーも買いましょう">好呀，正好顺路买杯咖啡</div>
-                  <div class="hm-input-bar">
-                    <span data-zh="我们两点在" data-en="Let's meet at two " data-ja="2時に">我们两点在</span><span class="hm-preedit">nmenk</span><span class="hm-caret" aria-hidden="true"></span>
-                  </div>
-                </div>
-                <div class="hm-keyboard" aria-hidden="true">
-                  <div class="hm-cand-strip">
-                    <span class="hm-c active">南门口</span>
-                    <span class="hm-c">南门</span>
-                    <span class="hm-c">难</span>
-                    <span class="hm-c">男</span>
-                    <span class="hm-c">南</span>
-                    <span class="hm-chev">⌄</span>
-                  </div>
-                  <div class="hm-keys">
-                    <div class="hm-row">
-                      <span>q</span><span>w</span><span>e</span><span>r</span><span>t</span><span>y</span><span class="hot">u</span><span class="hot">i</span><span class="hot">o</span><span>p</span>
-                    </div>
-                    <div class="hm-row r2">
-                      <span>a</span><span>s</span><span>d</span><span>f</span><span>g</span><span>h</span><span>j</span><span>k</span><span>l</span>
-                    </div>
-                    <div class="hm-row">
-                      <span class="fn">⇧</span><span>z</span><span>x</span><span>c</span><span>v</span><span>b</span><span>n</span><span>m</span><span class="fn">⌫</span>
-                    </div>
-                    <div class="hm-row">
-                      <span class="fn w1">123</span><span class="sp" data-zh="空格" data-en="space" data-ja="空白">空格</span><span class="ai-key">AI</span><span class="ret" data-zh="发送" data-en="Send" data-ja="送信">发送</span>
-                    </div>
-                  </div>
-                </div>
+              <div class="hero-mini-switch mobile-sw" role="group" aria-label="移动键盘语言演示">
+                <button type="button" class="hms-btn" data-hero-mob="cn" aria-pressed="true" data-zh="中文热区" data-en="CN Hitbox" data-ja="中国語">中文热区</button>
+                <button type="button" class="hms-btn" data-hero-mob="ja" aria-pressed="false" data-zh="日语 12 键" data-en="JP 12-Key" data-ja="12キー">日语 12 键</button>
+                <button type="button" class="hms-btn" data-hero-mob="en" aria-pressed="false" data-zh="英语三栏" data-en="EN 3-Slot" data-ja="英語3枠">英语三栏</button>
               </div>
-              <p class="hm-caption" data-zh="系统级单行顶栏 + &lt; 0.05 ms 动态 26 键隐形触控热区自适应" data-en="System-grade single-row bar + &lt; 0.05 ms invisible 26-key adaptive hitboxes" data-ja="システム級単行バー ＋ 0.05ms 未満の動的 26 キー熱区">系统级单行顶栏 + &lt; 0.05 ms 动态 26 键隐形触控热区自适应</p>
+              <div class="hm-phone" id="hero-mobile-phone"></div>
+              <p class="hm-caption" id="hero-mobile-caption"></p>
             </div>
           </div>
         </div>
 
         <dl class="metric-bar" aria-label="核心规格">
           <div>
-            <dt data-zh="开源与分发" data-en="Distribution" data-ja="ライセンス・配布">开源与分发</dt>
-            <dd data-zh="桌面与 Android 免费开源 · iOS $0.99 买断" data-en="Free (Apache-2.0) · iOS $0.99 One-Time" data-ja="PC/Android 無料 · iOS $0.99 買い切り">桌面与 Android 免费开源 · iOS $0.99 买断</dd>
+            <dt data-zh="技术路线" data-en="Architecture" data-ja="独自設計">技术路线</dt>
+            <dd data-zh="纯 Rust 从零自研 · 四端零拷贝内核" data-en="100% Pure Rust · Zero-Copy 4-Platform Core" data-ja="純 Rust 一から独自開発・4端末統一核">纯 Rust 从零自研 · 四端零拷贝内核</dd>
           </div>
           <div>
-            <dt data-zh="离线神经内核" data-en="Offline Neural Core" data-ja="オフライン神経核">离线神经内核</dt>
-            <dd data-zh="44 万+ 词库 · INT8 重排 · 4.91 MB 内存" data-en="440k+ Lexicon · INT8 Rerank · 4.91 MB" data-ja="44万語超 · INT8 再順位 · 4.91 MB">44 万+ 词库 · INT8 重排 · 4.91 MB 内存</dd>
+            <dt data-zh="全功能多语言" data-en="Multilingual Packs" data-ja="フル機能多言語">全功能多语言</dt>
+            <dd data-zh="44 万中文 · 72.8 万日语 · 12 万英语" data-en="440k CN · 728k JP · 120k EN Offline" data-ja="中文44万 · 日本語72.8万 · 英語12万語">44 万中文 · 72.8 万日语 · 12 万英语</dd>
           </div>
           <div>
-            <dt data-zh="零账号跨端同步" data-en="Zero-Account Sync" data-ja="登録不要同期">零账号跨端同步</dt>
-            <dd data-zh="四端 E2EE（Argon2id + AES-256-GCM）" data-en="4-Platform E2EE (Argon2id + AES-256-GCM)" data-ja="4端末 E2EE（Argon2id + AES-256-GCM）">四端 E2EE（Argon2id + AES-256-GCM）</dd>
+            <dt data-zh="端侧 AI 与速度" data-en="On-Device AI" data-ja="端末内 AI・速度">端侧 AI 与速度</dt>
+            <dd data-zh="11.17 MB INT8 重排 · 日语 0.11 ms" data-en="11.17 MB INT8 Rerank · 0.11 ms JP" data-ja="11.17 MB INT8 再順位 · 日本語 0.11 ms">11.17 MB INT8 重排 · 日语 0.11 ms</dd>
           </div>
           <div>
-            <dt data-zh="版本与维护" data-en="Release" data-ja="最新バージョン">版本与维护</dt>
-            <dd id="hero-release-line">v1.2.5 · 校验自更新 / App Store</dd>
+            <dt data-zh="分发与维护" data-en="Distribution" data-ja="配布・更新">分发与维护</dt>
+            <dd id="hero-release-line">v1.3.0 · 免费开源 / iOS $0.99 买断</dd>
           </div>
         </dl>
       </div>
     </section>
 
-    <!-- Section 2: Interactive Zero-Leakage Empirical Benchmarks -->
+    <!-- Section 2: Full-Spectrum Multilingual Empirical Benchmarks -->
     <section class="shell section-block reveal" id="benchmarks" aria-labelledby="benchmarks-heading">
       <div class="section-header centered">
-        <h2 id="benchmarks-heading" data-zh="严格零泄漏实测，纯离线也能打赢。" data-en="Zero-leakage benchmarks — 100% offline." data-ja="厳格ゼロ漏洩実測、完全オフラインの精度。">严格零泄漏实测，纯离线也能打赢。</h2>
-        <p data-zh="神经重排训练阶段过滤全部评估集 3-gram 重叠，相同输入逐条同源配对实测。全程不联网、无云端候选，以真实数据如实呈现优势与边界。" data-en="Every 3-gram overlap with held-out suites is stripped before training. All numbers below come from identical side-by-side inputs with XingYu running 100% offline." data-ja="学習時に評価データとの全 3-gram 重複を除外し、同一入力で逐条比較。クラウド候補に一切頼らず完全オフラインで計測した実測値です。">神经重排训练阶段过滤全部评估集 3-gram 重叠，相同输入逐条同源配对实测。全程不联网、无云端候选，以真实数据如实呈现优势与边界。</p>
+        <h2 id="benchmarks-heading" data-zh="中、日、英全语种实测，全面领先竞品。" data-en="Outperforming native &amp; leading IMEs across CN, JP, and EN." data-ja="中・日・英すべてで実測検証、標準・競合を圧倒。">中、日、英全语种实测，全面领先竞品。</h2>
+        <p data-zh="所有数据均来自相同输入串的逐条配对实测，星语全程 100% 纯本地离线运行，零云端候选作弊。切换下方五个维度查看各语种精度、响应速度与本地进化实况。" data-en="Every number below comes from identical side-by-side inputs with XingYu running 100% offline. Switch across all five tabs to inspect Chinese, Japanese, Mobile English, and local self-evolution benchmarks." data-ja="すべて同一入力・100% 完全オフラインによる逐条比較の実測データです。5 つのタブで中国語・日本語・モバイル英語・自己進化の詳細をご確認いただけます。">所有数据均来自相同输入串的逐条配对实测，星语全程 100% 纯本地离线运行，零云端候选作弊。切换下方五个维度查看各语种精度、响应速度与本地进化实况。</p>
       </div>
 
       <div class="bench-shell">
         <div class="bench-top-bar">
-          <div class="bench-tabs" role="tablist" aria-label="实测对照维度" id="bench-tabs">
-            <button type="button" role="tab" id="bench-tab-desktop" aria-selected="true" data-bench="desktop" data-zh="VS 某市占率最高输入法 (9,350 条)" data-en="VS Top Market-Share IME (9,350)" data-ja="VS シェア首位 IME (9,350 件)">VS 某市占率最高输入法 (9,350 条)</button>
-            <button type="button" role="tab" id="bench-tab-mobile" aria-selected="false" tabindex="-1" data-bench="mobile" data-zh="VS 系统原生输入法 (265 条)" data-en="VS System Native IME (265)" data-ja="VS システム標準 IME (265 件)">VS 系统原生输入法 (265 条)</button>
-            <button type="button" role="tab" id="bench-tab-evo" aria-selected="false" tabindex="-1" data-bench="evo" data-zh="本地自我进化与资源占用" data-en="Self-Evolution &amp; Footprint" data-ja="ローカル自己進化と省メモリ">本地自我进化与资源占用</button>
+          <div class="bench-tabs" role="tablist" aria-label="全语种实测对照维度" id="bench-tabs">
+            <button type="button" role="tab" id="bench-tab-desktop" aria-selected="true" data-bench="desktop" data-zh="中文桌面 · VS 某市占率最高 (9,350)" data-en="CN Desktop · VS Top IME (9,350)" data-ja="中国語 PC · VS 首位 (9,350)">中文桌面 · VS 某市占率最高 (9,350)</button>
+            <button type="button" role="tab" id="bench-tab-mobile" aria-selected="false" tabindex="-1" data-bench="mobile" data-zh="中文移动 · VS 系统原生 (265)" data-en="CN Mobile · VS Native (265)" data-ja="中国語モバイル · VS 標準 (265)">中文移动 · VS 系统原生 (265)</button>
+            <button type="button" role="tab" id="bench-tab-ja" aria-selected="false" tabindex="-1" data-bench="ja" data-zh="全功能日语 · VS 系统原生 (611)" data-en="Full Japanese · VS Native (611)" data-ja="フル日本語 · VS 標準 (611)">全功能日语 · VS 系统原生 (611)</button>
+            <button type="button" role="tab" id="bench-tab-en" aria-selected="false" tabindex="-1" data-bench="en" data-zh="移动英语 · VS 系统原生 (289)" data-en="Mobile EN · VS Native (289)" data-ja="モバイル英語 · VS 標準 (289)">移动英语 · VS 系统原生 (289)</button>
+            <button type="button" role="tab" id="bench-tab-evo" aria-selected="false" tabindex="-1" data-bench="evo" data-zh="本地自进化与内存" data-en="Self-Evolution &amp; RAM" data-ja="自己進化・省メモリ">本地自进化与内存</button>
           </div>
           <div class="bench-legend" aria-hidden="true">
             <span><i class="lg-dot xy"></i><em data-zh="星语纯离线" data-en="XingYu Offline" data-ja="星語オフライン">星语纯离线</em></span>
@@ -242,8 +182,8 @@
         <div class="bench-footer-row">
           <button type="button" class="text-action-btn" id="bench-expand-btn" data-zh="展开全部 12 类细分（含日常口语与专名实况）" data-en="Show all 12 categories (incl. casual chat &amp; entities)" data-ja="全 12 分類をすべて表示（口語・固有名詞含む）">展开全部 12 类细分（含日常口语与专名实况）</button>
           <details class="bench-method">
-            <summary data-zh="查看零泄漏评测口径" data-en="Zero-leakage methodology" data-ja="ゼロ漏洩の検証条件">查看零泄漏评测口径</summary>
-            <p data-zh="端侧 11.17 MB INT8 双向 SwiGLU 神经重排器（XYNR v1，11.35M 参数）训练前严格剔除全部评估集 3-gram 重叠（拦截 5,962,140 条碰撞与 5,728 条增强命中），并执行句子级与窗口级双重互斥划分。冷门专名实体可通过内置 23 套开源百科/人名/地名/学科词库按需扩展。" data-en="The 11.17 MB INT8 bidirectional SwiGLU reranker (XYNR v1, 11.35M params) filters all held-out 3-gram overlaps prior to training (5,962,140 collisions + 5,728 augmentation hits blocked) with strict sentence-disjoint splits. Rare proper nouns can be extended via 23 built-in open-source specialty dictionaries." data-ja="11.17 MB INT8 双方向 SwiGLU 再順位モデル（11.35M パラメータ）は学習前に全評価セットの 3-gram 重複（5,962,140 件＋拡張 5,728 件）を完全排除。固有名詞は内蔵 23 種の専門辞書でさらに拡張可能です。">端侧 11.17 MB INT8 双向 SwiGLU 神经重排器（XYNR v1，11.35M 参数）训练前严格剔除全部评估集 3-gram 重叠（拦截 5,962,140 条碰撞与 5,728 条增强命中），并执行句子级与窗口级双重互斥划分。冷门专名实体可通过内置 23 套开源百科/人名/地名/学科词库按需扩展。</p>
+            <summary data-zh="查看多语种零泄漏评测口径" data-en="Multilingual zero-leakage methodology" data-ja="多言語ゼロ漏洩の検証条件">查看多语种零泄漏评测口径</summary>
+            <p data-zh="中文神经重排（11.17 MB INT8 双向 SwiGLU，11.35M 参数）训练前严格剔除全部评估集 3-gram 重叠（拦截 5,962,140 条碰撞与 5,728 条增强命中）。日语采用公开形态学金标测试集 523 句与 88 条日常敬语/片假名/地名句，与系统原生日语输入法引擎同机配对。移动英语采用 128 条真实触屏错拼、39 条缩略词与 122 条有效词/技术词，与系统原生英语拼写引擎配对实测。" data-en="The 11.17 MB INT8 bidirectional SwiGLU reranker strips all held-out 3-gram overlaps prior to training (5,962,140 collisions + 5,728 augmentation hits blocked). Japanese benchmarks pair our 728k-entry morphological decoder against the OS native Japanese IME on 523 gold sentences + 88 everyday queries. Mobile English benchmarks pair our 120k-word engine against OS native English spellcheck on 128 real typos, 39 contractions, and 122 valid/tech words." data-ja="中国語 INT8 再順位モデルは学習前に評価セットとの全 3-gram 重複（5,962,140 件＋拡張 5,728 件）を完全排除。日本語は 523 文の標準評価集と 88 件の日常・敬語文で OS 標準日本語 IME と同一環境比較。モバイル英語は 128 件の誤打・39 件の短縮形・122 件の有効語/技術語で OS 標準スペルエンジンと直接比較しました。">中文神经重排（11.17 MB INT8 双向 SwiGLU，11.35M 参数）训练前严格剔除全部评估集 3-gram 重叠（拦截 5,962,140 条碰撞与 5,728 条增强命中）。日语采用公开形态学金标测试集 523 句与 88 条日常敬语/片假名/地名句，与系统原生日语输入法引擎同机配对。移动英语采用 128 条真实触屏错拼、39 条缩略词与 122 条有效词/技术词，与系统原生英语拼写引擎配对实测。</p>
           </details>
         </div>
       </div>
@@ -252,20 +192,20 @@
     <!-- Section 3: Interactive Live Typing & 13-Skin Stage -->
     <section class="shell section-block reveal" id="playground" aria-labelledby="playground-heading">
       <div class="section-header centered">
-        <h2 id="playground-heading" data-zh="13 套精选主题，即刻在线预览。" data-en="13 curated themes, live in your browser." data-ja="13 種の厳選テーマをその場で体験。">13 套精选主题，即刻在线预览。</h2>
-        <p data-zh="切换七类日常通用输入场景与全部 13 套内置皮肤，从青瓷浅蓝到深海星夜与 WCAG AAA 高对比，所见即所得。" data-en="Switch between seven everyday typing scenarios and all 13 built-in skins — from Porcelain Blue to Starlight Dark and WCAG AAA high contrast." data-ja="7 つの日常入力シーンと 13 種の内蔵テーマを切り替え、青磁ブルーからダーク・高コントラストまで即座に確認できます。">切换七类日常通用输入场景与全部 13 套内置皮肤，从青瓷浅蓝到深海星夜与 WCAG AAA 高对比，所见即所得。</p>
+        <h2 id="playground-heading" data-zh="多语言混输与 13 套主题，即刻在线预览。" data-en="Multilingual typing &amp; 13 curated themes, live." data-ja="多言語入力と 13 種のテーマをその場で体験。">多语言混输与 13 套主题，即刻在线预览。</h2>
+        <p data-zh="自由切换桌面候选窗与移动键盘形态，体验中文全拼/双拼、日语文节切分与 12 键フリック、移动端英语三栏纠错，以及全部 13 套内置皮肤。" data-en="Toggle between Desktop Bar and Mobile Keyboard across Chinese Quanpin/Shuangpin, Japanese Bunsetsu &amp; 12-key Flick, Mobile English 3-slot autocorrect, Private AI, and all 13 built-in skins." data-ja="デスクトップ候補窓とモバイルキーボードを切り替え、全拼・双拼・日本語文節＆12キーフリック・英語3枠補正・プライベートAI・13種テーマを即座に確認できます。">自由切换桌面候选窗与移动键盘形态，体验中文全拼/双拼、日语文节切分与 12 键フリック、移动端英语三栏纠错，以及全部 13 套内置皮肤。</p>
       </div>
 
       <div class="playground-shell">
         <div class="scenario-head">
-          <div class="scenario-bar" role="tablist" aria-label="输入场景预览" id="scenario-tabs">
-            <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼整句" data-en="Quanpin Sentence" data-ja="全拼文変換">全拼整句</button>
+          <div class="scenario-bar" role="tablist" aria-label="多语言输入场景预览" id="scenario-tabs">
+            <button type="button" role="tab" id="scenario-tab-quanpin" aria-controls="scenario-tabpanel" aria-selected="true" data-scenario="quanpin" data-zh="全拼整句" data-en="Quanpin" data-ja="全拼文変換">全拼整句</button>
+            <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语 · 文节 / 12 键" data-en="JP Bunsetsu / Flick" data-ja="日本語・文節/12キー">日语 · 文节 / 12 键</button>
+            <button type="button" role="tab" id="scenario-tab-english" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="english" data-zh="移动英语三栏" data-en="Mobile EN 3-Slot" data-ja="モバイル英語3枠">移动英语三栏</button>
             <button type="button" role="tab" id="scenario-tab-shuangpin" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="shuangpin" data-zh="双拼尾声母" data-en="Shuangpin" data-ja="双拼変換">双拼尾声母</button>
             <button type="button" role="tab" id="scenario-tab-mixed" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="mixed" data-zh="中英与网址邮箱" data-en="Mixed &amp; Email" data-ja="中英・メール">中英与网址邮箱</button>
-            <button type="button" role="tab" id="scenario-tab-partial" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="partial" data-zh="以词定字" data-en="Partial Commit" data-ja="語中単字確定">以词定字</button>
-            <button type="button" role="tab" id="scenario-tab-special" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="special" data-zh="数词·人名·拆字" data-en="Numerals &amp; Radicals" data-ja="漢数字・部首">数词·人名·拆字</button>
+            <button type="button" role="tab" id="scenario-tab-special" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="special" data-zh="正体·人名·拆字" data-en="TW · Name · Radical" data-ja="正体・人名・部首">正体·人名·拆字</button>
             <button type="button" role="tab" id="scenario-tab-ai" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="ai" data-zh="私有 AI 混输" data-en="Private AI" data-ja="プライベート AI">私有 AI 混输</button>
-            <button type="button" role="tab" id="scenario-tab-japanese" aria-controls="scenario-tabpanel" aria-selected="false" tabindex="-1" data-scenario="japanese" data-zh="日语与正体" data-en="Japanese &amp; Trad" data-ja="日本語・繁体">日语与正体</button>
           </div>
           <div class="device-switch" role="group" aria-label="预览终端形态">
             <button type="button" class="device-btn" id="view-desktop" aria-pressed="true" data-view="desktop" data-zh="桌面候选窗" data-en="Desktop Bar" data-ja="デスクトップ">桌面候选窗</button>
@@ -311,21 +251,21 @@
       </div>
     </section>
 
-    <!-- Section 4: Core Engineering Bento Grid + 23 Open-Source Dicts Drawer -->
+    <!-- Section 4: Pure-Rust Self-Developed Core Engineering Bento Grid -->
     <section class="shell section-block reveal" id="capabilities" aria-labelledby="capabilities-heading">
       <div class="section-header">
-        <h2 id="capabilities-heading" data-zh="为高密度跨语种创作而打磨。" data-en="Engineered for high-velocity multilingual work." data-ja="高密度な多言語執筆のために設計。">为高密度跨语种创作而打磨。</h2>
-        <p data-zh="纯 Rust 单一核心同时兼顾桌面端商业级离线精度与移动端系统级跟手交互。中英混排、数词、小键盘网址邮箱与专业日语融于一套顺畅直觉。" data-en="One pure-Rust core delivers desktop commercial-grade accuracy alongside system-grade mobile ergonomics — uniting Chinese, technical English, numerals, numpad URLs/emails, and full Japanese." data-ja="単一の純 Rust コアでデスクトップの商用級精度とモバイルのシステム級操作感を両立。中英混在・漢数字・テンキーでのメール/URL 入力・日本語変換を一貫体験に統合します。">纯 Rust 单一核心同时兼顾桌面端商业级离线精度与移动端系统级跟手交互。中英混排、数词、小键盘网址邮箱与专业日语融于一套顺畅直觉。</p>
+        <h2 id="capabilities-heading" data-zh="纯 Rust 从零自研，一套引擎贯通四端多语。" data-en="Built from scratch in pure Rust — one engine, four platforms, every language." data-ja="純 Rust 一から独自開発。1 コアで 4 端末・多言語を完全統合。">纯 Rust 从零自研，一套引擎贯通四端多语。</h2>
+        <p data-zh="不依附第三方输入法框架，所有语言包格式、形态学解码器、INT8 神经网络重排器、自我进化与 E2EE 同步引擎均以纯 Rust 独立编写，零脏堆内存膨胀，兼顾桌面深度效率与移动系统级跟手。" data-en="Independent of third-party IME frameworks: binary packs, morphological Viterbi decoders, INT8 neural rerankers, self-evolution, and E2EE sync are all engineered from scratch in pure Rust with zero dirty-heap bloat." data-ja="外部 IME フレームワークに依存せず、バイナリ辞書・形態素ビタビ復号・INT8 神経再順位・自己進化・E2EE 同期をすべて純 Rust で独自実装。ゼロコピー設計でデスクトップとモバイルを統一します。">不依附第三方输入法框架，所有语言包格式、形态学解码器、INT8 神经网络重排器、自我进化与 E2EE 同步引擎均以纯 Rust 独立编写，零脏堆内存膨胀，兼顾桌面深度效率与移动系统级跟手。</p>
       </div>
 
       <div class="bento-grid">
         <article class="bento-card bento-wide">
           <div class="bento-body">
-            <h3 data-zh="44 万+ 离线语言包 × 11.17 MB 纯 Rust INT8 神经重排" data-en="440k+ Offline Lexicon × 11.17 MB Pure-Rust INT8 Reranker" data-ja="44万語辞書 × 11.17 MB 純 Rust INT8 ニューラル再順位">44 万+ 离线语言包 × 11.17 MB 纯 Rust INT8 神经重排</h3>
-            <p data-zh="零拷贝内存映射语言包内置 44 万+ 开源中文词条、107 万+ 统计搭配与 4.2 万英文及品牌词，叠加 11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（无任何 Python 或外部推理框架依赖，基础常驻仅 4.91 MB RSS）。支持全拼、8 套双拼、小键盘数字标点直入网址/邮箱补全、中文数词与偏旁拆字。" data-en="Zero-copy memory-mapped lexicon (440k+ Chinese words, 1.07M+ N-grams, 42k English &amp; tech brands) paired with an 11.17 MB pure-Rust INT8 bidirectional SwiGLU reranker (zero Python/external runtime dependencies, 4.91 MB base RSS). Covers Quanpin, 8 Shuangpin schemes, numpad URL/email completion, numerals, and radical lookup." data-ja="ゼロコピー言語パック（44万語超・107万 N-gram・4.2万英単語）に 11.17 MB の純 Rust INT8 双方向 SwiGLU 再順位モデルを統合（外部ランタイム不要・常駐 4.91 MB）。全拼・8種双拼・テンキー入力でのメール/URL 補完・漢数字・部首検索まで完結します。">零拷贝内存映射语言包内置 44 万+ 开源中文词条、107 万+ 统计搭配与 4.2 万英文及品牌词，叠加 11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（无任何 Python 或外部推理框架依赖，基础常驻仅 4.91 MB RSS）。支持全拼、8 套双拼、小键盘数字标点直入网址/邮箱补全、中文数词与偏旁拆字。</p>
+            <h3 data-zh="端侧 AI 神经重排 × 44 万+ 中文离线核心" data-en="On-Device INT8 AI Reranker × 440k+ Chinese Core" data-ja="端末内 INT8 神経再順位 × 44万語中国語コア">端侧 AI 神经重排 × 44 万+ 中文离线核心</h3>
+            <p data-zh="自研零拷贝语言包（XYLM：44 万+ 中文词条 · 107 万+ N-gram · 4.2 万技术词）之上叠加 11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（XYNR v1，11.35M 参数，零 Python/外部推理框架依赖，基础常驻仅 4.91 MB RSS）。完整支持全拼、8 套主流双拼、台湾正体、小键盘网址邮箱补全、中文数词与偏旁拆字。" data-en="Zero-copy binary lexicon (440k+ Chinese entries, 1.07M+ N-grams, 42k tech terms) paired with an 11.17 MB pure-Rust INT8 bidirectional SwiGLU reranker (11.35M params, zero Python/SDK dependencies, 4.91 MB base RSS). Covers Quanpin, 8 Shuangpin schemes, Taiwan Traditional, numpad URL/email completion, numerals, and radical lookup." data-ja="ゼロコピー辞書（44万語・107万 N-gram）に 11.17 MB 純 Rust INT8 双方向 SwiGLU 再順位モデルを統合（外部ランタイム不要・常駐 4.91 MB）。全拼・8種双拼・台湾正体・テンキー URL/メール補完・漢数字・部首逆引きに対応。">自研零拷贝语言包（XYLM：44 万+ 中文词条 · 107 万+ N-gram · 4.2 万技术词）之上叠加 11.17 MB 纯 Rust INT8 双向 SwiGLU 神经重排器（XYNR v1，11.35M 参数，零 Python/外部推理框架依赖，基础常驻仅 4.91 MB RSS）。完整支持全拼、8 套主流双拼、台湾正体、小键盘网址邮箱补全、中文数词与偏旁拆字。</p>
           </div>
           <div class="keycap-examples" aria-hidden="true">
-            <div class="ex-row"><kbd>jintianxwu</kbd><span class="ex-arrow">→</span><strong>今天下午</strong><span class="ex-note" data-zh="神经整句重排" data-en="Neural rerank" data-ja="神経文変換">神经整句重排</span></div>
+            <div class="ex-row"><kbd>jintianxwu</kbd><span class="ex-arrow">→</span><strong>今天下午</strong><span class="ex-note" data-zh="INT8 神经重排" data-en="INT8 rerank" data-ja="INT8 再順位">INT8 神经重排</span></div>
             <div class="ex-row"><kbd>alex2026</kbd><span class="ex-arrow">→</span><strong>alex2026@example.com</strong><span class="ex-note" data-zh="小键盘邮箱补全" data-en="Numpad email" data-ja="テンキー補完">小键盘邮箱补全</span></div>
             <div class="ex-row"><kbd>Shift+U</kbd><kbd>huo'huo</kbd><span class="ex-arrow">→</span><strong>炎 · 焱</strong><span class="ex-note" data-zh="偏旁拆字反查" data-en="Radical lookup" data-ja="部首逆引き">偏旁拆字反查</span></div>
           </div>
@@ -333,32 +273,32 @@
 
         <article class="bento-card">
           <div>
-            <h3 data-zh="100% 本地自我进化，越用越顺手" data-en="100% On-Device Self-Evolution" data-ja="100% ローカル自己進化、使うほど馴染む">100% 本地自我进化，越用越顺手</h3>
-            <p data-zh="日常输入自动记忆个人常用新短语（OOV 习惯记忆 70% → 100%），退格重打自动降权同音错词（纠错率 0% → 80%）。严格纯中文隐私清洗器自动拦截密码、数字、邮箱与链接，四端均支持随时查看统计、单条遗忘或一键清空。" data-en="Learns personal new phrases from natural typing (OOV recall 70% → 100%) and demotes mis-picked homophones after backspace retypes (0% → 80%). Strict pure-CJK scrubbing blocks all credentials, numbers, emails, and URLs — with per-word forget and one-click clear across all 4 platforms." data-ja="自然な打鍵から新語を記憶し（70% → 100%）、バックスペース修正から誤変換を自動降格（0% → 80%）。純 CJK フィルタでパスワード・数字・URL・メールを完全除外し、全 4 端末で個別忘却と一括消去が可能です。">日常输入自动记忆个人常用新短语（OOV 习惯记忆 70% → 100%），退格重打自动降权同音错词（纠错率 0% → 80%）。严格纯中文隐私清洗器自动拦截密码、数字、邮箱与链接，四端均支持随时查看统计、单条遗忘或一键清空。</p>
+            <h3 data-zh="全功能四端日语 · 72.8 万词形态学引擎" data-en="Full 4-Platform Japanese · 728k Morphological Core" data-ja="全4端末フル日本語 · 72.8万語形態素コア">全功能四端日语 · 72.8 万词形态学引擎</h3>
+            <p data-zh="零拷贝 XYJA 内置 728,656 形态学词条、2672×2672 品词连接矩阵、739 条读音纠错与 8,227 组语境预测。桌面端支持空格进入文节切分、Shift+←/→ 动态伸缩边界与 F6–F10（保留原始罗马字）；移动端提供原生 12 キー・フリック入力（五瓣十字滑行 + 浊音小假名循环）与罗马字一键互切。" data-en="Zero-copy XYJA packs 728,656 morphological entries, a 2672×2672 POS matrix, 739 reading corrections, and 8,227 context triggers. Desktop adds Space Bunsetsu conversion, Shift+Left/Right clause resizing, and F6–F10; Mobile ships authentic 12-Key Kana Flick with 5-petal preview and 1-tap Romaji switching." data-ja="ゼロコピー XYJA に 728,656 語・2672×2672 品詞連接行列・誤読訂正・文脈予測を内蔵。PC はスペース文節変換・Shift+←/→ 文節伸縮・F6〜F10、モバイルは 5 方向プレビュー付 12キー・フリックとローマ字即時切替を搭載。">零拷贝 XYJA 内置 728,656 形态学词条、2672×2672 品词连接矩阵、739 条读音纠错与 8,227 组语境预测。桌面端支持空格进入文节切分、Shift+←/→ 动态伸缩边界与 F6–F10（保留原始罗马字）；移动端提供原生 12 キー・フリック入力（五瓣十字滑行 + 浊音小假名循环）与罗马字一键互切。</p>
           </div>
           <div class="inline-chips" aria-hidden="true">
-            <span data-zh="自动新词记忆" data-en="Auto phrase memory" data-ja="新語自動記憶">自动新词记忆</span>
-            <span data-zh="退格纠错降权" data-en="Retype demotion" data-ja="修正学習">退格纠错降权</span>
-            <span data-zh="纯中文隐私清洗" data-en="Pure-CJK filter" data-ja="純CJK機密除外">纯中文隐私清洗</span>
+            <span data-zh="桌面文节切分" data-en="Bunsetsu clauses" data-ja="文節切替・伸縮">桌面文节切分</span>
+            <span data-zh="12 キー・フリック" data-en="12-Key Kana Flick" data-ja="12キー・フリック">12 キー・フリック</span>
+            <span data-zh="0.11 ms 响应" data-en="0.11 ms p50" data-ja="0.11 ms 応答">0.11 ms 响应</span>
           </div>
         </article>
 
         <article class="bento-card">
           <div>
-            <h3 data-zh="双端分规范原生工程与动态 26 键热区" data-en="Dual-Spec Native Engineering &amp; Dynamic Hitboxes" data-ja="端末別ネイティブ設計と動的 26 キー熱区">双端分规范原生工程与动态 26 键热区</h3>
-            <p data-zh="桌面端（Windows &amp; macOS）保留双输入框预览、全套自定义快捷键、Windows 永久 Shim 免重启热更新与 macOS 双态模板图标。移动端（Android 16KB &amp; iOS）坚持系统级单行交互、无框发丝线无限展开、九宫格 / 26 键秒切及 &lt; 0.05 ms 动态 26 键隐形触控热区。" data-en="Desktop (Windows &amp; macOS) delivers dual-box preview, custom hotkeys, Windows hot-swap Shim upgrades without restarts, and macOS dual-state menu icons. Mobile (Android 16KB &amp; iOS) delivers system-grade single-row bar, hairline infinite scroll, 26-key/T9 switching, and &lt; 0.05 ms invisible dynamic hitboxes." data-ja="デスクトップは二重入力枠・自由なショートカット・Windows ホットスワップ更新・macOS 状態別メニューアイコンを装備。モバイルはシステム級単行バー・無限スクロール展開・0.05ms 未満の動的 26 キー熱区を実現。">桌面端（Windows &amp; macOS）保留双输入框预览、全套自定义快捷键、Windows 永久 Shim 免重启热更新与 macOS 双态模板图标。移动端（Android 16KB &amp; iOS）坚持系统级单行交互、无框发丝线无限展开、九宫格 / 26 键秒切及 &lt; 0.05 ms 动态 26 键隐形触控热区。</p>
+            <h3 data-zh="全功能移动英语 · 12 万词三栏智能纠错" data-en="Full Mobile English · 120k 3-Slot Autocorrect" data-ja="モバイル英語 · 12万語 3枠自動補正">全功能移动英语 · 12 万词三栏智能纠错</h3>
+            <p data-zh="专为 Android 与 iOS 打造的零拷贝 XYEN 引擎（桌面英文维持纯直通零打扰）。内置系统级三栏建议条、QWERTY 键盘物理距离加权纠错（99.2%）、缩略词 100% 补全、空格纠错退格秒撤、空闲三栏语境次词预测与 0.05 ms 动态 26 键隐形热区，密码/URL/邮箱/验证码硬隔离。" data-en="Dedicated zero-copy XYEN engine on Android &amp; iOS (desktop English stays pure passthrough). Delivers a native 3-slot bar, QWERTY-proximity autocorrect (99.2%), 100% contractions, instant Backspace undo, idle context prediction, and &lt; 0.05 ms adaptive hitboxes — strictly bypassing passwords, URLs, emails, and OTP fields." data-ja="Android / iOS 専用のゼロコピー XYEN コア（PC 英数は完全スルー）。純正 3 枠バー、QWERTY 近接自動補正（99.2%）、短縮形 100%、スペース確定直後のバックスペース即戻し、次語予測と動的 26 キー熱区を統合。">专为 Android 与 iOS 打造的零拷贝 XYEN 引擎（桌面英文维持纯直通零打扰）。内置系统级三栏建议条、QWERTY 键盘物理距离加权纠错（99.2%）、缩略词 100% 补全、空格纠错退格秒撤、空闲三栏语境次词预测与 0.05 ms 动态 26 键隐形热区，密码/URL/邮箱/验证码硬隔离。</p>
           </div>
           <div class="inline-chips" aria-hidden="true">
-            <span data-zh="Windows 免重启热更新" data-en="Win Hot-Swap Core" data-ja="Win 再起動不要更新">Windows 免重启热更新</span>
-            <span data-zh="macOS Shift 切中英" data-en="macOS Shift Toggle" data-ja="macOS Shift 切替">macOS Shift 切中英</span>
+            <span data-zh="99.2% 错拼纠错" data-en="99.2% Autocorrect" data-ja="99.2% 自動補正">99.2% 错拼纠错</span>
+            <span data-zh="退格即时撤回" data-en="Backspace Undo" data-ja="即戻し対応">退格即时撤回</span>
             <span data-zh="动态 26 键热区" data-en="Dynamic Hitboxes" data-ja="動的 26 キー熱区">动态 26 键热区</span>
           </div>
         </article>
 
         <article class="bento-card bento-wide">
           <div class="bento-body">
-            <h3 data-zh="专业三语、23 套开源专业词库与按需私有 AI" data-en="Pro Trilingual, 23 Open-Source Dicts &amp; Opt-In Private AI" data-ja="プロ仕様 3 言語・23 種の専門辞書・オンデマンド AI">专业三语、23 套开源专业词库与按需私有 AI</h3>
-            <p data-zh="一键切换台湾正体（Ctrl+Shift+F）、专业日语（Ctrl+Shift+J，支持复合罗马音与 F6–F10 转换）、人名模式与欧洲变音字母。日常输入 100% 离线；仅在主动按下 Tab 或移动端极简 AI 键时，才将当前输入串经本地 PII 脱敏后发往自托管网关、OpenAI 兼容接口或本地 Ollama。" data-en="Switch instantly to Taiwan Traditional (Ctrl+Shift+F), Pro Japanese (Ctrl+Shift+J with compound Romaji &amp; F6–F10), Name Mode, or European diacritics. 100% offline by default; press Tab or the mobile AI key for PII-scrubbed requests to your own gateway, OpenAI-compatible API, or local Ollama." data-ja="台湾正体（Ctrl+Shift+F）、複合ローマ字＆F6〜F10 対応の本格日本語（Ctrl+Shift+J）、人名モード、欧州アクセント文字を瞬時に切替。AI 混在変換は初期オフで、Tab / AI キー押下時のみ PII 除去付きで動作します。">一键切换台湾正体（Ctrl+Shift+F）、专业日语（Ctrl+Shift+J，支持复合罗马音与 F6–F10 转换）、人名模式与欧洲变音字母。日常输入 100% 离线；仅在主动按下 Tab 或移动端极简 AI 键时，才将当前输入串经本地 PII 脱敏后发往自托管网关、OpenAI 兼容接口或本地 Ollama。</p>
+            <h3 data-zh="100% 本地自我进化 · 23 套开源词库 · 按需私有 AI 混输" data-en="100% Local Self-Evolution · 23 Open-Source Dicts · Opt-In Private AI" data-ja="100% ローカル自己進化 · 23 種専門辞書 · オンデマンド AI">100% 本地自我进化 · 23 套开源词库 · 按需私有 AI 混输</h3>
+            <p data-zh="日常输入自动记忆个人新词（OOV 习惯记忆 70% → 100%）与退格改错习惯（0% → 80%），只读编辑器上下文永不污染学习库，随时可单条遗忘或一键清空。内置 23 套合规开源百科/学科词库与四端本地词表导入；私有 AI 混输默认关闭，仅主动按下 Tab 或移动端 AI 键时在本地完成 PII 脱敏后发往自建网关或本地 Ollama。" data-en="Learns new phrases (70% → 100%) and backspace corrections (0% → 80%) strictly from confirmed typing — never from read-only editor text — with per-word forget across all 4 platforms. Ships 23 open-source specialty dicts plus local import; Private AI stays off by default until Tab or the mobile AI key sends PII-scrubbed text to your own gateway or local Ollama." data-ja="確定済みの打鍵のみから新語（70% → 100%）と修正（0% → 80%）をローカル学習し、読み取り専用のエディタ文脈は一切辞書へ記録しません。23 種の専門辞書や任意オンデマンド AI（送信前 PII 除去付）も統合。">日常输入自动记忆个人新词（OOV 习惯记忆 70% → 100%）与退格改错习惯（0% → 80%），只读编辑器上下文永不污染学习库，随时可单条遗忘或一键清空。内置 23 套合规开源百科/学科词库与四端本地词表导入；私有 AI 混输默认关闭，仅主动按下 Tab 或移动端 AI 键时在本地完成 PII 脱敏后发往自建网关或本地 Ollama。</p>
           </div>
           <div class="ai-example-card" aria-hidden="true">
             <div class="ai-in">bang wo ba zhe duan hui yi ji yao zheng li cheng dai ban qing dan</div>
@@ -381,11 +321,11 @@
     <section class="shell section-block reveal" id="studio" aria-labelledby="studio-heading">
       <div class="section-header">
         <h2 id="studio-heading" data-zh="一切配置可视化，调整毫秒生效。" data-en="Visual settings, instant hot-reload." data-ja="すべてを視覚的に設定、即時反映。">一切配置可视化，调整毫秒生效。</h2>
-        <p data-zh="无需手改配置文件。星语设置中心将输入方案、外观预览、本地自进化管理、23 套开源词库、E2EE 同步与私有 AI 整合于克制清晰的原生界面。" data-en="No hand-edited config files. XingYu Studio unites schemes, live theme previews, local self-evolution controls, 23 open-source dictionaries, E2EE sync, and private AI inside one clean native app." data-ja="設定ファイルの手編集は不要。入力方式・テーマ試打・自己進化管理・23 種専門辞書・E2EE 同期・プライベート AI を洗練されたネイティブ UI に集約。">无需手改配置文件。星语设置中心将输入方案、外观预览、本地自进化管理、23 套开源词库、E2EE 同步与私有 AI 整合于克制清晰的原生界面。</p>
+        <p data-zh="无需手改配置文件。星语设置中心将中/日/英方案、13 套皮肤 1:1 预览、本地自进化管理、23 套开源词库、E2EE 同步与私有 AI 整合于克制清晰的原生界面。" data-en="No hand-edited config files. XingYu Studio unites multilingual schemes, 1:1 live theme previews, local self-evolution controls, 23 open-source dictionaries, E2EE sync, and private AI inside one clean native app." data-ja="設定ファイルの手編集は不要。多言語入力方式・13種テーマ試打・自己進化管理・23種専門辞書・E2EE 同期・プライベート AI を洗練されたネイティブ UI に集約。">无需手改配置文件。星语设置中心将中/日/英方案、13 套皮肤 1:1 预览、本地自进化管理、23 套开源词库、E2EE 同步与私有 AI 整合于克制清晰的原生界面。</p>
       </div>
 
       <div class="workflow-tabs" role="tablist" aria-label="星语设置中心界面">
-        <button type="button" role="tab" id="tab-common" aria-selected="true" data-feature="common" data-zh="输入方案" data-en="Schemes" data-ja="入力方式">输入方案</button>
+        <button type="button" role="tab" id="tab-common" aria-selected="true" data-feature="common" data-zh="多语方案与改键" data-en="Schemes &amp; Keys" data-ja="多言語・キー設定">多语方案与改键</button>
         <button type="button" role="tab" id="tab-appearance" aria-selected="false" tabindex="-1" data-feature="appearance" data-zh="外观与悬浮栏" data-en="Appearance" data-ja="外観">外观与悬浮栏</button>
         <button type="button" role="tab" id="tab-dict" aria-selected="false" tabindex="-1" data-feature="dict" data-zh="词库·自进化·E2EE" data-en="Dicts, Evolution &amp; E2EE" data-ja="辞書・自己進化・E2EE">词库·自进化·E2EE</button>
         <button type="button" role="tab" id="tab-ai" aria-selected="false" tabindex="-1" data-feature="ai" data-zh="私有 AI 混输" data-en="Private AI" data-ja="プライベート AI">私有 AI 混输</button>
@@ -414,8 +354,8 @@
         <div class="showcase-frame studio-frame">
           <div class="showcase-chrome" aria-hidden="true">
             <span class="chrome-dots"><i></i><i></i><i></i></span>
-            <span class="chrome-title" id="workflow-chrome-title">星语设置中心 · 输入方案与快捷键</span>
-            <span class="chrome-ver">v1.2.5</span>
+            <span class="chrome-title" id="workflow-chrome-title">星语设置中心 · 多语言方案与快捷键</span>
+            <span class="chrome-ver">v1.3.0</span>
           </div>
           <div class="studio-ui-mock" id="studio-ui-mock" aria-live="polite"></div>
         </div>
@@ -427,7 +367,7 @@
       <div class="shell">
         <div class="section-header">
           <h2 id="privacy-heading" data-zh="你敲下的每一个字，只属于你。" data-en="Every keystroke belongs strictly to you." data-ja="あなたの打鍵は、あなただけのもの。">你敲下的每一个字，只属于你。</h2>
-          <p data-zh="无广告、无行为埋点、无需注册星语账号。日常打字 100% 纯本地离线；需要跨设备共享词频与设置时，通过你自己掌控的存储介质完成端到端加密双向同步。" data-en="Zero ads, zero telemetry, and no XingYu account required. Typing stays 100% local by default; when you want multi-device sync, end-to-end encrypted payloads travel exclusively through storage you own." data-ja="広告・行動計測・独自アカウント登録は一切不要。日常の入力は 100% ローカル完結、端末間同期もご自身のストレージ経由でエンドツーエンド暗号化して行います。">无广告、无行为埋点、无需注册星语账号。日常打字 100% 纯本地离线；需要跨设备共享词频与设置时，通过你自己掌控的存储介质完成端到端加密双向同步。</p>
+          <p data-zh="无广告、无行为埋点、无需注册星语账号。中/繁/英/日全部解码与神经重排 100% 纯本地离线；需要跨设备共享词频与设置时，通过你自己掌控的存储介质完成端到端加密双向同步。" data-en="Zero ads, zero telemetry, and no XingYu account required. All CN/TW/EN/JP decoding and neural reranking run 100% offline; when you want multi-device sync, end-to-end encrypted payloads travel exclusively through storage you own." data-ja="広告・行動計測・独自アカウント登録は一切不要。中・繁・英・日すべての変換と神経再順位は 100% オフライン完結、端末間同期もご自身のストレージ経由で E2EE 暗号化して行います。">无广告、无行为埋点、无需注册星语账号。中/繁/英/日全部解码与神经重排 100% 纯本地离线；需要跨设备共享词频与设置时，通过你自己掌控的存储介质完成端到端加密双向同步。</p>
         </div>
 
         <div class="privacy-columns">
@@ -437,8 +377,8 @@
           </article>
 
           <article class="privacy-col">
-            <h3 data-zh="密码框、网址与 AI 请求脱敏" data-en="Password, URL &amp; AI PII Scrubbing" data-ja="パスワード・URL・AI 送信前の機密除去">密码框、网址与 AI 请求脱敏</h3>
-            <p data-zh="全端在安全密码栏自动旁路组词、学习与 AI 调用；含令牌网址与邮箱直通上屏绝不写入词频。AI API 密钥与 E2EE 同步口令严格仅留本机、永不写入同步密文或备份文件；主动触发私有 AI 时，离机前自动脱敏密钥、手机号、证件与银行卡号。" data-en="Secure password fields automatically bypass composition, learning, and AI on every OS. URLs with tokens and emails never enter user history. AI API keys and sync passphrases stay strictly on-device and never enter encrypted vaults; opted-in AI requests strip secrets and PII before leaving the device." data-ja="全 OS のパスワード欄では変換・学習・AI を自動停止。URL・メールも辞書へ記録されません。AI キーや同期パスフレーズは端末外へ一切出ず、AI 送信前にもローカルで機密情報を自動除去します。">全端在安全密码栏自动旁路组词、学习与 AI 调用；含令牌网址与邮箱直通上屏绝不写入词频。AI API 密钥与 E2EE 同步口令严格仅留本机、永不写入同步密文或备份文件；主动触发私有 AI 时，离机前自动脱敏密钥、手机号、证件与银行卡号。</p>
+            <h3 data-zh="密码框、OTP、网址与 AI 请求脱敏" data-en="Password, OTP, URL &amp; AI PII Scrubbing" data-ja="パスワード・OTP・URL・AI 機密除去">密码框、OTP、网址与 AI 请求脱敏</h3>
+            <p data-zh="全端在安全密码栏、验证码（OTP）、邮箱与网址栏自动硬隔离组词、纠错、学习与 AI 调用；只读编辑器上下文永不写入个人词频。AI API 密钥与 E2EE 同步口令严格仅留本机；主动触发私有 AI 时，离机前自动脱敏密钥、手机号、证件与银行卡号。" data-en="Secure password, OTP/2FA, email, and URL fields automatically bypass composition, autocorrect, learning, and AI on every OS. Read-only editor text never enters personal bigrams. AI API keys and sync passphrases stay strictly on-device; opted-in AI requests scrub secrets and PII before leaving the device." data-ja="全 OS のパスワード・OTP・メール・URL 欄では変換・補正・学習・AI を自動停止。エディタの読み取り文脈も辞書へ記録されません。AI キーや同期パスフレーズは端末内限定で、AI 送信前にもローカルで PII を除去します。">全端在安全密码栏、验证码（OTP）、邮箱与网址栏自动硬隔离组词、纠错、学习与 AI 调用；只读编辑器上下文永不写入个人词频。AI API 密钥与 E2EE 同步口令严格仅留本机；主动触发私有 AI 时，离机前自动脱敏密钥、手机号、证件与银行卡号。</p>
           </article>
 
           <article class="privacy-col">
@@ -452,7 +392,7 @@
     <!-- Section 7: Native 4-Platform Download Hub -->
     <section class="shell section-block reveal" id="download" aria-labelledby="download-heading">
       <div class="section-header">
-        <h2 id="download-heading" data-zh="获取全平台官方版本" data-en="Get XingYu IME" data-ja="全プラットフォーム公式版を入手">获取全平台官方版本</h2>
+        <h2 id="download-heading" data-zh="获取四端官方版本" data-en="Get XingYu IME on All 4 Platforms" data-ja="全 4 プラットフォーム公式版を入手">获取四端官方版本</h2>
         <p data-zh="Windows、macOS 与 Android 永久以 Apache-2.0 免费开源分发并内置校验自更新；iPhone 与 iPad 请前往 Apple App Store 获取（$0.99 一次性买断，无广告无订阅）。" data-en="Windows, macOS, and Android are permanently free and open source (Apache-2.0) with verified self-updates; iPhone and iPad are a $0.99 one-time purchase on the Apple App Store." data-ja="Windows・macOS・Android は Apache-2.0 永久無料オープンソース（検証済み自動更新付）。iPhone・iPad は App Store にて $0.99 買い切りで提供中。">Windows、macOS 与 Android 永久以 Apache-2.0 免费开源分发并内置校验自更新；iPhone 与 iPad 请前往 Apple App Store 获取（$0.99 一次性买断，无广告无订阅）。</p>
       </div>
 
@@ -465,8 +405,8 @@
             </div>
             <span class="pill-primary" data-zh="免费开源 · 推荐" data-en="Free · Recommended" data-ja="無料・推奨">免费开源 · 推荐</span>
           </div>
-          <p class="download-meta" id="win-version">v1.2.5 · x64 + x86 WoW64 · 热更新 Shim</p>
-          <p class="download-desc" data-zh="单文件向导完成 64/32 位原生 TSF 注册与热更新核心部署（升级后旧窗口无需重启即生效），内置 Direct2D 候选窗、小键盘网址邮箱补全、XingYu Studio 与流式 SHA-256 自更新。" data-en="Single-file installer registering x64 + x86 native TSF with hot-swap core upgrades (no app restarts required), Direct2D candidate window, numpad URL/email completion, XingYu Studio, and SHA-256 self-updater." data-ja="64bit/32bit ネイティブ登録とホットスワップ更新（再起動不要）を備えたインストーラー。Direct2D 候補窓、テンキー補完、XingYu Studio、SHA-256 自動更新を統合。">单文件向导完成 64/32 位原生 TSF 注册与热更新核心部署（升级后旧窗口无需重启即生效），内置 Direct2D 候选窗、小键盘网址邮箱补全、XingYu Studio 与流式 SHA-256 自更新。</p>
+          <p class="download-meta" id="win-version">v1.3.0 · x64 + x86 WoW64 · 热更新 Shim</p>
+          <p class="download-desc" data-zh="单文件向导完成 64/32 位原生 TSF 注册与免重启热更新核心部署，内置 Direct2D 文节高亮候选窗、72.8 万词形态学日语（Shift+←/→ 文节伸缩 &amp; F6–F10）、小键盘网址邮箱补全、XingYu Studio 与 SHA-256 自更新。" data-en="Single-file installer with x64/x86 hot-swap TSF (no app restarts required), Direct2D Bunsetsu-highlighted candidate window, 728k morphological Japanese (Shift+Left/Right &amp; F6–F10), numpad URL/email completion, XingYu Studio, and SHA-256 self-updater." data-ja="64/32bit ネイティブ登録と再起動不要ホット更新に対応。Direct2D 文節ハイライト候補窓、72.8万語日本語（Shift+←/→ 文節伸縮・F6〜F10）、テンキー補完、XingYu Studio、SHA-256 自動更新を統合。">单文件向导完成 64/32 位原生 TSF 注册与免重启热更新核心部署，内置 Direct2D 文节高亮候选窗、72.8 万词形态学日语（Shift+←/→ 文节伸缩 &amp; F6–F10）、小键盘网址邮箱补全、XingYu Studio 与 SHA-256 自更新。</p>
           <div class="download-actions">
             <a class="button button-primary" id="dl-win-setup" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
               <span data-zh="下载安装程序 (.exe)" data-en="Download Setup (.exe)" data-ja="インストーラー (.exe)">下载安装程序 (.exe)</span>
@@ -484,8 +424,8 @@
             </div>
             <span class="pill-subtle" data-zh="Universal2 · Apple 公证" data-en="Universal2 · Notarized" data-ja="Universal2・公証済">Universal2 · Apple 公证</span>
           </div>
-          <p class="download-meta" id="mac-version">v1.2.5 · Apple Silicon &amp; Intel · 公证 DMG</p>
-          <p class="download-desc" data-zh="单包原生兼容 M 系列与 Intel Mac。配备双态模板菜单栏图标、异步合并渲染候选窗、Shift 切中英、独立 Caps Lock、自定义快捷键、SwiftUI 设置中心与公证校验自更新。" data-en="Universal2 Apple Silicon &amp; Intel native InputMethodKit app with dual-state menu bar icons, coalesced async rendering, Shift CN/EN toggle, independent Caps Lock, custom hotkeys, and notarized DMG." data-ja="Apple Silicon / Intel 両対応の純正 InputMethodKit 入力メソッド。状態別メニューアイコン・Shift 切替・独立 Caps Lock・公証済み DMG を提供。">单包原生兼容 M 系列与 Intel Mac。配备双态模板菜单栏图标、异步合并渲染候选窗、Shift 切中英、独立 Caps Lock、自定义快捷键、SwiftUI 设置中心与公证校验自更新。</p>
+          <p class="download-meta" id="mac-version">v1.3.0 · Apple Silicon &amp; Intel · 公证 DMG</p>
+          <p class="download-desc" data-zh="单包原生兼容 M 系列与 Intel Mac。配备双态模板菜单栏图标、原生 AppKit 文节下划线高亮、72.8 万词形态学日语（Space 文节切分 / F6–F10）、Shift 切中英、独立 Caps Lock 与公证自更新。" data-en="Universal2 Apple Silicon &amp; Intel native InputMethodKit app with dual-state menu icons, native AppKit Bunsetsu clause underlines, 728k morphological Japanese, Shift CN/EN toggle, independent Caps Lock, and notarized DMG." data-ja="Apple Silicon / Intel 両対応の純正 InputMethodKit 入力メソッド。状態別アイコン・AppKit 文節下線・72.8万語日本語・Shift 切替・独立 Caps Lock・公証済み DMG を提供。">单包原生兼容 M 系列与 Intel Mac。配备双态模板菜单栏图标、原生 AppKit 文节下划线高亮、72.8 万词形态学日语（Space 文节切分 / F6–F10）、Shift 切中英、独立 Caps Lock 与公证自更新。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-mac" href="https://github.com/swy2018/XingYuIME/releases/latest" target="_blank" rel="noopener">
               <span data-zh="下载 macOS 公证 DMG" data-en="Download Notarized DMG" data-ja="macOS 公証 DMG">下载 macOS 公证 DMG</span>
@@ -502,8 +442,8 @@
             </div>
             <span class="pill-subtle" data-zh="免费开源 · 16KB 页对齐" data-en="Free · 16KB Aligned" data-ja="無料・16KB 準拠">免费开源 · 16KB 页对齐</span>
           </div>
-          <p class="download-meta" id="android-version">v1.2.5 · arm64-v8a · 官方持久签名 APK</p>
-          <p class="download-desc" data-zh="原生 Kotlin IME，系统级单行顶栏交互、动态 26 键隐形触控热区、无框发丝线无限展开、九宫格 / 26 键秒切、E2EE 双向同步与流式 SHA-256 应用内自更新。" data-en="Native Kotlin IME with system-grade single-row bar, dynamic 26-key hitboxes, hairline infinite scroll, 26-key/T9 switch, E2EE sync, and in-app SHA-256 self-updates." data-ja="ネイティブ Kotlin IME。システム級単行バー、動的 26 キー熱区、無限スクロール展開、9キー/26キー切替、E2EE 同期、SHA-256 自動更新を搭載。">原生 Kotlin IME，系统级单行顶栏交互、动态 26 键隐形触控热区、无框发丝线无限展开、九宫格 / 26 键秒切、E2EE 双向同步与流式 SHA-256 应用内自更新。</p>
+          <p class="download-meta" id="android-version">v1.3.0 · arm64-v8a · 官方持久签名 APK</p>
+          <p class="download-desc" data-zh="原生 Kotlin + 纯 Rust 16KB 页对齐内核：系统级单行顶栏、原生 12 键日语フリック（五瓣十字滑行）与罗马字互切、12 万词英语三栏纠错（99.2%）与退格秒撤、动态 26 键热区、九宫格 T9 与 SHA-256 自更新。" data-en="Native Kotlin + 16KB-aligned pure-Rust core: single-row bar, authentic 12-Key Japanese Flick with 5-petal preview, 120k Mobile English 3-slot autocorrect (99.2%) with Backspace undo, dynamic hitboxes, 9-key T9, and SHA-256 self-updates." data-ja="ネイティブ Kotlin ＋ 16KB 準拠純 Rust コア。単行バー、5方向プレビュー付 12キー日本語フリック、12万語英語3枠自動補正（99.2%）＆即戻し、動的熱区、T9、SHA-256 自動更新を搭載。">原生 Kotlin + 纯 Rust 16KB 页对齐内核：系统级单行顶栏、原生 12 键日语フリック（五瓣十字滑行）与罗马字互切、12 万词英语三栏纠错（99.2%）与退格秒撤、动态 26 键热区、九宫格 T9 与 SHA-256 自更新。</p>
           <div class="download-actions">
             <a class="button button-secondary" id="dl-android" href="https://github.com/swy2018/XingYuIME/releases" target="_blank" rel="noopener">
               <span data-zh="下载 Android 官方 APK" data-en="Download Android APK" data-ja="Android 公式 APK">下载 Android 官方 APK</span>
@@ -521,7 +461,7 @@
             <span class="pill-primary" data-zh="App Store · $0.99 买断" data-en="App Store · $0.99" data-ja="App Store · $0.99">App Store · $0.99 买断</span>
           </div>
           <p class="download-meta" data-zh="iOS / iPadOS 16+ · 一次性买断 · 无广告无订阅" data-en="iOS / iPadOS 16+ · One-Time Purchase · No Subscriptions" data-ja="iOS / iPadOS 16+ · 買い切り · サブスクなし">iOS / iPadOS 16+ · 一次性买断 · 无广告无订阅</p>
-          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，统一系统级单行交互、动态 26 键触控热区与无限滚动展开；支持 Apple 原生 iCloud 键值同步及四端 E2EE 手动互通，不开启「允许完全访问」即可 100% 离线打字。" data-en="Universal iPhone &amp; iPad keyboard with system-grade single-row bar, dynamic 26-key hitboxes, hairline infinite scroll, native Apple iCloud KVS sync, and 4-platform E2EE manual sync. Works 100% offline without Allow Full Access." data-ja="iPhone・iPad 両対応。システム級単行バー、動的 26 キー熱区、Apple 純正 iCloud 同期、4 端末 E2EE 同期に対応。フルアクセス不要で完全オフライン動作します。">原生通用键盘与 iPad 宽屏布局，统一系统级单行交互、动态 26 键触控热区与无限滚动展开；支持 Apple 原生 iCloud 键值同步及四端 E2EE 手动互通，不开启「允许完全访问」即可 100% 离线打字。</p>
+          <p class="download-desc" data-zh="原生通用键盘与 iPad 宽屏布局，零脏堆内存嵌入完整中/日/英三语纯 Rust 引擎：原生 12 键日语フリック、英语三栏纠错与退格撤回、动态热区、Apple 原生 iCloud 与四端 E2EE 同步，免「允许完全访问」即可 100% 离线打字。" data-en="Universal iPhone &amp; iPad keyboard with zero-dirty-heap pure-Rust CN/JP/EN core: authentic 12-Key Japanese Flick, 3-slot English autocorrect with undo, dynamic hitboxes, native Apple iCloud KVS + 4-platform E2EE sync. Works 100% offline without Allow Full Access." data-ja="iPhone・iPad 両対応。純 Rust 日中英コアをゼロコピー内蔵し、12キー日本語フリック、英語3枠自動補正＆即戻し、動的熱区、iCloud＆4端末 E2EE 同期に対応。フルアクセス不要で完全オフライン動作。">原生通用键盘与 iPad 宽屏布局，零脏堆内存嵌入完整中/日/英三语纯 Rust 引擎：原生 12 键日语フリック、英语三栏纠错与退格撤回、动态热区、Apple 原生 iCloud 与四端 E2EE 同步，免「允许完全访问」即可 100% 离线打字。</p>
           <div class="download-actions">
             <a class="button button-primary" href="https://apps.apple.com/app/id6853008420" target="_blank" rel="noopener">
               <span data-zh="前往 App Store 下载" data-en="Download on App Store" data-ja="App Store で入手">前往 App Store 下载</span>
@@ -542,29 +482,29 @@
       </div>
 
       <div class="faq-list">
+        <details class="faq-item" open>
+          <summary data-zh="星语输入法与其他同名或基于 Rime 的输入法有什么区别？" data-en="How is XingYu IME different from Rime-based or same-name projects?" data-ja="他の同名プロジェクトや既存 IME フレームワーク系との違いは？">星语输入法与其他同名或基于 Rime 的输入法有什么区别？</summary>
+          <p data-zh="星语输入法（XingYu IME，作者 Wanyan Su / 苏晚颜软件工作室）走的是完全独立的「纯 Rust 从零自研跨平台四端引擎路线」——词典零拷贝格式（XYLM / XYJA / XYEN）、纯 Rust INT8 双向神经重排器（XYNR）、72.8 万词形态学日语与文节/12 键 Flick 引擎、12 万词移动端三栏英语纠错引擎，以及四端零账号 E2EE 同步均为独立自研实现，一套核心贯通 Windows、macOS、Android 与 iPhone/iPad，不依赖第三方输入法框架换壳。" data-en="XingYu IME (by Wanyan Su / Su Wanyan Software Studio) is built completely from scratch in pure Rust — with custom zero-copy binary packs (XYLM / XYJA / XYEN), an in-house 11.17 MB INT8 bidirectional neural reranker (XYNR), a 728k-entry morphological Japanese engine (Desktop Bunsetsu + Mobile 12-key Flick), a 120k Mobile English 3-slot engine, and zero-account 4-platform E2EE sync. It is never a skin or config bundle over a third-party IME framework." data-ja="星語入力法（Wanyan Su / Su Wanyan Software Studio）は、ゼロコピー辞書形式（XYLM/XYJA/XYEN）・純 Rust INT8 神経再順位（XYNR）・72.8万語形態素日本語（文節＆12キーフリック）・12万語モバイル英語・登録不要 4 端末 E2EE 同期まですべて純 Rust で一から独自開発したクロスプラットフォーム入力法です。">星语输入法（XingYu IME，作者 Wanyan Su / 苏晚颜软件工作室）走的是完全独立的「纯 Rust 从零自研跨平台四端引擎路线」——词典零拷贝格式（XYLM / XYJA / XYEN）、纯 Rust INT8 双向神经重排器（XYNR）、72.8 万词形态学日语与文节/12 键 Flick 引擎、12 万词移动端三栏英语纠错引擎，以及四端零账号 E2EE 同步均为独立自研实现，一套核心贯通 Windows、macOS、Android 与 iPhone/iPad，不依赖第三方输入法框架换壳。</p>
+        </details>
+
+        <details class="faq-item">
+          <summary data-zh="日语和英语在手机与电脑上分别是怎么设计的？" data-en="How do Japanese and English behave on desktop vs. mobile?" data-ja="日本語と英語はデスクトップとモバイルでどう設計されていますか？">日语和英语在手机与电脑上分别是怎么设计的？</summary>
+          <p data-zh="日语在 Windows、macOS、Android 与 iOS 四端全部搭载 72.8 万词形态学引擎（2672×2672 品词矩阵）：桌面端按空格进入文节切分，支持 ←/→ 切换文节、Shift+←/→ 伸缩边界与 F6–F10（含原罗马字）；移动端提供原生 12 キー・フリック入力（五瓣十字滑行、连按循环与 ゛゜小 循环）并支持一键切回罗马字。英语在移动端启用 12 万词三栏纠错（99.2%）与退格秒撤，在 Windows / macOS 桌面端则保持纯直通无打扰，完美兼容代码与终端输入。" data-en="Japanese runs our 728k-entry morphological core on all 4 platforms: Desktop adds Space Bunsetsu conversion, Shift+Left/Right boundary resizing, and F6–F10; Mobile offers authentic 12-Key Kana Flick (5-petal preview, tap-cycling, dakuten/small cycling) plus 1-tap Romaji toggle. English runs our 120k 3-slot autocorrect engine on Android &amp; iOS while staying pure passthrough on Windows &amp; macOS for distraction-free coding." data-ja="日本語は全 4 端末で 72.8 万語形態素エンジンを搭載（PC は文節伸縮＆F6〜F10、モバイルは 12キー・フリック＆ローマ字切替）。英語はモバイルで 12 万語 3 枠自動補正＆即戻しを稼働し、PC はコーディングを妨げない完全スルー設計です。">日语在 Windows、macOS、Android 与 iOS 四端全部搭载 72.8 万词形态学引擎（2672×2672 品词矩阵）：桌面端按空格进入文节切分，支持 ←/→ 切换文节、Shift+←/→ 伸缩边界与 F6–F10（含原罗马字）；移动端提供原生 12 キー・フリック入力（五瓣十字滑行、连按循环与 ゛゜小 循环）并支持一键切回罗马字。英语在移动端启用 12 万词三栏纠错（99.2%）与退格秒撤，在 Windows / macOS 桌面端则保持纯直通无打扰，完美兼容代码与终端输入。</p>
+        </details>
+
         <details class="faq-item">
           <summary data-zh="四端 E2EE 同步需要注册账号或付费服务器吗？" data-en="Does 4-platform E2EE sync require an account or paid server?" data-ja="4 端末 E2EE 同期にアカウント登録や有料サーバーは必要ですか？">四端 E2EE 同步需要注册账号或付费服务器吗？</summary>
           <p data-zh="完全不需要。默认处于关闭状态；开启后你只需自设一个端到端同步口令，并选择自己的同步文件夹（OneDrive / iCloud Drive / Syncthing）、任意支持 HTTPS 的 WebDAV 服务或局域网设备，星语会使用 Argon2id + AES-256-GCM 在本机加密后同步，开发者与云盘服务商均无法读取你的任何词库。iPhone 与 iPad 还可额外开启 Apple 原生 iCloud 同步。" data-en="Not at all. Sync is off by default; when enabled, you pick your own passphrase and sync via any local folder (OneDrive / iCloud Drive / Syncthing), HTTPS WebDAV service, or LAN peer using Argon2id + AES-256-GCM encryption. Neither the developer nor storage providers can read your data. iPhone &amp; iPad also support native Apple iCloud KVS." data-ja="一切不要です。同期は初期オフで、利用時は独自のパスフレーズで端末内暗号化（Argon2id + AES-256-GCM）し、OneDrive/iCloud Drive 等のフォルダ・HTTPS WebDAV・LAN 経由で同期します。iPhone/iPad は純正 iCloud KVS も併用できます。">完全不需要。默认处于关闭状态；开启后你只需自设一个端到端同步口令，并选择自己的同步文件夹（OneDrive / iCloud Drive / Syncthing）、任意支持 HTTPS 的 WebDAV 服务或局域网设备，星语会使用 Argon2id + AES-256-GCM 在本机加密后同步，开发者与云盘服务商均无法读取你的任何词库。iPhone 与 iPad 还可额外开启 Apple 原生 iCloud 同步。</p>
         </details>
 
         <details class="faq-item">
-          <summary data-zh="本地自我进化会记录密码或上传数据吗？可以删除单个错词吗？" data-en="Does local self-evolution record passwords or upload data? Can I forget individual entries?" data-ja="ローカル自己進化はパスワードを記録・送信しますか？個別削除できますか？">本地自我进化会记录密码或上传数据吗？可以删除单个错词吗？</summary>
-          <p data-zh="绝不会上传任何击键数据。自我进化引擎 100% 在设备本地运行，密码框全程旁路，落盘前还会经过严格纯中文隐私清洗器，过滤所有 ASCII 字母、数字、密钥、手机号、邮箱与链接。你可以在四端设置中心随时查看学习统计、输入单个词条精准遗忘，或一键清空全部学习记录。" data-en="Zero keystrokes are ever uploaded. Self-evolution runs 100% locally, bypasses password fields, and enforces a strict pure-CJK scrubber that rejects ASCII strings, numbers, keys, phones, emails, and URLs. Inspect stats, forget individual entries, or clear everything anytime in Settings." data-ja="打鍵データは一切送信されません。自己進化は 100% ローカル動作で、パスワード欄をバイパスし、純 CJK フィルタで英数字・キー・電話番号・URL を保存しません。設定画面からいつでも個別忘却や全初期化が可能です。">绝不会上传任何击键数据。自我进化引擎 100% 在设备本地运行，密码框全程旁路，落盘前还会经过严格纯中文隐私清洗器，过滤所有 ASCII 字母、数字、密钥、手机号、邮箱与链接。你可以在四端设置中心随时查看学习统计、输入单个词条精准遗忘，或一键清空全部学习记录。</p>
+          <summary data-zh="iPhone / iPad 不开启「允许完全访问」能否正常打字？" data-en="Does iPhone / iPad work without turning on Allow Full Access?" data-ja="iPhone / iPad で「フルアクセスを許可」なしでも使えますか？">iPhone / iPad 不开启「允许完全访问」能否正常打字？</summary>
+          <p data-zh="完全可以。完整纯 Rust 离线引擎、44 万中文包、72.8 万日语包、12 万英语包与 11.17 MB INT8 神经重排器全部零拷贝内置于键盘扩展本地沙盒，不开启「允许完全访问」即可 100% 离线使用全拼、8 套双拼、九宫格、12 键日语フリック、三栏英语纠错与上下文预测；仅在主动使用私有 AI 混输或与宿主应用互通配置时才需按需开启。" data-en="Yes. The complete pure-Rust offline engine, 440k CN / 728k JP / 120k EN packs, and 11.17 MB INT8 reranker live zero-copy inside the keyboard sandbox, so Quanpin, 8 Shuangpin layouts, 9-key T9, 12-key Japanese Flick, 3-slot English autocorrect, and predictions work 100% offline without Allow Full Access." data-ja="はい、問題なく利用できます。純 Rust コア・日中英すべての辞書・INT8 再順位モデルがキーボード拡張内にゼロコピー完結しているため、フルアクセス不要で完全オフライン動作します。">完全可以。完整纯 Rust 离线引擎、44 万中文包、72.8 万日语包、12 万英语包与 11.17 MB INT8 神经重排器全部零拷贝内置于键盘扩展本地沙盒，不开启「允许完全访问」即可 100% 离线使用全拼、8 套双拼、九宫格、12 键日语フリック、三栏英语纠错与上下文预测；仅在主动使用私有 AI 混输或与宿主应用互通配置时才需按需开启。</p>
         </details>
 
         <details class="faq-item">
           <summary data-zh="Windows 安装与升级后需要重启电脑或重开软件吗？" data-en="Do Windows installs or upgrades require restarting my apps or PC?" data-ja="Windows の導入や更新後にアプリや PC の再起動は必要ですか？">Windows 安装与升级后需要重启电脑或重开软件吗？</summary>
           <p data-zh="首次安装完成后按 Win + 空格即可切换使用。Windows 端采用永久 Shim + 版本化热更新核心架构，后续版本覆盖升级时，正在运行中的已打开窗口无需重启即可自动热切换至新版输入法核心，并完整保留你的个人词库与设置。" data-en="Press Win + Space right after installation. Thanks to Windows' permanent Shim + versioned hot-swap Core architecture, future upgrades activate inside already-open windows automatically without restarting while preserving your dictionary and settings." data-ja="初回導入後は Win + Space ですぐ利用できます。常駐 Shim＋バージョン管理ホットスワップコア採用により、アップデート後も開いているウィンドウを再起動せず新版へ自動反映されます。">首次安装完成后按 Win + 空格即可切换使用。Windows 端采用永久 Shim + 版本化热更新核心架构，后续版本覆盖升级时，正在运行中的已打开窗口无需重启即可自动热切换至新版输入法核心，并完整保留你的个人词库与设置。</p>
-        </details>
-
-        <details class="faq-item">
-          <summary data-zh="iPhone / iPad 不开启「允许完全访问」能否正常打字？" data-en="Does iPhone / iPad work without turning on Allow Full Access?" data-ja="iPhone / iPad で「フルアクセスを許可」なしでも使えますか？">iPhone / iPad 不开启「允许完全访问」能否正常打字？</summary>
-          <p data-zh="完全可以。完整纯 Rust 离线引擎、44 万+ 语言包与 11.17 MB INT8 神经重排器均内置于键盘扩展本地沙盒，不开启「允许完全访问」即可 100% 离线使用全拼、8 套双拼、九宫格、专业日语、台湾正体与上下文预测；仅在主动使用私有 AI 混输或与宿主应用互通配置时才需按需开启。" data-en="Yes. The complete pure-Rust offline engine, 440k+ lexicon, and 11.17 MB INT8 reranker live inside the keyboard sandbox, so Quanpin, 8 Shuangpin layouts, 9-key T9, Japanese, Taiwan Traditional, and contextual predictions work 100% offline without Allow Full Access." data-ja="はい、問題なく利用できます。純 Rust コア・44万語辞書・INT8 再順位モデルすべてがキーボード拡張内で完結しているため、フルアクセス不要で完全オフライン動作します。">完全可以。完整纯 Rust 离线引擎、44 万+ 语言包与 11.17 MB INT8 神经重排器均内置于键盘扩展本地沙盒，不开启「允许完全访问」即可 100% 离线使用全拼、8 套双拼、九宫格、专业日语、台湾正体与上下文预测；仅在主动使用私有 AI 混输或与宿主应用互通配置时才需按需开启。</p>
-        </details>
-
-        <details class="faq-item">
-          <summary data-zh="有哪些高效快捷键？支持自己修改吗？" data-en="What shortcuts are built in, and can I customize them?" data-ja="主なショートカットとカスタマイズについて">有哪些高效快捷键？支持自己修改吗？</summary>
-          <p data-zh="Windows 与 macOS 均可在设置中心自由定制快捷键。默认包括：Shift 切中英 · Caps Lock 独立大写 · Ctrl+Shift+R 中文人名模式 · Shift+U 偏旁拆字反查 · 全拼空闲 v 数字大写与算式 · [ / ] 以词定字 · 滚轮翻页 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 专业日语（F6–F10 假名/英数转换）· Ctrl+Shift+' 欧洲变音 · Tab 按需呼出私有 AI。" data-en="Every shortcut is customizable in Settings on Windows and macOS. Defaults include: Shift CN/EN toggle · independent Caps Lock · Ctrl+Shift+R Name Mode · Shift+U Radical lookup · idle v V-mode · [ / ] partial commit · scroll paging · Ctrl+Shift+F Taiwan Traditional · Ctrl+Shift+J Pro Japanese (F6–F10) · Ctrl+Shift+' accented Latin · Tab private AI." data-ja="Windows / macOS の設定画面で全ショートカットを自由に再割り当てできます。初期設定：Shift 中英切替 · 独立 Caps Lock · Ctrl+Shift+R 人名モード · Shift+U 部首逆引き · [ / ] 語中単字確定 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 日本語（F6〜F10）· Tab プライベート AI。">Windows 与 macOS 均可在设置中心自由定制快捷键。默认包括：Shift 切中英 · Caps Lock 独立大写 · Ctrl+Shift+R 中文人名模式 · Shift+U 偏旁拆字反查 · 全拼空闲 v 数字大写与算式 · [ / ] 以词定字 · 滚轮翻页 · Ctrl+Shift+F 台湾正体 · Ctrl+Shift+J 专业日语（F6–F10 假名/英数转换）· Ctrl+Shift+' 欧洲变音 · Tab 按需呼出私有 AI。</p>
         </details>
       </div>
     </section>
@@ -580,7 +520,7 @@
           </picture>
           <strong data-zh="星语输入法 · XingYu IME" data-en="XingYu IME" data-ja="星語入力法 · XingYu IME">星语输入法 · XingYu IME</strong>
         </div>
-        <p data-zh="Copyright © 2026 Wanyan Su · Windows / macOS / Android 遵循 Apache-2.0 免费开源 · iPhone / iPad App Store 买断 · 零广告零遥测。" data-en="Copyright © 2026 Wanyan Su · Free &amp; open source (Apache-2.0) on Windows, macOS &amp; Android · $0.99 one-time on Apple App Store." data-ja="Copyright © 2026 Wanyan Su · Windows / macOS / Android は Apache-2.0 無料公開 · iPhone / iPad は App Store 買い切り。">Copyright © 2026 Wanyan Su · Windows / macOS / Android 遵循 Apache-2.0 免费开源 · iPhone / iPad App Store 买断 · 零广告零遥测。</p>
+        <p data-zh="Copyright © 2026 Wanyan Su（苏晚颜软件工作室）· 纯 Rust 自研四端引擎 · Windows / macOS / Android 遵循 Apache-2.0 免费开源 · iPhone / iPad App Store 买断。" data-en="Copyright © 2026 Wanyan Su (Su Wanyan Software Studio) · Pure-Rust 4-Platform Engine · Free (Apache-2.0) on Windows, macOS &amp; Android · $0.99 one-time on App Store." data-ja="Copyright © 2026 Wanyan Su (Su Wanyan Software Studio) · 純 Rust 4端末独自エンジン · Windows / macOS / Android 無料公開 · iOS / iPadOS App Store 買い切り。">Copyright © 2026 Wanyan Su（苏晚颜软件工作室）· 纯 Rust 自研四端引擎 · Windows / macOS / Android 遵循 Apache-2.0 免费开源 · iPhone / iPad App Store 买断。</p>
       </div>
       <div class="footer-links">
         <a href="https://github.com/swy2018/XingYuIME" target="_blank" rel="noopener">GitHub</a>

@@ -55,6 +55,10 @@ object XingYuNative {
     ): String
     @JvmStatic external fun authLogout(handle: Long): Int
     @JvmStatic external fun setEphemeralMode(handle: Long, enabled: Boolean): Int
+    @JvmStatic external fun setMobileEnComposing(handle: Long, enabled: Boolean): Int
+    @JvmStatic external fun jaInputKana(handle: Long, kana: String): String
+    @JvmStatic external fun jaToggleDakuten(handle: Long): String
+    @JvmStatic external fun enUndoAutocorrect(handle: Long): String
     @JvmStatic external fun deleteAccount(handle: Long): String
     @JvmStatic external fun deleteAccountFor(
         handle: Long,
@@ -100,6 +104,10 @@ data class CompositionSnapshot(
     val isFullShape: Boolean = false,
     val isTraditional: Boolean,
     val isJaMode: Boolean,
+    val isEnComposing: Boolean = false,
+    val enAutocorrectArmed: Boolean = false,
+    val jaClauses: List<String> = emptyList(),
+    val jaActiveClause: Int = -1,
     val chaifenActive: Boolean = false,
     val isRawPassthrough: Boolean = false,
     val preedit: String,
@@ -121,6 +129,14 @@ data class CompositionSnapshot(
 data class KeyResult(
     val handled: Boolean,
     val commit: String?,
+    val revision: Long,
+    val snapshot: CompositionSnapshot?,
+)
+
+data class EnUndoResult(
+    val ok: Boolean,
+    val deleteChars: Int,
+    val restored: String,
     val revision: Long,
     val snapshot: CompositionSnapshot?,
 )
@@ -438,6 +454,18 @@ object XingYuCoreHolder {
         )
     }
 
+    fun parseEnUndoResult(jsonStr: String): EnUndoResult {
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return EnUndoResult(false, 0, "", 0L, null)
+        val snap = obj.optJSONObject("snapshot")?.let { parseSnapshot(it) }
+        return EnUndoResult(
+            ok = obj.optBoolean("ok", false),
+            deleteChars = obj.optInt("delete_chars", 0),
+            restored = obj.optString("restored", ""),
+            revision = obj.optLong("revision", 0L),
+            snapshot = snap,
+        )
+    }
+
     private fun parseSnapshot(s: JSONObject): CompositionSnapshot {
         val arr = s.optJSONArray("candidates") ?: JSONArray()
         val cands = ArrayList<CandidateItem>(arr.length())
@@ -485,6 +513,13 @@ object XingYuCoreHolder {
                 predArr.optString(i).takeIf { it.isNotEmpty() }?.let { preds.add(it) }
             }
         }
+        val jaClauseArr = s.optJSONArray("ja_clauses")
+        val jaClauses = ArrayList<String>(jaClauseArr?.length() ?: 0)
+        if (jaClauseArr != null) {
+            for (i in 0 until jaClauseArr.length()) {
+                jaClauseArr.optString(i).takeIf { it.isNotEmpty() }?.let { jaClauses.add(it) }
+            }
+        }
         return CompositionSnapshot(
             schemaId = s.optString("schema_id", "wanxiang_pro"),
             modeBadge = s.optString("mode_badge", "中"),
@@ -494,6 +529,10 @@ object XingYuCoreHolder {
             isFullShape = s.optBoolean("is_full_shape", false),
             isTraditional = s.optBoolean("is_traditional", false),
             isJaMode = s.optBoolean("is_ja_mode", false),
+            isEnComposing = s.optBoolean("is_en_composing", false),
+            enAutocorrectArmed = s.optBoolean("en_autocorrect_armed", false),
+            jaClauses = jaClauses,
+            jaActiveClause = s.optInt("ja_active_clause", -1),
             chaifenActive = s.optBoolean("chaifen_active", false),
             isRawPassthrough = s.optBoolean("is_raw_passthrough", false),
             preedit = s.optString("preedit"),

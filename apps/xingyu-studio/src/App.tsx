@@ -45,7 +45,7 @@ const NAV_ITEMS: { id: NavSection; label: string; short: string; icon: React.Rea
   { id: "dict", label: "词库与短语", short: "词库", icon: <BookMarked /> },
   { id: "advanced", label: "高级", short: "高级", icon: <Wrench /> },
   { id: "ai", label: "AI 混输", short: "AI", icon: <Sparkles /> },
-  { id: "ecosystem", label: "五端与关于", short: "关于", icon: <Globe /> },
+  { id: "ecosystem", label: "四端与关于", short: "关于", icon: <Globe /> },
 ];
 
 function applyColorScheme(mode: ColorMode) {

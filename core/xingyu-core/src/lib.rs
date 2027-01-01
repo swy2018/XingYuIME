@@ -1,9 +1,11 @@
 pub mod ai_client;
 pub mod builtin_engine;
 pub mod e2ee_sync;
+pub mod en_engine;
 pub mod evolution;
 pub mod extra_dicts;
 pub mod ja_dict;
+pub mod ja_engine;
 pub mod lm_store;
 pub mod neural_reranker;
 pub mod phrases;
@@ -2569,9 +2571,8 @@ impl XingYuCore {
         if app_changed || norm.is_empty() {
             if let Some(r) = self.rime.as_mut() {
                 r.clear();
-            } else {
-                self.builtin.clear();
             }
+            self.builtin.clear();
             self.rime_raw_url = None;
             self.special_mode = special_modes::SpecialOverlayMode::None;
             self.builtin.reset_prediction_context();
@@ -2619,9 +2620,8 @@ impl XingYuCore {
         self.recent_at_email_active = false;
         if let Some(r) = self.rime.as_mut() {
             r.set_option("ascii_mode", target_ascii);
-        } else {
-            self.builtin.set_option("ascii_mode", target_ascii);
         }
+        self.builtin.set_option("ascii_mode", target_ascii);
         self.displayed_history.clear();
         self.bump_revision();
     }
@@ -2654,20 +2654,27 @@ impl XingYuCore {
                 commit = Some(special_raw);
             }
         }
+        let use_builtin_ja = self.use_builtin_for_ja();
         let next_ascii = if let Some(r) = self.rime.as_mut() {
             // KEY02: Explicitly exit accent picker before toggling ASCII mode so ordinary keys aren't swallowed!
             if r.is_accent_mode() {
                 r.exit_accent_mode();
             }
-            let raw = r.raw_input();
+            let raw = if use_builtin_ja {
+                self.builtin.raw_input()
+            } else {
+                r.raw_input()
+            };
             if !raw.is_empty() {
                 if self.settings.hotkeys.shift_commit_ascii {
                     commit = Some(raw);
                 }
                 r.clear();
+                self.builtin.clear();
             }
             let next = !r.get_option("ascii_mode");
             r.set_option("ascii_mode", next);
+            self.builtin.set_option("ascii_mode", next);
             next
         } else {
             if self.builtin.is_accent_mode() {
@@ -3981,8 +3988,10 @@ impl XingYuCore {
             0 => {
                 let next = if let Some(r) = self.rime.as_mut() {
                     r.clear();
+                    self.builtin.clear();
                     let next = !r.get_option("ascii_mode");
                     r.set_option("ascii_mode", next);
+                    self.builtin.set_option("ascii_mode", next);
                     next
                 } else {
                     self.builtin.clear();
@@ -3999,8 +4008,10 @@ impl XingYuCore {
             1 => {
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
+                    self.builtin.clear();
                     if r.current_schema_id() == "jaroomaji" {
                         r.select_schema("wanxiang_pro");
+                        self.builtin.select_schema("wanxiang_pro");
                         r.set_option(
                             "abbrev",
                             self.settings.input.input_mode != "shuangpin"
@@ -4010,6 +4021,8 @@ impl XingYuCore {
                     r.set_option("ascii_mode", false);
                     let next = !r.get_option("s2tw");
                     r.set_option("s2tw", next);
+                    self.builtin.set_option("ascii_mode", false);
+                    self.builtin.set_option("s2tw", next);
                 } else {
                     self.builtin.clear();
                     if self.builtin.current_schema_id() == "jaroomaji" {
@@ -4023,7 +4036,9 @@ impl XingYuCore {
             2 => {
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
+                    self.builtin.clear();
                     r.set_option("ascii_mode", false);
+                    self.builtin.set_option("ascii_mode", false);
                     if r.current_schema_id() == "jaroomaji" {
                         let back = if self.last_cn_schema == "wanxiang_pro_tw" {
                             "wanxiang_pro"
@@ -4032,6 +4047,9 @@ impl XingYuCore {
                         };
                         r.select_schema(back);
                         r.set_option("s2tw", self.last_cn_schema == "wanxiang_pro_tw");
+                        self.builtin.select_schema(self.last_cn_schema.as_str());
+                        self.builtin
+                            .set_option("s2tw", self.last_cn_schema == "wanxiang_pro_tw");
                         if back == "wanxiang_pro" {
                             r.set_option(
                                 "abbrev",
@@ -4046,6 +4064,7 @@ impl XingYuCore {
                             r.current_schema_id()
                         };
                         r.select_schema("jaroomaji");
+                        self.builtin.select_schema("jaroomaji");
                     }
                 } else {
                     self.builtin.clear();
@@ -4073,6 +4092,7 @@ impl XingYuCore {
                 if let Some(r) = self.rime.as_mut() {
                     let next = !r.get_option("ascii_punct");
                     r.set_option("ascii_punct", next);
+                    self.builtin.set_option("ascii_punct", next);
                 } else {
                     let next = !self.builtin.get_option("ascii_punct");
                     self.builtin.set_option("ascii_punct", next);
@@ -4095,6 +4115,7 @@ impl XingYuCore {
                 if let Some(r) = self.rime.as_mut() {
                     let next = !r.get_option("full_shape");
                     r.set_option("full_shape", next);
+                    self.builtin.set_option("full_shape", next);
                 } else {
                     let next = !self.builtin.get_option("full_shape");
                     self.builtin.set_option("full_shape", next);
@@ -4659,6 +4680,50 @@ impl XingYuCore {
         st.candidates.truncate(5);
     }
 
+    #[inline]
+    fn use_builtin_for_ja(&self) -> bool {
+        self.rime
+            .as_ref()
+            .is_some_and(|r| !r.is_accent_mode() && r.current_schema_id() == "jaroomaji")
+    }
+
+    pub fn set_mobile_en_composing(&mut self, enabled: bool) {
+        self.builtin.set_mobile_en_composing(enabled);
+        self.displayed_history.clear();
+        self.bump_revision();
+    }
+
+    pub fn ja_input_kana(&mut self, kana: &str) -> bool {
+        let ok = self.builtin.ja_input_kana(kana);
+        if ok {
+            self.ja_override = None;
+            self.clear_ai_state();
+            self.displayed_history.clear();
+            self.bump_revision();
+        }
+        ok
+    }
+
+    pub fn ja_toggle_dakuten(&mut self) -> bool {
+        let ok = self.builtin.ja_toggle_dakuten();
+        if ok {
+            self.ja_override = None;
+            self.clear_ai_state();
+            self.displayed_history.clear();
+            self.bump_revision();
+        }
+        ok
+    }
+
+    pub fn en_undo_autocorrect(&mut self) -> Option<(usize, String)> {
+        let res = self.builtin.en_undo_autocorrect(self.settings.input.learn_freq);
+        if res.is_some() {
+            self.displayed_history.clear();
+            self.bump_revision();
+        }
+        res
+    }
+
     pub fn is_special_mode_active(&self) -> bool {
         !matches!(self.special_mode, special_modes::SpecialOverlayMode::None)
     }
@@ -4666,6 +4731,9 @@ impl XingYuCore {
     fn active_raw_input(&self) -> String {
         if let Some(ref u) = self.rime_raw_url {
             return u.raw.clone();
+        }
+        if self.use_builtin_for_ja() {
+            return self.builtin.raw_input();
         }
         self.rime
             .as_ref()
@@ -4719,6 +4787,16 @@ impl XingYuCore {
                     (s, src)
                 } else if let Some((s, src)) = self.rime_raw_url_snapshot() {
                     (s, src)
+                } else if self.use_builtin_for_ja() {
+                    let (s, src, _) = self.builtin.snapshot_with_sources(
+                        &self.settings,
+                        &self.prefs,
+                        ai_cands,
+                        &custom_phrases,
+                        loading,
+                        status,
+                    );
+                    (s, src)
                 } else if let Some(r) = self.rime.as_ref() {
                     let (s, src, _) =
                         r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status);
@@ -4742,9 +4820,7 @@ impl XingYuCore {
         let chosen = sources.get(display_index).cloned();
         let out = match chosen {
             Some(CandidateSource::Ai(text)) => {
-                if let Some(r) = self.rime.as_mut() {
-                    r.clear();
-                } else {
+                if self.use_builtin_for_ja() || self.rime.is_none() {
                     self.builtin.record_evolved_phrase_for_raw(&prev_raw, &text, &self.settings);
                     self.builtin.record_external_commit(
                         &text,
@@ -4752,6 +4828,8 @@ impl XingYuCore {
                         self.settings.input.learn_new_word,
                     );
                     self.builtin.clear();
+                } else if let Some(r) = self.rime.as_mut() {
+                    r.clear();
                 }
                 self.last_was_digit = false;
                 self.ja_override = None;
@@ -4763,9 +4841,8 @@ impl XingYuCore {
                 // emails, or tokens) NEVER enter user frequency or bigram learning!
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
-                } else {
-                    self.builtin.clear();
                 }
+                self.builtin.clear();
                 self.last_was_digit = false;
                 self.ja_override = None;
                 self.clear_ai_state();
@@ -4819,10 +4896,13 @@ impl XingYuCore {
                 Some(text)
             }
             Some(CandidateSource::Rime(native_idx)) => {
-                let commit = if let Some(r) = self.rime.as_mut() {
+                let use_builtin = self.rime.is_none() || self.use_builtin_for_ja();
+                let commit = if use_builtin {
+                    self.builtin.select_candidate_on_page(native_idx, &self.settings)
+                } else if let Some(r) = self.rime.as_mut() {
                     r.select_candidate_on_page(native_idx)
                 } else {
-                    self.builtin.select_candidate_on_page(native_idx, &self.settings)
+                    None
                 };
                 let after_raw = self.active_raw_input();
                 if commit.is_some() {
@@ -5086,7 +5166,25 @@ impl XingYuCore {
             }
         }
 
-        // Standard Japanese IME F6-F10 script conversion (works uniformly on BOTH BuiltinEngine & Windows librime!)
+        let use_builtin_ja = self.use_builtin_for_ja();
+        let use_builtin = self.rime.is_none() || use_builtin_ja;
+
+        // Mobile-only English composing fast-path (strictly inactive on Desktop PC/macOS!)
+        if use_builtin && self.builtin.is_en_composing_active() && !in_accent && !is_release && !ctrl && !alt {
+            let (handled, commit) = self.builtin.process_key_with_total(
+                keycode,
+                mask,
+                &self.settings,
+                None,
+            );
+            if handled || commit.is_some() {
+                self.displayed_history.clear();
+                self.bump_revision();
+            }
+            return (handled, commit);
+        }
+
+        // Standard Japanese IME F6-F10 script conversion (works uniformly on BOTH BuiltinEngine & Windows!)
         // F6=Hiragana, F7=Katakana, F8=Halfwidth Katakana, F9=Fullwidth ASCII (cycle case), F10=Halfwidth ASCII (cycle case)
         if !is_release
             && !ctrl
@@ -5103,13 +5201,22 @@ impl XingYuCore {
                 }
                 _ => 0,
             };
+            if use_builtin && self.builtin.is_ja_clause_mode() {
+                let ps = self.settings.input.page_size.clamp(5, 9) as usize;
+                if self.builtin.ja_apply_fkey_to_active_clause(effective_keycode, cycle, ps) {
+                    self.ja_override = Some((effective_keycode, cycle, String::new(), ""));
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                    return (true, None);
+                }
+            }
             if let Some((converted, badge)) =
                 crate::ja_dict::apply_ja_fkey_convert(&before_raw, effective_keycode, cycle)
             {
                 // JA04: Rewind native Rime page monotonically to page 0; if partial rewind failed,
                 // invalidate stale displayed mappings & revision so candidate mapping never diverges!
-                let (page0_ok, page_changed) = if let Some(r) = self.rime.as_mut() {
-                    r.reset_to_native_page0()
+                let (page0_ok, page_changed) = if !use_builtin {
+                    self.rime.as_mut().unwrap().reset_to_native_page0()
                 } else {
                     self.builtin.reset_nav();
                     (true, false)
@@ -5125,6 +5232,35 @@ impl XingYuCore {
                     self.bump_revision();
                     return (true, None);
                 }
+            }
+        }
+
+        // Desktop Japanese Bunsetsu Clause Conversion Mode: route navigation, Shift+Left/Right boundary resize,
+        // Space candidate cycling, Enter full commit, Escape/Backspace exit, and auto-commit on next letter straight to BuiltinEngine!
+        if !is_release
+            && !ctrl
+            && !alt
+            && use_builtin
+            && !in_accent
+            && before_schema == "jaroomaji"
+            && self.builtin.is_ja_clause_mode()
+        {
+            let is_clause_digit = !shift && (b'1' as i32..=b'9' as i32).contains(&effective_keycode);
+            if !is_clause_digit {
+                self.ja_override = None;
+                let (handled, commit) = self.builtin.process_key_with_total(
+                    effective_keycode,
+                    effective_mask,
+                    &self.settings,
+                    None,
+                );
+                if handled || commit.is_some() {
+                    self.last_was_digit = false;
+                    self.clear_ai_state();
+                    self.displayed_history.clear();
+                    self.bump_revision();
+                }
+                return (handled, commit);
             }
         }
 
@@ -5200,7 +5336,7 @@ impl XingYuCore {
             && shift
             && !ctrl
             && !alt
-            && self.rime.is_none()
+            && use_builtin
             && !in_accent
             && (0x21..=0x7E).contains(&effective_keycode)
             && matches!(
@@ -5225,8 +5361,11 @@ impl XingYuCore {
                     .unwrap_or(&[]);
                 let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
                 let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-                let (mut snap, mut sources, keys) = if let Some(r) = self.rime.as_ref() {
-                    r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
+                let (mut snap, mut sources, keys) = if !use_builtin {
+                    self.rime
+                        .as_ref()
+                        .unwrap()
+                        .snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
                 } else {
                     self.builtin.snapshot_with_sources(
                         &self.settings,
@@ -5262,15 +5401,15 @@ impl XingYuCore {
                     // JA06: Only consume F6-F10 override when actively in non-ASCII Japanese mode on page 0!
                     if !snap.is_ascii_mode && snap.is_ja_mode && snap.page_no == 0 {
                         if let Some((_, _, text, _)) = self.ja_override.take() {
-                            if let Some(r) = self.rime.as_mut() {
-                                r.clear();
-                            } else {
+                            if use_builtin {
                                 self.builtin.record_external_commit(
                                     &text,
                                     self.settings.input.learn_freq,
                                     self.settings.input.learn_new_word,
                                 );
                                 self.builtin.clear();
+                            } else if let Some(r) = self.rime.as_mut() {
+                                r.clear();
                             }
                             self.last_was_digit = false;
                             self.clear_ai_state();
@@ -5324,7 +5463,7 @@ impl XingYuCore {
                 ) || (bracket_paging && matches!(effective_keycode, 0x5B | 0x5D));
                 if snap.is_composing
                     && is_display_nav_key
-                    && self.rime.is_some()
+                    && !use_builtin
                     && !in_accent
                     && (!snap.candidates.is_empty()
                         || self
@@ -5456,8 +5595,11 @@ impl XingYuCore {
                                         cand.kind.as_str(),
                                         "url_email" | "raw_ascii" | "custom_phrase"
                                     );
-                                if let Some(r) = self.rime.as_mut() {
-                                    r.clear();
+                                // JA05: Clear whichever engine actually owns composition (Windows librime routes JA to builtin!)
+                                if !use_builtin {
+                                    if let Some(r) = self.rime.as_mut() {
+                                        r.clear();
+                                    }
                                 } else {
                                     if skip_learn {
                                         self.builtin.reset_prediction_context();
@@ -5481,6 +5623,25 @@ impl XingYuCore {
                                 return (true, Some(out));
                             }
                         }
+                    }
+
+                    // Desktop Japanese Space: enter Bunsetsu Clause Conversion Mode (matching MS-IME / Apple Japanese)
+                    // whenever typing live Hiragana at highlight 0 with no active F6-F10 override!
+                    if effective_keycode == 0x20
+                        && !shift
+                        && use_builtin
+                        && snap.is_ja_mode
+                        && !snap.is_ascii_mode
+                        && !self.builtin.continuous_candidates()
+                        && !self.builtin.is_ja_clause_mode()
+                        && self.ja_override.is_none()
+                        && snap.page_no == 0
+                        && snap.highlighted_index == 0
+                        && self.builtin.enter_ja_clause_mode()
+                    {
+                        self.displayed_history.clear();
+                        self.bump_revision();
+                        return (true, None);
                     }
 
                     let is_sp_semi_slot = effective_keycode == b';' as i32
@@ -5581,7 +5742,7 @@ impl XingYuCore {
                     // When typing punctuation `, . ! ? : ; ( ) \ < > "` while composing a Chinese/Japanese sentence
                     // (and NOT actively paging, NOT URL/email continuation, NOT Shuangpin `;` speller, NOT Xiaohe `/`),
                     // auto-commit the highlighted candidate #1 + mapped punctuation (matching commercial desktop IMEs)!
-                    if self.rime.is_none()
+                    if use_builtin
                         && !is_t9_active
                         && !is_active_url
                         && (0x21..=0x7E).contains(&effective_keycode)
@@ -5810,7 +5971,7 @@ impl XingYuCore {
                 effective_keycode,
                 0xFF53 | 0xFF54 | 0xFF56 | 0x3D | 0x2E | 0x5D
             );
-        let builtin_merged_total = if self.rime.is_none() && needs_builtin_total {
+        let builtin_merged_total = if use_builtin && needs_builtin_total {
             let custom_phrases = self.current_custom_phrases();
             let overlay = self.ai_overlay.lock().ok();
             let ai_cands = overlay
@@ -5829,7 +5990,7 @@ impl XingYuCore {
 
         // R7-25: Intercept keypad keys & URL/email transitions on the Rime path BEFORE feeding librime!
         // Prevents Numpad digits from triggering Rime candidate selection and serves no-learn URL/email completions.
-        if self.rime.is_some() && !is_release && !ctrl && !alt && !in_accent {
+        if !use_builtin && !is_release && !ctrl && !alt && !in_accent {
             if let Some(kp_ch) = keypad_keycode_to_ascii(effective_keycode) {
                 let r_is_ascii = self
                     .rime
@@ -5915,14 +6076,18 @@ impl XingYuCore {
         }
 
         let before_pred_ctx = self.builtin.has_prediction_context();
-        let (mut handled, mut commit) = match self.rime.as_mut() {
-            Some(r) => r.process_key(effective_keycode, effective_mask),
-            None => self.builtin.process_key_with_total(
+        let (mut handled, mut commit) = if !use_builtin {
+            self.rime
+                .as_mut()
+                .unwrap()
+                .process_key(effective_keycode, effective_mask)
+        } else {
+            self.builtin.process_key_with_total(
                 effective_keycode,
                 effective_mask,
                 &self.settings,
                 builtin_merged_total,
-            ),
+            )
         };
         let pred_ctx_cleared = before_pred_ctx && !self.builtin.has_prediction_context();
         // PUNC01 / KEY01 safety net: While actively composing, NEVER allow an unhandled printable ASCII key
@@ -6205,7 +6370,16 @@ impl XingYuCore {
             .unwrap_or(&[]);
         let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
         let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-        let (mut snap, mut sources, _keys) = if let Some(r) = self.rime.as_ref() {
+        let (mut snap, mut sources, _keys) = if self.use_builtin_for_ja() {
+            self.builtin.snapshot_with_sources(
+                &self.settings,
+                &self.prefs,
+                ai_cands,
+                &custom_phrases,
+                loading,
+                status,
+            )
+        } else if let Some(r) = self.rime.as_ref() {
             r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
         } else {
             self.builtin.snapshot_with_sources(
@@ -6238,7 +6412,16 @@ impl XingYuCore {
             .unwrap_or(&[]);
         let loading = overlay.as_ref().map(|o| o.loading).unwrap_or(false);
         let status = overlay.as_ref().map(|o| o.status.as_str()).unwrap_or("");
-        let (mut snap, mut sources, _) = if let Some(r) = self.rime.as_ref() {
+        let (mut snap, mut sources, _) = if self.use_builtin_for_ja() {
+            self.builtin.snapshot_with_sources(
+                &self.settings,
+                &self.prefs,
+                ai_cands,
+                &custom_phrases,
+                loading,
+                status,
+            )
+        } else if let Some(r) = self.rime.as_ref() {
             r.snapshot_with_sources(&self.prefs, ai_cands, &custom_phrases, loading, status)
         } else {
             self.builtin.snapshot_with_sources(
@@ -6396,6 +6579,10 @@ impl XingYuCore {
             is_full_shape,
             is_traditional,
             is_ja_mode: false,
+            is_en_composing: false,
+            en_autocorrect_armed: false,
+            ja_clauses: Vec::new(),
+            ja_active_clause: -1,
             chaifen_active: false,
             cursor_pos: preedit.len() as i32,
             preedit,
@@ -6482,6 +6669,10 @@ impl XingYuCore {
             is_full_shape,
             is_traditional,
             is_ja_mode: false,
+            is_en_composing: false,
+            en_autocorrect_armed: false,
+            ja_clauses: Vec::new(),
+            ja_active_clause: -1,
             chaifen_active: false,
             cursor_pos: u.raw.len() as i32,
             preedit: u.raw.clone(),
@@ -15666,5 +15857,106 @@ mod grapheme_tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ja_mozc_bunsetsu_flick_and_mobile_en_full_parity() {
+        let dir = std::env::temp_dir().join(format!("xy_ja_en_full_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+
+        // 1. Desktop PC/Mac English isolation (`mobile_en_composing` MUST default to false!)
+        core.toggle_mode(0); // switch to ASCII mode
+        assert_eq!(core.process_key_mapped(b't' as i32, 0), (false, None));
+        assert!(!core.snapshot_atomic().1.unwrap().is_composing);
+
+        // 2. Mobile English full composing, 3-slot autocorrect, Space commit, immediate Backspace undo, & next-word prediction
+        core.set_mobile_en_composing(true);
+        for ch in "tomorow".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        let s_en = core.snapshot_atomic().1.unwrap();
+        assert!(s_en.is_en_composing && s_en.en_autocorrect_armed);
+        assert_eq!(s_en.candidates[0].text, "tomorow");
+        assert_eq!(s_en.candidates[1].text, "tomorrow");
+        assert_eq!(s_en.highlighted_index, 1);
+        let (h_sp, c_sp) = core.process_key_mapped(0x20, 0);
+        assert!(h_sp && c_sp.as_deref() == Some("tomorrow "));
+        let undo = core.en_undo_autocorrect().expect("undo must fire right after autocorrect");
+        assert_eq!(undo, (9, "tomorow".to_string()));
+        // Contextual English next-word prediction via editor context sync (PR01: editor_context MUST NOT leak into personal bigrams!)
+        assert!(core.builtin.set_editor_context("secretcontextword "));
+        let _ = core.snapshot_atomic().1.unwrap();
+        for ch in "hello".chars() {
+            assert_eq!(core.process_key_mapped(ch as i32, 0), (true, None));
+        }
+        assert_eq!(core.process_key_mapped(0x20, 0), (true, Some("hello ".to_string())));
+        let backup_json = core.export_personal_backup_json("test").unwrap();
+        assert!(
+            !backup_json.contains("secretcontextword"),
+            "PR01 violated: read-only editor_context leaked into personal backup/bigrams!"
+        );
+        assert!(core.builtin.set_editor_context("Looking forward "));
+        let preds = core.snapshot_atomic().1.unwrap().next_word_predictions;
+        assert_eq!(preds.first().map(|s| s.as_str()), Some("to"), "{preds:?}");
+        // EN06: 48-byte English composing cap auto-commits prefix without silently dropping the 49th letter!
+        for _ in 0..48 {
+            assert_eq!(core.process_key_mapped(b'a' as i32, 0), (true, None));
+        }
+        let (h49, c49) = core.process_key_mapped(b'z' as i32, 0);
+        assert!(h49 && c49.as_deref() == Some(&"a".repeat(48)));
+        assert_eq!(core.snapshot_atomic().1.unwrap().raw_input, "z");
+        core.clear_composition_and_history();
+        // EN09: Non-ASCII input to build_en_suggestions never panics on UTF-8 boundaries!
+        let non_ascii_bar = crate::en_engine::build_en_suggestions("café", None, &std::collections::HashMap::new());
+        assert_eq!(non_ascii_bar.items[0].text, "café");
+        core.set_mobile_en_composing(false);
+
+        // 3. Full Japanese IME: 728k Mozc full-sentence conversion, Desktop Bunsetsu clause mode, Shift+Left/Right resize,
+        // F9/F10 original Romaji recovery (JA02), F6-F8 page/highlight sync (JA03), Bunsetsu punct commit (JA04), Direct 12-key Kana + 64-cap (JA06)
+        core.toggle_mode(2); // enter jaroomaji
+        for ch in "kyouhaiitenkidesune".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let s_ja_live = core.snapshot_atomic().1.unwrap();
+        assert_eq!(s_ja_live.candidates[0].text, "今日はいい天気ですね");
+        // Space enters Bunsetsu clause mode on Desktop
+        let (h_cl, c_cl) = core.process_key_mapped(0x20, 0);
+        assert!(h_cl && c_cl.is_none());
+        let s_cl = core.snapshot_atomic().1.unwrap();
+        assert!(s_cl.ja_clauses.len() >= 2 && s_cl.ja_active_clause == 0, "{:?}", s_cl.ja_clauses);
+        let orig_c0_len = s_cl.ja_clauses[0].chars().count();
+        // Shift+Right extends active clause boundary, Shift+Left shrinks it back
+        assert!(core.process_key_mapped(0xFF53, 1 << 0).0);
+        assert!(core.process_key_mapped(0xFF51, 1 << 0).0);
+        assert_eq!(core.snapshot_atomic().1.unwrap().ja_clauses[0].chars().count(), orig_c0_len);
+        // JA02: F10 in Bunsetsu mode converts active clause to original halfwidth Romaji (`kyouha`), F6 back to Hiragana!
+        assert!(core.process_key_mapped(0xFFC7, 0).0);
+        assert_eq!(core.snapshot_atomic().1.unwrap().ja_clauses[0], "kyouha");
+        // JA03: F6 selects Hiragana and syncs highlighted_index/page_no with the actual selected candidate!
+        assert!(core.process_key_mapped(0xFFC3, 0).0);
+        let s_f6 = core.snapshot_atomic().1.unwrap();
+        let hi_f6 = s_f6.highlighted_index as usize;
+        assert_eq!(s_f6.ja_clauses[0], "きょうは");
+        assert_eq!(s_f6.candidates[hi_f6].text, "きょうは");
+        // Reset back to default candidate 0 via Esc + Space and test JA04 punctuation commit in Bunsetsu mode!
+        assert!(core.process_key_mapped(0xFF1B, 0).0);
+        assert!(core.process_key_mapped(0x20, 0).0);
+        let (h_dot, c_dot) = core.process_key_mapped(b'.' as i32, 0);
+        assert!(h_dot && c_dot.as_deref() == Some("今日はいい天気ですね。"), "JA04 failed: {c_dot:?}");
+
+        // Direct 12-key Kana + `゛゜小` dakuten cycling (`にほんこ` + dakuten -> `にほんご` -> `日本語`) + JA06 64-kana cap
+        for k in ["に", "ほ", "ん", "こ"] {
+            assert!(core.ja_input_kana(k));
+        }
+        assert!(core.ja_toggle_dakuten());
+        let s_kana = core.snapshot_atomic().1.unwrap();
+        assert_eq!(s_kana.preedit, "にほんご");
+        assert_eq!(s_kana.candidates[0].text, "日本語");
+        for _ in 0..60 {
+            assert!(core.ja_input_kana("あ"));
+        }
+        assert!(!core.ja_input_kana("い"), "JA06: 65th kana must return false (capacity reached)");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

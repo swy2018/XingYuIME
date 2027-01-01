@@ -708,6 +708,47 @@ bool CandidateWindow::Render() {
         d2d_ctx_->PushAxisAlignedClip(
             D2D1::RectF(panel_rect_.left + pad_x, panel_rect_.top + pad_y - 2.0f, pre_clip_right, divider_y_),
             D2D1_ANTIALIAS_MODE_ALIASED);
+        if (!state_.ja_clauses.empty() && state_.ja_active_clause >= 0 &&
+            static_cast<size_t>(state_.ja_active_clause) < state_.ja_clauses.size()) {
+            UINT32 pos = 0;
+            for (size_t ci = 0; ci < state_.ja_clauses.size(); ++ci) {
+                UINT32 clen = static_cast<UINT32>(state_.ja_clauses[ci].size());
+                if (clen == 0) continue;
+                UINT32 hit_cnt = 0;
+                preedit_layout_->HitTestTextRange(pos, clen, panel_rect_.left + pad_x, pre_y, nullptr, 0, &hit_cnt);
+                if (hit_cnt > 0) {
+                    std::vector<DWRITE_HIT_TEST_METRICS> hms(hit_cnt);
+                    if (SUCCEEDED(preedit_layout_->HitTestTextRange(
+                            pos, clen, panel_rect_.left + pad_x, pre_y, hms.data(), hit_cnt, &hit_cnt))) {
+                        bool is_act = (static_cast<int>(ci) == state_.ja_active_clause);
+                        for (UINT32 hi = 0; hi < hit_cnt; ++hi) {
+                            const auto& hm = hms[hi];
+                            if (is_act) {
+                                brush->SetColor(WithAlpha(th.accent_color, 0.16f));
+                                d2d_ctx_->FillRoundedRectangle(
+                                    D2D1::RoundedRect(
+                                        D2D1::RectF(hm.left - 1.5f, hm.top - 1.0f, hm.left + hm.width + 1.5f, hm.top + hm.height + 1.5f),
+                                        4.0f, 4.0f),
+                                    brush);
+                                brush->SetColor(th.accent_color);
+                                d2d_ctx_->DrawLine(
+                                    D2D1::Point2F(hm.left, hm.top + hm.height + 1.0f),
+                                    D2D1::Point2F(hm.left + hm.width, hm.top + hm.height + 1.0f),
+                                    brush, 2.0f);
+                            } else {
+                                brush->SetColor(WithAlpha(th.preedit_text, 0.32f));
+                                d2d_ctx_->DrawLine(
+                                    D2D1::Point2F(hm.left + 0.5f, hm.top + hm.height + 1.0f),
+                                    D2D1::Point2F(hm.left + hm.width - 0.5f, hm.top + hm.height + 1.0f),
+                                    brush, 1.0f);
+                            }
+                        }
+                    }
+                }
+                pos += clen;
+            }
+            brush->SetColor(th.preedit_text);
+        }
         d2d_ctx_->DrawTextLayout(
             D2D1::Point2F(panel_rect_.left + pad_x, pre_y),
             preedit_layout_.Get(),
