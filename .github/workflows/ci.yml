@@ -70,8 +70,11 @@ jobs:
       - name: Assemble unified runtime & build Windows Inno Setup installer
         run: |
           $ver = (Get-Content apps/xingyu-studio/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/stage_voice_builtin.ps1 -Platform windows
+          if ($LASTEXITCODE -ne 0) { throw "stage_voice_builtin.ps1 failed with exit code $LASTEXITCODE" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
-          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
+          if ($LASTEXITCODE -ne 0) { throw "build_installer.ps1 failed with exit code $LASTEXITCODE" }
+          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md","voice_builtin\models\base_zh\.xingyu_manifest.sha256","voice_builtin\models\base_en\.xingyu_manifest.sha256","voice_builtin\models\base_ja\.xingyu_manifest.sha256")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows runtime file: $f" }
           }
           $parentServer = Join-Path (Split-Path (Resolve-Path "dist-win\x86\XingYuTSF.dll") -Parent) "..\XingYuServer.exe"
