@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use xingyu_core::ai_client::{AiClient, AiHealthReport};
 use xingyu_core::prefs::{CandidatePrefStore, PrefRecord};
 use xingyu_core::settings::XingYuSettings;
 use xingyu_core::skins::{builtin_skins, SkinPreset};
 use xingyu_core::sync_client::{AuthSession, UserProfile};
-use xingyu_core::updater::AppUpdateInfo;
+use xingyu_core::updater::{AppUpdateInfo, AppUpdateProgress};
 use xingyu_core::XingYuCore;
 
 pub struct AppState {
@@ -472,6 +472,20 @@ async fn patch_settings(
             .and_then(|v| v.as_object())
             .is_some_and(|o| o.contains_key("api_token"));
 
+        // A14: Bind voice custom API URL origin and Bearer token atomically across concurrent windows!
+        let voice_cred_guard: Option<AiCredGuard> = patch
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__voice_cred_guard"))
+            .and_then(|v| serde_json::from_value(v).ok());
+        let patch_sets_voice_url = patch
+            .get("voice")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("custom_api_url"));
+        let patch_sets_voice_token = patch
+            .get("voice")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("custom_api_token"));
+
         let (saved, disk_auth_rev) =
             xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
                 let mut core = core_arc.lock().map_err(|_| "核心状态锁异常".to_string())?;
@@ -506,6 +520,17 @@ async fn patch_settings(
                         );
                     }
                 }
+                if let Some(ref g) = voice_cred_guard {
+                    if !g.sets_url
+                        && xingyu_core::voice_asr::voice_url_origin(&core.settings.voice.custom_api_url)
+                            != xingyu_core::voice_asr::voice_url_origin(&g.expected_url)
+                    {
+                        return Err(
+                            "检测到语音 API 地址已发生变更，已拒绝将旧来源的令牌绑定至新地址，请刷新后重新输入"
+                                .into(),
+                        );
+                    }
+                }
                 let mut prev_settings = core.settings.clone();
                 let mut merged_val = serde_json::to_value(&prev_settings)
                     .map_err(|e| format!("序列化当前设置失败: {e}"))?;
@@ -525,6 +550,17 @@ async fn patch_settings(
                     && !same_ai_url_origin(&prev_settings.ai.endpoint_url, &merged.ai.endpoint_url)
                 {
                     merged.ai.api_token.clear();
+                }
+                // A14 + N18: Changing voice custom_api_url origin without a new token clears stale token & normalizes Bearer!
+                if patch_sets_voice_url && !patch_sets_voice_token {
+                    xingyu_core::voice_asr::sanitize_voice_settings_origin_change(
+                        &prev_settings.voice,
+                        &mut merged.voice,
+                    );
+                } else if patch_sets_voice_token {
+                    merged.voice.custom_api_token =
+                        xingyu_core::ai_client::normalize_api_token(&merged.voice.custom_api_token)
+                            .to_string();
                 }
                 // AI07 + AI02: Never allow saving a managed `xy_local_*` token paired with a non-loopback URL!
                 if xingyu_core::ai_client::normalize_api_token(&merged.ai.api_token)
@@ -2068,11 +2104,15 @@ async fn check_app_update(state: State<'_, AppState>) -> Result<AppUpdateInfo, S
 
 #[tauri::command]
 async fn download_and_launch_update(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     expected_version: String,
 ) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
+        let emit_prog = |prog: AppUpdateProgress| {
+            let _ = app.emit("app-update-progress", &prog);
+        };
         let cur = env!("CARGO_PKG_VERSION");
         let want_ver = expected_version.trim().trim_start_matches(['v', 'V']).to_string();
         if want_ver.is_empty() || xingyu_core::updater::parse_semver(&want_ver).is_none() {
@@ -2103,17 +2143,44 @@ async fn download_and_launch_update(
             ));
         }
         let updates_dir = state.data_dir.join("updates");
-        let verified_path = xingyu_core::updater::download_verified_windows_installer(
+        let verified_path = match xingyu_core::updater::download_verified_windows_installer_with_progress(
             cur,
+            &info.latest_version,
             &info.installer_url,
             &info.installer_name,
+            info.installer_size,
             &info.expected_sha256,
             &updates_dir,
+            |prog| emit_prog(prog),
         )
-        .await?;
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                emit_prog(AppUpdateProgress {
+                    stage: "error".to_string(),
+                    version: info.latest_version.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes: info.installer_size,
+                    speed_bps: 0,
+                    percent: 0.0,
+                    message: format!("更新失败：{err}"),
+                });
+                return Err(err);
+            }
+        };
+        emit_prog(AppUpdateProgress {
+            stage: "launching".to_string(),
+            version: info.latest_version.clone(),
+            downloaded_bytes: info.installer_size,
+            total_bytes: info.installer_size,
+            speed_bps: 0,
+            percent: 100.0,
+            message: format!("SHA-256 校验通过，正在锁定文件并启动 v{} 安装向导…", info.latest_version),
+        });
         let launch_path = verified_path.clone();
         let expected_sha = info.expected_sha256.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let launch_res = tauri::async_runtime::spawn_blocking(move || {
             // WIN01: Hold a FILE_SHARE_READ-only handle verified directly by SHA-256 across ShellExecuteW
             // so no concurrent process can overwrite, rename, or delete the binary before launch.
             let _locked_guard =
@@ -2121,15 +2188,38 @@ async fn download_and_launch_update(
             launch_elevated_installer(&launch_path)
         })
         .await
-        .map_err(|e| e.to_string())??;
-        Ok(format!(
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if let Err(err) = launch_res {
+            emit_prog(AppUpdateProgress {
+                stage: "error".to_string(),
+                version: info.latest_version.clone(),
+                downloaded_bytes: info.installer_size,
+                total_bytes: info.installer_size,
+                speed_bps: 0,
+                percent: 0.0,
+                message: format!("启动安装向导失败：{err}"),
+            });
+            return Err(err);
+        }
+        let ok_msg = format!(
             "SHA-256 校验通过，已启动星语输入法 v{} 安装向导",
             info.latest_version
-        ))
+        );
+        emit_prog(AppUpdateProgress {
+            stage: "done".to_string(),
+            version: info.latest_version.clone(),
+            downloaded_bytes: info.installer_size,
+            total_bytes: info.installer_size,
+            speed_bps: 0,
+            percent: 100.0,
+            message: ok_msg.clone(),
+        });
+        Ok(ok_msg)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = state;
+        let _ = (app, state, expected_version);
         Err("当前平台请通过对应应用商店更新".to_string())
     }
 }
@@ -2835,6 +2925,415 @@ async fn stop_lan_e2ee_relay(state: State<'_, AppState>) -> Result<String, Strin
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn voice_status(
+    state: State<'_, AppState>,
+) -> Result<xingyu_core::voice_asr::VoiceStatus, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let voice_cfg = core_arc
+            .lock()
+            .map(|c| c.settings.voice.clone())
+            .unwrap_or_default();
+        Ok(xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_deploy_model(
+    state: State<'_, AppState>,
+    model_id: String,
+    download_source: String,
+    gpu_mode: String,
+) -> Result<xingyu_core::voice_asr::VoiceStatus, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    xingyu_core::voice_asr::deploy_voice_model_async(
+        &data_dir,
+        model_id.trim(),
+        download_source.trim(),
+        gpu_mode.trim(),
+    )
+    .await?;
+    let voice_cfg = core_arc
+        .lock()
+        .map(|c| c.settings.voice.clone())
+        .unwrap_or_default();
+    Ok(xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg))
+}
+
+#[tauri::command]
+async fn voice_cancel_download(task_id: u64) -> Result<bool, String> {
+    // B03: Strictly require a non-zero task_id (never wildcard-cancel)!
+    Ok(xingyu_core::voice_asr::cancel_voice_task(task_id))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VoiceActionResponse {
+    freed_bytes: u64,
+    stopped: bool,
+    status: xingyu_core::voice_asr::VoiceStatus,
+}
+
+#[tauri::command]
+async fn voice_delete_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<VoiceActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let freed = xingyu_core::voice_asr::delete_voice_model(&data_dir, model_id.trim())?;
+        let voice_cfg = core_arc
+            .lock()
+            .map(|c| c.settings.voice.clone())
+            .unwrap_or_default();
+        Ok(VoiceActionResponse {
+            freed_bytes: freed,
+            stopped: false,
+            status: xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_uninstall_runtime(
+    state: State<'_, AppState>,
+) -> Result<VoiceActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let freed = xingyu_core::voice_asr::uninstall_sherpa_runtime(&data_dir)?;
+        let voice_cfg = core_arc
+            .lock()
+            .map(|c| c.settings.voice.clone())
+            .unwrap_or_default();
+        Ok(VoiceActionResponse {
+            freed_bytes: freed,
+            stopped: false,
+            status: xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const STUDIO_VOICE_OWNER_ID: u64 = u64::MAX - 1;
+
+#[tauri::command]
+async fn voice_stop_server(state: State<'_, AppState>) -> Result<VoiceActionResponse, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut stopped = xingyu_core::voice_asr::stop_llama_asr_server(&data_dir)?;
+        xingyu_core::voice_asr::unload_all_sherpa_recognizers();
+        // N14: Also ask Windows XingYuServer over IPC to unload its in-process Sherpa recognizers;
+        // propagate IPC failure instead of pretending full unload succeeded!
+        #[cfg(target_os = "windows")]
+        {
+            let (pst, _) = send_pipe_command_with_payload(25, b"unload_caches", 3000);
+            match pst {
+                PipeSendStatus::Ok => {
+                    stopped = true;
+                }
+                PipeSendStatus::CommFailed => {
+                    return Err(
+                        "已停止本机语音推理进程，但通知输入法主服务（XingYuServer）释放内存缓存失败，请重试"
+                            .to_string(),
+                    );
+                }
+                PipeSendStatus::NotRunning => {}
+            }
+        }
+        let voice_cfg = core_arc
+            .lock()
+            .map(|c| c.settings.voice.clone())
+            .unwrap_or_default();
+        Ok(VoiceActionResponse {
+            freed_bytes: 0,
+            stopped,
+            status: xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_start_capture(
+    state: State<'_, AppState>,
+    track: String,
+    active_lang_hint: String,
+    is_traditional: bool,
+    expected_model_id: Option<String>,
+    expected_api_origin: Option<String>,
+    expected_api_url: Option<String>,
+    owner_epoch: Option<u64>,
+) -> Result<xingyu_core::voice_asr::VoiceHudSnapshot, String> {
+    let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // N02 + N04 + R302: Fail closed on disk reload error, read latest authoritative voice + AI snapshot,
+        // and verify expected model ID & full normalized API URL BEFORE opening microphone!
+        let (voice_cfg, ai_cfg) =
+            xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+                c.reload_from_disk_in_lock(false)
+                    .map_err(|e| format!("读取最新语音配置失败，已拒绝启动试音: {e}"))?;
+                Ok((c.settings.voice.clone(), c.settings.ai.clone()))
+            })?;
+        let t = xingyu_core::voice_asr::VoiceTrack::parse(&track);
+        if t == xingyu_core::voice_asr::VoiceTrack::Ai {
+            if let Some(ref exp_mid) = expected_model_id {
+                if voice_cfg.ai_model_id != *exp_mid {
+                    return Err("语音模型配置已变更，请刷新确认后再试音".to_string());
+                }
+            }
+            if voice_cfg.ai_model_id == "ai_custom_api" {
+                if let Some(ref exp_url) = expected_api_url {
+                    let live_norm = xingyu_core::voice_asr::normalize_voice_api_url(
+                        &voice_cfg.custom_api_url,
+                    );
+                    let exp_norm = xingyu_core::voice_asr::normalize_voice_api_url(exp_url);
+                    if live_norm.is_empty() || live_norm != exp_norm {
+                        return Err("自定义语音 API 完整地址尚未保存或已变更，请确认保存后再试音".to_string());
+                    }
+                } else {
+                    let live_orig =
+                        xingyu_core::voice_asr::voice_url_origin(&voice_cfg.custom_api_url);
+                    let exp_orig = expected_api_origin.as_deref().unwrap_or("");
+                    if live_orig.is_empty() || live_orig != exp_orig {
+                        return Err("自定义语音 API 地址尚未保存或已变更，请确认保存后再试音".to_string());
+                    }
+                }
+            }
+        }
+        let opts = xingyu_core::voice_asr::VoiceCaptureStartOpts {
+            owner_id: STUDIO_VOICE_OWNER_ID,
+            caller_tag: "studio",
+            owner_epoch,
+            allow_preempt_other_owner: false,
+            closed_flag: None,
+            ai_settings: &ai_cfg,
+        };
+        xingyu_core::voice_asr::start_voice_capture_checked(
+            opts,
+            &voice_cfg,
+            t,
+            &active_lang_hint,
+            is_traditional,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_stop_and_transcribe(
+    state: State<'_, AppState>,
+    expected_capture_id: Option<u64>,
+) -> Result<xingyu_core::voice_asr::VoiceTranscribeResult, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (ai_cfg, hotwords) = {
+            let c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+            let hw: Vec<String> = c
+                .settings
+                .dict
+                .custom_phrases
+                .iter()
+                .filter(|p| p.enabled && !p.text.trim().is_empty() && p.text.chars().count() <= 16)
+                .take(24)
+                .map(|p| p.text.trim().to_string())
+                .collect();
+            (c.settings.ai.clone(), hw)
+        };
+        Ok(xingyu_core::voice_asr::stop_and_transcribe_voice_for_owner_and_id(
+            STUDIO_VOICE_OWNER_ID,
+            expected_capture_id,
+            &data_dir,
+            None,
+            &ai_cfg,
+            &hotwords,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_cancel_capture(
+    expected_capture_id: Option<u64>,
+    advance_epoch: Option<u64>,
+) -> Result<bool, String> {
+    // N12: When expected_capture_id is absent/0, NEVER wildcard-cancel the shared owner!
+    // Atomically advance epoch and cancel ONLY captures strictly older than `advance_epoch`!
+    let mut cancelled = false;
+    if let Some(ep) = advance_epoch {
+        cancelled |= xingyu_core::voice_asr::advance_voice_owner_epoch_and_cancel_below(
+            STUDIO_VOICE_OWNER_ID,
+            "studio",
+            ep,
+        );
+    }
+    if let Some(cid) = expected_capture_id {
+        if cid > 0 {
+            cancelled |= xingyu_core::voice_asr::cancel_voice_capture_for_owner_and_id(
+                Some(STUDIO_VOICE_OWNER_ID),
+                Some(cid),
+            );
+        }
+    }
+    Ok(cancelled)
+}
+
+#[tauri::command]
+async fn voice_poll_hud() -> Result<xingyu_core::voice_asr::VoiceHudSnapshot, String> {
+    Ok(xingyu_core::voice_asr::poll_voice_hud_snapshot())
+}
+
+#[tauri::command]
+async fn voice_set_variant_override(variant: String) -> Result<String, String> {
+    Ok(xingyu_core::voice_asr::set_voice_variant_override(&variant))
+}
+
+#[tauri::command]
+async fn voice_start_lan_relay(
+    state: State<'_, AppState>,
+) -> Result<xingyu_core::voice_asr::VoiceStatus, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // A22 + N21: On Windows, XingYuServer is the SOLE authoritative owner of the LAN relay.
+        // Never persist `lan_relay_enabled = true` permanently if binding fails!
+        #[cfg(target_os = "windows")]
+        {
+            let voice_cfg = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+                let _ = c.reload_from_disk_in_lock(false);
+                if c.settings.voice.lan_relay_token.trim().len() < 12 {
+                    return Err("请先生成至少 12 位的局域网中继鉴权令牌".to_string());
+                }
+                let prev = c.settings.clone();
+                c.settings.voice.lan_relay_enabled = true;
+                c.save_settings_from_prev_in_lock(&prev)
+                    .map_err(|e| format!("保存中继开关失败: {e}"))?;
+                Ok(c.settings.voice.clone())
+            })?;
+            let rollback_and_compensate = |send_stop: bool| -> String {
+                let mut notes: Vec<String> = Vec::new();
+                let rb_res = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<(), String> {
+                    let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+                    c.reload_from_disk_in_lock(false)
+                        .map_err(|e| format!("重载配置失败: {e}"))?;
+                    if c.settings.voice.lan_relay_enabled {
+                        let prev = c.settings.clone();
+                        c.settings.voice.lan_relay_enabled = false;
+                        c.save_settings_from_prev_in_lock(&prev)
+                            .map_err(|e| format!("回滚配置失败: {e}"))?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = rb_res {
+                    notes.push(format!("回滚 lan_relay_enabled 失败({e})"));
+                }
+                if send_stop {
+                    let (stop_pst, _) = send_pipe_command_with_payload(25, b"lan_relay_stop", 2000);
+                    if stop_pst == PipeSendStatus::CommFailed {
+                        notes.push("补偿停机 IPC 失败".to_string());
+                    }
+                }
+                if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("（另注意：{}，请手动检查中继状态）", notes.join("；"))
+                }
+            };
+            let (pst, _) = send_pipe_command_with_payload(25, b"lan_relay_start", 3000);
+            if pst != PipeSendStatus::Ok {
+                // N21: Roll back persisted enabled flag AND verify both rollback save & compensating stop!
+                let rb_note = rollback_and_compensate(pst == PipeSendStatus::CommFailed);
+                let base_err = if pst == PipeSendStatus::NotRunning {
+                    "星语输入法桌面服务（XingYuServer）未运行，请先切换至星语输入法后再启动局域网语音中继"
+                } else {
+                    "启动局域网语音中继失败（端口可能被占用或防火墙拦截）"
+                };
+                return Err(format!("{base_err}{rb_note}"));
+            }
+            let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+            if !st.lan_relay_running {
+                let rb_note = rollback_and_compensate(true);
+                return Err(format!(
+                    "XingYuServer 未能成功监听局域网语音中继端口，请检查端口占用后重试{rb_note}"
+                ));
+            }
+            return Ok(st);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (voice_cfg, ai_cfg) = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+                let _ = c.reload_from_disk_in_lock(false);
+                Ok((c.settings.voice.clone(), c.settings.ai.clone()))
+            })?;
+            let _ = xingyu_core::voice_asr::start_voice_lan_relay(&data_dir, &voice_cfg, &ai_cfg)?;
+            let saved_cfg = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+                let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+                let _ = c.reload_from_disk_in_lock(false);
+                let prev = c.settings.clone();
+                c.settings.voice.lan_relay_enabled = true;
+                c.save_settings_from_prev_in_lock(&prev)
+                    .map_err(|e| format!("保存中继开关失败: {e}"))?;
+                Ok(c.settings.voice.clone())
+            })?;
+            Ok(xingyu_core::voice_asr::inspect_voice_status(&data_dir, &saved_cfg))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn voice_stop_lan_relay(
+    state: State<'_, AppState>,
+) -> Result<xingyu_core::voice_asr::VoiceStatus, String> {
+    let data_dir = state.data_dir.clone();
+    let core_arc = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let voice_cfg = xingyu_core::settings::with_settings_lock(&data_dir, || -> Result<_, String> {
+            let mut c = core_arc.lock().map_err(|_| "核心锁异常".to_string())?;
+            let _ = c.reload_from_disk_in_lock(false);
+            let prev = c.settings.clone();
+            c.settings.voice.lan_relay_enabled = false;
+            c.save_settings_from_prev_in_lock(&prev)
+                .map_err(|e| format!("保存中继开关失败: {e}"))?;
+            Ok(c.settings.voice.clone())
+        })?;
+        let _ = xingyu_core::voice_asr::stop_voice_lan_relay();
+        // A22: Synchronously stop LAN relay inside XingYuServer over IPC and propagate CommFailed!
+        #[cfg(target_os = "windows")]
+        {
+            let (pst, _) = send_pipe_command_with_payload(25, b"lan_relay_stop", 3000);
+            if pst == PipeSendStatus::CommFailed {
+                return Err("通知输入法主服务（XingYuServer）停止局域网语音中继失败，请重试".to_string());
+            }
+        }
+        let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+        if st.lan_relay_running {
+            return Err("停止局域网语音中继未获确认，请重试或重启星语输入法服务".to_string());
+        }
+        Ok(st)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2874,6 +3373,19 @@ pub fn run() {
             local_ai_delete_model,
             local_ai_uninstall_runtime,
             local_ai_quick_test,
+            voice_status,
+            voice_deploy_model,
+            voice_cancel_download,
+            voice_delete_model,
+            voice_uninstall_runtime,
+            voice_stop_server,
+            voice_start_capture,
+            voice_stop_and_transcribe,
+            voice_cancel_capture,
+            voice_poll_hud,
+            voice_set_variant_override,
+            voice_start_lan_relay,
+            voice_stop_lan_relay,
             launch_direct2d_demo,
             reset_default_settings,
             list_extra_dicts,

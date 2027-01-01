@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const GITHUB_REPO: &str = "swy2018/XingYuIME";
 pub const GITHUB_LATEST_RELEASE_API: &str =
@@ -12,6 +12,67 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
 const ALLOWED_RELEASE_PATH_PREFIX: &str = "/swy2018/XingYuIME/releases/download/";
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 150 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateProgress {
+    pub stage: String,
+    pub version: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub percent: f32,
+    pub message: String,
+}
+
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn format_speed(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+    } else if bps >= 1024 {
+        format!("{:.0} KB/s", bps as f64 / 1024.0)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+fn compute_progress_percent(downloaded: u64, total: u64, done: bool) -> f32 {
+    if done {
+        return 100.0;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    ((downloaded as f64 * 100.0) / total as f64).clamp(0.0, 99.0) as f32
+}
+
+fn format_downloading_message(version: &str, downloaded: u64, total: u64, speed_bps: u64, percent: f32) -> String {
+    let ver_prefix = if version.is_empty() {
+        "安装包".to_string()
+    } else {
+        format!("v{version}")
+    };
+    let speed_part = if speed_bps > 0 {
+        format!(" · {}", format_speed(speed_bps))
+    } else {
+        String::new()
+    };
+    if total > 0 {
+        format!(
+            "正在下载 {ver_prefix}… {:.0}%（{} / {}{speed_part}）",
+            percent,
+            format_mb(downloaded),
+            format_mb(total)
+        )
+    } else {
+        format!(
+            "正在下载 {ver_prefix}… {}{speed_part}",
+            format_mb(downloaded)
+        )
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateInfo {
@@ -517,12 +578,40 @@ pub async fn download_verified_windows_installer(
     expected_sha256: &str,
     dest_dir: &Path,
 ) -> Result<PathBuf, String> {
+    download_verified_windows_installer_with_progress(
+        current_version,
+        "",
+        installer_url,
+        installer_name,
+        0,
+        expected_sha256,
+        dest_dir,
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_verified_windows_installer_with_progress<F>(
+    current_version: &str,
+    target_version: &str,
+    installer_url: &str,
+    installer_name: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    dest_dir: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(AppUpdateProgress),
+{
     validate_github_release_download_url(installer_url)?;
     if !validate_windows_setup_name(installer_name) {
         return Err("安装包文件名不合法".to_string());
     }
     let expected = validate_sha256_hex(expected_sha256)
         .ok_or_else(|| "缺少有效的 64 位 SHA-256 校验值，已拒绝下载执行".to_string())?;
+    let ver_label = target_version.trim().trim_start_matches(['v', 'V']).to_string();
 
     // WIN09: Hold cross-process exclusive lock across cache verification, download, replacement, and stale cleanup
     let _dir_lock = acquire_update_dir_lock(dest_dir)?;
@@ -532,12 +621,36 @@ pub async fn download_verified_windows_installer(
     if final_path.exists() {
         if let Ok(actual) = sha256_file_streaming(&final_path, MAX_INSTALLER_BYTES) {
             if actual == expected {
+                let sz = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(expected_size);
+                on_progress(AppUpdateProgress {
+                    stage: "verifying".to_string(),
+                    version: ver_label,
+                    downloaded_bytes: sz,
+                    total_bytes: sz,
+                    speed_bps: 0,
+                    percent: 100.0,
+                    message: "命中已校验本地缓存，SHA-256 校验通过".to_string(),
+                });
                 cleanup_stale_updates(dest_dir, installer_name);
                 return Ok(final_path);
             }
         }
         let _ = fs::remove_file(&final_path);
     }
+
+    on_progress(AppUpdateProgress {
+        stage: "downloading".to_string(),
+        version: ver_label.clone(),
+        downloaded_bytes: 0,
+        total_bytes: expected_size.min(MAX_INSTALLER_BYTES),
+        speed_bps: 0,
+        percent: 0.0,
+        message: if ver_label.is_empty() {
+            "正在连接 GitHub Releases 下载安装包…".to_string()
+        } else {
+            format!("正在连接 GitHub Releases 下载 v{ver_label}…")
+        },
+    });
 
     let part_path = dest_dir.join(format!("{installer_name}.{}.part", uuid::Uuid::new_v4()));
     let ua = format!("XingYuIME/{current_version}");
@@ -555,11 +668,21 @@ pub async fn download_verified_windows_installer(
             return Err("安装包体积超出安全上限 (150 MB)".to_string());
         }
     }
+    let total_bytes = resp
+        .content_length()
+        .unwrap_or(expected_size)
+        .min(MAX_INSTALLER_BYTES);
 
     let mut file = fs::File::create(&part_path)
         .map_err(|e| format!("创建临时安装包文件失败: {e}"))?;
     let mut hasher = Sha256Hasher::new();
     let mut written: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_emit_at = started_at;
+    let mut win_at = started_at;
+    let mut win_bytes: u64 = 0;
+    let mut speed_bps: u64 = 0;
+    let mut emitted_first = false;
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         let _ = fs::remove_file(&part_path);
         format!("下载流中断: {e}")
@@ -575,6 +698,39 @@ pub async fn download_verified_windows_installer(
             let _ = fs::remove_file(&part_path);
             format!("写入临时文件失败: {e}")
         })?;
+
+        let now = Instant::now();
+        let win_dt = now.duration_since(win_at).as_secs_f64();
+        if win_dt >= 0.25 {
+            let inst = ((written.saturating_sub(win_bytes)) as f64 / win_dt) as u64;
+            speed_bps = if speed_bps > 0 {
+                ((speed_bps as f64 * 0.6) + (inst as f64 * 0.4)) as u64
+            } else {
+                inst
+            };
+            win_at = now;
+            win_bytes = written;
+        } else if speed_bps == 0 {
+            let tot_dt = now.duration_since(started_at).as_secs_f64();
+            if tot_dt >= 0.05 {
+                speed_bps = (written as f64 / tot_dt) as u64;
+            }
+        }
+        if !emitted_first || now.duration_since(last_emit_at) >= Duration::from_millis(100) {
+            emitted_first = true;
+            last_emit_at = now;
+            let eff_total = if total_bytes >= written { total_bytes } else { 0 };
+            let pct = compute_progress_percent(written, eff_total, false);
+            on_progress(AppUpdateProgress {
+                stage: "downloading".to_string(),
+                version: ver_label.clone(),
+                downloaded_bytes: written,
+                total_bytes: eff_total,
+                speed_bps,
+                percent: pct,
+                message: format_downloading_message(&ver_label, written, eff_total, speed_bps, pct),
+            });
+        }
     }
     file.flush().map_err(|e| {
         let _ = fs::remove_file(&part_path);
@@ -582,6 +738,17 @@ pub async fn download_verified_windows_installer(
     })?;
     let _ = file.sync_all();
     drop(file);
+
+    let final_total = if total_bytes > 0 { total_bytes } else { written };
+    on_progress(AppUpdateProgress {
+        stage: "verifying".to_string(),
+        version: ver_label.clone(),
+        downloaded_bytes: written,
+        total_bytes: final_total,
+        speed_bps: 0,
+        percent: 100.0,
+        message: "下载完成，正在核验 SHA-256 哈希…".to_string(),
+    });
 
     let actual = hasher.finalize_hex();
     if actual != expected {
@@ -685,5 +852,55 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *XingYuIME-1.0.
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
         assert!(parse_sha256_for_asset(sample, "missing.exe").is_none());
+    }
+
+    #[test]
+    fn progress_helpers_and_cached_installer_emit_verified_progress() {
+        assert_eq!(compute_progress_percent(0, 100, false), 0.0);
+        assert_eq!(compute_progress_percent(50, 100, false), 50.0);
+        assert_eq!(compute_progress_percent(100, 100, false), 99.0);
+        assert_eq!(compute_progress_percent(100, 100, true), 100.0);
+        assert_eq!(compute_progress_percent(1024, 0, false), 0.0);
+
+        let known_msg = format_downloading_message("1.3.1", 5 * 1024 * 1024, 10 * 1024 * 1024, 2 * 1024 * 1024, 50.0);
+        assert!(known_msg.contains("v1.3.1"));
+        assert!(known_msg.contains("50%"));
+        assert!(known_msg.contains("5.0 MB / 10.0 MB"));
+        assert!(known_msg.contains("2.0 MB/s"));
+
+        let unknown_msg = format_downloading_message("1.3.1", 3 * 1024 * 1024, 0, 512 * 1024, 0.0);
+        assert!(unknown_msg.contains("3.0 MB"));
+        assert!(unknown_msg.contains("512 KB/s"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("xy_upd_prog_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let setup_name = "XingYuIME-1.3.1-Setup-x64.exe";
+        let payload = b"cached installer payload";
+        fs::write(tmp_dir.join(setup_name), payload).unwrap();
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(payload);
+        let expected_sha = hasher.finalize_hex();
+
+        let mut events = Vec::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(download_verified_windows_installer_with_progress(
+            "1.3.0",
+            "1.3.1",
+            "https://github.com/swy2018/XingYuIME/releases/download/v1.3.1/XingYuIME-1.3.1-Setup-x64.exe",
+            setup_name,
+            payload.len() as u64,
+            &expected_sha,
+            &tmp_dir,
+            |p| events.push(p),
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(res.is_ok());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, "verifying");
+        assert_eq!(events[0].percent, 100.0);
+        assert_eq!(events[0].downloaded_bytes, payload.len() as u64);
     }
 }

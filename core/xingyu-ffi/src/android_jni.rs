@@ -21,7 +21,7 @@ use crate::{
     xingyu_toggle_mode, xingyu_trigger_ai, xingyu_update_settings_json,
 };
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JShortArray, JString};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use std::ffi::{CStr, CString, c_char};
 
@@ -753,4 +753,138 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_e2eeSyncAbort(
     token: jlong,
 ) {
     crate::xingyu_e2ee_sync_abort(token as u64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceStatusJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_voice_status_json(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceDeployModelJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    model_id: JString,
+    download_source: JString,
+) -> jstring {
+    let mid = jstr_to_cstring(&mut env, model_id);
+    let src = jstr_to_cstring(&mut env, download_source);
+    let gm = CString::new("cpu").unwrap();
+    let ptr = crate::xingyu_voice_deploy_model_json(
+        handle as *mut XingYuHandle,
+        mid.as_ptr(),
+        src.as_ptr(),
+        gm.as_ptr(),
+    );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceCancelDownload(
+    _env: JNIEnv,
+    _cls: JClass,
+    task_id: jlong,
+) -> jint {
+    crate::xingyu_voice_cancel_download(task_id.max(0) as u64) as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceDeleteModelJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    model_id: JString,
+) -> jstring {
+    let mid = jstr_to_cstring(&mut env, model_id);
+    let ptr = crate::xingyu_voice_delete_model_json(handle as *mut XingYuHandle, mid.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceSetVariantOverrideJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    variant: JString,
+) -> jstring {
+    let v = jstr_to_cstring(&mut env, variant);
+    let ptr = crate::xingyu_voice_set_variant_override_json(v.as_ptr());
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceTranscribePcm16Json(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    pcm16: JShortArray,
+    sample_rate: jint,
+    track: JString,
+    active_lang_hint: JString,
+    is_traditional: jboolean,
+) -> jstring {
+    let t = jstr_to_cstring(&mut env, track);
+    let lang = jstr_to_cstring(&mut env, active_lang_hint);
+    let mut samples: Vec<i16> = Vec::new();
+    if !pcm16.is_null() {
+        if let Ok(len) = env.get_array_length(&pcm16) {
+            if len > 0 {
+                samples.resize(len as usize, 0);
+                let _ = env.get_short_array_region(&pcm16, 0, &mut samples);
+            }
+        }
+    }
+    let ptr = crate::xingyu_voice_transcribe_pcm16_json(
+        handle as *mut XingYuHandle,
+        samples.as_ptr(),
+        samples.len() as i32,
+        sample_rate as i32,
+        t.as_ptr(),
+        lang.as_ptr(),
+        if is_traditional != 0 { 1 } else { 0 },
+    );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceFinalizeTranscriptJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    raw_text: JString,
+    api_lang: JString,
+    pcm16: JShortArray,
+    track: JString,
+    active_lang_hint: JString,
+    is_traditional: jboolean,
+) -> jstring {
+    let raw = jstr_to_cstring(&mut env, raw_text);
+    let al = jstr_to_cstring(&mut env, api_lang);
+    let t = jstr_to_cstring(&mut env, track);
+    let hint = jstr_to_cstring(&mut env, active_lang_hint);
+    let mut samples: Vec<i16> = Vec::new();
+    if !pcm16.is_null() {
+        if let Ok(len) = env.get_array_length(&pcm16) {
+            if len > 0 {
+                samples.resize(len as usize, 0);
+                let _ = env.get_short_array_region(&pcm16, 0, &mut samples);
+            }
+        }
+    }
+    let ptr = crate::xingyu_voice_finalize_transcript_json(
+        handle as *mut XingYuHandle,
+        raw.as_ptr(),
+        al.as_ptr(),
+        samples.as_ptr(),
+        samples.len() as i32,
+        t.as_ptr(),
+        hint.as_ptr(),
+        if is_traditional != 0 { 1 } else { 0 },
+    );
+    cptr_to_jstring(&mut env, ptr)
 }

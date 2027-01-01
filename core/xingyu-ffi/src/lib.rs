@@ -51,6 +51,11 @@ struct HandleSlot {
     core: XingYuCore,
 }
 
+struct RegistryEntry {
+    slot: Arc<Mutex<HandleSlot>>,
+    closed_atomic: Arc<std::sync::atomic::AtomicBool>,
+}
+
 impl Deref for HandleSlot {
     type Target = XingYuCore;
     fn deref(&self) -> &Self::Target {
@@ -65,7 +70,7 @@ impl DerefMut for HandleSlot {
 }
 
 static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
-static HANDLE_REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<Mutex<HandleSlot>>>>> = OnceLock::new();
+static HANDLE_REGISTRY: OnceLock<Mutex<HashMap<usize, RegistryEntry>>> = OnceLock::new();
 /// LOCK02: Serializes extra-dict disk installs/removals OUTSIDE the core mutex so large writes/sync_all never stall keystrokes!
 static EXTRA_DICT_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static EXTRA_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -169,7 +174,7 @@ fn reload_extra_dicts_off_lock(
     )
 }
 
-fn registry() -> &'static Mutex<HashMap<usize, Arc<Mutex<HandleSlot>>>> {
+fn registry() -> &'static Mutex<HashMap<usize, RegistryEntry>> {
     HANDLE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -178,7 +183,21 @@ fn lookup_handle(handle: *mut XingYuHandle) -> Option<Arc<Mutex<HandleSlot>>> {
     if id == 0 {
         return None;
     }
-    registry().lock().ok()?.get(&id).cloned()
+    registry().lock().ok()?.get(&id).map(|e| e.slot.clone())
+}
+
+fn lookup_handle_with_closed(
+    handle: *mut XingYuHandle,
+) -> Option<(Arc<Mutex<HandleSlot>>, Arc<std::sync::atomic::AtomicBool>)> {
+    let id = handle as usize;
+    if id == 0 {
+        return None;
+    }
+    registry()
+        .lock()
+        .ok()?
+        .get(&id)
+        .map(|e| (e.slot.clone(), e.closed_atomic.clone()))
 }
 
 fn to_c_json<T: serde::Serialize + ?Sized>(val: &T) -> *mut c_char {
@@ -221,9 +240,16 @@ pub extern "C" fn xingyu_open(data_dir_utf8: *const c_char) -> *mut XingYuHandle
         match XingYuCore::open(Path::new(dir)) {
             Ok(core) => {
                 let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-                let arc = Arc::new(Mutex::new(HandleSlot { closed: false, core }));
+                let slot = Arc::new(Mutex::new(HandleSlot { closed: false, core }));
+                let closed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if let Ok(mut map) = registry().lock() {
-                    map.insert(id, arc);
+                    map.insert(
+                        id,
+                        RegistryEntry {
+                            slot,
+                            closed_atomic,
+                        },
+                    );
                     return id as *mut XingYuHandle;
                 }
                 ptr::null_mut()
@@ -240,7 +266,13 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
     if id != 0 {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let removed = registry().lock().ok().and_then(|mut map| map.remove(&id));
-            if let Some(arc) = removed {
+            if let Some(entry) = removed {
+                // A12: Set atomic closed flag FIRST before anything else so any racing voice start
+                // rejects atomically BEFORE opening the microphone!
+                entry
+                    .closed_atomic
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let arc = entry.slot;
                 // A03 / AUTH01: Mark closed & flush under lock, then DROP core lock BEFORE draining wake callback!
                 let wake = {
                     if let Ok(mut slot) = arc.lock() {
@@ -251,6 +283,11 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
                         None
                     }
                 };
+                // A12: Cancel any voice capture owned by this handle (acquires capture_op_lock to drain races!)
+                xingyu_core::voice_asr::cancel_voice_capture_for_owner_and_id(
+                    Some(id as u64),
+                    None,
+                );
                 if let Some(w) = wake {
                     w.close_and_drain();
                 }
@@ -1471,6 +1508,8 @@ pub extern "C" fn xingyu_update_settings_json(
                 // R2-28 + R6-01 + R22-20 + R27-01: Reject incomplete WebDAV credentials BEFORE origin binding!
                 xingyu_core::e2ee_sync::validate_webdav_credential_pair(&parsed.sync)?;
                 xingyu_core::e2ee_sync::enforce_webdav_credential_origin(&baseline.sync, &mut parsed.sync);
+                // A15 + N18: Enforce voice custom API origin-change token clearing & Bearer normalization on FFI save path too!
+                xingyu_core::voice_asr::sanitize_voice_settings_origin_change(&baseline.voice, &mut parsed.voice);
                 // R30-06 + R31-11: Compute & validate monotonic `updated_at_ms` AND prepare ALL phrase
                 // timestamps/budgets/serialized bytes BEFORE advancing `.e2ee_auth_rev`!
                 if !xingyu_core::e2ee_sync::syncable_settings_equal(baseline, &parsed) {
@@ -1496,6 +1535,12 @@ pub extern "C" fn xingyu_update_settings_json(
                 let stamped = xingyu_core::e2ee_sync::commit_prepared_settings_tx(&data_dir, prep)
                     .map_err(|e| e.to_string())?;
                 parsed.dict.custom_phrases = stamped;
+                // B06 + R306 + R502: Synchronize idle voice reaper (including 0) after commit, and ONLY update
+                // variant override when `mandarin_variant` differs from pre-commit in-memory settings!
+                xingyu_core::voice_asr::sync_idle_voice_reaper(&data_dir, parsed.voice.idle_unload_mins);
+                if prev_mem_settings.voice.mandarin_variant != parsed.voice.mandarin_variant {
+                    xingyu_core::voice_asr::set_voice_variant_override(&parsed.voice.mandarin_variant);
+                }
                 Ok(())
             });
             if persisted.is_err() {
@@ -1556,6 +1601,9 @@ pub extern "C" fn xingyu_update_settings_json(
                 }
                 if submitted_snapshot.ai == parsed.ai {
                     obs.ai = parsed.ai.clone();
+                }
+                if submitted_snapshot.voice == parsed.voice {
+                    obs.voice = parsed.voice.clone();
                 }
                 let mut sub_d = submitted_snapshot.dict.clone();
                 let mut fin_d = parsed.dict.clone();
@@ -2290,6 +2338,588 @@ pub extern "C" fn xingyu_local_ai_quick_test_json(
             },
             Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e.to_string()})),
         }
+    })
+}
+
+fn collect_voice_hotwords(core: &XingYuCore) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &core.settings.dict.custom_phrases {
+        if p.enabled && !p.text.trim().is_empty() && p.text.chars().count() <= 16 {
+            out.push(p.text.trim().to_string());
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_status_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return ptr::null_mut();
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+        to_c_json(&st)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_deploy_model_json(
+    handle: *mut XingYuHandle,
+    model_id: *const c_char,
+    download_source: *const c_char,
+    gpu_mode: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        let mid = cstr_arg(model_id).trim().to_string();
+        let src = {
+            let s = cstr_arg(download_source).trim();
+            if s.is_empty() {
+                voice_cfg.download_source.clone()
+            } else {
+                s.to_string()
+            }
+        };
+        let gm = {
+            let s = cstr_arg(gpu_mode).trim();
+            if s.is_empty() {
+                voice_cfg.gpu_mode.clone()
+            } else {
+                s.to_string()
+            }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match rt {
+            Ok(r) => match r.block_on(xingyu_core::voice_asr::deploy_voice_model_async(
+                &data_dir, &mid, &src, &gm,
+            )) {
+                Ok(_) => {
+                    let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                    to_c_json(&serde_json::json!({"ok": true, "status": st}))
+                }
+                Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+            },
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e.to_string()})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_cancel_download(expected_task_id: u64) -> c_int {
+    ffi_int(|| {
+        // B03: Zero task_id is strictly rejected (never acts as a wildcard global cancel)!
+        if xingyu_core::voice_asr::cancel_voice_task(expected_task_id) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_delete_model_json(
+    handle: *mut XingYuHandle,
+    model_id: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        let mid = cstr_arg(model_id).trim();
+        match xingyu_core::voice_asr::delete_voice_model(&data_dir, mid) {
+            Ok(freed) => {
+                let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                to_c_json(&serde_json::json!({"ok": true, "freed_bytes": freed, "status": st}))
+            }
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_uninstall_runtime_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        match xingyu_core::voice_asr::uninstall_sherpa_runtime(&data_dir) {
+            Ok(freed) => {
+                let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                to_c_json(&serde_json::json!({"ok": true, "freed_bytes": freed, "status": st}))
+            }
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_stop_server_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        xingyu_core::voice_asr::unload_all_sherpa_recognizers();
+        match xingyu_core::voice_asr::stop_llama_asr_server(&data_dir) {
+            Ok(stopped) => {
+                let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                to_c_json(&serde_json::json!({"ok": true, "stopped": stopped, "status": st}))
+            }
+            Err(e) => {
+                let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                to_c_json(&serde_json::json!({"ok": false, "stopped": false, "error": e, "status": st}))
+            }
+        }
+    })
+}
+
+fn read_fresh_voice_and_ai_settings_strict(
+    core: &XingYuCore,
+) -> Result<(xingyu_core::settings::VoiceSettings, xingyu_core::settings::AiSettings), String> {
+    let settings_path = core.data_dir.join("settings.json");
+    // N03: Fail closed when settings.json is missing or unreadable (NEVER fall back to stale in-memory config!)
+    let raw = std::fs::read_to_string(&settings_path)
+        .map_err(|e| format!("未找到或无法读取已保存的语音配置，请先保存设置后再试: {e}"))?;
+    let parsed = xingyu_core::settings::parse_settings_json_strict_preserve_consent(&raw)
+        .map_err(|e| format!("解析最新语音配置失败: {e}"))?;
+    Ok((parsed.voice, parsed.ai))
+}
+
+fn verify_expected_voice_target(
+    voice_cfg: &xingyu_core::settings::VoiceSettings,
+    req: &xingyu_core::voice_asr::VoiceTargetRequest,
+) -> Result<(), String> {
+    if let Some(ref exp_mid) = req.expected_model_id {
+        if req.track_kind() == xingyu_core::voice_asr::VoiceTrack::Ai {
+            if !voice_cfg.ai_mixed_enabled {
+                return Err("AI 语音混合听写已关闭，已取消启动".to_string());
+            }
+            if voice_cfg.ai_model_id != *exp_mid {
+                return Err("语音模型配置已变更，请确认后重试".to_string());
+            }
+        }
+    }
+    if req.track_kind() == xingyu_core::voice_asr::VoiceTrack::Ai
+        && voice_cfg.ai_model_id == "ai_custom_api"
+    {
+        // N04: Strictly verify full normalized URL (scheme + host + port + path + query), catching same-origin path changes!
+        if let Some(ref exp_url) = req.expected_api_url {
+            let live_norm = xingyu_core::voice_asr::normalize_voice_api_url(&voice_cfg.custom_api_url);
+            let exp_norm = xingyu_core::voice_asr::normalize_voice_api_url(exp_url);
+            if live_norm.is_empty() || live_norm != exp_norm {
+                return Err("自定义语音 API 完整地址尚未保存或已变更，请先保存后再试".to_string());
+            }
+        } else if let Some(ref exp_orig) = req.expected_api_origin {
+            let live_orig = xingyu_core::voice_asr::voice_url_origin(&voice_cfg.custom_api_url);
+            if live_orig.is_empty() || live_orig != *exp_orig {
+                return Err("自定义语音 API 地址尚未保存或已变更，请先保存后再试".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_start_capture_json(
+    handle: *mut XingYuHandle,
+    track: *const c_char,
+    active_lang_hint: *const c_char,
+    is_traditional: c_int,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some((arc, closed_atomic)) = lookup_handle_with_closed(handle) else {
+            return ptr::null_mut();
+        };
+        let req = xingyu_core::voice_asr::VoiceTargetRequest::parse(cstr_arg(track));
+        let t = req.track_kind();
+        let (voice_cfg, ai_cfg, snap_lang, snap_tw) = {
+            let Ok(mut core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed || closed_atomic.load(std::sync::atomic::Ordering::SeqCst) {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            // N03 + N04 + R302: When caller specifies an expected target, read fresh disk settings strictly
+            // under lock (failing closed on missing/unreadable file) and verify full target identity atomically!
+            let (v_cfg, a_cfg) = if req.expected_model_id.is_some()
+                || req.expected_api_origin.is_some()
+                || req.expected_api_url.is_some()
+            {
+                match read_fresh_voice_and_ai_settings_strict(&core) {
+                    Ok(pair) => pair,
+                    Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+                }
+            } else {
+                (core.settings.voice.clone(), core.settings.ai.clone())
+            };
+            if let Err(e) = verify_expected_voice_target(&v_cfg, &req) {
+                return to_c_json(&serde_json::json!({"ok": false, "error": e}));
+            }
+            let (_, snap_opt) = core.snapshot_atomic();
+            let (auto_lang, snap_tw) = match snap_opt {
+                Some(ref snap) => {
+                    let al = if snap.is_ja_mode {
+                        "ja"
+                    } else if snap.is_ascii_mode {
+                        "en"
+                    } else {
+                        "zh"
+                    };
+                    (al, snap.is_traditional)
+                }
+                None => ("zh", core.settings.input.schema_id == "wanxiang_pro_tw"),
+            };
+            (v_cfg, a_cfg, auto_lang.to_string(), snap_tw)
+        };
+        let lang_in = cstr_arg(active_lang_hint).trim();
+        let eff_lang = if lang_in.is_empty() {
+            snap_lang.as_str()
+        } else {
+            lang_in
+        };
+        let eff_tw = if is_traditional < 0 {
+            snap_tw
+        } else {
+            is_traditional != 0
+        };
+        let owner_id = handle as usize as u64;
+        let opts = xingyu_core::voice_asr::VoiceCaptureStartOpts {
+            owner_id,
+            caller_tag: req.caller_tag.as_deref().unwrap_or(""),
+            owner_epoch: req.owner_epoch,
+            allow_preempt_other_owner: req.allow_preempt.unwrap_or(true),
+            closed_flag: Some(closed_atomic),
+            ai_settings: &ai_cfg,
+        };
+        match xingyu_core::voice_asr::start_voice_capture_checked(
+            opts, &voice_cfg, t, eff_lang, eff_tw,
+        ) {
+            Ok(hud) => to_c_json(&serde_json::json!({"ok": true, "hud": hud})),
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_stop_and_transcribe_json(handle: *mut XingYuHandle) -> *mut c_char {
+    xingyu_voice_stop_and_transcribe_capture_json(handle, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_stop_and_transcribe_capture_json(
+    handle: *mut XingYuHandle,
+    expected_capture_id: u64,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, ai_cfg, hotwords) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (
+                core.data_dir.clone(),
+                core.settings.ai.clone(),
+                collect_voice_hotwords(&core),
+            )
+        };
+        // A09 + A12: Verify handle ownership & optional capture_id, using VoiceSettings snapshot captured at start!
+        let owner_id = handle as usize as u64;
+        let cid_opt = if expected_capture_id == 0 {
+            None
+        } else {
+            Some(expected_capture_id)
+        };
+        let res = xingyu_core::voice_asr::stop_and_transcribe_voice_for_owner_and_id(
+            owner_id, cid_opt, &data_dir, None, &ai_cfg, &hotwords,
+        );
+        to_c_json(&res)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_cancel_capture_for_handle(
+    handle: *mut XingYuHandle,
+    expected_capture_id: u64,
+) -> c_int {
+    ffi_int(|| {
+        let owner_id = handle as usize as u64;
+        if owner_id == 0 {
+            return 0;
+        }
+        let cid_opt = if expected_capture_id == 0 {
+            None
+        } else {
+            Some(expected_capture_id)
+        };
+        if xingyu_core::voice_asr::cancel_voice_capture_for_owner_and_id(Some(owner_id), cid_opt) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_cancel_capture() -> c_int {
+    ffi_int(|| {
+        // A12: Never allow unauthenticated no-arg cancel to bypass handle ownership (only owner 0)!
+        if xingyu_core::voice_asr::cancel_voice_capture_for_owner_and_id(Some(0), None) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_poll_hud_json() -> *mut c_char {
+    ffi_ptr(|| to_c_json(&xingyu_core::voice_asr::poll_voice_hud_snapshot()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_set_variant_override_json(variant: *const c_char) -> *mut c_char {
+    ffi_ptr(|| {
+        let cur = xingyu_core::voice_asr::set_voice_variant_override(cstr_arg(variant));
+        to_c_json(&serde_json::json!({"ok": true, "variant": cur}))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_transcribe_pcm16_json(
+    handle: *mut XingYuHandle,
+    pcm_ptr: *const i16,
+    sample_count: c_int,
+    sample_rate: c_int,
+    track: *const c_char,
+    active_lang_hint: *const c_char,
+    is_traditional: c_int,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let req = xingyu_core::voice_asr::VoiceTargetRequest::parse(cstr_arg(track));
+        let t = req.track_kind();
+        let (data_dir, voice_cfg, ai_cfg, hotwords) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            // N04: Read fresh persisted settings under the SAME lock and verify full normalized target URL!
+            let (v_cfg, a_cfg) = if req.expected_model_id.is_some()
+                || req.expected_api_origin.is_some()
+                || req.expected_api_url.is_some()
+            {
+                match read_fresh_voice_and_ai_settings_strict(&core) {
+                    Ok(pair) => pair,
+                    Err(e) => return to_c_json(&serde_json::json!({"ok": false, "error": e})),
+                }
+            } else {
+                (core.settings.voice.clone(), core.settings.ai.clone())
+            };
+            if let Err(e) = verify_expected_voice_target(&v_cfg, &req) {
+                return to_c_json(&serde_json::json!({"ok": false, "error": e}));
+            }
+            (
+                core.data_dir.clone(),
+                v_cfg,
+                a_cfg,
+                collect_voice_hotwords(&core),
+            )
+        };
+        let count = sample_count.max(0) as usize;
+        let samples_f32: Vec<f32> = if !pcm_ptr.is_null() && count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(pcm_ptr, count) };
+            let raw_f32: Vec<f32> = slice.iter().map(|&s| s as f32 / 32768.0).collect();
+            xingyu_core::voice_asr::resample_linear_to_16k(
+                &raw_f32,
+                sample_rate.max(8000) as u32,
+            )
+        } else {
+            Vec::new()
+        };
+        let res = xingyu_core::voice_asr::transcribe_pcm_f32_16k(
+            &data_dir,
+            &voice_cfg,
+            &ai_cfg,
+            &samples_f32,
+            t,
+            cstr_arg(active_lang_hint),
+            is_traditional != 0,
+            &hotwords,
+        );
+        to_c_json(&res)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_finalize_transcript_json(
+    handle: *mut XingYuHandle,
+    raw_text: *const c_char,
+    api_lang: *const c_char,
+    pcm_ptr: *const i16,
+    sample_count: c_int,
+    track: *const c_char,
+    active_lang_hint: *const c_char,
+    is_traditional: c_int,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let variant_setting = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            core.settings.voice.mandarin_variant.clone()
+        };
+        let count = sample_count.max(0) as usize;
+        let samples_f32: Vec<f32> = if !pcm_ptr.is_null() && count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(pcm_ptr, count) };
+            slice.iter().map(|&s| s as f32 / 32768.0).collect()
+        } else {
+            Vec::new()
+        };
+        let t = xingyu_core::voice_asr::VoiceTrack::parse(cstr_arg(track));
+        let (text, detected_lang, detected_variant, dialect_label) =
+            xingyu_core::voice_asr::finalize_voice_transcript(
+                cstr_arg(raw_text),
+                cstr_arg(api_lang),
+                &samples_f32,
+                t,
+                cstr_arg(active_lang_hint),
+                is_traditional != 0,
+                &variant_setting,
+            );
+        // N16: Tag-only or whitespace-only transcripts must report ok=false!
+        if text.trim().is_empty() {
+            return to_c_json(&serde_json::json!({
+                "ok": false,
+                "text": "",
+                "detected_lang": detected_lang,
+                "detected_variant": detected_variant,
+                "dialect_label": dialect_label,
+                "error": "未识别到清晰语音",
+            }));
+        }
+        to_c_json(&serde_json::json!({
+            "ok": true,
+            "text": text,
+            "detected_lang": detected_lang,
+            "detected_variant": detected_variant,
+            "dialect_label": dialect_label,
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_start_lan_relay_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg, ai_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (
+                core.data_dir.clone(),
+                core.settings.voice.clone(),
+                core.settings.ai.clone(),
+            )
+        };
+        match xingyu_core::voice_asr::start_voice_lan_relay(&data_dir, &voice_cfg, &ai_cfg) {
+            Ok((port, urls)) => {
+                let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+                to_c_json(&serde_json::json!({"ok": true, "port": port, "urls": urls, "status": st}))
+            }
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_voice_stop_lan_relay_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, voice_cfg) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.voice.clone())
+        };
+        let stopped = xingyu_core::voice_asr::stop_voice_lan_relay();
+        let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
+        to_c_json(&serde_json::json!({"ok": true, "stopped": stopped, "status": st}))
     })
 }
 

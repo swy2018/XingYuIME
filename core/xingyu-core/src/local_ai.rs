@@ -672,6 +672,148 @@ fn unlock_file_exclusive(file: &File) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn lock_file_exclusive_blocking(file: &File) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x00000002;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_low: u32,
+            n_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as *mut c_void,
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut ov,
+        ) != 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("获取跨进程运行时互斥锁失败".into())
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive_blocking(file: &File) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err("获取跨进程运行时互斥锁失败".into())
+    }
+}
+
+/// N07: Cross-process blocking exclusive file lock used to serialize runtime extraction, verification, and uninstall.
+pub(crate) struct BlockingDirLock {
+    _file: File,
+}
+
+impl Drop for BlockingDirLock {
+    fn drop(&mut self) {
+        unlock_file_exclusive(&self._file);
+    }
+}
+
+pub(crate) fn acquire_blocking_dir_lock(lock_path: &Path) -> Result<BlockingDirLock, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建锁目录失败: {e}"))?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(lock_path)
+        .map_err(|e| format!("打开跨进程运行时锁文件失败: {e}"))?;
+    lock_file_exclusive_blocking(&file)?;
+    Ok(BlockingDirLock { _file: file })
+}
+
+/// R301: Computes deterministic `rel_path -> sha256` manifest of every regular file in an extracted directory,
+/// after verifying the directory tree contains no unsafe paths, symlinks escaping root, or special files.
+pub(crate) fn collect_dir_file_sha256_map(
+    root: &Path,
+    cancel_flag: &AtomicBool,
+) -> Result<std::collections::BTreeMap<PathBuf, String>, String> {
+    verify_extracted_runtime_tree_safe(root, cancel_flag)?;
+    let mut map = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("用户已取消".into());
+        }
+        let rd = fs::read_dir(&dir).map_err(|e| format!("扫描目录失败: {e}"))?;
+        for item in rd {
+            let item = item.map_err(|e| format!("读取目录项失败: {e}"))?;
+            let path = item.path();
+            let md = fs::symlink_metadata(&path).map_err(|e| format!("读取元数据失败: {e}"))?;
+            let ft = md.file_type();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| "计算相对路径失败".to_string())?
+                    .to_path_buf();
+                let digest = sha256_file(&path, cancel_flag)?;
+                map.insert(rel, digest);
+            } else if ft.is_symlink() {
+                // Record symlink target text so any altered symlink fails manifest verification too
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| "计算相对路径失败".to_string())?
+                    .to_path_buf();
+                let target = fs::read_link(&path).map_err(|e| format!("读取符号链接失败: {e}"))?;
+                map.insert(rel, format!("symlink:{}", target.to_string_lossy()));
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// R301: Cryptographically verifies that `dest_dir` matches `expected` file-for-file (exact file set + SHA-256),
+/// rejecting missing binaries, modified DLLs/executables, or injected rogue side-load files!
+pub(crate) fn verify_dir_matches_manifest(
+    dest_dir: &Path,
+    expected: &std::collections::BTreeMap<PathBuf, String>,
+    cancel_flag: &AtomicBool,
+) -> Result<bool, String> {
+    if !dest_dir.is_dir() {
+        return Ok(false);
+    }
+    match collect_dir_file_sha256_map(dest_dir, cancel_flag) {
+        Ok(actual) => Ok(actual == *expected),
+        Err(e) if e.contains("取消") => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
 /// AI08: Task-scoped atomic cancel — refuses to cancel an unrelated task or one that has already
 /// atomically entered the `committing` phase; immediately wakes all awaiting network/warmup futures!
 pub fn cancel_current_task(expected_task_id: Option<u64>) -> bool {
@@ -742,13 +884,13 @@ pub fn local_ai_root(data_dir: &Path) -> PathBuf {
     data_dir.join("local_ai")
 }
 
-fn runtime_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn runtime_dir(data_dir: &Path) -> PathBuf {
     local_ai_root(data_dir)
         .join("runtime")
         .join(LLAMA_CPP_RELEASE_TAG)
 }
 
-fn runtime_archive_path(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> PathBuf {
+pub(crate) fn runtime_archive_path(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> PathBuf {
     local_ai_root(data_dir)
         .join("runtime")
         .join("archives")
@@ -863,18 +1005,341 @@ fn locate_trusted_external_llama_server() -> Option<PathBuf> {
     None
 }
 
-/// Lightweight read-only runtime presence check for UI display (actual launch ALWAYS verifies
-/// the archive's compile-time pinned SHA-256 and extracts fresh binaries in `extract_runtime_archive_safe`,
-/// or delegates strictly to `locate_trusted_external_llama_server` on Intel macOS!).
-pub fn locate_llama_server(data_dir: &Path) -> Option<PathBuf> {
-    if resolve_runtime_spec(false).is_some() || resolve_runtime_spec(true).is_some() {
-        if let Some(p) = find_llama_server_in_dir(&runtime_dir(data_dir)) {
-            return Some(p);
+/// A21: Verify at the OS kernel level that `127.0.0.1:<port>` (or `0.0.0.0:<port>`) is currently
+/// bound in LISTEN state by `expected_pid` BEFORE ever transmitting a Bearer token or audio!
+pub(crate) fn verify_loopback_port_owned_by_pid(port: u16, expected_pid: u32) -> bool {
+    if port == 0 || expected_pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MibTcpRowOwnerPid {
+            dw_state: u32,
+            dw_local_addr: u32,
+            dw_local_port: u32,
+            dw_remote_addr: u32,
+            dw_remote_port: u32,
+            dw_owning_pid: u32,
         }
+        const AF_INET: u32 = 2;
+        const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+        const MIB_TCP_STATE_LISTEN: u32 = 2;
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        const NO_ERROR: u32 = 0;
+
+        #[link(name = "iphlpapi")]
+        unsafe extern "system" {
+            fn GetExtendedTcpTable(
+                p_tcp_table: *mut u8,
+                pdw_size: *mut u32,
+                b_order: i32,
+                ul_af: u32,
+                table_class: u32,
+                reserved: u32,
+            ) -> u32;
+        }
+
+        let mut size: u32 = 0;
+        let rc0 = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc0 != ERROR_INSUFFICIENT_BUFFER || size < 4 || size > 16 * 1024 * 1024 {
+            return false;
+        }
+        let mut buf = vec![0u8; size as usize + 1024];
+        let mut cap = buf.len() as u32;
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut cap,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc != NO_ERROR || (cap as usize) < 4 {
+            return false;
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_sz = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let max_rows = (cap as usize - 4) / row_sz;
+        let n = count.min(max_rows);
+        for i in 0..n {
+            let off = 4 + i * row_sz;
+            let row = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off) as *const MibTcpRowOwnerPid)
+            };
+            let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+            let local_ip = row.dw_local_addr.to_ne_bytes();
+            let is_loopback_or_any =
+                local_ip == [127, 0, 0, 1] || local_ip == [0, 0, 0, 0];
+            if row.dw_state == MIB_TCP_STATE_LISTEN
+                && local_port == port
+                && is_loopback_or_any
+                && row.dw_owning_pid == expected_pid
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/sbin/lsof")
+            .args([
+                "-nP",
+                &format!("-iTCP:{port}"),
+                "-sTCP:LISTEN",
+                "-Fp",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let want = format!("p{expected_pid}");
+                return String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|l| l.trim() == want);
+            }
+        }
+        return false;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// N07 + A28: Hash-addressed runtime directory for Local AI.
+pub(crate) fn verified_runtime_subdir(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> PathBuf {
+    let prefix: String = rt_spec.sha256.chars().take(16).collect();
+    runtime_dir(data_dir).join(format!("llama-{prefix}"))
+}
+
+/// N07: Isolated Voice GGUF runtime archive path under `voice_asr/runtime/llama_archives/`
+/// so uninstalling Local AI runtime NEVER deletes Voice GGUF's runtime!
+pub(crate) fn voice_llama_archive_path(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> PathBuf {
+    data_dir
+        .join("voice_asr")
+        .join("runtime")
+        .join("llama_archives")
+        .join(rt_spec.archive_name)
+}
+
+/// N07: Isolated Voice GGUF extracted runtime dir under `voice_asr/runtime/llama-<sha16>`.
+pub(crate) fn voice_llama_runtime_subdir(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> PathBuf {
+    let prefix: String = rt_spec.sha256.chars().take(16).collect();
+    data_dir
+        .join("voice_asr")
+        .join("runtime")
+        .join(format!("llama-{prefix}"))
+}
+
+/// N07 + R301: If Local AI already has the exact compile-time SHA-256-verified runtime archive on disk,
+/// copies it into Voice's isolated archive path so Voice never shares `local_ai/runtime/` and avoids re-downloading.
+pub(crate) fn sync_voice_llama_archive_from_local_ai(
+    data_dir: &Path,
+    rt_spec: &RuntimeArtifactSpec,
+    cancel_flag: &AtomicBool,
+) -> Result<bool, String> {
+    let voice_arch = voice_llama_archive_path(data_dir, rt_spec);
+    if fs::metadata(&voice_arch).map(|m| m.len()).unwrap_or(0) == rt_spec.size_bytes
+        && sha256_file(&voice_arch, cancel_flag)
+            .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+            .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    let local_arch = runtime_archive_path(data_dir, rt_spec);
+    if fs::metadata(&local_arch).map(|m| m.len()).unwrap_or(0) == rt_spec.size_bytes
+        && sha256_file(&local_arch, cancel_flag)
+            .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+            .unwrap_or(false)
+    {
+        if let Some(parent) = voice_arch.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建语音引擎归档目录失败: {e}"))?;
+        }
+        let tmp = voice_arch.with_extension(format!("copy.{}", uuid::Uuid::new_v4().simple()));
+        fs::copy(&local_arch, &tmp).map_err(|e| format!("复用本机 AI 引擎归档失败: {e}"))?;
+        if voice_arch.exists() {
+            let _ = fs::remove_file(&voice_arch);
+        }
+        fs::rename(&tmp, &voice_arch).map_err(|e| format!("落盘语音引擎归档失败: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A28 + N07 + R301 + N13: Verifies Voice's isolated `llama-server` archive SHA-256 AND full extracted
+/// file-set manifest under cross-process blocking lock before returning the executable path!
+pub(crate) fn ensure_verified_llama_server_for_voice(
+    data_dir: &Path,
+    prefer_cpu: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<PathBuf, String> {
+    if let Some(rt_spec) = resolve_runtime_spec(prefer_cpu) {
+        let lock_path = data_dir.join("voice_asr").join(".llama_rt.lock");
+        let _lock = acquire_blocking_dir_lock(&lock_path)?;
+        let _ = sync_voice_llama_archive_from_local_ai(data_dir, &rt_spec, cancel_flag)?;
+        let arch = voice_llama_archive_path(data_dir, &rt_spec);
+        if !arch.is_file() {
+            return Err(if prefer_cpu {
+                "未找到已校验的 CPU 版 llama.cpp 推理引擎归档，请在「语音输入」中点击「重新校验/部署」或切换回自动/GPU 模式".into()
+            } else {
+                "未找到已校验的 llama.cpp 推理引擎归档，请先在「语音输入」中点击一键部署".into()
+            });
+        }
+        let target_dir = voice_llama_runtime_subdir(data_dir, &rt_spec);
+        return extract_runtime_archive_safe_locked(&arch, &target_dir, &rt_spec, cancel_flag);
+    }
+    locate_trusted_external_llama_server().ok_or_else(|| {
+        "未找到受信任的 Homebrew llama-server，请先安装或改选 ONNX 语音档位".to_string()
+    })
+}
+
+/// R301 + N22: In-process RAM cache of exact `rel_path -> sha256` manifests keyed by compile-time-pinned
+/// archive SHA-256 (computed ONLY from verified archives, NEVER trusted from writable disk files!).
+pub(crate) fn runtime_manifest_cache()
+-> &'static Mutex<std::collections::HashMap<String, std::collections::BTreeMap<PathBuf, String>>> {
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<String, std::collections::BTreeMap<PathBuf, String>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn compute_expected_manifest_from_llama_archive(
+    archive_path: &Path,
+    rt_spec: &RuntimeArtifactSpec,
+    cancel_flag: &AtomicBool,
+) -> Result<std::collections::BTreeMap<PathBuf, String>, String> {
+    if let Ok(g) = runtime_manifest_cache().lock() {
+        if let Some(m) = g.get(rt_spec.sha256) {
+            return Ok(m.clone());
+        }
+    }
+    let md = fs::metadata(archive_path)
+        .map_err(|e| format!("读取推理引擎归档失败: {e}"))?;
+    if md.len() != rt_spec.size_bytes {
+        return Err("推理引擎归档长度不匹配".into());
+    }
+    if !sha256_file(archive_path, cancel_flag)?.eq_ignore_ascii_case(rt_spec.sha256) {
+        return Err("推理引擎归档 SHA-256 不匹配".into());
+    }
+    #[cfg(target_os = "windows")]
+    let tar_exe = {
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let p = PathBuf::from(sys).join("System32").join("tar.exe");
+        if p.is_file() { p } else { PathBuf::from("tar.exe") }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let tar_exe = PathBuf::from("/usr/bin/tar");
+
+    let staging = std::env::temp_dir().join(format!(
+        "xy_llama_mf_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    struct CleanTmp(PathBuf);
+    impl Drop for CleanTmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let _clean = CleanTmp(staging.clone());
+    let mut ex_cmd = Command::new(&tar_exe);
+    ex_cmd.arg("-xf").arg(archive_path).arg("-C").arg(&staging);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        ex_cmd.creation_flags(0x08000000);
+    }
+    let ex_out = ex_cmd.output().map_err(|e| e.to_string())?;
+    if !ex_out.status.success() {
+        return Err("解压检验归档失败".into());
+    }
+    let manifest = collect_dir_file_sha256_map(&staging, cancel_flag)?;
+    if let Ok(mut g) = runtime_manifest_cache().lock() {
+        g.insert(rt_spec.sha256.to_string(), manifest.clone());
+    }
+    Ok(manifest)
+}
+
+/// R301 + N22: Strictly verifies Voice's isolated llama-server runtime for the ACTIVE backend (`prefer_cpu`)
+/// against BOTH archive SHA-256 AND the complete extracted file-set manifest (or trusted Homebrew on Intel Mac)!
+pub(crate) fn is_voice_llama_runtime_ready(data_dir: &Path, prefer_cpu: bool) -> bool {
+    if let Some(rt_spec) = resolve_runtime_spec(prefer_cpu) {
+        let no_cancel = AtomicBool::new(false);
+        let arch = voice_llama_archive_path(data_dir, &rt_spec);
+        let dir = voice_llama_runtime_subdir(data_dir, &rt_spec);
+        if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) != rt_spec.size_bytes
+            || find_llama_server_in_dir(&dir).is_none()
+            || !sha256_file(&arch, &no_cancel)
+                .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        let Ok(manifest) = compute_expected_manifest_from_llama_archive(&arch, &rt_spec, &no_cancel)
+        else {
+            return false;
+        };
+        return verify_dir_matches_manifest(&dir, &manifest, &no_cancel).unwrap_or(false);
+    }
+    locate_trusted_external_llama_server().is_some()
+}
+
+/// Locates ONLY an actually extracted/installed executable `llama-server` binary inside verified
+/// hash-addressed subdirs whose pinned archive SHA-256 still verifies (or Homebrew on Intel Mac).
+pub(crate) fn locate_extracted_llama_server(data_dir: &Path) -> Option<PathBuf> {
+    if resolve_runtime_spec(false).is_some() || resolve_runtime_spec(true).is_some() {
+        let no_cancel = AtomicBool::new(false);
         for cpu in [false, true] {
             if let Some(rt_spec) = resolve_runtime_spec(cpu) {
                 let arch = runtime_archive_path(data_dir, &rt_spec);
-                if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rt_spec.size_bytes {
+                let d = verified_runtime_subdir(data_dir, &rt_spec);
+                if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rt_spec.size_bytes
+                    && sha256_file(&arch, &no_cancel)
+                        .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+                        .unwrap_or(false)
+                {
+                    if let Some(bin) = find_llama_server_in_dir(&d) {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    locate_trusted_external_llama_server()
+}
+
+/// Read-only runtime presence check for Local AI UI display (checks actual SHA-256 of pinned archive
+/// or verified Homebrew binary on Intel Mac).
+pub fn locate_llama_server(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(bin) = locate_extracted_llama_server(data_dir) {
+        return Some(bin);
+    }
+    if resolve_runtime_spec(false).is_some() || resolve_runtime_spec(true).is_some() {
+        let no_cancel = AtomicBool::new(false);
+        for cpu in [false, true] {
+            if let Some(rt_spec) = resolve_runtime_spec(cpu) {
+                let arch = runtime_archive_path(data_dir, &rt_spec);
+                if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rt_spec.size_bytes
+                    && sha256_file(&arch, &no_cancel)
+                        .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+                        .unwrap_or(false)
+                {
                     return Some(arch);
                 }
             }
@@ -1324,7 +1789,7 @@ fn write_server_state(data_dir: &Path, st: &ServerStateFile) -> Result<(), Strin
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcessLiveness {
+pub(crate) enum ProcessLiveness {
     AliveMatching,
     NotRunningOrMismatch,
     /// Query failed (e.g. EPERM / ERROR_ACCESS_DENIED / kernel error) — NEVER treat as exited!
@@ -1808,7 +2273,7 @@ mod unix_proc {
     }
 }
 
-fn capture_pid_start_id(pid: u32) -> Result<String, String> {
+pub(crate) fn capture_pid_start_id(pid: u32) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         win_proc::capture_pid_start_id(pid)
@@ -1816,6 +2281,45 @@ fn capture_pid_start_id(pid: u32) -> Result<String, String> {
     #[cfg(unix)]
     {
         unix_proc::capture_pid_start_id(pid)
+    }
+}
+
+pub(crate) fn query_verified_pid_liveness(
+    pid: u32,
+    expected_exe: &str,
+    expected_start_id: &str,
+) -> ProcessLiveness {
+    #[cfg(target_os = "windows")]
+    {
+        win_proc::check_verified_liveness(pid, expected_exe, expected_start_id)
+    }
+    #[cfg(unix)]
+    {
+        unix_proc::check_verified_liveness(pid, expected_exe, expected_start_id)
+    }
+}
+
+pub(crate) fn check_verified_pid_liveness(
+    pid: u32,
+    expected_exe: &str,
+    expected_start_id: &str,
+) -> bool {
+    query_verified_pid_liveness(pid, expected_exe, expected_start_id)
+        == ProcessLiveness::AliveMatching
+}
+
+pub(crate) fn terminate_verified_pid(
+    pid: u32,
+    expected_exe: &str,
+    expected_start_id: &str,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_proc::terminate_verified_same_handle(pid, expected_exe, expected_start_id)
+    }
+    #[cfg(unix)]
+    {
+        unix_proc::terminate_verified_same_handle(pid, expected_exe, expected_start_id)
     }
 }
 
@@ -2185,13 +2689,15 @@ pub fn delete_local_ai_model(data_dir: &Path, model_id: &str) -> Result<u64, Str
     Ok(delete_local_ai_model_with_lock(data_dir, model_id, &lock)?.0)
 }
 
-/// AI06: Uninstall runtime helper callable while caller holds `LocalAiOpLock` through settings commit.
+/// AI06 + N07: Uninstall runtime helper callable while caller holds `LocalAiOpLock` through settings commit.
+/// Acquires cross-process `.runtime.lock` and ONLY deletes `local_ai/runtime` (never touching `voice_asr/runtime`).
 pub fn uninstall_local_ai_runtime_with_lock(
     data_dir: &Path,
     _lock: &LocalAiOpLock,
 ) -> Result<(u64, Option<StoppedManagedEndpoint>), String> {
     // AI04: Abort uninstall if running server cannot be confirmed exited
     let stopped_info = stop_local_ai_locked(data_dir)?.1;
+    let _rt_lock = acquire_blocking_dir_lock(&local_ai_root(data_dir).join(".runtime.lock"))?;
     let rt_root = local_ai_root(data_dir).join("runtime");
     let freed = dir_size_bytes(&rt_root);
     if rt_root.exists() {
@@ -2514,11 +3020,27 @@ async fn download_resumable_verified_async(
     })
 }
 
-/// AI01: Verifies the runtime archive's exact byte size and compile-time pinned SHA-256 (`rt_spec.sha256`)
-/// IMMEDIATELY before extracting fresh into a clean unique staging directory and atomically replacing `dest_dir`!
-/// Zero mutable trust anchor on disk: any tampered executable or rogue side-loaded DLL in `dest_dir` is wiped
-/// and replaced cleanly from the SHA-256-verified archive on every deploy!
+/// AI01 + N07 + R301: Acquires cross-process `.runtime.lock`, verifies the archive's compile-time
+/// pinned SHA-256, extracts into a clean staging dir, computes the exact file-by-file SHA-256 manifest,
+/// and ONLY reuses `dest_dir` if EVERY file in `dest_dir` matches the manifest bit-for-bit with ZERO
+/// extra/tampered files (never trusting any writable `.verified` marker!).
 fn extract_runtime_archive_safe(
+    archive_path: &Path,
+    dest_dir: &Path,
+    rt_spec: &RuntimeArtifactSpec,
+    cancel_flag: &AtomicBool,
+) -> Result<PathBuf, String> {
+    // Lock in grandparent/root outside `dest_dir` so Windows can cleanly remove/replace `dest_dir`!
+    let lock_base = dest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .or_else(|| dest_dir.parent())
+        .unwrap_or(dest_dir);
+    let _lock = acquire_blocking_dir_lock(&lock_base.join(".runtime.lock"))?;
+    extract_runtime_archive_safe_locked(archive_path, dest_dir, rt_spec, cancel_flag)
+}
+
+fn extract_runtime_archive_safe_locked(
     archive_path: &Path,
     dest_dir: &Path,
     rt_spec: &RuntimeArtifactSpec,
@@ -2574,7 +3096,15 @@ fn extract_runtime_archive_safe(
         }
     }
 
-    // 2. Extract into unique clean staging directory
+    // 2. Extract into unique clean staging directory guarded by RAII Drop (B23)
+    struct StagingCleanupGuard(Option<PathBuf>);
+    impl Drop for StagingCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
     let staging = dest_dir.with_extension(format!(
         "staging.{}.{}",
         std::process::id(),
@@ -2584,6 +3114,11 @@ fn extract_runtime_archive_safe(
         let _ = fs::remove_dir_all(&staging);
     }
     fs::create_dir_all(&staging).map_err(|e| format!("创建解压暂存目录失败: {e}"))?;
+    let mut guard = StagingCleanupGuard(Some(staging.clone()));
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("已取消部署".into());
+    }
 
     let mut ex_cmd = Command::new(&tar_exe);
     ex_cmd.arg("-xf").arg(archive_path).arg("-C").arg(&staging);
@@ -2596,45 +3131,56 @@ fn extract_runtime_archive_safe(
         .output()
         .map_err(|e| format!("解压推理引擎失败: {e}"))?;
     if !ex_out.status.success() {
-        let _ = fs::remove_dir_all(&staging);
         return Err(format!(
             "解压推理引擎出错: {}",
             String::from_utf8_lossy(&ex_out.stderr).trim()
         ));
     }
 
-    if let Err(e) = verify_extracted_runtime_tree_safe(&staging, cancel_flag) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
+    // 3. R301: Build exact cryptographic SHA-256 manifest of every file extracted from the pinned archive
+    // and record it in RAM cache (keyed by pinned archive sha256) for fast status manifest checks!
+    let expected_manifest = collect_dir_file_sha256_map(&staging, cancel_flag)?;
+    if let Ok(mut g) = runtime_manifest_cache().lock() {
+        g.insert(rt_spec.sha256.to_string(), expected_manifest.clone());
     }
     let Some(staged_bin) = find_llama_server_in_dir(&staging) else {
-        let _ = fs::remove_dir_all(&staging);
         return Err("解压完成但未在压缩包中找到 llama-server 可执行文件".into());
     };
     let binary_rel_path = staged_bin
         .strip_prefix(&staging)
-        .map_err(|_| {
-            let _ = fs::remove_dir_all(&staging);
-            "计算引擎相对路径失败".to_string()
-        })?
+        .map_err(|_| "计算引擎相对路径失败".to_string())?
         .to_path_buf();
 
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging);
-            format!("清理旧推理引擎目录失败: {e}")
-        })?;
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("已取消部署".into());
     }
     if let Some(parent) = dest_dir.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging);
-            e.to_string()
-        })?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::rename(&staging, dest_dir).map_err(|e| {
-        let _ = fs::remove_dir_all(&staging);
-        format!("提交推理引擎目录失败: {e}")
-    })?;
+
+    // 4. R301 + N07: Under the exclusive lock, ONLY reuse `dest_dir` if its entire file tree matches
+    // `expected_manifest` bit-for-bit (zero missing, tampered, or extra DLLs)! Never trust a `.verified` file!
+    if verify_dir_matches_manifest(dest_dir, &expected_manifest, cancel_flag)? {
+        let server_bin = dest_dir.join(&binary_rel_path);
+        if server_bin.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(md) = fs::metadata(&server_bin) {
+                    let mut perms = md.permissions();
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(&server_bin, perms);
+                }
+            }
+            return Ok(server_bin);
+        }
+    }
+
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir).map_err(|e| format!("清理旧推理引擎目录失败: {e}"))?;
+    }
+    fs::rename(&staging, dest_dir).map_err(|e| format!("提交推理引擎目录失败: {e}"))?;
+    guard.0 = None;
 
     let server_bin = dest_dir.join(&binary_rel_path);
     if !server_bin.is_file() {
@@ -3017,7 +3563,7 @@ pub async fn deploy_local_ai_async_with_lock(
                 p.message = format!("正在校验并重新解压干净的推理引擎：{}...", rt_spec.label);
                 p.speed_bps = 0;
             });
-            let rt_d = runtime_dir(data_dir);
+            let rt_d = verified_runtime_subdir(data_dir, &rt_spec);
             let cancel_ex = Arc::clone(&ctrl.cancel_flag);
             tokio::task::spawn_blocking(move || {
                 extract_runtime_archive_safe(&archive_path, &rt_d, &rt_spec, &cancel_ex)

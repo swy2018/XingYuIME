@@ -24,6 +24,11 @@ unicode-segmentation = "1.12"
 argon2 = "0.5"
 ring = "0.17"
 zeroize = "1"
+tar = "0.4"
+bzip2-rs = "0.1"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+cpal = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

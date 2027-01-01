@@ -89,10 +89,15 @@ final class XingYuInputController: IMKInputController {
     }
 
     /// AP-11: Prefer IMK's live `self.client()` over a cached weak reference so callbacks remain reliable.
-    private func resolvedClient(_ sender: Any? = nil) -> (any IMKTextInput)? {
+    func resolvedClient(_ sender: Any? = nil) -> (any IMKTextInput)? {
         if let c = sender as? (any IMKTextInput) { return c }
         if let c = self.client() { return c }
         return activeClient
+    }
+
+    /// A03: Strict live IMK client query WITHOUT falling back to cached `activeClient` (for voice security checks!).
+    func liveImkClient() -> (any IMKTextInput)? {
+        return self.client()
     }
 
     /// AP06-R1/R2/R3: Verify that this controller AND exact activation generation still own the shared IMK session.
@@ -299,8 +304,15 @@ final class XingYuInputController: IMKInputController {
         preserveLastImkModifiers: Bool = false
     ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        AppDelegate.activeActivationGen &+= 1
-        let myGen = AppDelegate.activeActivationGen
+        // A03: Even if macOS skipped `deactivateServer` before reclaiming focus, immediately invalidate
+        // any prior activationGen's voice dictation session BEFORE advancing `activeActivationGen`!
+        let prevGlobalGen = AppDelegate.activeActivationGen
+        if prevGlobalGen != 0 {
+            VoiceDictationCoordinator.shared.cancelForDeactivation(activationGen: prevGlobalGen)
+        }
+        AppDelegate.nextActivationGen &+= 1
+        let myGen = AppDelegate.nextActivationGen
+        AppDelegate.activeActivationGen = myGen
         activationGen = myGen
         AppDelegate.activeController = self
         activeClient = client
@@ -357,19 +369,32 @@ final class XingYuInputController: IMKInputController {
 
     override func deactivateServer(_ sender: Any!) {
         let myGen = activationGen
+        let ownedBeforeDeactivate = ownsSharedSession(myGen)
+        // A03 + R305: Allocate a globally unique generation from `nextActivationGen` so re-entrant
+        // `reclaimSharedSession` can NEVER collide with `deactivatedGen`, while ONLY advancing
+        // `AppDelegate.activeActivationGen` when THIS controller was the active owner!
+        AppDelegate.nextActivationGen &+= 1
+        let deactivatedGen = AppDelegate.nextActivationGen
+        activationGen = deactivatedGen
+        if ownedBeforeDeactivate {
+            AppDelegate.activeActivationGen = deactivatedGen
+            VoiceDictationCoordinator.shared.cancelForDeactivation(activationGen: myGen)
+        }
         // AP06-R1/R3: Commit client text FIRST (consuming local state beforehand), then re-check ownership
         // AFTER insertText/setMarkedText returns so re-entrant activateServer on self or another controller is NEVER clobbered!
         if let client = resolvedClient(sender) {
             commitCompositionInternal(client, clearSharedEngine: false)
         }
-        if ownsSharedSession(myGen) {
+        if ownedBeforeDeactivate
+            && AppDelegate.activeController === self
+            && AppDelegate.activeActivationGen == deactivatedGen {
             ModifierTapWatcher.shared.stop()
             AppDelegate.sharedEngine.onAsyncStateUpdate = nil
             AppDelegate.sharedEngine.clearComposition()
             AppDelegate.candidatePanel.hide()
             AppDelegate.activeController = nil
         }
-        if activationGen == myGen {
+        if activationGen == deactivatedGen {
             shiftPressedAlone = false
             pendingModeEchoes.removeAll()
             activateSyncGraceUntil = 0
@@ -383,6 +408,28 @@ final class XingYuInputController: IMKInputController {
             _ = AppDelegate.sharedEngine.flushUserFreq()
         }
         super.deactivateServer(sender)
+    }
+
+    /// N09 + A03: Commit voice transcript through controller ONLY if live `self.client()` matches `expectedClient`!
+    func commitVoiceText(_ text: String, expectedActivationGen: UInt64, expectedClient: any IMKTextInput) -> Bool {
+        guard !text.isEmpty,
+              !IsSecureEventInputEnabled(),
+              ownsSharedSession(expectedActivationGen),
+              let liveBefore = self.client(),
+              (liveBefore as AnyObject) === (expectedClient as AnyObject) else {
+            return false
+        }
+        if wasComposing || lastSnapshot?.isComposing == true {
+            commitCompositionInternal(expectedClient, clearSharedEngine: true)
+            guard ownsSharedSession(expectedActivationGen),
+                  !IsSecureEventInputEnabled(),
+                  let liveAfter = self.client(),
+                  (liveAfter as AnyObject) === (expectedClient as AnyObject) else {
+                return false
+            }
+        }
+        expectedClient.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        return true
     }
 
     override func commitComposition(_ sender: Any!) {
@@ -489,6 +536,9 @@ final class XingYuInputController: IMKInputController {
         menu.addItem(withTitle: "拆字与五笔画反查 (\(Self.formatMenuShortcut(hk["toggle_radical"] ?? "Shift+U")))", action: #selector(menuToggleRadicalMode(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "变音欧洲字母选择器 (\(Self.formatMenuShortcut(hk["accent_picker"] ?? "Ctrl+Shift+'")))", action: #selector(menuToggleAccent(_:)), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "基础单语语音听写", action: #selector(menuVoiceBase(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "AI 多语/方言语音听写", action: #selector(menuVoiceAi(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "打开星语设置中心…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
         return menu
     }
@@ -536,6 +586,14 @@ final class XingYuInputController: IMKInputController {
     @objc func menuToggleNameMode(_ sender: Any?) { performMenuToggle(6) }
     @objc func menuToggleRadicalMode(_ sender: Any?) { performMenuToggle(7) }
     @objc func menuToggleAccent(_ sender: Any?) { performMenuToggle(4) }
+    @objc func menuVoiceBase(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        VoiceDictationCoordinator.shared.toggle(track: "base", client: liveImkClient(), controller: self, activationGen: activationGen)
+    }
+    @objc func menuVoiceAi(_ sender: Any?) {
+        guard !clearOnSecureInputIfNeeded() else { return }
+        VoiceDictationCoordinator.shared.toggle(track: "ai", client: liveImkClient(), controller: self, activationGen: activationGen)
+    }
 
     @objc func menuOpenSettings(_ sender: Any?) {
         AppDelegate.shared?.openSettingsWindow()
@@ -554,6 +612,7 @@ final class XingYuInputController: IMKInputController {
         // B05 + AP06-R2 + R2-F3 + R5-F5: Strict password & secure input bypass BEFORE session reclaim so
         // password fields never start ModifierTapWatcher or delete selected text with setMarkedText("").
         if IsSecureEventInputEnabled() {
+            VoiceDictationCoordinator.shared.cancelForDeactivation(activationGen: activationGen)
             shiftPressedAlone = false
             ModifierTapWatcher.shared.cancelPendingTap()
             let myGen = activationGen
@@ -627,6 +686,21 @@ final class XingYuInputController: IMKInputController {
                 commitComposition(client)
             }
             return false
+        }
+
+        // Dual-Track Voice Dictation Hotkeys (B17 + N08: immutable main-thread cache; B18: ignore repeats!)
+        if !event.isARepeat {
+            let vc = VoiceDictationCoordinator.shared
+            vc.ensureCachedVoiceSettingsLoaded()
+            let cfg = vc.currentHotkeyConfig
+            if cfg.baseEnabled && vc.matchesConfiguredVoiceHotkey(event: event, spec: cfg.baseHotkey) {
+                vc.toggle(track: "base", client: client, controller: self, activationGen: activationGen)
+                return true
+            }
+            if cfg.aiMixedEnabled && vc.matchesConfiguredVoiceHotkey(event: event, spec: cfg.aiHotkey) {
+                vc.toggle(track: "ai", client: client, controller: self, activationGen: activationGen)
+                return true
+            }
         }
 
         // Windows-style Caps Lock: pass plain uppercase English straight through,

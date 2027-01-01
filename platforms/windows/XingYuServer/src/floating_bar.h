@@ -21,6 +21,7 @@ struct FloatingBarConfig {
     bool show_punct_btn = true;
     bool show_shape_btn = true;
     bool show_ai_badge_btn = true;
+    bool show_voice_btn = true;
     bool show_symbol_btn = true;
     bool show_settings_btn = true;
 };
@@ -32,6 +33,7 @@ struct FloatingBarStatus {
     bool is_ascii_punct = false;
     bool is_full_shape = false;
     bool ai_loading = false;
+    bool voice_listening = false;
 
     bool operator==(const FloatingBarStatus& o) const {
         return is_ascii == o.is_ascii &&
@@ -39,7 +41,8 @@ struct FloatingBarStatus {
                is_ja == o.is_ja &&
                is_ascii_punct == o.is_ascii_punct &&
                is_full_shape == o.is_full_shape &&
-               ai_loading == o.ai_loading;
+               ai_loading == o.ai_loading &&
+               voice_listening == o.voice_listening;
     }
     bool operator!=(const FloatingBarStatus& o) const { return !(*this == o); }
 };

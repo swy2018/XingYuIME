@@ -189,7 +189,8 @@ struct MacSettingsView: View {
         (2, "外观皮肤", "paintbrush"),
         (3, "词库与数据", "books.vertical"),
         (4, "AI 与应用", "sparkles"),
-        (5, "更新与关于", "arrow.triangle.2.circlepath.circle"),
+        (5, "语音听写", "waveform.circle"),
+        (6, "更新与关于", "arrow.triangle.2.circlepath.circle"),
     ]
 
     var body: some View {
@@ -250,6 +251,7 @@ struct MacSettingsView: View {
                 case 2: skinsTab
                 case 3: dictsTab
                 case 4: aiTab
+                case 5: MacVoiceSettingsView(engine: engine)
                 default: privacyTab
                 }
             }
@@ -1565,9 +1567,22 @@ struct MacSettingsView: View {
                 }
 
                 if let progress = updater.downloadProgress {
-                    ProgressView(value: progress)
+                    HStack(spacing: 8) {
+                        ProgressView(value: progress)
+                        Text("\(Int((progress * 100.0).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(minWidth: 36, alignment: .trailing)
+                    }
+                } else if updater.isBusy {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        if !updater.statusText.isEmpty {
+                            Text(updater.statusText).font(.footnote).foregroundColor(.secondary)
+                        }
+                    }
                 }
-                if !updater.statusText.isEmpty {
+                if !(updater.isBusy && updater.downloadProgress == nil) && !updater.statusText.isEmpty {
                     Text(updater.statusText).font(.footnote).foregroundColor(.secondary)
                 }
             }

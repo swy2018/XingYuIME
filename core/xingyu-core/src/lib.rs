@@ -18,6 +18,7 @@ pub mod skins;
 pub mod special_modes;
 pub mod sync_client;
 pub mod updater;
+pub mod voice_asr;
 
 use crate::ai_client::{AiClient, AiHealthReport, AiRequest, AiResult};
 use crate::builtin_engine::BuiltinEngine;
@@ -1098,6 +1099,9 @@ impl XingYuCore {
         let ffi_observed_settings = settings.clone();
         let ffi_observed_profile_dir = profile_dir_for(data_dir, session.as_ref());
         let ffi_observed_profile_marker = active_profile_marker.clone();
+        // B06 + R306: Sync idle voice reaper and variant override with persisted settings on open!
+        voice_asr::sync_idle_voice_reaper(data_dir, settings.voice.idle_unload_mins);
+        voice_asr::set_voice_variant_override(&settings.voice.mandarin_variant);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             device_id,
@@ -2552,6 +2556,12 @@ impl XingYuCore {
         self.clamp_builtin_page();
         self.displayed_history.clear();
         self.bump_revision();
+        // B06 + R306 + R502: Sync idle voice reaper (including 0) on reload, and ONLY update variant override
+        // when `mandarin_variant` actually changed (preserving multi-utterance accent memory in auto mode!).
+        voice_asr::sync_idle_voice_reaper(&self.data_dir, self.settings.voice.idle_unload_mins);
+        if prev_settings.voice.mandarin_variant != self.settings.voice.mandarin_variant {
+            voice_asr::set_voice_variant_override(&self.settings.voice.mandarin_variant);
+        }
         Ok(())
     }
 
@@ -3658,11 +3668,13 @@ impl XingYuCore {
         if (report.settings_updated || re_settings_updated) && meta.e2ee_sync_settings {
             let local_ai = merged_s.ai.clone();
             let local_sync = merged_s.sync.clone();
+            let local_voice = merged_s.voice.clone();
             let local_non_inline = merged_s.app_compat.non_inline_apps.clone();
             let local_en_apps = merged_s.app_compat.english_default_apps.clone();
             merged_s = final_payload.settings.clone();
             merged_s.ai = local_ai;
             merged_s.sync = local_sync;
+            merged_s.voice = local_voice;
             merged_s.app_compat.non_inline_apps = local_non_inline;
             merged_s.app_compat.english_default_apps = local_en_apps;
         }
@@ -4303,6 +4315,8 @@ impl XingYuCore {
             &self.settings,
         )
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        // A14/A15/A16: Clear stale custom ASR Bearer token on origin change!
+        voice_asr::sanitize_voice_settings_origin_change(&disk_prev.voice, &mut to_save.voice);
         // R29-06: Validate full settings invariants BEFORE auth rev bump or disk write so invalid
         // in-memory values (e.g. page_size=0) can NEVER brick strict settings reads!
         settings::validate_settings_invariants(&to_save)
@@ -4338,6 +4352,14 @@ impl XingYuCore {
         to_save.dict.custom_phrases = stamped;
         self.settings = to_save;
         self.sync_saved_baselines();
+        // B06 + R306 + R502: Apply idle reaper & variant override ONLY after transactional commit succeeds,
+        // comparing against `prev_settings` (the true pre-mutation baseline before Studio/caller mutated `self.settings`!)
+        // so both direct edits and 3-way merges adopting another process's variant update clear stale manual overrides
+        // without resetting auto accent memory on unrelated saves!
+        voice_asr::sync_idle_voice_reaper(&self.data_dir, self.settings.voice.idle_unload_mins);
+        if prev_settings.voice.mandarin_variant != self.settings.voice.mandarin_variant {
+            voice_asr::set_voice_variant_override(&self.settings.voice.mandarin_variant);
+        }
         Ok(())
     }
 
@@ -7195,9 +7217,10 @@ impl XingYuCore {
         let export_evo = self.builtin.export_user_evolution();
         export_evo.validate_timestamps()?;
 
-        // B01 + F10 + R3-35: Strictly strip ALL device-local AI fields via AiSettings::default() and ALL sync config!
+        // B01 + F10 + R3-35 + A20: Strictly strip ALL device-local AI, sync, and voice credentials/settings!
         portable_settings.ai = settings::AiSettings::default();
         portable_settings.sync = settings::SyncSettings::default();
+        portable_settings.voice = settings::VoiceSettings::default();
         let backup = special_modes::PersonalBackupV1 {
             backup_version: special_modes::PERSONAL_BACKUP_VERSION,
             exported_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -7372,9 +7395,10 @@ impl XingYuCore {
 
                 let mut merged_settings = if replace_settings {
                     let mut s = backup.settings.clone();
-                    // Strictly preserve device-local AI, sync, and non_inline_apps!
+                    // Strictly preserve device-local AI, sync, voice, and non_inline_apps!
                     s.ai = base_settings.ai.clone();
                     s.sync = base_settings.sync.clone();
+                    s.voice = base_settings.voice.clone();
                     s.app_compat.non_inline_apps = base_settings.app_compat.non_inline_apps.clone();
                     #[cfg(not(target_os = "windows"))]
                     {

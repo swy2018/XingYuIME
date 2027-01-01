@@ -338,16 +338,16 @@ const WORKFLOWS = {
     spec3: ['零账号四端 E2EE 同步（文件夹 / WebDAV / 局域网），默认关闭', 'Opt-in zero-account E2EE sync (Folder / WebDAV / LAN)', '登録不要 4 端末 E2EE 同期（初期オフ・手動実行）'],
   },
   ai: {
-    chrome: ['星语设置中心 · 一键本机 AI 部署与私有网关', 'XingYu Studio — 1-Click Local AI & Private Gateway', 'XingYu Studio — ワンクリック本機 AI 導入'],
-    title: ['一键下载并部署本机 AI，7 款开源模型按硬件推荐', '1-click local AI deployment across 7 open models', '7 種のオープンモデルをワンクリックで本機導入'],
+    chrome: ['星语设置中心 · 一键本机 AI 与双轨离线语音', 'XingYu Studio — Local AI & Dual-Track Voice', 'XingYu Studio — 本機 AI・二系統オフライン音声'],
+    title: ['一键部署本机 AI × 双轨离线语音听写，安装包零膨胀', '1-click Local AI & zero-bloat Dual-Track Offline Voice', 'ワンクリック本機 AI ＆ ゼロ肥大の二系統オフライン音声'],
     desc: [
-      '免装 Ollama、Docker 或 Python，自动检测本机内存与显卡并推荐最适模型（0.8B–9B 共 7 款 Apache-2.0 模型，占用 0.61–5.40 GB）。全程 SHA-256 校验、仅监听本机回环端口与独立随机令牌，同时也完全兼容外部 OpenAI / Ollama 网关。',
-      'Zero Ollama, Docker, or Python required. Detects your RAM/GPU automatically to recommend the best fit across 7 Apache-2.0 models (0.8B–9B, 0.61–5.40 GB). SHA-256 verified with isolated 127.0.0.1 loopback + per-deploy Bearer auth, plus custom gateway support.',
-      'Ollama や Python は不要。メモリと GPU を自動検出し 7 種の Apache-2.0 モデル（0.8B〜9B、0.61〜5.40 GB）から最適モデルを推奨。SHA-256 検証・127.0.0.1 隔離と独自トークンで安全稼働し、外部ゲートウェイにも対応。',
+      '免装 Ollama / Python，按硬件一键部署 7 款 0.8B–9B 离线本机 AI；同步内置三端双轨离线语音听写——基础单语极速（中 95 MB / 英 29 MB / 日 46 MB）与 AI 三语 22 方言（含大陆普通话/台湾国语三层自适应与手机 0 MB 局域网中继）独立开关，全程 SHA-256 校验。',
+      'Zero Ollama or Python required: 1-click deploy 7 offline local AI models (0.8B–9B), paired with Dual-Track Offline Voice across Windows, macOS & Android — tiny monolingual models (29–95 MB) plus a separate AI Mixed & 22-dialect track with Mainland/Taiwan auto-routing and 0 MB phone-to-PC LAN Relay.',
+      'Ollama・Python 不要の 7 種オフライン本機 AI ワンクリック導入に加え、3 端末共通の二系統オフライン音声入力を搭載。単言語軽量モデル（29〜95 MB）と独立 AI 混在・22 方言・大陸/台湾華語自動判定（スマホ 0 MB LAN 中継対応）を SHA-256 検証付きで安全管理。',
     ],
-    spec1: ['7 款模型（0.8B / 2B / 4B 全能 / 4B 中英 / Qwen3-4B / Qwen3-8B / 9B 旗舰）明示配置与空间', '7 curated models (0.8B to 9B) with transparent hardware & disk requirements', '0.8B〜9B 全 7 モデルに必要スペックと容量を明示'],
-    spec2: ['国内加速镜像 + HF 自动回退 · 断点续传 · Vulkan/Metal GPU 加速与首帧预热', 'Mirror + HF fallback · Resumable downloads · Vulkan/Metal GPU + shader warmup', '高速ミラー自動切替・レジューム対応・Vulkan/Metal 加速＆事前ウォームアップ'],
-    spec3: ['仅监听 127.0.0.1 回环 + 每次部署随机 Bearer 令牌 + 离机前 PII 脱敏，一键停服删模型', '127.0.0.1 loopback + per-deploy random Bearer token + 1-click stop & cleanup', '127.0.0.1 隔離＋毎回ランダムトークン＋ワンクリック停止/完全削除'],
+    spec1: ['7 款文本 AI（0.8B–9B）+ 双轨语音（单语 29–95 MB / AI 三语 22 方言 158 MB–2.35 GB）', '7 text AI models (0.8B–9B) + Dual-Track Voice (29–95 MB Base / 158 MB–2.35 GB AI)', 'テキスト AI 7 種＋二系統音声（単言語 29〜95 MB／AI 混在 158 MB〜2.35 GB）'],
+    spec2: ['国内加速镜像 + 断点续传 + SHA-256 强校验 · Vulkan / Metal GPU 加速与首帧预热', 'Mirror fallback · Resumable SHA-256 downloads · Vulkan / Metal GPU & warmup', '高速ミラー切替・レジューム＆SHA-256 検証・Vulkan/Metal GPU 加速'],
+    spec3: ['127.0.0.1 隔离 + 随机 Bearer 令牌 · 手机 0 MB 局域网中继 · 一键停服删模型', '127.0.0.1 isolation + random Bearer auth · 0 MB LAN Relay · 1-click cleanup', '127.0.0.1 隔離＋ランダムトークン・0 MB LAN 中継・ワンクリック完全削除'],
   },
 };
 
@@ -387,13 +387,13 @@ const WORKFLOW_PANELS = {
   },
   ai: {
     nav: 3,
-    head: ['一键下载并部署本机 AI（100% 离线）', '1-Click Local AI Deploy (100% Offline)', 'ワンクリック本機 AI 導入（完全オフライン）'],
-    badge: ['7 款模型 · SHA-256 校验', '7 Models · SHA-256', '7モデル・SHA-256'],
+    head: ['一键本机 AI 与双轨离线语音（100% 离线）', 'Local AI & Dual-Track Voice (100% Offline)', '本機 AI・二系統オフライン音声（完全オフライン）'],
+    badge: ['按需校验 · 安装包零膨胀', 'On-Demand · Zero Bloat', 'オンデマンド・肥大ゼロ'],
     rows: [
-      { t: ['本机硬件自动检测与分档推荐', 'Auto Hardware & Fit Detection', 'ハードウェア自動判定・推奨'], s: ['自动识别内存、独显 VRAM 或 Apple Silicon 统一内存，推荐最流畅模型', 'Detects RAM, discrete VRAM, or Apple Silicon unified memory automatically', 'RAM・GPU VRAM・Apple Silicon 統一メモリを自動判定'], chip: ['推荐 4B (2.66 GB)', 'Rec: 4B (2.66 GB)', '推奨 4B (2.66 GB)'] },
-      { t: ['免装 Ollama · 一键下载并启动 GPU 加速', 'Zero Ollama · Vulkan / Metal GPU', 'Ollama 不要・GPU 加速起動'], s: ['自动拉取官方 llama.cpp 与 GGUF 权重，断点续传、首帧预热，异常回退 CPU', 'Fetches verified llama.cpp + GGUF with resume, warmup & CPU fallback', '検証済み llama.cpp と GGUF を自動導入・事前ウォームアップ'], on: true },
-      { t: ['127.0.0.1 回环隔离与实时实测条', 'Loopback Auth & Live Test Strip', '127.0.0.1 隔離＆即時テスト'], s: ['独立随机 Bearer 令牌、绕过系统代理，一键停服释显存或彻底删模型', 'Random per-deploy Bearer token, no-proxy loopback & 1-click cleanup', '毎回ランダムトークン・プロキシ迂回・ワンクリック停止/削除'], chip: ['125 ms 实测', '125 ms Live', '125 ms 実測'] },
-      { t: ['同时兼容自建网关 / Ollama / OpenAI', 'Custom Gateway & PII Scrubbing', '外部 API ＆ PII 自動除去'], s: ['可随时切换外部推理网关，离机前自动脱敏密钥、手机号与证件号', 'Switch to any external gateway anytime with local PII scrubbing', '外部ゲートウェイへ随時切替可能・送信前 PII 自動除去'], on: true },
+      { t: ['一键本机 AI（7 款 0.8B–9B 开源模型）', '1-Click Local AI (7 Open Models)', 'ワンクリック本機 AI（7 種）'], s: ['自动检测内存/显存推荐档位，免装 Ollama，Vulkan / Metal 加速', 'Auto RAM/VRAM fit recommendation · Vulkan / Metal GPU acceleration', 'メモリ/VRAM 自動判定・Ollama 不要・Vulkan/Metal 加速'], chip: ['推荐 4B (2.66 GB)', 'Rec: 4B (2.66 GB)', '推奨 4B (2.66 GB)'] },
+      { t: ['轨道 A · 基础单语极速听写（独立开关）', 'Track A · Base Monolingual Voice', 'トラック A・単言語超軽量音声'], s: ['按中/英/日模式自动切换极小带标点模型（95 / 29 / 46 MB），零独显', 'Auto-follows CN/EN/JA mode with tiny punctuated models (95/29/46 MB)', '日中英モードに自動追従（中 95 / 英 29 / 日 46 MB・句読点付）'], on: true },
+      { t: ['轨道 B · AI 三语混输 + 22 方言 + 两岸自适应', 'Track B · AI Mixed + 22 Dialects + CN/TW', 'トラック B・AI 混在＋22 方言＋華語自動判定'], s: ['Qwen3-ASR GPU 122–622 ms 实测 · 自动区分大陆简体与台湾正体（s2twp）', 'Qwen3-ASR GPU 122–622 ms live · 3-layer Mainland/Taiwan auto-routing', 'Qwen3-ASR GPU 実測 122〜622 ms・大陸簡体/台湾正体 3 層自動判定'], chip: ['158 MB – 2.35 GB', '158 MB – 2.35 GB', '158 MB – 2.35 GB'] },
+      { t: ['手机 0 MB 局域网中继 & 实时进度条自更新', '0 MB LAN Voice Relay & Progress Updater', 'スマホ 0 MB LAN 中継＆進捗付自動更新'], s: ['Android 手机零占用直连自家电脑 1.7B 旗舰引擎 · 三端自更新实时进度条', 'Phone taps desktop 1.7B engine via Bearer LAN relay · Live progress updater', 'スマホから PC の 1.7B へ 0 MB 直結・3 端末リアルタイム更新進捗'], on: true },
     ],
   },
 };

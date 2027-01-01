@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   BookMarked,
   Globe,
   Keyboard,
+  Mic,
   Monitor,
   Moon,
   Palette,
@@ -19,11 +21,13 @@ import { CommonPage } from "./pages/CommonPage";
 import { DictPage } from "./pages/DictPage";
 import { EcosystemPage } from "./pages/EcosystemPage";
 import { KeysPage } from "./pages/KeysPage";
+import { VoicePage } from "./pages/VoicePage";
 import type {
   AdvancedSettings,
   AiSettings,
   AppCompatSettings,
   AppUpdateInfo,
+  AppUpdateProgress,
   AppearanceSettings,
   BootstrapState,
   DictSettings,
@@ -33,6 +37,7 @@ import type {
   InputSettings,
   NavSection,
   ReloadStatus,
+  VoiceSettings,
   XingYuSettings,
 } from "./types";
 
@@ -45,6 +50,7 @@ const NAV_ITEMS: { id: NavSection; label: string; short: string; icon: React.Rea
   { id: "dict", label: "词库与短语", short: "词库", icon: <BookMarked /> },
   { id: "advanced", label: "高级", short: "高级", icon: <Wrench /> },
   { id: "ai", label: "AI 混输", short: "AI", icon: <Sparkles /> },
+  { id: "voice", label: "语音听写", short: "语音", icon: <Mic /> },
   { id: "ecosystem", label: "四端与关于", short: "关于", icon: <Globe /> },
 ];
 
@@ -91,6 +97,7 @@ export default function App() {
   const bootstrapStaleRef = useRef<boolean>(false);
   const [bootstrapStale, setBootstrapStale] = useState<boolean>(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>("");
@@ -1276,6 +1283,45 @@ export default function App() {
     );
   };
 
+  const patchVoice = (patch: Partial<VoiceSettings>) => {
+    const curVoice = settingsRef.current?.voice;
+    const effectivePatch: Partial<VoiceSettings> = { ...patch };
+    // A14: Clear stale custom ASR Bearer token on origin change & attach __voice_cred_guard
+    if (
+      "custom_api_url" in effectivePatch &&
+      !("custom_api_token" in effectivePatch) &&
+      curVoice &&
+      extractUrlOriginKey(effectivePatch.custom_api_url ?? "") !==
+        extractUrlOriginKey(curVoice.custom_api_url ?? "")
+    ) {
+      effectivePatch.custom_api_token = "";
+    }
+    const payload: Record<string, unknown> = { voice: effectivePatch };
+    if ("custom_api_url" in effectivePatch || "custom_api_token" in effectivePatch) {
+      payload.__voice_cred_guard = {
+        expected_url:
+          ("custom_api_url" in effectivePatch
+            ? effectivePatch.custom_api_url
+            : curVoice?.custom_api_url) ?? "",
+        sets_url: "custom_api_url" in effectivePatch,
+      };
+    }
+    const immediate =
+      "custom_api_url" in effectivePatch ||
+      "custom_api_token" in effectivePatch ||
+      "lan_relay_token" in effectivePatch ||
+      "lan_relay_enabled" in effectivePatch ||
+      "ai_model_id" in effectivePatch ||
+      "gpu_mode" in effectivePatch ||
+      "base_enabled" in effectivePatch ||
+      "ai_mixed_enabled" in effectivePatch;
+    commitPatch(
+      payload,
+      (s) => ({ ...s, voice: { ...(s.voice ?? ({} as VoiceSettings)), ...effectivePatch } }),
+      immediate
+    );
+  };
+
   // AI07: Apply settings returned by local AI lifecycle actions strictly inside `saveChainRef`,
   // gated by `accountEpochRef` and `settingsSeqRef` (identical serialization to E2EE sync)!
   const applyLocalAiCommittedSettings = async (
@@ -1955,6 +2001,7 @@ export default function App() {
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
       setCheckingUpdate(true);
+      setUpdateProgress(null);
       try {
         const info = await api.checkAppUpdate();
         setUpdateInfo(info);
@@ -1976,11 +2023,43 @@ export default function App() {
     [showToast]
   );
 
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listen<AppUpdateProgress>("app-update-progress", (event) => {
+      if (active) {
+        setUpdateProgress(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Non-Tauri browser preview: ignore
+      });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const handleInstallUpdate = useCallback(async () => {
     if (installingUpdate || checkingUpdate || !updateInfo?.has_update) return;
     const targetVer = updateInfo.latest_version;
     setInstallingUpdate(true);
-    showToast(`正在从 GitHub Releases 下载 v${targetVer} 并在安装前校验 SHA-256，请稍候...`, false, 30000);
+    setUpdateProgress({
+      stage: "downloading",
+      version: targetVer,
+      downloaded_bytes: 0,
+      total_bytes: updateInfo.installer_size,
+      speed_bps: 0,
+      percent: 0,
+      message: `正在连接 GitHub Releases 下载 v${targetVer}…`,
+    });
     try {
       const msg = await api.downloadAndLaunchUpdate(targetVer);
       showToast(msg, false, 6000);
@@ -2165,36 +2244,85 @@ export default function App() {
                 flexWrap: "wrap",
               }}
             >
-              <span style={{ fontSize: 13.5 }}>
-                <strong>发现星语输入法 v{updateInfo.latest_version}</strong>
-                <span style={{ color: "var(--text-secondary)", marginInlineStart: 8 }}>
-                  当前 v{updateInfo.current_version} · 安装前自动校验官方 SHA-256 哈希
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  width: "100%",
+                }}
+              >
+                <span style={{ fontSize: 13.5 }}>
+                  <strong>发现星语输入法 v{updateInfo.latest_version}</strong>
+                  <span style={{ color: "var(--text-secondary)", marginInlineStart: 8 }}>
+                    {installingUpdate && updateProgress?.message
+                      ? updateProgress.message
+                      : `当前 v${updateInfo.current_version} · 安装前自动校验官方 SHA-256 哈希`}
+                  </span>
                 </span>
-              </span>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={checkingUpdate || installingUpdate}
-                  onClick={handleInstallUpdate}
-                >
-                  {installingUpdate ? "校验下载中..." : `立即更新 v${updateInfo.latest_version}`}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setSection("ecosystem")}
-                >
-                  详情
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setDismissedUpdateVer(updateInfo.latest_version)}
-                >
-                  暂不
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={checkingUpdate || installingUpdate}
+                    onClick={handleInstallUpdate}
+                  >
+                    {installingUpdate
+                      ? updateProgress && updateProgress.total_bytes > 0 && updateProgress.stage === "downloading"
+                        ? `下载中 ${Math.round(updateProgress.percent)}%`
+                        : updateProgress?.stage === "verifying"
+                          ? "校验中..."
+                          : updateProgress?.stage === "launching"
+                            ? "启动中..."
+                            : "校验下载中..."
+                      : `立即更新 v${updateInfo.latest_version}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setSection("ecosystem")}
+                  >
+                    详情
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setDismissedUpdateVer(updateInfo.latest_version)}
+                  >
+                    暂不
+                  </button>
+                </div>
               </div>
+              {installingUpdate && updateProgress && (
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, updateProgress.percent)))}
+                  style={{
+                    width: "100%",
+                    height: 6,
+                    borderRadius: 99,
+                    background: "var(--border-subtle)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      height: "100%",
+                      width: `${
+                        updateProgress.stage === "downloading" && updateProgress.total_bytes === 0
+                          ? 35
+                          : Math.max(2, Math.min(100, updateProgress.percent))
+                      }%`,
+                      background: "var(--accent)",
+                      transition: "width 0.2s ease",
+                    }}
+                  />
+                </div>
+              )}
             </div>
           )}
         {lastReloadFailed && (
@@ -2331,6 +2459,13 @@ export default function App() {
             onUninstallLocalAiRuntime={handleLocalAiUninstallRuntime}
           />
         )}
+        {section === "voice" && (
+          <VoicePage
+            settings={boot.settings}
+            onPatchVoice={patchVoice}
+            onFlushSettings={() => flushPendingForE2ee(accountEpochRef.current)}
+          />
+        )}
         {section === "ecosystem" && (
           <EcosystemPage
             platform={boot.platform}
@@ -2339,6 +2474,7 @@ export default function App() {
             deviceId={boot.device_id}
             serverRunning={boot.server_running}
             updateInfo={updateInfo}
+            updateProgress={updateProgress}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
             onCheckUpdate={() => handleCheckUpdate(false)}

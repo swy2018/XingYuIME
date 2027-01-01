@@ -1,6 +1,6 @@
 import React from "react";
 import { Download, Globe, RefreshCw, ShieldCheck, Smartphone, Terminal } from "lucide-react";
-import type { AppUpdateInfo } from "../types";
+import type { AppUpdateInfo, AppUpdateProgress } from "../types";
 
 interface EcosystemPageProps {
   platform: string;
@@ -9,10 +9,21 @@ interface EcosystemPageProps {
   deviceId: string;
   serverRunning: boolean;
   updateInfo: AppUpdateInfo | null;
+  updateProgress: AppUpdateProgress | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
   onCheckUpdate: () => void;
   onInstallUpdate: () => void;
+}
+
+function fmtUpdateBytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fmtUpdateSpeed(bps: number): string {
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${bps} B/s`;
 }
 
 function studioCreditLabel(): string {
@@ -66,6 +77,7 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
   deviceId,
   serverRunning,
   updateInfo,
+  updateProgress,
   checkingUpdate,
   installingUpdate,
   onCheckUpdate,
@@ -140,13 +152,103 @@ export const EcosystemPage: React.FC<EcosystemPageProps> = ({
                     onClick={onInstallUpdate}
                   >
                     <Download size={14} />
-                    {installingUpdate ? "下载校验中..." : `更新至 v${updateInfo.latest_version}`}
+                    {installingUpdate
+                      ? updateProgress && updateProgress.total_bytes > 0 && updateProgress.stage === "downloading"
+                        ? `下载中 ${Math.round(updateProgress.percent)}%`
+                        : updateProgress?.stage === "verifying"
+                          ? "校验中..."
+                          : updateProgress?.stage === "launching"
+                            ? "启动中..."
+                            : "下载校验中..."
+                      : `更新至 v${updateInfo.latest_version}`}
                   </button>
                 )}
               </>
             )}
           </div>
         </div>
+
+        {updateProgress && (installingUpdate || updateProgress.stage === "done" || updateProgress.stage === "error") && (
+          <div
+            role="status"
+            aria-live="polite"
+            style={{
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 11,
+              border: `1px solid ${
+                updateProgress.stage === "error"
+                  ? "var(--danger, #dc2626)"
+                  : "color-mix(in srgb, var(--accent) 45%, transparent)"
+              }`,
+              background: "var(--bg-surface-subtle)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                marginBottom: updateProgress.stage === "error" ? 0 : 8,
+                fontSize: 13,
+              }}
+            >
+              <span style={{ fontWeight: 600 }}>
+                {updateProgress.message}
+              </span>
+              {updateProgress.stage === "downloading" && (
+                <span
+                  style={{
+                    color: "var(--text-secondary)",
+                    fontVariantNumeric: "tabular-nums",
+                    fontSize: 12.5,
+                  }}
+                >
+                  {updateProgress.total_bytes > 0
+                    ? `${Math.round(updateProgress.percent)}% · ${fmtUpdateBytes(updateProgress.downloaded_bytes)} / ${fmtUpdateBytes(updateProgress.total_bytes)}`
+                    : fmtUpdateBytes(updateProgress.downloaded_bytes)}
+                  {updateProgress.speed_bps > 0 ? ` · ${fmtUpdateSpeed(updateProgress.speed_bps)}` : ""}
+                </span>
+              )}
+              {(updateProgress.stage === "verifying" ||
+                updateProgress.stage === "launching" ||
+                updateProgress.stage === "done") && (
+                <span style={{ color: "var(--accent)", fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                  100%
+                </span>
+              )}
+            </div>
+            {updateProgress.stage !== "error" && (
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(Math.max(0, Math.min(100, updateProgress.percent)))}
+                style={{
+                  height: 7,
+                  borderRadius: 99,
+                  background: "var(--border-subtle)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${
+                      updateProgress.stage === "downloading" && updateProgress.total_bytes === 0
+                        ? 35
+                        : Math.max(2, Math.min(100, updateProgress.percent))
+                    }%`,
+                    background: "var(--accent)",
+                    transition: "width 0.2s ease",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Platform Matrix */}

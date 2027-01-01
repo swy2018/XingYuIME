@@ -1,7 +1,10 @@
 package com.xingyuime.android
 
+import android.Manifest
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -23,12 +26,14 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -212,9 +217,23 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var cachedUpdate: AndroidUpdateInfo? = null
     @Volatile private var updateBusy: Boolean = false
+    @Volatile private var updateProgressPct: Int = -1
+    @Volatile private var updateProgressDetail: String = ""
     private var activeE2eeModeButtons: List<Button> = emptyList()
     private var activeE2eeStatusTv: TextView? = null
+    private var activeUpdateStatusTv: TextView? = null
+    private var activeUpdateProgressBar: ProgressBar? = null
+    private var activeUpdateProgressTv: TextView? = null
     private var updateStatusMessage: String = ""
+    private var activeVoiceStatusTv: TextView? = null
+    private var activeVoiceProgressBar: ProgressBar? = null
+    private var activeVoiceCancelBtn: Button? = null
+    private var myVoiceUiListener: ((XingYuCoreHolder.VoiceDeployUiEvent) -> Unit)? = null
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            toast(if (granted) "✅ 已授予麦克风权限，可立即在键盘点击 🎙 听写" else "未授予麦克风权限，语音听写不可用")
+            if (activeTab == 2) renderActiveTab()
+        }
 
     private val allowedDownloadHosts = setOf(
         "github.com",
@@ -505,7 +524,13 @@ class MainActivity : AppCompatActivity() {
         myCustomImportListener = null
         XingYuCoreHolder.clearE2eeListener(myE2eeListener)
         myE2eeListener = null
-        // AND02 + AND05: Do NOT shut down process-wide coreIo or safIoExecutor so queued saves & SAF imports survive rotation!
+        // B03: Detach ONLY this Activity's voice UI listener; process-wide XingYuCoreHolder continues
+        // handling any queued cancel / non-zero task_id abort cleanly even after MainActivity finishes!
+        XingYuCoreHolder.clearVoiceUiListener(myVoiceUiListener)
+        myVoiceUiListener = null
+        activeVoiceStatusTv = null
+        activeVoiceProgressBar = null
+        activeVoiceCancelBtn = null
         updateExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -586,6 +611,7 @@ class MainActivity : AppCompatActivity() {
         toastMsg: String? = null,
         consentField: String? = null,
         aiRevokeGenAtEnqueue: Long? = null,
+        voiceRemoteRevokeGenAtEnqueue: Long? = null,
         onDone: ((Boolean) -> Unit)? = null,
         patch: (JSONObject) -> Unit,
     ) {
@@ -656,6 +682,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 // AND05: Always notify IME from process-wide coreIo regardless of Activity lifecycle!
                 XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                // R304: Release remote-voice revocation gate ONLY AFTER settings committed on disk & broadcast to IME!
+                voiceRemoteRevokeGenAtEnqueue?.let { XingYuCoreHolder.clearVoiceRemoteRevokedIfGenMatches(it) }
                 latest
             } else {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.add(consentField)
@@ -816,6 +844,9 @@ class MainActivity : AppCompatActivity() {
         sandboxEditText = null
         activeE2eeModeButtons = emptyList()
         activeE2eeStatusTv = null
+        activeUpdateStatusTv = null
+        activeUpdateProgressBar = null
+        activeUpdateProgressTv = null
         contentContainer.removeAllViews()
         if (coreInitPending && activeTab != 3) {
             val loadingCard = makeCard("星语输入法")
@@ -2820,6 +2851,318 @@ class MainActivity : AppCompatActivity() {
         card.addView(btnRow)
         card.addView(statusTv)
         contentContainer.addView(card)
+
+        renderVoiceSettingsCard()
+    }
+
+    private fun renderVoiceSettingsCard() {
+        val h = nativeHandle
+        val voiceObj = settingsJson.optJSONObject("voice") ?: JSONObject().also { settingsJson.put("voice", it) }
+        val statusObj = if (h != 0L) {
+            runCatching { JSONObject(XingYuNative.voiceStatusJson(h)) }.getOrNull()
+        } else null
+        val modelsArr = statusObj?.optJSONArray("models") ?: org.json.JSONArray()
+        val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+        val vCard = makeCard("双轨离线语音听写（基础单语 × AI 多语方言）")
+        vCard.addView(makeSubtitle("键盘工具栏一键点击 🎙 即可离线听写，安装包零内置不膨胀。支持基础单语极小模型、AI 多语方言端侧模型，以及局域网直连自家 PC/Mac 旗舰 1.7B 引擎。"))
+
+        val permRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        permRow.addView(makeActionButton(
+            if (hasMicPerm) "✅ 麦克风已授权" else "授权麦克风权限",
+            primary = !hasMicPerm,
+        ) {
+            if (!hasMicPerm) {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                toast("麦克风权限已就绪，打开任意输入框点击键盘 🎙 即可开始听写")
+            }
+        })
+        vCard.addView(permRow)
+
+        val vStatusTv = makeSubtitle(XingYuCoreHolder.voiceOpMessage)
+        vStatusTv.visibility = if (XingYuCoreHolder.voiceOpMessage.isNotEmpty() || XingYuCoreHolder.voiceModelBusy) View.VISIBLE else View.GONE
+        activeVoiceStatusTv = vStatusTv
+        vCard.addView(vStatusTv)
+
+        val vProgBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = XingYuCoreHolder.voiceLastIndeterminate
+            if (!isIndeterminate) progress = XingYuCoreHolder.voiceLastPct
+            visibility = if (XingYuCoreHolder.voiceModelBusy) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(6)
+            }
+        }
+        activeVoiceProgressBar = vProgBar
+        vCard.addView(vProgBar)
+
+        // B03: Register process-wide voice deploy listener so progress & completion survive rotation/navigation!
+        val vListener: (XingYuCoreHolder.VoiceDeployUiEvent) -> Unit = { ev ->
+            if (!isFinishing && !isDestroyed) {
+                activeVoiceStatusTv?.let { tv ->
+                    tv.text = ev.message
+                    tv.visibility = if (ev.message.isNotEmpty() || ev.busy) View.VISIBLE else View.GONE
+                }
+                activeVoiceProgressBar?.let { pb ->
+                    pb.visibility = if (ev.busy) View.VISIBLE else View.GONE
+                    pb.isIndeterminate = ev.indeterminate
+                    if (!ev.indeterminate) pb.progress = ev.pct
+                }
+                activeVoiceCancelBtn?.visibility = if (ev.downloading) View.VISIBLE else View.GONE
+                if (ev.finishedOk != null) {
+                    val mid = ev.finishedModelId
+                    // N15: Compare against process-wide XingYuCoreHolder.voiceSettingsEditGen (survives Activity recreation!)
+                    if (ev.finishedOk && mid != null && XingYuCoreHolder.voiceSettingsEditGen.get() == ev.preEditGen) {
+                        saveSettingsPatch(onDone = { savedOk ->
+                            if (savedOk && activeTab == 2) renderActiveTab()
+                        }) { root ->
+                            val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
+                            if (ev.finishedIsAiTrack) {
+                                if (!vo.optBoolean("ai_mixed_enabled", false)) {
+                                    vo.put("ai_model_id", mid)
+                                    vo.put("ai_mixed_enabled", true)
+                                }
+                            } else if (!vo.optBoolean("base_enabled", false)) {
+                                vo.put("base_enabled", true)
+                            }
+                        }
+                    } else if (activeTab == 2) {
+                        renderActiveTab()
+                    }
+                }
+            }
+        }
+        myVoiceUiListener = vListener
+        XingYuCoreHolder.setVoiceUiListener(vListener)
+
+        // B03: Explicit cancel button delegating to process-wide XingYuCoreHolder (survives Activity destroy & pre-taskId cancel!)
+        val vCancelBtn = makeActionButton("取消当前语音模型下载", primary = false, danger = true) {
+            if (!XingYuCoreHolder.voiceDownloading) return@makeActionButton
+            val msg = XingYuCoreHolder.cancelVoiceModelDeploy()
+            activeVoiceStatusTv?.text = msg
+        }.apply {
+            visibility = if (XingYuCoreHolder.voiceDownloading) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        activeVoiceCancelBtn = vCancelBtn
+        vCard.addView(vCancelBtn)
+
+        // Track A: Base Ultra-Small Monolingual
+        vCard.addView(makeSwitchRow("轨道 A · 基础单语极速听写（中 95MB / 英 29MB / 日 46MB）", voiceObj.optBoolean("base_enabled", false)) { v ->
+            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+            saveSettingsPatch { root ->
+                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("base_enabled", v)
+            }
+        })
+
+        fun addModelActionRow(m: JSONObject, isAiTrack: Boolean) {
+            val mid = m.optString("id")
+            if (m.optBoolean("desktop_only", false)) return
+            val name = m.optString("name", mid)
+            val badge = m.optString("badge", "")
+            val installed = m.optBoolean("installed", false)
+            val selected = isAiTrack && voiceObj.optString("ai_model_id", "ai_sensevoice") == mid
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(4))
+            }
+            val infoTv = TextView(this).apply {
+                text = "$name ($badge)" + if (selected) " · 当前选中" else ""
+                setTextColor(colorTextPrimary())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(infoTv)
+
+            if (installed) {
+                if (isAiTrack && !selected) {
+                    val useBtn = makeActionButton("启用", primary = true) {
+                        XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+                        // R304: Immediately pause remote API uploads while switching from custom API to local model!
+                        val vRevokeGen = XingYuCoreHolder.markVoiceRemoteRevoked()
+                        saveSettingsPatch(
+                            voiceRemoteRevokeGenAtEnqueue = vRevokeGen,
+                            onDone = { ok ->
+                                if (ok && activeTab == 2) renderActiveTab()
+                            },
+                        ) { root ->
+                            val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
+                            vo.put("ai_model_id", mid)
+                            vo.put("ai_mixed_enabled", true)
+                        }
+                    }.apply { layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)).apply { marginEnd = dp(6) } }
+                    row.addView(useBtn)
+                }
+                val delBtn = makeActionButton("删除", primary = false, danger = true) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
+                        renderActiveTab()
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)) }
+                row.addView(delBtn)
+            } else {
+                val diskBytes = m.optLong("disk_bytes", 0L)
+                if (diskBytes > 0L) {
+                    val cleanBtn = makeActionButton("清缓存", primary = false, danger = true) {
+                        if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                        if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
+                            renderActiveTab()
+                        }
+                    }.apply { layoutParams = LinearLayout.LayoutParams(dp(72), dp(34)).apply { marginEnd = dp(6) } }
+                    row.addView(cleanBtn)
+                }
+                val dlBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "下载中…" else "下载", primary = true) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    val preEditGen = XingYuCoreHolder.voiceSettingsEditGen.get()
+                    if (XingYuCoreHolder.startVoiceModelDeploy(h, mid, name, isAiTrack, preEditGen)) {
+                        renderActiveTab()
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(80), dp(34)) }
+                row.addView(dlBtn)
+            }
+            vCard.addView(row)
+        }
+
+        for (i in 0 until modelsArr.length()) {
+            val m = modelsArr.optJSONObject(i) ?: continue
+            if (m.optString("track") == "base") addModelActionRow(m, isAiTrack = false)
+        }
+
+        // Track B: AI Mixed + 22 Dialects + Mainland/Taiwan Adaptive + LAN Relay
+        vCard.addView(makeSwitchRow("轨道 B · AI 多语混输 + 22 种方言 + 两岸自适应（独立启用）", voiceObj.optBoolean("ai_mixed_enabled", false)) { v ->
+            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+            // R304: Immediately block remote voice uploads when disabling Track B until disk commit + IME reload confirm!
+            val vRevokeGen = if (!v) XingYuCoreHolder.markVoiceRemoteRevoked() else XingYuCoreHolder.currentVoiceRemoteRevokeGen()
+            saveSettingsPatch(voiceRemoteRevokeGenAtEnqueue = vRevokeGen) { root ->
+                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("ai_mixed_enabled", v)
+            }
+        })
+
+        val curVar = voiceObj.optString("mandarin_variant", "auto")
+        val varRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        listOf("auto" to "两岸自动", "zh_cn" to "大陆简体", "zh_tw" to "台湾正体").forEachIndexed { idx, (code, label) ->
+            if (idx > 0) varRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            varRow.addView(makeActionButton(label, primary = curVar == code) {
+                XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+                // R306: Never mutate process-level variant override before disk save succeeds!
+                saveSettingsPatch(onDone = { ok ->
+                    if (ok && activeTab == 2) renderActiveTab()
+                }) { root ->
+                    (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("mandarin_variant", code)
+                }
+            })
+        }
+        vCard.addView(varRow)
+
+        for (i in 0 until modelsArr.length()) {
+            val m = modelsArr.optJSONObject(i) ?: continue
+            if (m.optString("track") == "ai") addModelActionRow(m, isAiTrack = true)
+        }
+
+        // 0 MB LAN Relay / Custom API (connect directly to PC/Mac Qwen3-ASR 1.7B!)
+        val isCustom = voiceObj.optString("ai_model_id", "ai_sensevoice") == "ai_custom_api"
+        vCard.addView(makeSubtitle("0 MB · 局域网直连自家电脑 1.7B 旗舰引擎或自定义私有 ASR API："))
+        var savedVoiceOrigin = extractEndpointOrigin(voiceObj.optString("custom_api_url", ""))
+        var savedVoiceToken = voiceObj.optString("custom_api_token", "")
+        var draftVoiceTokenBoundOrigin = extractBindableOrigin(voiceObj.optString("custom_api_url", ""))
+        var lastNormVoiceToken = savedVoiceToken.trim()
+        val lanUrlInput = makeFieldInput(
+            "电脑中继地址（如 http://192.168.1.50:18793/v1/audio/transcriptions）",
+            voiceObj.optString("custom_api_url", ""),
+        )
+        val lanTokInput = makeFieldInput(
+            "中继鉴权令牌（Bearer Token）",
+            savedVoiceToken,
+            password = true,
+        )
+        lanTokInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                val norm = s?.toString()?.trim().orEmpty()
+                if (norm.isNotEmpty() && norm != lastNormVoiceToken) {
+                    lastNormVoiceToken = norm
+                    draftVoiceTokenBoundOrigin = extractBindableOrigin(lanUrlInput.text.toString().trim())
+                } else if (norm.isEmpty()) {
+                    lastNormVoiceToken = ""
+                }
+            }
+        })
+        vCard.addView(lanUrlInput)
+        vCard.addView(lanTokInput)
+        val lanBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        lanBtnRow.addView(makeActionButton(if (isCustom) "✅ 保存并保持局域网/API 模式" else "启用局域网直连 / 自定义 API", primary = true) {
+            val u = lanUrlInput.text.toString().trim()
+            val rawTok = lanTokInput.text.toString().trim()
+            if (u.isEmpty()) {
+                toast("请先填写局域网电脑语音中继或自定义 API 地址")
+                return@makeActionButton
+            }
+            val normalizeTok: (String) -> String = { raw ->
+                val t = raw.trim()
+                if (t.length > 7 && t.startsWith("bearer ", ignoreCase = true)) t.substring(7).trim() else t
+            }
+            val newOrigin = extractEndpointOrigin(u)
+            val normRaw = normalizeTok(rawTok)
+            val normSaved = normalizeTok(savedVoiceToken)
+            // A16 + N18: Clear cross-origin stale token AND persist normalized token without duplicate "Bearer "!
+            val originChanged = newOrigin != savedVoiceOrigin
+            val draftMismatch = normRaw.isNotEmpty() &&
+                draftVoiceTokenBoundOrigin.isNotEmpty() &&
+                newOrigin != draftVoiceTokenBoundOrigin
+            val mustClear = draftMismatch || (originChanged && normSaved.isNotEmpty() && normRaw == normSaved)
+            val effectiveTok = if (mustClear) "" else normRaw
+            if (mustClear) {
+                lanTokInput.setText("")
+                savedVoiceToken = ""
+                lastNormVoiceToken = ""
+                draftVoiceTokenBoundOrigin = newOrigin
+            } else {
+                savedVoiceToken = effectiveTok
+                lastNormVoiceToken = effectiveTok
+                draftVoiceTokenBoundOrigin = extractBindableOrigin(u)
+            }
+            savedVoiceOrigin = newOrigin
+            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+            // R304 + N04: Pause remote uploads while ANY custom API URL change (origin or path!) is committing!
+            val vRevokeGen = XingYuCoreHolder.markVoiceRemoteRevoked()
+            // N05: Re-render Voice card from authoritative saved settings so selected badge & Track B switch stay 100% accurate!
+            saveSettingsPatch(
+                toastMsg = if (mustClear) {
+                    "⚠️ 检测到语音 API 来源已变更，已自动清空旧 Token；请填写新节点 Token 后再保存"
+                } else {
+                    "✅ 已切换为局域网直连 / 自定义语音 API 模式"
+                },
+                voiceRemoteRevokeGenAtEnqueue = vRevokeGen,
+                onDone = { ok ->
+                    if (ok && activeTab == 2) renderActiveTab()
+                },
+            ) { root ->
+                val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
+                vo.put("ai_model_id", "ai_custom_api")
+                vo.put("ai_mixed_enabled", true)
+                vo.put("custom_api_url", u)
+                vo.put("custom_api_token", effectiveTok)
+            }
+        })
+        vCard.addView(lanBtnRow)
+        contentContainer.addView(vCard)
     }
 
     private fun currentAppVersion(): String = cachedAppVersion
@@ -3071,8 +3414,20 @@ class MainActivity : AppCompatActivity() {
         return AndroidUpdateInfo(currentVer, latestVer, true, expectedApk, apkUrl, apkSize, expectedSha)
     }
 
-    private fun downloadVerifiedApk(info: AndroidUpdateInfo): File = synchronized(updateDownloadLock) {
-        val maxApkBytes = 100L * 1024L * 1024L
+    private fun formatUpdateMb(bytes: Long): String =
+        String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+
+    private fun formatUpdateSpeed(bps: Long): String = when {
+        bps >= 1024L * 1024L -> String.format("%.1f MB/s", bps / (1024.0 * 1024.0))
+        bps >= 1024L -> String.format("%.0f KB/s", bps / 1024.0)
+        else -> "$bps B/s"
+    }
+
+    private fun downloadVerifiedApk(
+        info: AndroidUpdateInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, speedBps: Long, stage: String) -> Unit = { _, _, _, _ -> },
+    ): File = synchronized(updateDownloadLock) {
+        val maxApkBytes = 160L * 1024L * 1024L
         validateReleaseDownloadUrl(info.apkUrl)
         require(info.apkName == "XingYuIME-${info.latestVersion}-Android-arm64.apk") { "APK 文件名校验失败" }
         require(info.expectedSha256.length == 64) { "缺少有效的 SHA-256 校验值" }
@@ -3082,6 +3437,8 @@ class MainActivity : AppCompatActivity() {
         if (finalFile.isFile) {
             val existingHash = runCatching { sha256File(finalFile, maxApkBytes) }.getOrNull()
             if (existingHash == info.expectedSha256) {
+                val sz = finalFile.length()
+                onProgress(sz, sz, 0L, "cached")
                 return@synchronized finalFile
             }
             finalFile.delete()
@@ -3093,9 +3450,20 @@ class MainActivity : AppCompatActivity() {
             val code = conn.responseCode
             require(code in 200..299) { "下载 APK 返回 HTTP $code" }
             val cl = conn.contentLengthLong
-            if (cl > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (100 MB)")
+            if (cl > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (160 MB)")
+            val totalBytes = when {
+                cl > 0L -> cl
+                info.apkSize > 0L -> info.apkSize
+                else -> 0L
+            }
             val md = MessageDigest.getInstance("SHA-256")
             var written = 0L
+            val startNs = System.nanoTime()
+            var winNs = startNs
+            var winBytes = 0L
+            var speedBps = 0L
+            var lastEmitNs = 0L
+            onProgress(0L, totalBytes, 0L, "downloading")
             conn.inputStream.use { ins ->
                 FileOutputStream(partFile).use { fos ->
                     val buf = ByteArray(64 * 1024)
@@ -3103,13 +3471,34 @@ class MainActivity : AppCompatActivity() {
                         val n = ins.read(buf)
                         if (n <= 0) break
                         written += n
-                        if (written > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (100 MB)")
+                        if (written > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (160 MB)")
                         md.update(buf, 0, n)
                         fos.write(buf, 0, n)
+
+                        val nowNs = System.nanoTime()
+                        val winSec = (nowNs - winNs) / 1_000_000_000.0
+                        if (winSec >= 0.25) {
+                            val inst = ((written - winBytes).coerceAtLeast(0L) / winSec).toLong()
+                            speedBps = if (speedBps > 0L) (speedBps * 0.6 + inst * 0.4).toLong() else inst
+                            winNs = nowNs
+                            winBytes = written
+                        } else if (speedBps == 0L) {
+                            val totSec = (nowNs - startNs) / 1_000_000_000.0
+                            if (totSec >= 0.05) {
+                                speedBps = (written / totSec).toLong()
+                            }
+                        }
+                        if (lastEmitNs == 0L || nowNs - lastEmitNs >= 120_000_000L) {
+                            lastEmitNs = nowNs
+                            val effTotal = if (totalBytes >= written) totalBytes else 0L
+                            onProgress(written, effTotal, speedBps, "downloading")
+                        }
                     }
                     fos.fd.sync()
                 }
             }
+            val finalTotal = if (totalBytes > 0L) totalBytes else written
+            onProgress(written, finalTotal, 0L, "verifying")
             val actual = md.digest().joinToString("") { "%02x".format(it) }
             if (actual != info.expectedSha256) {
                 partFile.delete()
@@ -3200,7 +3589,39 @@ class MainActivity : AppCompatActivity() {
         }
         updateCard.addView(makeSubtitle(summary))
         if (updateStatusMessage.isNotEmpty()) {
-            updateCard.addView(makeSubtitle(updateStatusMessage))
+            val statusTv = makeSubtitle(updateStatusMessage)
+            activeUpdateStatusTv = statusTv
+            updateCard.addView(statusTv)
+        }
+        if (updateBusy && updateProgressPct != -1) {
+            val progBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, dp(2))
+            }
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                isIndeterminate = (updateProgressPct == -2)
+                if (!isIndeterminate) {
+                    progress = updateProgressPct.coerceIn(0, 100)
+                }
+                progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(8),
+                )
+            }
+            val detailTv = TextView(this).apply {
+                text = updateProgressDetail
+                setTextColor(colorTextSecondary())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(4), 0, 0)
+            }
+            activeUpdateProgressBar = bar
+            activeUpdateProgressTv = detailTv
+            progBox.addView(bar)
+            progBox.addView(detailTv)
+            updateCard.addView(progBox)
         }
 
         val btnRow = LinearLayout(this).apply {
@@ -3237,12 +3658,62 @@ class MainActivity : AppCompatActivity() {
             btnRow.addView(makeActionButton(if (updateBusy) "校验下载中..." else "校验并更新 v${info.latestVersion}", primary = true) {
                 if (updateBusy) return@makeActionButton
                 updateBusy = true
+                updateProgressPct = if (info.apkSize > 0L) 0 else -2
+                updateProgressDetail = "0% · 正在连接 GitHub Releases…"
                 updateStatusMessage = "正在下载 v${info.latestVersion} 并执行流式 SHA-256 校验..."
                 if (activeTab == 3) renderActiveTab()
                 updateExecutor.execute {
-                    val result = runCatching { downloadVerifiedApk(info) }
+                    val result = runCatching {
+                        downloadVerifiedApk(info) { downloaded, total, speedBps, stage ->
+                            val pct: Int
+                            val detail: String
+                            val status: String
+                            when (stage) {
+                                "cached" -> {
+                                    pct = 100
+                                    detail = "100% · 命中已校验本地缓存"
+                                    status = "命中本地已校验缓存，准备调起安装器…"
+                                }
+                                "verifying" -> {
+                                    pct = 100
+                                    detail = "100% · 正在核验 SHA-256 哈希…"
+                                    status = "下载完成，正在核验 SHA-256 哈希…"
+                                }
+                                else -> {
+                                    val speedPart = if (speedBps > 0L) " · ${formatUpdateSpeed(speedBps)}" else ""
+                                    if (total > 0L) {
+                                        pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                                        detail = "$pct% · ${formatUpdateMb(downloaded)} / ${formatUpdateMb(total)}$speedPart"
+                                        status = "正在下载 v${info.latestVersion}… $pct%"
+                                    } else {
+                                        pct = -2
+                                        detail = "${formatUpdateMb(downloaded)}$speedPart"
+                                        status = "正在下载 v${info.latestVersion}…"
+                                    }
+                                }
+                            }
+                            updateProgressPct = pct
+                            updateProgressDetail = detail
+                            updateStatusMessage = status
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                activeUpdateStatusTv?.text = status
+                                activeUpdateProgressTv?.text = detail
+                                activeUpdateProgressBar?.let { bar ->
+                                    if (pct == -2) {
+                                        bar.isIndeterminate = true
+                                    } else {
+                                        bar.isIndeterminate = false
+                                        bar.progress = pct.coerceIn(0, 100)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     runOnUiThread {
                         updateBusy = false
+                        updateProgressPct = -1
+                        updateProgressDetail = ""
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         result.onSuccess { apkFile ->
                             updateStatusMessage = "✅ SHA-256 校验通过，正在调起系统安装器..."

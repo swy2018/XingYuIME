@@ -1478,4 +1478,86 @@ public final class XingYuEngine {
         }
         return decodeJsonDict(ptr)
     }
+
+    // MARK: - Dual-Track Offline Voice-to-Text FFI
+
+    public func voiceStatus() -> [String: Any] {
+        guard let h = handle else { return [:] }
+        return decodeJsonDict(xingyu_voice_status_json(h))
+    }
+
+    public func voiceDeployModel(modelId: String, downloadSource: String = "auto", gpuMode: String = "auto") -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = modelId.withCString { mPtr in
+            downloadSource.withCString { sPtr in
+                gpuMode.withCString { gPtr in
+                    xingyu_voice_deploy_model_json(h, mPtr, sPtr, gPtr)
+                }
+            }
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func voiceCancelDownload(taskId: UInt64 = 0) {
+        _ = xingyu_voice_cancel_download(taskId)
+    }
+
+    public func voiceDeleteModel(_ modelId: String) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = modelId.withCString { cstr in
+            xingyu_voice_delete_model_json(h, cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func voiceUninstallRuntime() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_voice_uninstall_runtime_json(h))
+    }
+
+    public func voiceStopServer() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_voice_stop_server_json(h))
+    }
+
+    public func voiceStartCapture(track: String, activeLangHint: String = "", isTraditional: Int32 = -1) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = track.withCString { tPtr in
+            activeLangHint.withCString { lPtr in
+                xingyu_voice_start_capture_json(h, tPtr, lPtr, isTraditional)
+            }
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func voiceStopAndTranscribe(captureId: UInt64 = 0) -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        return decodeJsonDict(xingyu_voice_stop_and_transcribe_capture_json(h, captureId))
+    }
+
+    public func voiceCancelCapture(captureId: UInt64 = 0) {
+        guard let h = handle else { return }
+        _ = xingyu_voice_cancel_capture_for_handle(h, captureId)
+    }
+
+    public func voicePollHud() -> [String: Any] {
+        decodeJsonDict(xingyu_voice_poll_hud_json())
+    }
+
+    public func voiceSetVariantOverride(_ variant: String) -> [String: Any] {
+        let ptr = variant.withCString { cstr in
+            xingyu_voice_set_variant_override_json(cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func voiceStartLanRelay() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_voice_start_lan_relay_json(h))
+    }
+
+    public func voiceStopLanRelay() -> [String: Any] {
+        guard let h = handle else { return ["ok": false] }
+        return decodeJsonDict(xingyu_voice_stop_lan_relay_json(h))
+    }
 }

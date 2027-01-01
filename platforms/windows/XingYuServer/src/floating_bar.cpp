@@ -215,6 +215,9 @@ void FloatingBarWindow::ComputeLayout(int& out_w, int& out_h) {
     if (cfg_.show_ai_badge_btn) {
         add_btn("ai", status_.ai_loading ? L"✦…" : L"✦AI", 40.0f, status_.ai_loading);
     }
+    if (cfg_.show_voice_btn) {
+        add_btn("voice", status_.voice_listening ? L"●停" : L"语", 28.0f, status_.voice_listening);
+    }
     if (cfg_.show_symbol_btn) {
         add_btn("accent", L"éΩ", 30.0f, false);
     }

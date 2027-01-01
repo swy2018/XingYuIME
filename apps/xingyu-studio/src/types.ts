@@ -158,6 +158,110 @@ export interface AiSettings {
   send_context?: boolean;
 }
 
+export interface VoiceSettings {
+  base_enabled: boolean;
+  ai_mixed_enabled: boolean;
+  ai_model_id: string;
+  mandarin_variant: string;
+  trigger_mode: string;
+  base_hotkey: string;
+  ai_hotkey: string;
+  llm_polish: boolean;
+  idle_unload_mins: number;
+  download_source: string;
+  gpu_mode: string;
+  custom_api_url: string;
+  custom_api_token: string;
+  custom_api_model: string;
+  lan_relay_enabled: boolean;
+  lan_relay_port: number;
+  lan_relay_token: string;
+}
+
+export interface VoiceModelView {
+  id: string;
+  track: "base" | "ai" | string;
+  lang_scope: string;
+  engine: string;
+  desktop_only: boolean;
+  name: string;
+  badge: string;
+  summary: string;
+  license: string;
+  hardware_req: string;
+  ram_vram_req: string;
+  expected_latency: string;
+  total_size_bytes: number;
+  installed: boolean;
+  disk_bytes: number;
+  active: boolean;
+}
+
+export interface VoiceTaskProgress {
+  task_id: number;
+  phase: string;
+  busy: boolean;
+  target_model_id: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  percent: number;
+}
+
+export interface VoiceStatus {
+  voice_dir: string;
+  sherpa_runtime_installed: boolean;
+  sherpa_runtime_version: string;
+  sherpa_runtime_bytes: number;
+  llama_runtime_installed: boolean;
+  llama_asr_running: boolean;
+  llama_asr_port: number;
+  llama_asr_model_id: string;
+  llama_asr_backend: string;
+  lan_relay_running: boolean;
+  lan_relay_port: number;
+  lan_relay_urls: string[];
+  total_disk_bytes: number;
+  models: VoiceModelView[];
+  task: VoiceTaskProgress;
+  accent_memory: string;
+}
+
+export interface VoiceHudSnapshot {
+  state: "idle" | "listening" | "limit_reached" | "processing" | "done" | "error" | string;
+  track: "base" | "ai" | string;
+  capture_id?: number;
+  is_remote?: boolean;
+  lang_badge: string;
+  variant_badge: string;
+  level: number;
+  bars: number[];
+  duration_ms: number;
+  preview_text: string;
+  error: string;
+  updated_at_ms: number;
+}
+
+export interface VoiceTranscribeResult {
+  ok: boolean;
+  text: string;
+  raw_text: string;
+  track: string;
+  model_id: string;
+  detected_lang: string;
+  detected_variant: string;
+  dialect_label: string;
+  latency_ms: number;
+  error: string;
+}
+
+export interface VoiceActionResponse {
+  freed_bytes: number;
+  stopped: boolean;
+  status: VoiceStatus;
+}
+
 export interface HotkeySettings {
   cn_en_switch: string;
   shift_commit_ascii: boolean;
@@ -269,6 +373,7 @@ export interface XingYuSettings {
   input: InputSettings;
   appearance: AppearanceSettings;
   ai: AiSettings;
+  voice?: VoiceSettings;
   hotkeys: HotkeySettings;
   dict: DictSettings;
   app_compat: AppCompatSettings;
@@ -475,6 +580,16 @@ export interface AppUpdateInfo {
   release_notes: string;
 }
 
+export interface AppUpdateProgress {
+  stage: "downloading" | "verifying" | "launching" | "done" | "error" | string;
+  version: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  percent: number;
+  message: string;
+}
+
 export interface BootstrapState {
   settings: XingYuSettings;
   prefs: PrefRecord[];
@@ -511,5 +626,6 @@ export type NavSection =
   | "dict"
   | "advanced"
   | "ai"
+  | "voice"
   | "account"
   | "ecosystem";

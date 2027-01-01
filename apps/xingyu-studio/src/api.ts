@@ -13,6 +13,10 @@ import type {
   PrefRecord,
   SaveOutcome,
   SelfEvolutionStats,
+  VoiceActionResponse,
+  VoiceHudSnapshot,
+  VoiceStatus,
+  VoiceTranscribeResult,
   XingYuSettings,
 } from "./types";
 
@@ -59,6 +63,49 @@ export const api = {
     invoke<LocalAiActionResponse>("local_ai_uninstall_runtime"),
   localAiQuickTest: (sampleInput?: string) =>
     invoke<LocalAiQuickTestResult>("local_ai_quick_test", { sampleInput: sampleInput ?? null }),
+  voiceStatus: () => invoke<VoiceStatus>("voice_status"),
+  voiceDeployModel: (modelId: string, downloadSource: string, gpuMode: string) =>
+    invoke<VoiceStatus>("voice_deploy_model", { modelId, downloadSource, gpuMode }),
+  voiceCancelDownload: (taskId: number) =>
+    invoke<boolean>("voice_cancel_download", { taskId }),
+  voiceDeleteModel: (modelId: string) =>
+    invoke<VoiceActionResponse>("voice_delete_model", { modelId }),
+  voiceUninstallRuntime: () => invoke<VoiceActionResponse>("voice_uninstall_runtime"),
+  voiceStopServer: () => invoke<VoiceActionResponse>("voice_stop_server"),
+  voiceStartCapture: (
+    track: "base" | "ai",
+    activeLangHint: string,
+    isTraditional: boolean,
+    opts?: {
+      expectedModelId?: string;
+      expectedApiOrigin?: string;
+      expectedApiUrl?: string;
+      ownerEpoch?: number;
+    }
+  ) =>
+    invoke<VoiceHudSnapshot>("voice_start_capture", {
+      track,
+      activeLangHint,
+      isTraditional,
+      expectedModelId: opts?.expectedModelId ?? null,
+      expectedApiOrigin: opts?.expectedApiOrigin ?? null,
+      expectedApiUrl: opts?.expectedApiUrl ?? null,
+      ownerEpoch: opts?.ownerEpoch ?? null,
+    }),
+  voiceStopAndTranscribe: (expectedCaptureId?: number) =>
+    invoke<VoiceTranscribeResult>("voice_stop_and_transcribe", {
+      expectedCaptureId: expectedCaptureId ?? null,
+    }),
+  voiceCancelCapture: (expectedCaptureId?: number, advanceEpoch?: number) =>
+    invoke<boolean>("voice_cancel_capture", {
+      expectedCaptureId: expectedCaptureId ?? null,
+      advanceEpoch: advanceEpoch ?? null,
+    }),
+  voicePollHud: () => invoke<VoiceHudSnapshot>("voice_poll_hud"),
+  voiceSetVariantOverride: (variant: string) =>
+    invoke<string>("voice_set_variant_override", { variant }),
+  voiceStartLanRelay: () => invoke<VoiceStatus>("voice_start_lan_relay"),
+  voiceStopLanRelay: () => invoke<VoiceStatus>("voice_stop_lan_relay"),
   launchDirect2dDemo: () => invoke<string>("launch_direct2d_demo"),
   listExtraDicts: () => invoke<ExtraDictStatus[]>("list_extra_dicts"),
   installExtraDict: (dictId: string) =>

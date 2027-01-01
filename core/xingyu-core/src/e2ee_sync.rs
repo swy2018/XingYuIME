@@ -279,6 +279,7 @@ pub fn merge_three_way_all_settings_sections(
     )?;
     out.sync = merge_three_way_local_section(&base.sync, &disk.sync, &caller.sync, "同步")?;
     out.ai = merge_three_way_local_section(&base.ai, &disk.ai, &caller.ai, "AI")?;
+    out.voice = merge_three_way_local_section(&base.voice, &disk.voice, &caller.voice, "语音")?;
     Ok(out)
 }
 
@@ -388,6 +389,7 @@ pub struct E2eeSyncReport {
 pub fn scrub_settings_for_sync(settings: &XingYuSettings) -> XingYuSettings {
     let mut s = settings.clone();
     s.ai = crate::settings::AiSettings::default();
+    s.voice = crate::settings::VoiceSettings::default();
     s.sync = crate::settings::SyncSettings::default();
     s.app_compat.non_inline_apps.clear();
     s.app_compat.english_default_apps.clear();

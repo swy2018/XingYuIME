@@ -86,6 +86,28 @@ object XingYuNative {
     @JvmStatic external fun testE2eeWebdavChecked(handle: Long, expectedManualRev: Long): String
     @JvmStatic external fun bumpE2eeAuthRev(): Long
     @JvmStatic external fun currentE2eeAuthRev(): Long
+    @JvmStatic external fun voiceStatusJson(handle: Long): String
+    @JvmStatic external fun voiceDeployModelJson(handle: Long, modelId: String, downloadSource: String): String
+    @JvmStatic external fun voiceCancelDownload(taskId: Long): Int
+    @JvmStatic external fun voiceDeleteModelJson(handle: Long, modelId: String): String
+    @JvmStatic external fun voiceSetVariantOverrideJson(variant: String): String
+    @JvmStatic external fun voiceTranscribePcm16Json(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int,
+        track: String,
+        activeLangHint: String,
+        isTraditional: Boolean,
+    ): String
+    @JvmStatic external fun voiceFinalizeTranscriptJson(
+        handle: Long,
+        rawText: String,
+        apiLang: String,
+        pcm16: ShortArray,
+        track: String,
+        activeLangHint: String,
+        isTraditional: Boolean,
+    ): String
 }
 
 data class CandidateItem(
@@ -258,6 +280,287 @@ object XingYuCoreHolder {
         }
     }
 
+    // R304: Mirror fail-closed revocation guard for remote Voice ASR (ai_custom_api / LAN relay) so disabling
+    // Track B, switching to a local model, or changing API URL IMMEDIATELY blocks remote uploads while save queues!
+    private val voiceRemoteRevokeLock = Any()
+    @Volatile
+    private var voiceRemoteRevokeGen: Long = 0L
+    @Volatile
+    var voiceRemoteRevokedPending: Boolean = false
+
+    fun currentVoiceRemoteRevokeGen(): Long = synchronized(voiceRemoteRevokeLock) { voiceRemoteRevokeGen }
+
+    fun markVoiceRemoteRevoked(): Long = synchronized(voiceRemoteRevokeLock) {
+        voiceRemoteRevokedPending = true
+        voiceRemoteRevokeGen += 1L
+        voiceRemoteRevokeGen
+    }
+
+    fun clearVoiceRemoteRevokedIfGenMatches(expectedGen: Long) = synchronized(voiceRemoteRevokeLock) {
+        if (voiceRemoteRevokeGen == expectedGen) {
+            voiceRemoteRevokedPending = false
+        }
+    }
+
+    // B03 + N15: Process-wide Voice Model deploy, cancellation & settings edit generation coordinator
+    // (outlives MainActivity destruction so both Cancel and edit-conflict guards survive rotation/recreate!)
+    private val voiceDeployLock = Any()
+    val voiceSettingsEditGen = java.util.concurrent.atomic.AtomicLong(0L)
+    val voiceModelExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val voiceMainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile var voiceModelBusy: Boolean = false
+    @Volatile var voiceDownloading: Boolean = false
+    @Volatile var voiceOpMessage: String = ""
+    @Volatile var voiceLastPct: Int = 0
+    @Volatile var voiceLastIndeterminate: Boolean = true
+    @Volatile private var activeVoiceDeployGen: Long = 0L
+    @Volatile private var activeVoiceTaskId: Long = 0L
+    @Volatile private var pendingVoiceCancelGen: Long = 0L
+    @Volatile private var activeVoiceUiListener: ((VoiceDeployUiEvent) -> Unit)? = null
+
+    data class VoiceDeployUiEvent(
+        val busy: Boolean,
+        val downloading: Boolean,
+        val message: String,
+        val pct: Int,
+        val indeterminate: Boolean,
+        val finishedOk: Boolean? = null,
+        val finishedModelId: String? = null,
+        val finishedModelName: String? = null,
+        val finishedIsAiTrack: Boolean = false,
+        val preEditGen: Long = 0L,
+    )
+
+    fun setVoiceUiListener(listener: ((VoiceDeployUiEvent) -> Unit)?) {
+        synchronized(voiceDeployLock) {
+            activeVoiceUiListener = listener
+        }
+    }
+
+    fun clearVoiceUiListener(listener: ((VoiceDeployUiEvent) -> Unit)?) {
+        if (listener == null) return
+        synchronized(voiceDeployLock) {
+            if (activeVoiceUiListener === listener) {
+                activeVoiceUiListener = null
+            }
+        }
+    }
+
+    private fun emitVoiceUi(ev: VoiceDeployUiEvent) {
+        val cb = synchronized(voiceDeployLock) { activeVoiceUiListener }
+        voiceMainHandler.post { cb?.invoke(ev) }
+    }
+
+    private val voicePollerRunnable = object : Runnable {
+        override fun run() {
+            val (dl, myGen, wantCancel) = synchronized(voiceDeployLock) {
+                Triple(voiceDownloading, activeVoiceDeployGen, pendingVoiceCancelGen == activeVoiceDeployGen && activeVoiceDeployGen > 0L)
+            }
+            if (!dl) return
+            val h = existingHandle()
+            if (h != 0L && nativeAvailable) {
+                val st = runCatching { JSONObject(XingYuNative.voiceStatusJson(h)) }.getOrNull()
+                val task = st?.optJSONObject("task")
+                if (task != null && task.optBoolean("busy", false)) {
+                    val tid = task.optLong("task_id", 0L)
+                    if (tid > 0L) {
+                        var shouldCancelNow = false
+                        synchronized(voiceDeployLock) {
+                            if (activeVoiceDeployGen == myGen) {
+                                activeVoiceTaskId = tid
+                                if (pendingVoiceCancelGen == myGen) {
+                                    pendingVoiceCancelGen = 0L
+                                    shouldCancelNow = true
+                                }
+                            }
+                        }
+                        if (shouldCancelNow) {
+                            runCatching { XingYuNative.voiceCancelDownload(tid) }
+                        }
+                    }
+                    val pct = task.optDouble("percent", 0.0).toInt().coerceIn(0, 100)
+                    val dlBytes = task.optLong("downloaded_bytes", 0L)
+                    val totBytes = task.optLong("total_bytes", 0L)
+                    val spd = task.optLong("speed_bps", 0L)
+                    val msg = task.optString("message", "正在下载语音模型…")
+                    val detail = if (totBytes > 0L) {
+                        val dlMb = dlBytes / 1048576.0
+                        val totMb = totBytes / 1048576.0
+                        val spdStr = if (spd > 0L) String.format(" · %.1f MB/s", spd / 1048576.0) else ""
+                        String.format("%s · %d%% (%.1f / %.1f MB%s)", msg, pct, dlMb, totMb, spdStr)
+                    } else {
+                        msg
+                    }
+                    voiceOpMessage = detail
+                    voiceLastPct = pct
+                    voiceLastIndeterminate = (totBytes <= 0L)
+                    emitVoiceUi(
+                        VoiceDeployUiEvent(
+                            busy = true,
+                            downloading = true,
+                            message = detail,
+                            pct = pct,
+                            indeterminate = voiceLastIndeterminate,
+                        )
+                    )
+                }
+            }
+            if (voiceDownloading) {
+                voiceMainHandler.postDelayed(this, if (wantCancel) 80L else 280L)
+            }
+        }
+    }
+
+    fun startVoiceModelDeploy(
+        handle: Long,
+        modelId: String,
+        modelName: String,
+        isAiTrack: Boolean,
+        preEditGen: Long,
+    ): Boolean {
+        val myGen = synchronized(voiceDeployLock) {
+            if (voiceModelBusy || handle == 0L) return false
+            voiceModelBusy = true
+            voiceDownloading = true
+            activeVoiceDeployGen += 1L
+            activeVoiceTaskId = 0L
+            pendingVoiceCancelGen = 0L
+            voiceOpMessage = "正在下载并执行 SHA-256 校验：$modelName（请保持网络畅通）…"
+            voiceLastPct = 0
+            voiceLastIndeterminate = true
+            activeVoiceDeployGen
+        }
+        emitVoiceUi(
+            VoiceDeployUiEvent(
+                busy = true,
+                downloading = true,
+                message = voiceOpMessage,
+                pct = 0,
+                indeterminate = true,
+            )
+        )
+        voiceMainHandler.removeCallbacks(voicePollerRunnable)
+        voiceMainHandler.postDelayed(voicePollerRunnable, 120L)
+        voiceModelExecutor.execute {
+            val res = runCatching { JSONObject(XingYuNative.voiceDeployModelJson(handle, modelId, "auto")) }.getOrNull()
+            val ok = res?.optBoolean("ok", false) == true
+            val errStr = res?.optString("error", "网络或校验异常") ?: "网络或校验异常"
+            val finalMsg = if (ok) {
+                "✅ $modelName 已校验安装完成！"
+            } else if (errStr.contains("已取消")) {
+                "已取消下载并清理临时文件"
+            } else {
+                "❌ 下载失败：$errStr"
+            }
+            synchronized(voiceDeployLock) {
+                if (activeVoiceDeployGen == myGen) {
+                    voiceModelBusy = false
+                    voiceDownloading = false
+                    activeVoiceTaskId = 0L
+                    pendingVoiceCancelGen = 0L
+                }
+                voiceOpMessage = finalMsg
+                voiceLastPct = if (ok) 100 else 0
+                voiceLastIndeterminate = false
+            }
+            voiceMainHandler.removeCallbacks(voicePollerRunnable)
+            emitVoiceUi(
+                VoiceDeployUiEvent(
+                    busy = false,
+                    downloading = false,
+                    message = finalMsg,
+                    pct = if (ok) 100 else 0,
+                    indeterminate = false,
+                    finishedOk = ok,
+                    finishedModelId = modelId,
+                    finishedModelName = modelName,
+                    finishedIsAiTrack = isAiTrack,
+                    preEditGen = preEditGen,
+                )
+            )
+        }
+        return true
+    }
+
+    fun cancelVoiceModelDeploy(): String {
+        val (dl, tid, myGen) = synchronized(voiceDeployLock) {
+            if (!voiceDownloading) return "当前没有进行中的下载任务"
+            val curGen = activeVoiceDeployGen
+            val curTid = activeVoiceTaskId
+            if (curTid <= 0L) {
+                pendingVoiceCancelGen = curGen
+            }
+            Triple(true, curTid, curGen)
+        }
+        if (!dl) return "当前没有进行中的下载任务"
+        val msg = if (tid > 0L) {
+            val cancelled = runCatching { XingYuNative.voiceCancelDownload(tid) == 1 }.getOrDefault(false)
+            if (cancelled) "正在取消下载并清理临时文件…" else "当前任务已接近完成，正在收尾…"
+        } else {
+            // Wake process-wide poller immediately so even if Activity closes now, non-zero task_id is cancelled ASAP!
+            voiceMainHandler.removeCallbacks(voicePollerRunnable)
+            voiceMainHandler.post(voicePollerRunnable)
+            "已记录取消请求，正在中止并清理临时文件…"
+        }
+        synchronized(voiceDeployLock) {
+            if (activeVoiceDeployGen == myGen) {
+                voiceOpMessage = msg
+            }
+        }
+        emitVoiceUi(
+            VoiceDeployUiEvent(
+                busy = true,
+                downloading = true,
+                message = msg,
+                pct = voiceLastPct,
+                indeterminate = voiceLastIndeterminate,
+            )
+        )
+        return msg
+    }
+
+    fun startVoiceModelDelete(handle: Long, modelId: String, modelName: String): Boolean {
+        synchronized(voiceDeployLock) {
+            if (voiceModelBusy || handle == 0L) return false
+            voiceModelBusy = true
+            voiceDownloading = false
+            voiceOpMessage = "正在删除 $modelName…"
+            voiceLastIndeterminate = true
+        }
+        emitVoiceUi(
+            VoiceDeployUiEvent(
+                busy = true,
+                downloading = false,
+                message = voiceOpMessage,
+                pct = 0,
+                indeterminate = true,
+            )
+        )
+        voiceModelExecutor.execute {
+            AndroidVoiceEngine.unloadCachedRecognizer()
+            val res = runCatching { JSONObject(XingYuNative.voiceDeleteModelJson(handle, modelId)) }.getOrNull()
+            val ok = res?.optBoolean("ok", false) == true
+            val msg = if (ok) "✅ 已删除 $modelName 并回收磁盘空间" else "❌ 删除失败"
+            synchronized(voiceDeployLock) {
+                voiceModelBusy = false
+                voiceOpMessage = msg
+                voiceLastIndeterminate = false
+            }
+            emitVoiceUi(
+                VoiceDeployUiEvent(
+                    busy = false,
+                    downloading = false,
+                    message = msg,
+                    pct = 0,
+                    indeterminate = false,
+                    finishedOk = ok,
+                )
+            )
+        }
+        return true
+    }
+
     fun hasFailedSyncConsent(): Boolean = synchronized(failedConsentFields) {
         failedConsentFields.any { it.startsWith("sync.") }
     }
@@ -324,6 +627,8 @@ object XingYuCoreHolder {
         }
     }
 
+    fun dataDir(context: Context): File = File(context.applicationContext.filesDir, "xingyu_data")
+
     fun ensureOpen(context: Context): Long {
         val current = handle
         if (current != 0L) return current
@@ -331,7 +636,7 @@ object XingYuCoreHolder {
         synchronized(lock) {
             if (handle == 0L && nativeAvailable) {
                 try {
-                    val dir = File(context.applicationContext.filesDir, "xingyu_data")
+                    val dir = dataDir(context)
                     dir.mkdirs()
                     handle = XingYuNative.open(dir.absolutePath)
                 } catch (t: Throwable) {

@@ -63,15 +63,25 @@ Neither `llama.cpp` binaries nor GGUF model weights are bundled in XingYu IME in
 - **Optional IME Transliteration Models**: `UnimeType/Transliteration-3.0-{0.8B,2B}-GGUF`, `UnimeType/Transliteration-3.4-4B-GGUF`, `UnimeType/Transliteration-3.5-zh-{4B,9B}-GGUF` — https://huggingface.co/UnimeType (**Apache License 2.0**).
 - **Optional General Multilingual Models**: `Qwen/Qwen3-{4B,8B}-GGUF` — https://huggingface.co/Qwen (**Apache License 2.0**).
 
+## 3.2 Optional Dual-Track Offline Voice-to-Text Engine & Speech Models (`core/xingyu-core/src/voice_asr.rs`, `platforms/android/app/src/main/java/com/xingyuime/android/AndroidVoiceEngine.kt`)
+Zero speech model weights are bundled in any XingYu IME installer; all voice models are downloaded on demand with compile-time pinned `SHA-256` verification:
+- **Speech Inference Runtime (`sherpa-onnx` `v2.0.4`)**: `k2-fsa/sherpa-onnx` — https://github.com/k2-fsa/sherpa-onnx (**Apache License 2.0**; statically linked with ONNX Runtime MIT on Android via `sherpa-onnx-static-link-onnxruntime-2.0.4.aar` and downloaded on demand via dynamic C API on Windows/macOS).
+- **Track A · Ultra-Small Monolingual Base Models (On-Demand)**:
+  - `Moonshine v2` (`sherpa-onnx-moonshine-base-zh-quantized-2026-02-27`, `sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27`, `sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27`) — Useful Sensors / `k2-fsa/sherpa-onnx` (**MIT License**).
+- **Track B · AI Multilingual Mixed & 22-Dialect Models (On-Demand)**:
+  - `SenseVoice` (`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`) — FunAudioLLM / `k2-fsa/sherpa-onnx` (**MIT License**).
+  - `Qwen3-ASR` (`sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`, `ggml-org/Qwen3-ASR-0.6B-GGUF`, `ggml-org/Qwen3-ASR-1.7B-GGUF`) — Alibaba Qwen Team / `ggml-org` (**Apache License 2.0**).
+
 ## 4. Platform, Frontend & Font Dependencies
 - **Desktop Studio UI (`apps/xingyu-studio`)**: `Tauri 2` (Apache-2.0 OR MIT), `React` (MIT), `Vite` (MIT), `Lucide Icons` (ISC; Feather-derived icons MIT).
-- **Android Platform (`platforms/android`)**: `AndroidX Core / AppCompat`, `Google Material Components` (Apache-2.0).
+- **Android Platform (`platforms/android`)**: `AndroidX Core / AppCompat`, `Google Material Components` (Apache-2.0), `k2-fsa/sherpa-onnx` `2.0.4` Android AAR (Apache-2.0; ONNX Runtime MIT).
 - **Fonts**: XingYu IME defaults to each operating system's native system font (`Microsoft YaHei UI` on Windows, Apple SF / PingFang on macOS/iOS/iPadOS, Roboto / Noto Sans CJK on Android) and bundles zero proprietary or copyrighted fonts in the repository. On Windows, XingYu Server optionally loads a user-installed `Twemoji.Mozilla.ttf` (Twemoji graphics CC-BY-4.0, font build Apache-2.0) when present locally for color national flag emoji rendering.
 
 ## 5. Direct Rust Workspace Crates (Generated from `Cargo.lock` Resolve Graph)
 
 License breakdown across direct dependencies:
-- **MIT OR Apache-2.0 dual-licensed**: `argon2`, `base64`, `chrono`, `jni`, `rand`, `reqwest`, `serde`, `serde_json`, `thiserror`, `unicode-segmentation`, `uuid`.
+- **MIT OR Apache-2.0 dual-licensed**: `argon2`, `base64`, `bzip2-rs`, `chrono`, `jni`, `rand`, `reqwest`, `serde`, `serde_json`, `tar`, `thiserror`, `unicode-segmentation`, `uuid`.
+- **Apache-2.0 licensed**: `cpal`.
 - **MIT single-licensed**: `axum`, `jsonwebtoken`, `rusqlite`, `tokio`, `tower-http`, `tracing`, `tracing-subscriber`.
 - **ISC licensed**: `libloading`.
 - **Transitive TLS / WebPKI stack (bundled inside binaries)**: `ring` (ISC + Apache-2.0 + MIT), `rustls` (Apache-2.0 OR ISC OR MIT), `rustls-webpki` (ISC), `webpki-roots` (CDLA-Permissive-2.0).
@@ -81,7 +91,9 @@ License breakdown across direct dependencies:
 | `argon2` | `0.5.3` | MIT OR Apache-2.0 |
 | `axum` | `0.8.9` | MIT |
 | `base64` | `0.22.1` | MIT OR Apache-2.0 |
+| `bzip2-rs` | `0.1.2` | MIT OR Apache-2.0 |
 | `chrono` | `0.4.46` | MIT OR Apache-2.0 |
+| `cpal` | `0.15.3` | Apache-2.0 |
 | `jni` | `0.21.1` | MIT/Apache-2.0 |
 | `jsonwebtoken` | `9.3.1` | MIT |
 | `libloading` | `0.8.9` | ISC |
@@ -93,6 +105,7 @@ License breakdown across direct dependencies:
 | `rustls-webpki` | `0.103.17` | ISC |
 | `serde` | `1.0.230` | MIT OR Apache-2.0 |
 | `serde_json` | `1.0.157` | MIT OR Apache-2.0 |
+| `tar` | `0.4.47` | MIT OR Apache-2.0 |
 | `thiserror` | `2.0.24` | MIT OR Apache-2.0 |
 | `tokio` | `1.55.0` | MIT |
 | `tower-http` | `0.6.11` | MIT |

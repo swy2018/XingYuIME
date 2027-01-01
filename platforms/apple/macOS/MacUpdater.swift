@@ -4,6 +4,13 @@ import CryptoKit
 import Darwin
 import Foundation
 
+struct MacDownloadProgress: Sendable {
+    let fraction: Double?
+    let writtenBytes: Int64
+    let totalBytes: Int64
+    let speedBps: Double
+}
+
 struct MacUpdateInfo: Equatable {
     let currentVersion: String
     let latestVersion: String
@@ -47,6 +54,20 @@ final class MacUpdater: ObservableObject {
     var currentVersion: String {
         let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
         return MacUpdateWorker.stripLeadingV(raw)
+    }
+
+    private static func formatMB(_ bytes: Int64) -> String {
+        String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    private static func formatSpeed(_ bps: Double) -> String {
+        if bps >= 1024.0 * 1024.0 {
+            return String(format: "%.1f MB/s", bps / (1024.0 * 1024.0))
+        }
+        if bps >= 1024.0 {
+            return String(format: "%.0f KB/s", bps / 1024.0)
+        }
+        return "\(Int(bps.rounded())) B/s"
     }
 
     func checkForUpdates() {
@@ -104,17 +125,23 @@ final class MacUpdater: ObservableObject {
             do {
                 let outcome = try await MacUpdateWorker.performVerifiedInstall(
                     info: info,
-                    onProgress: { frac in
+                    onProgress: { prog in
                         Task { @MainActor in
                             guard let self = self, self.opGen == myGen else { return }
-                            self.downloadProgress = frac
-                            let pct = Int((frac * 100.0).rounded())
-                            self.statusText = "正在下载 v\(info.latestVersion)… \(pct)%"
+                            self.downloadProgress = prog.fraction
+                            let speedStr = prog.speedBps > 0 ? " · \(Self.formatSpeed(prog.speedBps))" : ""
+                            if let frac = prog.fraction, prog.totalBytes > 0 {
+                                let pct = Int((frac * 100.0).rounded())
+                                self.statusText = "正在下载 v\(info.latestVersion)… \(pct)%（\(Self.formatMB(prog.writtenBytes)) / \(Self.formatMB(prog.totalBytes))\(speedStr)）"
+                            } else {
+                                self.statusText = "正在下载 v\(info.latestVersion)… \(Self.formatMB(prog.writtenBytes))\(speedStr)"
+                            }
                         }
                     },
                     onStage: { msg in
                         Task { @MainActor in
                             guard let self = self, self.opGen == myGen else { return }
+                            self.downloadProgress = nil
                             self.statusText = msg
                         }
                     }
@@ -599,7 +626,7 @@ private enum MacUpdateWorker {
     private final class BoundedDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         private let destZipURL: URL
         private let expectedSize: Int64
-        private let onProgress: (Double) -> Void
+        private let onProgress: (MacDownloadProgress) -> Void
         private var continuation: CheckedContinuation<URL, Error>?
         private var downloadTaskRef: URLSessionDownloadTask?
         private let lock = NSLock()
@@ -608,8 +635,12 @@ private enum MacUpdateWorker {
         private var badStatusCode: Int? = nil
         private var lastReportedFrac: Double = -1.0
         private var lastReportTime: CFAbsoluteTime = 0
+        private var startTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        private var winStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        private var winStartBytes: Int64 = 0
+        private var smoothedSpeedBps: Double = 0
 
-        init(destZipURL: URL, expectedSize: Int64, onProgress: @escaping (Double) -> Void) {
+        init(destZipURL: URL, expectedSize: Int64, onProgress: @escaping (MacDownloadProgress) -> Void) {
             self.destZipURL = destZipURL
             self.expectedSize = expectedSize
             self.onProgress = onProgress
@@ -677,21 +708,50 @@ private enum MacUpdateWorker {
                 return
             }
             let denom = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedSize
-            if denom > 0 {
-                let frac = min(1.0, max(0.0, Double(totalBytesWritten) / Double(denom)))
-                let now = CFAbsoluteTimeGetCurrent()
-                lock.lock()
-                let shouldEmit = (frac >= 1.0)
-                    || (frac - lastReportedFrac >= 0.01)
+            let now = CFAbsoluteTimeGetCurrent()
+            let frac: Double? = denom > 0
+                ? min(1.0, max(0.0, Double(totalBytesWritten) / Double(denom)))
+                : nil
+            var emitPayload: MacDownloadProgress? = nil
+            lock.lock()
+            let winDt = now - winStartTime
+            if winDt >= 0.25 {
+                let inst = Double(max(0, totalBytesWritten - winStartBytes)) / winDt
+                smoothedSpeedBps = smoothedSpeedBps > 0 ? (smoothedSpeedBps * 0.6 + inst * 0.4) : inst
+                winStartTime = now
+                winStartBytes = totalBytesWritten
+            } else if smoothedSpeedBps == 0 {
+                let totDt = now - startTime
+                if totDt >= 0.05 {
+                    smoothedSpeedBps = Double(totalBytesWritten) / totDt
+                }
+            }
+            let shouldEmit: Bool
+            if let f = frac {
+                shouldEmit = (f >= 1.0)
+                    || (f - lastReportedFrac >= 0.01)
                     || (now - lastReportTime >= 0.1)
                 if shouldEmit {
-                    lastReportedFrac = frac
+                    lastReportedFrac = f
                     lastReportTime = now
                 }
-                lock.unlock()
+            } else {
+                shouldEmit = (now - lastReportTime >= 0.15)
                 if shouldEmit {
-                    onProgress(frac)
+                    lastReportTime = now
                 }
+            }
+            if shouldEmit {
+                emitPayload = MacDownloadProgress(
+                    fraction: frac,
+                    writtenBytes: totalBytesWritten,
+                    totalBytes: denom > 0 ? denom : 0,
+                    speedBps: smoothedSpeedBps
+                )
+            }
+            lock.unlock()
+            if let payload = emitPayload {
+                onProgress(payload)
             }
         }
 
@@ -1356,7 +1416,7 @@ private enum MacUpdateWorker {
 
     static func performVerifiedInstall(
         info: MacUpdateInfo,
-        onProgress: @escaping (Double) -> Void,
+        onProgress: @escaping (MacDownloadProgress) -> Void,
         onStage: @escaping (String) -> Void
     ) async throws -> InstallOutcome {
         guard isAllowedGitHubReleaseUrl(info.assetUrl), let url = URL(string: info.assetUrl) else {

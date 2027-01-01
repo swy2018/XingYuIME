@@ -128,6 +128,7 @@ enum class MsgType : uint32_t {
     ReplaceUserFreq = 22,    // Replace in-memory user_freq/bigrams/evolution strictly from disk after Studio forget/clear
     MergeE2eeUserdb = 23,    // SYNC06: Atomically merge Studio E2EE stage file with live in-memory userdb under tx_mu
     ForgetOrClearLearned = 24, // R5-07: Single-tx forget(word payload) or clear(empty payload) inside XingYuServer tx_mu
+    VoiceControl = 25,       // A22 + N14: Authoritative voice control in XingYuServer ("unload_caches" | "lan_relay_start" | "lan_relay_stop")
 };
 
 enum class UiPolicy : uint32_t {

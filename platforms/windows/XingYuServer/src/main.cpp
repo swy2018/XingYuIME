@@ -1,6 +1,7 @@
 #include "candidate_window.h"
 #include "floating_bar.h"
 #include "pipe_server.h"
+#include "voice_hud.h"
 #include "xingyu_core.h"
 #include <windows.h>
 #include <exdisp.h>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -35,9 +37,15 @@ constexpr UINT WM_XINGYU_DISARM_GRACE = WM_APP + 8;
 constexpr UINT WM_XINGYU_OPEN_SETTINGS = WM_APP + 9;
 constexpr UINT WM_XINGYU_BAR_MAYBE_HIDE = WM_APP + 10;
 constexpr UINT WM_XINGYU_SHOW_TRAY_MENU = WM_APP + 11;
+constexpr UINT WM_XINGYU_VOICE_DONE = WM_APP + 12;
+constexpr UINT WM_XINGYU_VOICE_STARTED = WM_APP + 13;
 constexpr UINT_PTR kDisconnectGraceTimerId = 502;
 constexpr UINT_PTR kUiRetryTimerId = 503;
 constexpr UINT_PTR kBarInactiveTimerId = 504;
+constexpr UINT_PTR kVoiceHudPollTimerId = 505;
+constexpr UINT_PTR kVoiceHudAutoHideTimerId = 506;
+constexpr int kVoiceBaseHotkeyId = 101;
+constexpr int kVoiceAiHotkeyId = 102;
 constexpr ULONGLONG kReconnectGraceMs = 1500;
 constexpr UINT kBarInactiveHideDelayMs = 300;
 const UINT g_wm_drain_commit = RegisterWindowMessageW(L"XingYuIME_DrainPendingCommit_v1");
@@ -70,6 +78,15 @@ struct FfiApi {
     decltype(&xingyu_get_resolved_skin_json) get_resolved_skin_json = nullptr;
     decltype(&xingyu_get_resolved_skin_for_mode_json) get_resolved_skin_for_mode_json = nullptr;
     decltype(&xingyu_sync_now) sync_now = nullptr;
+    decltype(&xingyu_voice_start_capture_json) voice_start_capture_json = nullptr;
+    decltype(&xingyu_voice_stop_server_json) voice_stop_server_json = nullptr;
+    decltype(&xingyu_voice_stop_and_transcribe_json) voice_stop_and_transcribe_json = nullptr;
+    decltype(&xingyu_voice_stop_and_transcribe_capture_json) voice_stop_and_transcribe_capture_json = nullptr;
+    decltype(&xingyu_voice_cancel_capture_for_handle) voice_cancel_capture_for_handle = nullptr;
+    decltype(&xingyu_voice_cancel_capture) voice_cancel_capture = nullptr;
+    decltype(&xingyu_voice_poll_hud_json) voice_poll_hud_json = nullptr;
+    decltype(&xingyu_voice_start_lan_relay_json) voice_start_lan_relay_json = nullptr;
+    decltype(&xingyu_voice_stop_lan_relay_json) voice_stop_lan_relay_json = nullptr;
 
     bool Load(const std::wstring& dll_path) {
         mod = LoadLibraryW(dll_path.c_str());
@@ -99,6 +116,15 @@ struct FfiApi {
         get_resolved_skin_json = reinterpret_cast<decltype(get_resolved_skin_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_json"));
         get_resolved_skin_for_mode_json = reinterpret_cast<decltype(get_resolved_skin_for_mode_json)>(GetProcAddress(mod, "xingyu_get_resolved_skin_for_mode_json"));
         sync_now = reinterpret_cast<decltype(sync_now)>(GetProcAddress(mod, "xingyu_sync_now"));
+        voice_start_capture_json = reinterpret_cast<decltype(voice_start_capture_json)>(GetProcAddress(mod, "xingyu_voice_start_capture_json"));
+        voice_stop_server_json = reinterpret_cast<decltype(voice_stop_server_json)>(GetProcAddress(mod, "xingyu_voice_stop_server_json"));
+        voice_stop_and_transcribe_json = reinterpret_cast<decltype(voice_stop_and_transcribe_json)>(GetProcAddress(mod, "xingyu_voice_stop_and_transcribe_json"));
+        voice_stop_and_transcribe_capture_json = reinterpret_cast<decltype(voice_stop_and_transcribe_capture_json)>(GetProcAddress(mod, "xingyu_voice_stop_and_transcribe_capture_json"));
+        voice_cancel_capture_for_handle = reinterpret_cast<decltype(voice_cancel_capture_for_handle)>(GetProcAddress(mod, "xingyu_voice_cancel_capture_for_handle"));
+        voice_cancel_capture = reinterpret_cast<decltype(voice_cancel_capture)>(GetProcAddress(mod, "xingyu_voice_cancel_capture"));
+        voice_poll_hud_json = reinterpret_cast<decltype(voice_poll_hud_json)>(GetProcAddress(mod, "xingyu_voice_poll_hud_json"));
+        voice_start_lan_relay_json = reinterpret_cast<decltype(voice_start_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_start_lan_relay_json"));
+        voice_stop_lan_relay_json = reinterpret_cast<decltype(voice_stop_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_stop_lan_relay_json"));
         return free_string && open && close && process_key && candidate_action;
     }
 };
@@ -1164,6 +1190,610 @@ struct AppContext {
     std::atomic<uint64_t> ai_trigger_packed{ 0 };
     ULONGLONG last_studio_launch_tick = 0;
 
+    // Dual-track Voice-to-Text runtime state (UI-thread driven HUD + off-thread transcription)
+    xingyu::ui::VoiceHudWindow voice_hud;
+    bool voice_hud_ready = false;
+    bool voice_base_enabled = false;
+    bool voice_ai_enabled = false;
+    bool voice_lan_relay_running = false;
+    std::string voice_base_hotkey = "Ctrl+Alt+S";
+    std::string voice_ai_hotkey = "Ctrl+Alt+V";
+    std::atomic<bool> voice_starting{ false };
+    std::atomic<bool> voice_listening{ false };
+    std::atomic<bool> voice_transcribing{ false };
+    std::atomic<uint64_t> voice_session_gen{ 0 };
+    std::string voice_active_track = "base";
+    // A02: Bind dictation session strictly to foreground window + TSF session + active connection + non-sensitive state!
+    HWND voice_bound_hwnd = nullptr;
+    uint32_t voice_bound_pid = 0;
+    uint32_t voice_bound_session_id = 0;
+    uint32_t voice_bound_epoch = 0;
+    // N20 + A04 + A02: Single persistent serial background command worker + separate per-message result queues
+    // so Start & Done messages NEVER share mutable result slots or commit stale text to a newer target!
+    struct VoiceCmd {
+        enum class Kind { Start, StopTranscribe, Cancel } kind;
+        uint64_t gen = 0;
+        uint64_t capture_id = 0;
+        std::string track;
+        HWND host = nullptr;
+        HWND bound_hwnd = nullptr;
+        uint32_t bound_pid = 0;
+        uint32_t bound_sid = 0;
+        uint32_t bound_epoch = 0;
+    };
+    struct VoiceStartResult {
+        uint64_t gen = 0;
+        bool ok = false;
+        uint64_t capture_id = 0;
+        bool is_remote = false;
+        std::string error;
+    };
+    struct VoiceTranscribeResultMsg {
+        uint64_t gen = 0;
+        bool ok = false;
+        std::string text;
+        std::string error;
+        HWND bound_hwnd = nullptr;
+        uint32_t bound_pid = 0;
+        uint32_t bound_sid = 0;
+        uint32_t bound_epoch = 0;
+    };
+    std::mutex voice_cmd_mu;
+    std::condition_variable voice_cmd_cv;
+    std::deque<VoiceCmd> voice_cmd_queue;
+    bool voice_cmd_stop = false;
+    std::thread voice_cmd_thread;
+    // A22 + R307: Serialize LAN relay start/stop/reconcile across UI & IPC threads, and guard off-lock FFI calls!
+    std::mutex voice_relay_mu;
+    std::atomic<uint32_t> active_voice_ffi_calls{ 0 };
+    std::mutex voice_done_mu;
+    std::deque<VoiceStartResult> voice_start_results;
+    std::deque<VoiceTranscribeResultMsg> voice_done_results;
+    uint64_t voice_active_capture_id = 0;
+    bool voice_bound_is_remote = false;
+
+    // A02: Verify live non-grace TSF connection, exact owner PID/session/epoch, foreground HWND, AND foreground PID ownership!
+    bool IsBoundVoiceTargetValidLocked(
+        HWND expected_hwnd,
+        uint32_t expected_pid,
+        uint32_t expected_sid,
+        uint32_t expected_epoch) const {
+        if (!expected_hwnd || expected_pid == 0 || expected_sid == 0) return false;
+        if (active_owner_conn_id == 0 || !owner_ai_allowed) return false;
+        if (active_owner_pid != expected_pid
+            || active_owner_session_id != expected_sid
+            || active_owner_epoch != expected_epoch) {
+            return false;
+        }
+        HWND fg = GetForegroundWindow();
+        if (!fg || fg != expected_hwnd) return false;
+        DWORD fg_pid = 0;
+        GetWindowThreadProcessId(fg, &fg_pid);
+        return fg_pid == expected_pid;
+    }
+
+    void RunVoiceCmdWorkerLoop() {
+        for (;;) {
+            VoiceCmd cmd{};
+            {
+                std::unique_lock<std::mutex> lk(voice_cmd_mu);
+                voice_cmd_cv.wait(lk, [this]() { return voice_cmd_stop || !voice_cmd_queue.empty(); });
+                if (voice_cmd_stop && voice_cmd_queue.empty()) return;
+                cmd = std::move(voice_cmd_queue.front());
+                voice_cmd_queue.pop_front();
+            }
+            XingYuHandle* c = nullptr;
+            {
+                std::lock_guard<std::mutex> tx(tx_mu);
+                if (!shutting_down.load(std::memory_order_acquire)) {
+                    c = core;
+                    if (c) active_voice_ffi_calls.fetch_add(1, std::memory_order_acq_rel);
+                }
+            }
+            struct ActiveGuard {
+                std::atomic<uint32_t>& counter;
+                bool armed;
+                ~ActiveGuard() {
+                    if (armed) counter.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            } guard{ active_voice_ffi_calls, c != nullptr };
+
+            if (cmd.kind == VoiceCmd::Kind::Cancel) {
+                if (c && ffi.voice_cancel_capture_for_handle) {
+                    ffi.voice_cancel_capture_for_handle(c, cmd.capture_id);
+                }
+                continue;
+            }
+
+            if (cmd.kind == VoiceCmd::Kind::Start) {
+                // N20: Skip opening mic altogether if session was already cancelled or superseded!
+                if (shutting_down.load(std::memory_order_acquire)
+                    || voice_session_gen.load(std::memory_order_acquire) != cmd.gen) {
+                    continue;
+                }
+                bool ok = false;
+                uint64_t cid = 0;
+                bool is_rem = false;
+                std::string err;
+                if (c && ffi.voice_start_capture_json) {
+                    if (char* js = ffi.voice_start_capture_json(c, cmd.track.c_str(), "", -1)) {
+                        JsonValue root;
+                        if (JsonParser(js).Parse(root) && root.IsObject()) {
+                            if (auto* ov = root.Get("ok")) ok = ov->AsBool(false);
+                            if (auto* ev = root.Get("error")) err = ev->AsString("");
+                            if (auto* hudv = root.Get("hud")) {
+                                if (hudv->IsObject()) {
+                                    if (auto* cv = hudv->Get("capture_id")) {
+                                        cid = static_cast<uint64_t>(std::max(0.0, cv->AsNumber(0.0)));
+                                    }
+                                    if (auto* rv = hudv->Get("is_remote")) is_rem = rv->AsBool(false);
+                                }
+                            }
+                        }
+                        ffi.free_string(js);
+                    }
+                } else {
+                    err = "语音核心未就绪";
+                }
+                if (shutting_down.load(std::memory_order_acquire)
+                    || voice_session_gen.load(std::memory_order_acquire) != cmd.gen) {
+                    if (ok && c && ffi.voice_cancel_capture_for_handle) {
+                        ffi.voice_cancel_capture_for_handle(c, cid);
+                    }
+                    // N20: NEVER clear voice_starting belonging to a newer generation!
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(voice_done_mu);
+                    VoiceStartResult sr{};
+                    sr.gen = cmd.gen;
+                    sr.ok = ok;
+                    sr.capture_id = cid;
+                    sr.is_remote = is_rem;
+                    sr.error = std::move(err);
+                    voice_start_results.push_back(std::move(sr));
+                }
+                if (!cmd.host || shutting_down.load(std::memory_order_acquire)
+                    || !PostMessageW(cmd.host, WM_XINGYU_VOICE_STARTED, 0, 0)) {
+                    {
+                        std::lock_guard<std::mutex> lk(voice_done_mu);
+                        if (!voice_start_results.empty() && voice_start_results.back().gen == cmd.gen) {
+                            voice_start_results.pop_back();
+                        }
+                    }
+                    if (ok && c && ffi.voice_cancel_capture_for_handle) {
+                        ffi.voice_cancel_capture_for_handle(c, cid);
+                    }
+                    if (voice_session_gen.load(std::memory_order_acquire) == cmd.gen) {
+                        voice_starting.store(false, std::memory_order_release);
+                    }
+                }
+                continue;
+            }
+
+            if (cmd.kind == VoiceCmd::Kind::StopTranscribe) {
+                char* js = nullptr;
+                if (c && ffi.voice_stop_and_transcribe_capture_json) {
+                    js = ffi.voice_stop_and_transcribe_capture_json(c, cmd.capture_id);
+                } else if (c && ffi.voice_stop_and_transcribe_json) {
+                    js = ffi.voice_stop_and_transcribe_json(c);
+                }
+                bool ok = false;
+                std::string txt, err;
+                if (js) {
+                    JsonValue root;
+                    if (JsonParser(js).Parse(root) && root.IsObject()) {
+                        if (auto* ov = root.Get("ok")) ok = ov->AsBool(false);
+                        if (auto* tv = root.Get("text")) txt = tv->AsString("");
+                        if (auto* ev = root.Get("error")) err = ev->AsString("");
+                    }
+                    ffi.free_string(js);
+                } else {
+                    err = "语音识别核心无响应";
+                }
+                {
+                    std::lock_guard<std::mutex> lk(voice_done_mu);
+                    VoiceTranscribeResultMsg dr{};
+                    dr.gen = cmd.gen;
+                    dr.ok = ok;
+                    dr.text = std::move(txt);
+                    dr.error = std::move(err);
+                    dr.bound_hwnd = cmd.bound_hwnd;
+                    dr.bound_pid = cmd.bound_pid;
+                    dr.bound_sid = cmd.bound_sid;
+                    dr.bound_epoch = cmd.bound_epoch;
+                    voice_done_results.push_back(std::move(dr));
+                }
+                // A02: Keep voice_transcribing=true until WM_XINGYU_VOICE_DONE consumes this result on UI thread
+                // (only clear here if PostMessageW itself fails or we are shutting down)!
+                if (!cmd.host || shutting_down.load(std::memory_order_acquire)
+                    || !PostMessageW(cmd.host, WM_XINGYU_VOICE_DONE, 0, 0)) {
+                    {
+                        std::lock_guard<std::mutex> lk(voice_done_mu);
+                        if (!voice_done_results.empty() && voice_done_results.back().gen == cmd.gen) {
+                            voice_done_results.pop_back();
+                        }
+                    }
+                    if (voice_session_gen.load(std::memory_order_acquire) == cmd.gen) {
+                        voice_transcribing.store(false, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    void EnqueueVoiceCmd(VoiceCmd cmd) {
+        std::lock_guard<std::mutex> lk(voice_cmd_mu);
+        if (voice_cmd_stop) return;
+        if (!voice_cmd_thread.joinable()) {
+            voice_cmd_thread = std::thread([this]() { RunVoiceCmdWorkerLoop(); });
+        }
+        voice_cmd_queue.push_back(std::move(cmd));
+        voice_cmd_cv.notify_one();
+    }
+
+    void StopVoiceCmdWorker() {
+        {
+            std::lock_guard<std::mutex> lk(voice_cmd_mu);
+            voice_cmd_stop = true;
+            voice_cmd_queue.clear();
+        }
+        voice_cmd_cv.notify_all();
+        if (voice_cmd_thread.joinable()) {
+            voice_cmd_thread.join();
+        }
+    }
+
+    // N20 + A12: Queue cancel onto serial background worker (zero detached threads, zero UI-thread block!)
+    void CancelVoiceCaptureAsync(uint64_t expected_capture_id) {
+        VoiceCmd cmd{};
+        cmd.kind = VoiceCmd::Kind::Cancel;
+        cmd.capture_id = expected_capture_id;
+        EnqueueVoiceCmd(std::move(cmd));
+    }
+
+    void CancelActiveVoiceOnUiThread(bool hide_hud = true) {
+        voice_session_gen.fetch_add(1, std::memory_order_acq_rel);
+        bool was_listening = voice_listening.exchange(false, std::memory_order_acq_rel);
+        bool was_starting = voice_starting.exchange(false, std::memory_order_acq_rel);
+        uint64_t cid = voice_active_capture_id;
+        voice_active_capture_id = 0;
+        voice_bound_is_remote = false;
+        if (was_listening || (was_starting && cid != 0)) {
+            CancelVoiceCaptureAsync(cid);
+        }
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (h) KillTimer(h, kVoiceHudPollTimerId);
+        if (hide_hud && voice_hud_ready) {
+            voice_hud.Hide();
+        }
+        RefreshFloatingBarVoiceIndicatorOnUiThread();
+    }
+
+    void RefreshFloatingBarVoiceIndicatorOnUiThread() {
+        xingyu::ui::FloatingBarStatus bar{};
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            pending_bar_status.voice_listening = voice_listening.load(std::memory_order_acquire);
+            bar = pending_bar_status;
+        }
+        float_bar.UpdateStatus(bar);
+    }
+
+    static std::wstring Utf8ToWideLocal(const std::string& utf8) {
+        if (utf8.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring out(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), n);
+        return out;
+    }
+
+    static void SendUnicodeTextToForeground(const std::wstring& wide) {
+        if (wide.empty()) return;
+        std::vector<INPUT> inputs;
+        inputs.reserve(wide.size() * 2);
+        for (wchar_t ch : wide) {
+            INPUT down{};
+            down.type = INPUT_KEYBOARD;
+            down.ki.wScan = static_cast<WORD>(ch);
+            down.ki.dwFlags = KEYEVENTF_UNICODE;
+            INPUT up = down;
+            up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push_back(down);
+            inputs.push_back(up);
+        }
+        SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    }
+
+    static bool ParseWinGlobalHotkey(const std::string& spec, UINT& out_mods, UINT& out_vk) {
+        out_mods = MOD_NOREPEAT;
+        out_vk = 0;
+        std::string low;
+        for (char c : spec) {
+            if (!std::isspace(static_cast<unsigned char>(c))) {
+                low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+        }
+        if (low.empty() || low == "none" || low == "off") return false;
+        size_t pos = 0;
+        std::string key_tok;
+        while (pos <= low.size()) {
+            size_t next = low.find('+', pos);
+            std::string tok = (next == std::string::npos) ? low.substr(pos) : low.substr(pos, next - pos);
+            if (tok == "ctrl" || tok == "control") out_mods |= MOD_CONTROL;
+            else if (tok == "alt") out_mods |= MOD_ALT;
+            else if (tok == "shift") out_mods |= MOD_SHIFT;
+            else if (!tok.empty()) key_tok = tok;
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+        if (key_tok.size() == 1 && key_tok[0] >= 'a' && key_tok[0] <= 'z') {
+            out_vk = static_cast<UINT>('A' + (key_tok[0] - 'a'));
+            return (out_mods & (MOD_CONTROL | MOD_ALT)) != 0;
+        }
+        if (key_tok.size() >= 2 && key_tok[0] == 'f') {
+            int fn = std::atoi(key_tok.c_str() + 1);
+            if (fn >= 1 && fn <= 12) {
+                out_vk = static_cast<UINT>(VK_F1 + (fn - 1));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void SyncVoiceSettingsOnUiThread(const std::string& settings_str) {
+        JsonValue root;
+        if (!JsonParser(settings_str).Parse(root) || !root.IsObject()) return;
+        const JsonValue* v = root.Get("voice");
+        bool next_base = false, next_ai = false, next_relay = false;
+        std::string next_bhk = "Ctrl+Alt+S", next_ahk = "Ctrl+Alt+V";
+        if (v && v->IsObject()) {
+            if (auto* x = v->Get("base_enabled")) next_base = x->AsBool(false);
+            if (auto* x = v->Get("ai_mixed_enabled")) next_ai = x->AsBool(false);
+            if (auto* x = v->Get("lan_relay_enabled")) next_relay = x->AsBool(false);
+            if (auto* x = v->Get("base_hotkey")) next_bhk = x->AsString("Ctrl+Alt+S");
+            if (auto* x = v->Get("ai_hotkey")) next_ahk = x->AsString("Ctrl+Alt+V");
+        }
+        voice_base_enabled = next_base;
+        voice_ai_enabled = next_ai;
+        voice_base_hotkey = next_bhk;
+        voice_ai_hotkey = next_ahk;
+
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (h) {
+            UnregisterHotKey(h, kVoiceBaseHotkeyId);
+            UnregisterHotKey(h, kVoiceAiHotkeyId);
+            UINT mods = 0, vk = 0;
+            if (voice_base_enabled && ParseWinGlobalHotkey(voice_base_hotkey, mods, vk)) {
+                RegisterHotKey(h, kVoiceBaseHotkeyId, mods, vk);
+            }
+            if (voice_ai_enabled && ParseWinGlobalHotkey(voice_ai_hotkey, mods, vk)) {
+                RegisterHotKey(h, kVoiceAiHotkeyId, mods, vk);
+            }
+        }
+        // A11: If the currently recording voice track was disabled in settings, cancel recording immediately!
+        if (voice_listening.load(std::memory_order_acquire) || voice_starting.load(std::memory_order_acquire)) {
+            bool active_disabled = (voice_active_track == "ai" && !voice_ai_enabled)
+                || (voice_active_track != "ai" && !voice_base_enabled);
+            if (active_disabled) {
+                CancelActiveVoiceOnUiThread(true);
+            }
+        }
+        // A22: Serialize LAN relay reconciliation under voice_relay_mu and read authoritative live setting
+        // under tx_mu so a stale WM_XINGYU_RELOAD_SETTINGS snapshot can NEVER restart a stopped relay!
+        {
+            std::lock_guard<std::mutex> rlk(voice_relay_mu);
+            bool live_relay = false;
+            XingYuHandle* c = nullptr;
+            {
+                std::lock_guard<std::mutex> tx(tx_mu);
+                if (!shutting_down.load(std::memory_order_acquire) && core && ffi.get_settings_json) {
+                    c = core;
+                    if (char* cur_js = ffi.get_settings_json(core)) {
+                        JsonValue cur_root;
+                        if (JsonParser(cur_js).Parse(cur_root) && cur_root.IsObject()) {
+                            if (const JsonValue* cv = cur_root.Get("voice")) {
+                                if (cv->IsObject()) {
+                                    if (auto* x = cv->Get("lan_relay_enabled")) live_relay = x->AsBool(false);
+                                }
+                            }
+                        }
+                        ffi.free_string(cur_js);
+                    }
+                }
+            }
+            if (c) {
+                if (live_relay && !voice_lan_relay_running && ffi.voice_start_lan_relay_json) {
+                    bool started_ok = false;
+                    if (char* js = ffi.voice_start_lan_relay_json(c)) {
+                        JsonValue r;
+                        if (JsonParser(js).Parse(r) && r.IsObject()) {
+                            if (auto* ov = r.Get("ok")) started_ok = ov->AsBool(false);
+                        }
+                        ffi.free_string(js);
+                    }
+                    voice_lan_relay_running = started_ok;
+                } else if (!live_relay && voice_lan_relay_running && ffi.voice_stop_lan_relay_json) {
+                    if (char* js = ffi.voice_stop_lan_relay_json(c)) ffi.free_string(js);
+                    voice_lan_relay_running = false;
+                }
+            }
+        }
+    }
+
+    void ToggleVoiceCaptureOnUiThread(const std::string& requested_track) {
+        if (!core || !ffi.voice_start_capture_json || !ffi.voice_stop_and_transcribe_json) return;
+        if (voice_transcribing.load(std::memory_order_acquire) || voice_starting.load(std::memory_order_acquire)) return;
+        HWND h = host_hwnd.load(std::memory_order_acquire);
+        if (!voice_hud_ready && h) {
+            voice_hud_ready = voice_hud.Create(GetModuleHandleW(nullptr));
+        }
+
+        if (!voice_listening.load(std::memory_order_acquire)) {
+            std::string track = requested_track;
+            if (track.empty()) {
+                if (voice_ai_enabled) track = "ai";
+                else if (voice_base_enabled) track = "base";
+                else {
+                    OpenStudioSettings();
+                    return;
+                }
+            }
+            if ((track == "ai" && !voice_ai_enabled) || (track != "ai" && !voice_base_enabled)) {
+                return;
+            }
+            // A02: Strictly verify live non-grace TSF connection, foreground PID ownership & non-sensitive state under tx_mu!
+            HWND fg = GetForegroundWindow();
+            if (!fg) return;
+            DWORD fg_pid = 0;
+            GetWindowThreadProcessId(fg, &fg_pid);
+            DWORD bound_pid = 0;
+            uint32_t bound_sid = 0;
+            uint32_t bound_epoch = 0;
+            uint64_t bound_conn = 0;
+            bool ai_allowed_now = false;
+            {
+                std::lock_guard<std::mutex> tx(tx_mu);
+                bound_conn = active_owner_conn_id;
+                bound_pid = active_owner_pid;
+                bound_sid = active_owner_session_id;
+                bound_epoch = active_owner_epoch;
+                ai_allowed_now = owner_ai_allowed;
+            }
+            if (!ai_allowed_now) {
+                if (voice_hud_ready) {
+                    xingyu::ui::VoiceHudView vw{};
+                    vw.visible = true;
+                    vw.is_error = true;
+                    vw.badge = L"安全";
+                    vw.text = L"敏感或密码输入框已禁用语音听写";
+                    voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                    if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
+                }
+                return;
+            }
+            if (bound_conn == 0 || bound_pid == 0 || bound_sid == 0 || fg_pid != bound_pid) {
+                if (voice_hud_ready) {
+                    xingyu::ui::VoiceHudView vw{};
+                    vw.visible = true;
+                    vw.is_error = true;
+                    vw.badge = L"语音";
+                    vw.text = L"请先点击一个支持星语输入法的输入框后再听写";
+                    voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                    if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
+                }
+                return;
+            }
+            uint64_t my_gen = voice_session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            voice_active_track = track;
+            voice_active_capture_id = 0;
+            voice_bound_hwnd = fg;
+            voice_bound_pid = bound_pid;
+            voice_bound_session_id = bound_sid;
+            voice_bound_epoch = bound_epoch;
+            voice_starting.store(true, std::memory_order_release);
+            if (voice_hud_ready) {
+                xingyu::ui::VoiceHudView vw{};
+                vw.visible = true;
+                vw.processing = true;
+                vw.badge = (track == "ai") ? L"AI混输" : L"基础";
+                vw.text = L"正在打开麦克风…";
+                voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+            }
+            // N20: Non-blocking dispatch onto persistent serial background worker!
+            VoiceCmd cmd{};
+            cmd.kind = VoiceCmd::Kind::Start;
+            cmd.gen = my_gen;
+            cmd.track = track;
+            cmd.host = h;
+            EnqueueVoiceCmd(std::move(cmd));
+            return;
+        }
+
+        // A02: Verify target window, live TSF connection, epoch & non-sensitive state BEFORE transcribing/uploading!
+        bool target_still_valid = false;
+        {
+            std::lock_guard<std::mutex> tx(tx_mu);
+            target_still_valid = IsBoundVoiceTargetValidLocked(
+                voice_bound_hwnd, voice_bound_pid, voice_bound_session_id, voice_bound_epoch);
+        }
+        if (!target_still_valid) {
+            CancelActiveVoiceOnUiThread(true);
+            if (voice_hud_ready) {
+                xingyu::ui::VoiceHudView vw{};
+                vw.visible = true;
+                vw.is_error = true;
+                vw.badge = L"安全";
+                vw.text = L"焦点窗口或输入框已切换，已取消听写";
+                voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                if (h) SetTimer(h, kVoiceHudAutoHideTimerId, 2000, nullptr);
+            }
+            return;
+        }
+
+        // Stop capture & transcribe off UI thread on persistent serial background worker (N20 + A04 + A09)
+        uint64_t my_gen = voice_session_gen.load(std::memory_order_acquire);
+        uint64_t my_cid = voice_active_capture_id;
+        voice_active_capture_id = 0;
+        voice_listening.store(false, std::memory_order_release);
+        voice_transcribing.store(true, std::memory_order_release);
+        RefreshFloatingBarVoiceIndicatorOnUiThread();
+        if (h) KillTimer(h, kVoiceHudPollTimerId);
+        if (voice_hud_ready) {
+            xingyu::ui::VoiceHudView vw{};
+            vw.visible = true;
+            vw.processing = true;
+            vw.badge = (voice_active_track == "ai") ? L"AI混输" : L"基础";
+            vw.text = voice_bound_is_remote ? L"正在上传至自定义语音 API 转写…" : L"正在离线识别转写…";
+            voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+        }
+        VoiceCmd cmd{};
+        cmd.kind = VoiceCmd::Kind::StopTranscribe;
+        cmd.gen = my_gen;
+        cmd.capture_id = my_cid;
+        cmd.host = h;
+        cmd.bound_hwnd = voice_bound_hwnd;
+        cmd.bound_pid = voice_bound_pid;
+        cmd.bound_sid = voice_bound_session_id;
+        cmd.bound_epoch = voice_bound_epoch;
+        EnqueueVoiceCmd(std::move(cmd));
+    }
+
+    void PollVoiceHudOnUiThread() {
+        if (!voice_hud_ready || !ffi.voice_poll_hud_json) return;
+        char* js = ffi.voice_poll_hud_json();
+        if (!js) return;
+        JsonValue root;
+        bool hit_limit = false;
+        if (JsonParser(js).Parse(root) && root.IsObject()) {
+            xingyu::ui::VoiceHudView vw{};
+            std::string st = root.Get("state") ? root.Get("state")->AsString("idle") : "idle";
+            if (st == "limit_reached") {
+                hit_limit = true;
+            }
+            vw.visible = (st == "listening" || st == "processing" || st == "limit_reached");
+            vw.listening = (st == "listening");
+            vw.processing = (st == "processing" || st == "limit_reached");
+            if (auto* b = root.Get("lang_badge")) vw.badge = Utf8ToWideLocal(b->AsString("语音"));
+            if (auto* d = root.Get("duration_ms")) vw.duration_ms = static_cast<uint64_t>(std::max(0.0, d->AsNumber(0.0)));
+            if (auto* arr = root.Get("bars")) {
+                if (auto* vec = std::get_if<JsonArray>(&arr->data)) {
+                    for (size_t i = 0; i < 12 && i < vec->size(); ++i) {
+                        int v = static_cast<int>((*vec)[i].AsNumber(0.0));
+                        vw.bars[i] = static_cast<uint8_t>(std::clamp(v, 0, 100));
+                    }
+                }
+            }
+            voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+        }
+        ffi.free_string(js);
+        // B09: When 60s hard cap stops mic stream, immediately finish & transcribe instead of leaving voice_listening=true!
+        if (hit_limit && voice_listening.load(std::memory_order_acquire)) {
+            ToggleVoiceCaptureOnUiThread(voice_active_track);
+        }
+    }
+
     static uint64_t PackAiTrigger(int32_t kc, int32_t mod_mask) {
         return (1ULL << 63) |
                ((static_cast<uint64_t>(static_cast<uint32_t>(mod_mask)) & 0x7FFFFFFFULL) << 32) |
@@ -1707,6 +2337,7 @@ struct AppContext {
         if (auto* v = fb->Get("show_punct_btn")) cfg.show_punct_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_shape_btn")) cfg.show_shape_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_ai_badge_btn")) cfg.show_ai_badge_btn = v->AsBool(true);
+        if (auto* v = fb->Get("show_voice_btn")) cfg.show_voice_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_symbol_btn")) cfg.show_symbol_btn = v->AsBool(true);
         if (auto* v = fb->Get("show_settings_btn")) cfg.show_settings_btn = v->AsBool(true);
         return cfg;
@@ -1752,6 +2383,7 @@ struct AppContext {
                     RefreshFloatingBarSuppressionOnUiThread(true);
                     float_bar.ApplyStyle(fb_cfg, rs.theme, rs.panel_opacity);
                 }
+                SyncVoiceSettingsOnUiThread(settings_str);
             }
         }
         if (has_rs) {
@@ -1778,6 +2410,19 @@ struct AppContext {
     }
 
     void ShutdownCoreSafely() {
+        shutting_down.store(true, std::memory_order_release);
+        voice_session_gen.fetch_add(1, std::memory_order_acq_rel);
+        // A04 + N20: Drain persistent voice worker and pipe workers BEFORE closing core!
+        StopVoiceCmdWorker();
+        {
+            std::lock_guard<std::mutex> lk(voice_done_mu);
+            voice_start_results.clear();
+            voice_done_results.clear();
+        }
+        pipe.Stop();
+        while (active_voice_ffi_calls.load(std::memory_order_acquire) > 0) {
+            Sleep(10);
+        }
         XingYuHandle* to_close = nullptr;
         {
             std::lock_guard<std::mutex> tx(tx_mu);
@@ -1787,7 +2432,16 @@ struct AppContext {
                 ffi.set_wake_callback(to_close, nullptr, nullptr);
             }
         }
-        pipe.Stop();
+        if (to_close && ffi.voice_cancel_capture_for_handle) {
+            ffi.voice_cancel_capture_for_handle(to_close, 0);
+        }
+        {
+            std::lock_guard<std::mutex> rlk(voice_relay_mu);
+            if (to_close && voice_lan_relay_running && ffi.voice_stop_lan_relay_json) {
+                if (char* js = ffi.voice_stop_lan_relay_json(to_close)) ffi.free_string(js);
+                voice_lan_relay_running = false;
+            }
+        }
         if (to_close && ffi.close) {
             ffi.close(to_close);
         }
@@ -1824,6 +2478,7 @@ struct AppContext {
                         shared_state.Publish(flags, snap.is_composing, rev, active_owner_session_id, active_owner_pid);
                         std::lock_guard<std::mutex> lk(state_mu);
                         is_demo = demo_mode;
+                        bar.voice_listening = voice_listening.load(std::memory_order_acquire);
                         pending_bar_status = bar;
                         pol = active_ui_policy;
                         ime_active = ime_active_for_bar;
@@ -2327,6 +2982,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (app->float_bar_ready) {
             app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
+            bar.voice_listening = app->voice_listening.load(std::memory_order_acquire);
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
@@ -2352,6 +3008,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (app->float_bar_ready) {
             app->float_bar.SetSuppressed(app->ShouldSuppressFloatingBar(pol, is_demo, ime_active));
+            bar.voice_listening = app->voice_listening.load(std::memory_order_acquire);
             app->float_bar.UpdateStatus(bar);
         }
         return 0;
@@ -2409,6 +3066,19 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kUiRetryTimerId);
             app->ui_render_retry_armed = false;
             PostMessageW(hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+            return 0;
+        }
+        if (wp == kVoiceHudPollTimerId) {
+            if (app->voice_listening.load(std::memory_order_acquire)) {
+                app->PollVoiceHudOnUiThread();
+            } else {
+                KillTimer(hwnd, kVoiceHudPollTimerId);
+            }
+            return 0;
+        }
+        if (wp == kVoiceHudAutoHideTimerId) {
+            KillTimer(hwnd, kVoiceHudAutoHideTimerId);
+            app->voice_hud.Hide();
             return 0;
         }
         if (wp == kDisconnectGraceTimerId) {
@@ -2476,6 +3146,130 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->OpenStudioSettings();
         }
         return 0;
+    case WM_HOTKEY:
+        if (wp == kVoiceBaseHotkeyId) {
+            app->ToggleVoiceCaptureOnUiThread("base");
+            return 0;
+        }
+        if (wp == kVoiceAiHotkeyId) {
+            app->ToggleVoiceCaptureOnUiThread("ai");
+            return 0;
+        }
+        break;
+    case WM_XINGYU_VOICE_STARTED: {
+        AppContext::VoiceStartResult sr{};
+        bool has_res = false;
+        {
+            std::lock_guard<std::mutex> lk(app->voice_done_mu);
+            if (!app->voice_start_results.empty()) {
+                sr = std::move(app->voice_start_results.front());
+                app->voice_start_results.pop_front();
+                has_res = true;
+            }
+        }
+        if (!has_res) return 0;
+        const bool ok = sr.ok;
+        const uint64_t rgen = sr.gen;
+        const uint64_t cid = sr.capture_id;
+        const bool is_rem = sr.is_remote;
+        const std::string& err = sr.error;
+        // N01 + N20: NEVER clear voice_starting belonging to a newer generation; unconditionally cancel stale cid!
+        if (rgen != app->voice_session_gen.load(std::memory_order_acquire)) {
+            if (ok && cid != 0) app->CancelVoiceCaptureAsync(cid);
+            return 0;
+        }
+        if (ok) {
+            // A02 + A11 + N01: Re-check track enable, live TSF connection, foreground PID/HWND, epoch & non-sensitive!
+            bool track_ok = (app->voice_active_track == "ai") ? app->voice_ai_enabled : app->voice_base_enabled;
+            bool target_ok = false;
+            {
+                std::lock_guard<std::mutex> tx(app->tx_mu);
+                target_ok = app->IsBoundVoiceTargetValidLocked(
+                    app->voice_bound_hwnd,
+                    app->voice_bound_pid,
+                    app->voice_bound_session_id,
+                    app->voice_bound_epoch);
+            }
+            if (!track_ok || !target_ok) {
+                // N01: Explicitly stop the just-opened capture_id BEFORE clearing voice_starting!
+                if (cid != 0) app->CancelVoiceCaptureAsync(cid);
+                app->voice_starting.store(false, std::memory_order_release);
+                app->CancelActiveVoiceOnUiThread(true);
+                return 0;
+            }
+            app->voice_active_capture_id = cid;
+            app->voice_bound_is_remote = is_rem;
+            app->voice_listening.store(true, std::memory_order_release);
+            app->voice_starting.store(false, std::memory_order_release);
+            app->RefreshFloatingBarVoiceIndicatorOnUiThread();
+            KillTimer(hwnd, kVoiceHudAutoHideTimerId);
+            SetTimer(hwnd, kVoiceHudPollTimerId, 80, nullptr);
+            app->PollVoiceHudOnUiThread();
+        } else {
+            app->voice_starting.store(false, std::memory_order_release);
+            if (app->voice_hud_ready) {
+                xingyu::ui::VoiceHudView vw{};
+                vw.visible = true;
+                vw.is_error = true;
+                vw.badge = L"语音";
+                vw.text = AppContext::Utf8ToWideLocal(err.empty() ? "启动麦克风失败" : err);
+                app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2400, nullptr);
+            }
+        }
+        return 0;
+    }
+    case WM_XINGYU_VOICE_DONE: {
+        AppContext::VoiceTranscribeResultMsg dr{};
+        bool has_res = false;
+        {
+            std::lock_guard<std::mutex> lk(app->voice_done_mu);
+            if (!app->voice_done_results.empty()) {
+                dr = std::move(app->voice_done_results.front());
+                app->voice_done_results.pop_front();
+                has_res = true;
+            }
+        }
+        if (!has_res) return 0;
+        if (dr.gen != app->voice_session_gen.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        // A02: Release voice_transcribing ONLY on UI thread after verifying generation & consuming this message!
+        app->voice_transcribing.store(false, std::memory_order_release);
+        if (dr.ok && !dr.text.empty()) {
+            app->voice_hud.Hide();
+            // A02: Strictly verify live TSF connection, foreground HWND/PID, exact message-bound session/epoch & non-sensitive!
+            bool still_same_target = false;
+            {
+                std::lock_guard<std::mutex> tx(app->tx_mu);
+                still_same_target = app->IsBoundVoiceTargetValidLocked(
+                    dr.bound_hwnd,
+                    dr.bound_pid,
+                    dr.bound_sid,
+                    dr.bound_epoch);
+            }
+            if (still_same_target) {
+                AppContext::SendUnicodeTextToForeground(AppContext::Utf8ToWideLocal(dr.text));
+            } else if (app->voice_hud_ready) {
+                xingyu::ui::VoiceHudView vw{};
+                vw.visible = true;
+                vw.is_error = true;
+                vw.badge = L"安全";
+                vw.text = L"焦点窗口或输入框已切换，已取消上屏";
+                app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+                SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2200, nullptr);
+            }
+        } else if (app->voice_hud_ready) {
+            xingyu::ui::VoiceHudView vw{};
+            vw.visible = true;
+            vw.is_error = true;
+            vw.badge = L"语音";
+            vw.text = AppContext::Utf8ToWideLocal(dr.error.empty() ? "未识别到语音内容" : dr.error);
+            app->voice_hud.Update(vw, IsWindowsAppsDarkTheme());
+            SetTimer(hwnd, kVoiceHudAutoHideTimerId, 2400, nullptr);
+        }
+        return 0;
+    }
     case WM_XINGYU_SHOW_TRAY_MENU:
         if (app->tray_menu_pending.exchange(false)) {
             POINT pt{};
@@ -2508,6 +3302,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, kDisconnectGraceTimerId);
         KillTimer(hwnd, kUiRetryTimerId);
         KillTimer(hwnd, kBarInactiveTimerId);
+        KillTimer(hwnd, kVoiceHudPollTimerId);
+        KillTimer(hwnd, kVoiceHudAutoHideTimerId);
+        UnregisterHotKey(hwnd, kVoiceBaseHotkeyId);
+        UnregisterHotKey(hwnd, kVoiceAiHotkeyId);
+        if (app->ffi.voice_cancel_capture) app->ffi.voice_cancel_capture();
+        if (app->core && app->ffi.voice_stop_lan_relay_json) {
+            if (char* js = app->ffi.voice_stop_lan_relay_json(app->core)) app->ffi.free_string(js);
+        }
+        app->voice_hud.Destroy();
         if (app->tray_menu_hwnd) {
             DestroyWindow(app->tray_menu_hwnd);
             app->tray_menu_hwnd = nullptr;
@@ -2529,6 +3332,13 @@ VOID CALLBACK OnForegroundOrMoveWinEvent(
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
         if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
         if (hwnd != GetForegroundWindow()) return;
+    }
+    if (event == EVENT_SYSTEM_FOREGROUND && hwnd) {
+        if ((g_win_event_app->voice_listening.load(std::memory_order_acquire)
+            || g_win_event_app->voice_starting.load(std::memory_order_acquire))
+            && hwnd != g_win_event_app->voice_bound_hwnd) {
+            g_win_event_app->CancelActiveVoiceOnUiThread(true);
+        }
     }
     g_win_event_app->RefreshFloatingBarSuppressionOnUiThread(true);
 }
@@ -2719,6 +3529,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             return;
         }
         if (!app.core) return;
+        if (action == "voice") {
+            app.ToggleVoiceCaptureOnUiThread("");
+            return;
+        }
         if (action == "ai") {
             bool triggered = false;
             {
@@ -3401,6 +4215,111 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                         app.ffi.free_string(js);
                     }
                 }
+            }
+            out.handled = ok;
+            return out;
+        }
+
+        if (type == xingyu::ipc::MsgType::VoiceControl) {
+            // A22 + N14 + R307: Authoritative voice runtime & LAN relay control inside XingYuServer!
+            // Run blocking Sherpa/llama unload OUTSIDE tx_mu so TSF keystroke IPC is NEVER stalled!
+            std::string cmd(reinterpret_cast<const char*>(payload.data()), payload.size());
+            XingYuHandle* c = nullptr;
+            {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (!app.shutting_down.load(std::memory_order_acquire) && app.core) {
+                    c = app.core;
+                    app.active_voice_ffi_calls.fetch_add(1, std::memory_order_acq_rel);
+                }
+            }
+            if (!c) {
+                out.handled = false;
+                return out;
+            }
+            struct ActiveGuard {
+                std::atomic<uint32_t>& counter;
+                ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+            } guard{ app.active_voice_ffi_calls };
+
+            bool ok = false;
+            if (cmd == "unload_caches") {
+                if (app.ffi.voice_stop_server_json) {
+                    if (char* js = app.ffi.voice_stop_server_json(c)) {
+                        JsonValue r;
+                        if (JsonParser(js).Parse(r) && r.IsObject()) {
+                            if (auto* ov = r.Get("ok")) ok = ov->AsBool(false);
+                        }
+                        app.ffi.free_string(js);
+                    }
+                }
+            } else if (cmd == "lan_relay_start") {
+                std::lock_guard<std::mutex> rlk(app.voice_relay_mu);
+                // R307 + A22: Confirm reload succeeded AND persisted `lan_relay_enabled` is STILL true before binding!
+                bool reloaded = false;
+                bool live_enabled = false;
+                {
+                    std::lock_guard<std::mutex> tx(app.tx_mu);
+                    if (app.core && app.ffi.reload_settings) {
+                        reloaded = (app.ffi.reload_settings(app.core) != 0);
+                    }
+                    if (reloaded && app.core && app.ffi.get_settings_json) {
+                        if (char* sjs = app.ffi.get_settings_json(app.core)) {
+                            JsonValue sroot;
+                            if (JsonParser(sjs).Parse(sroot) && sroot.IsObject()) {
+                                if (const JsonValue* v = sroot.Get("voice")) {
+                                    if (v->IsObject()) {
+                                        if (auto* ev = v->Get("lan_relay_enabled")) {
+                                            live_enabled = ev->AsBool(false);
+                                        }
+                                    }
+                                }
+                            }
+                            app.ffi.free_string(sjs);
+                        }
+                    }
+                }
+                if (reloaded && live_enabled && app.ffi.voice_start_lan_relay_json) {
+                    if (char* js = app.ffi.voice_start_lan_relay_json(c)) {
+                        JsonValue r;
+                        if (JsonParser(js).Parse(r) && r.IsObject()) {
+                            if (auto* ov = r.Get("ok")) ok = ov->AsBool(false);
+                        }
+                        app.ffi.free_string(js);
+                    }
+                    app.voice_lan_relay_running = ok;
+                } else {
+                    ok = false;
+                }
+            } else if (cmd == "lan_relay_stop") {
+                std::lock_guard<std::mutex> rlk(app.voice_relay_mu);
+                {
+                    std::lock_guard<std::mutex> tx(app.tx_mu);
+                    if (app.core && app.ffi.reload_settings) app.ffi.reload_settings(app.core);
+                }
+                // N21: Parse actual stop JSON result & verify relay is confirmed stopped; return error on failure!
+                bool stopped_ok = false;
+                if (app.ffi.voice_stop_lan_relay_json) {
+                    if (char* js = app.ffi.voice_stop_lan_relay_json(c)) {
+                        JsonValue r;
+                        if (JsonParser(js).Parse(r) && r.IsObject()) {
+                            bool json_ok = r.Get("ok") && r.Get("ok")->AsBool(false);
+                            bool still_running = false;
+                            if (const JsonValue* st = r.Get("status")) {
+                                if (st->IsObject()) {
+                                    if (const JsonValue* rr = st->Get("lan_relay_running")) {
+                                        still_running = rr->AsBool(false);
+                                    }
+                                }
+                            }
+                            stopped_ok = json_ok && !still_running;
+                        }
+                        app.ffi.free_string(js);
+                    }
+                }
+                if (stopped_ok) {
+                    app.voice_lan_relay_running = false;
+                }
+                ok = stopped_ok;
             }
             out.handled = ok;
             return out;

@@ -1,10 +1,13 @@
 package com.xingyuime.android
 
+import android.Manifest
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -34,8 +37,10 @@ import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
@@ -253,7 +258,24 @@ class XingYuImeService : InputMethodService() {
     private lateinit var predictionBar: LinearLayout
     private lateinit var predictionStrip: LinearLayout
     private var predictionHairline: View? = null
+    private var predictionVoiceBtn: TextView? = null
     private var predictionHideBtn: TextView? = null
+    private var voiceOverlayBar: LinearLayout? = null
+    private var voiceTrackChip: TextView? = null
+    private var voiceLevelBar: ProgressBar? = null
+    private var voiceStatusLabel: TextView? = null
+    private var voiceBaseEnabled: Boolean = false
+    private var voiceAiMixedEnabled: Boolean = false
+    private var voiceAiModelId: String = "ai_sensevoice"
+    private var voiceCustomApiUrl: String = ""
+    // N04: Target snapshot bound strictly at recording start (never mutated mid-recording!)
+    private var voiceBoundAiModelId: String = "ai_sensevoice"
+    private var voiceBoundCustomApiUrl: String = ""
+    private var voiceActiveTrack: String = "base"
+    @Volatile private var voiceOverlayActive: Boolean = false
+    @Volatile private var voiceTranscribing: Boolean = false
+    @Volatile private var voiceSessionGen: Long = 0L
+    private val voiceExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private lateinit var composingContainer: LinearLayout
     private lateinit var composingModeBadge: TextView
     private lateinit var jaHiraBtn: TextView
@@ -554,6 +576,7 @@ class XingYuImeService : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        cancelVoiceOverlay()
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
         quickMenuOpen = false
@@ -566,6 +589,15 @@ class XingYuImeService : InputMethodService() {
     override fun onDestroy() {
         serviceDestroyed = true
         coreInitGen += 1L
+        voiceSessionGen += 1L
+        AndroidVoiceEngine.cancelRecording()
+        voiceOverlayActive = false
+        voiceTranscribing = false
+        voiceExecutor.shutdownNow()
+        // N10: Never block the main UI thread waiting on native JNI decode lock during service destroy!
+        Thread({
+            AndroidVoiceEngine.unloadCachedRecognizer()
+        }, "xingyu-voice-cleanup").apply { isDaemon = true }.start()
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
         val h = nativeHandle
@@ -667,6 +699,9 @@ class XingYuImeService : InputMethodService() {
         topHeaderBar.addView(enSuggestionBar)
         topHeaderBar.addView(expandedHeaderBar)
         topHeaderBar.addView(accentPopupStrip)
+        val vBar = buildVoiceOverlayBar()
+        voiceOverlayBar = vBar
+        topHeaderBar.addView(vBar)
         rootContainer.addView(topHeaderBar)
 
         // 2. Main Keyboard / Expanded Candidate Grid Body
@@ -773,6 +808,9 @@ class XingYuImeService : InputMethodService() {
         val privacyChanged = (nextSensitive != lastSensitiveField) || (nextNoLearn != lastNoPersonalizedLearning)
 
         if (!sameField || privacyChanged) {
+            if (voiceOverlayActive || voiceTranscribing) {
+                cancelVoiceOverlay()
+            }
             stopRepeaterAndPoller()
             quickMenuOpen = false
             if (!sameField) {
@@ -982,6 +1020,9 @@ class XingYuImeService : InputMethodService() {
             shiftState = 0
         }
         shiftIsAuto = false
+        if (voiceOverlayActive || voiceTranscribing) {
+            cancelVoiceOverlay()
+        }
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
         quickMenuOpen = false
@@ -1238,6 +1279,23 @@ class XingYuImeService : InputMethodService() {
         val aiObj = settingsObj?.optJSONObject("ai")
         aiEnabledInSettings = (aiObj?.optBoolean("enabled", false) == true) &&
             !aiObj.optString("endpoint_url").isNullOrBlank()
+        val voiceObj = settingsObj?.optJSONObject("voice")
+        voiceBaseEnabled = voiceObj?.optBoolean("base_enabled", false) == true
+        voiceAiMixedEnabled = voiceObj?.optBoolean("ai_mixed_enabled", false) == true
+        voiceAiModelId = voiceObj?.optString("ai_model_id", "ai_sensevoice")
+            ?.takeIf { it.isNotBlank() } ?: "ai_sensevoice"
+        voiceCustomApiUrl = voiceObj?.optString("custom_api_url", "")?.trim() ?: ""
+        // N04: Cancel active voice dictation immediately if its track was disabled OR its bound AI model/API URL changed!
+        if (voiceOverlayActive || voiceTranscribing) {
+            val activeTrackStillEnabled = if (voiceActiveTrack == "ai") voiceAiMixedEnabled else voiceBaseEnabled
+            val aiTargetChanged = (voiceActiveTrack == "ai") && (
+                voiceAiModelId != voiceBoundAiModelId ||
+                    (voiceBoundAiModelId == "ai_custom_api" && voiceCustomApiUrl != voiceBoundCustomApiUrl)
+                )
+            if (!activeTrackStillEnabled || aiTargetChanged) {
+                cancelVoiceOverlay()
+            }
+        }
         // AND24: shift_commit_ascii lives under settings.hotkeys!
         val hotkeysObj = settingsObj?.optJSONObject("hotkeys")
         shiftCommitAscii = hotkeysObj?.optBoolean("shift_commit_ascii", true) ?: true
@@ -1498,13 +1556,19 @@ class XingYuImeService : InputMethodService() {
             requestHideSelf(0)
         }
 
+        val voiceMenuBtn = makeMenuChip("🎙语音") {
+            if (!sensitiveField) {
+                quickMenuOpen = false
+                triggerVoiceDictationFromKeyboard()
+            }
+        }
         val closeMenuBtn = makeMenuChip("✕") {
             quickMenuOpen = false
             renderTopArea()
         }
 
         listOf(
-            modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, punctBtn, fullBtn,
+            modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, voiceMenuBtn, punctBtn, fullBtn,
             nmBtn, radBtn, layBtn, handBtn, symBtn, emojiBtn, imePickerBtn, settingsBtn, hideBtn, closeMenuBtn
         ).forEach { row.addView(it) }
         return row
@@ -1668,6 +1732,22 @@ class XingYuImeService : InputMethodService() {
         predictionHairline = pHairline
         bar.addView(pHairline)
 
+        val micBtn = TextView(this).apply {
+            text = "🎙"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            setOnClickListener {
+                if (!sensitiveField) {
+                    performHaptic(it)
+                    triggerVoiceDictationFromKeyboard()
+                }
+            }
+        }
+        predictionVoiceBtn = micBtn
+        bar.addView(micBtn)
+
         // Single borderless chevron-down matching native top bar (⚙ lives on bottom row, zero duplication)
         val hideBtn = TextView(this).apply {
             text = "⌄"
@@ -1685,6 +1765,271 @@ class XingYuImeService : InputMethodService() {
         predictionHideBtn = hideBtn
         bar.addView(hideBtn)
         return bar
+    }
+
+    private fun buildVoiceOverlayBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val trackBtn = TextView(this).apply {
+            text = "基础·中"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#2563EB"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(28),
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                if (!voiceTranscribing && voiceBaseEnabled && voiceAiMixedEnabled) {
+                    val nextTrack = if (voiceActiveTrack == "ai") "base" else "ai"
+                    if (nextTrack == "ai" && voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
+                        Toast.makeText(this@XingYuImeService, "语音配置正在保存，请稍候", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    performHaptic(it)
+                    voiceActiveTrack = nextTrack
+                    if (nextTrack == "ai") {
+                        voiceBoundAiModelId = voiceAiModelId
+                        voiceBoundCustomApiUrl = voiceCustomApiUrl
+                    }
+                    updateVoiceTrackChipLabel()
+                }
+            }
+        }
+        voiceTrackChip = trackBtn
+        bar.addView(trackBtn)
+
+        val lvlBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 12
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+            layoutParams = LinearLayout.LayoutParams(0, dp(8), 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        voiceLevelBar = lvlBar
+        bar.addView(lvlBar)
+
+        val statusTv = TextView(this).apply {
+            text = "0.0s"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(skin.textColor)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(8) }
+        }
+        voiceStatusLabel = statusTv
+        bar.addView(statusTv)
+
+        val commitBtn = TextView(this).apply {
+            text = "上屏"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#16A34A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(30),
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                performHaptic(it)
+                stopVoiceAndCommit()
+            }
+        }
+        bar.addView(commitBtn)
+
+        val cancelBtn = TextView(this).apply {
+            text = "✕"
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(skin.textColor)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            setOnClickListener {
+                performHaptic(it)
+                cancelVoiceOverlay()
+            }
+        }
+        bar.addView(cancelBtn)
+        return bar
+    }
+
+    private fun updateVoiceTrackChipLabel() {
+        val snap = currentSnapshot
+        val label = if (voiceActiveTrack == "ai") {
+            "AI混输"
+        } else when {
+            snap?.isJaMode == true -> "基础·日"
+            snap?.isAsciiMode == true -> "基础·EN"
+            snap?.isTraditional == true -> "基础·臺"
+            else -> "基础·中"
+        }
+        voiceTrackChip?.text = label
+    }
+
+    private fun triggerVoiceDictationFromKeyboard() {
+        if (sensitiveField || voiceTranscribing) return
+        if (voiceOverlayActive) {
+            stopVoiceAndCommit()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "请先在星语设置 → AI 与语音中授予麦克风权限", Toast.LENGTH_SHORT).show()
+            runCatching {
+                startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
+            return
+        }
+        if (!voiceBaseEnabled && !voiceAiMixedEnabled) {
+            Toast.makeText(this, "请先在星语设置 → AI 与语音中启用基础听写或 AI 混合听写", Toast.LENGTH_SHORT).show()
+            runCatching {
+                startActivity(Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
+            return
+        }
+        voiceActiveTrack = if (voiceAiMixedEnabled) "ai" else "base"
+        // R304: Immediately block remote AI voice start while a revocation/URL-change save is queued!
+        if (voiceActiveTrack == "ai" && voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
+            Toast.makeText(this, "语音配置正在保存，请稍后再试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // N04: Bind target AI model + custom API URL snapshot AT RECORDING START!
+        voiceBoundAiModelId = voiceAiModelId
+        voiceBoundCustomApiUrl = voiceCustomApiUrl
+        updateVoiceTrackChipLabel()
+        val myVoiceGen = ++voiceSessionGen
+        val res = AndroidVoiceEngine.startRecording(
+            onLevel = { level, durMs ->
+                mainHandler.post {
+                    if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive) return@post
+                    voiceLevelBar?.isIndeterminate = false
+                    voiceLevelBar?.progress = level
+                    voiceStatusLabel?.text = String.format("%.1fs", durMs / 1000.0)
+                }
+            },
+            onAutoStop = { reason, reachedLimit ->
+                mainHandler.post {
+                    if (serviceDestroyed || voiceSessionGen != myVoiceGen || !voiceOverlayActive) return@post
+                    if (reachedLimit) {
+                        stopVoiceAndCommit()
+                    } else {
+                        cancelVoiceOverlay()
+                        Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        )
+        if (res.isFailure) {
+            voiceSessionGen += 1L
+            Toast.makeText(this, "启动麦克风失败：${res.exceptionOrNull()?.message ?: "请检查权限"}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        voiceOverlayActive = true
+        voiceStatusLabel?.setTextColor(skin.textColor)
+        voiceStatusLabel?.text = "0.0s"
+        voiceLevelBar?.isIndeterminate = false
+        voiceLevelBar?.progress = 10
+        renderTopArea()
+    }
+
+    private fun cancelVoiceOverlay() {
+        voiceSessionGen += 1L
+        AndroidVoiceEngine.cancelRecording()
+        voiceOverlayActive = false
+        voiceTranscribing = false
+        renderTopArea()
+    }
+
+    private fun stopVoiceAndCommit() {
+        if (!voiceOverlayActive || voiceTranscribing) return
+        val h = nativeHandle
+        if (h == 0L) {
+            cancelVoiceOverlay()
+            return
+        }
+        voiceTranscribing = true
+        voiceLevelBar?.isIndeterminate = true
+        voiceStatusLabel?.text = "识别中…"
+        val pcm16 = AndroidVoiceEngine.stopAndCollectPcm16()
+        val track = voiceActiveTrack
+        val snap = currentSnapshot
+        val langHint = when {
+            snap?.isJaMode == true -> "ja"
+            snap?.isAsciiMode == true -> "en"
+            else -> "zh"
+        }
+        val isTw = snap?.isTraditional == true
+        // N04 + R304: Use the target snapshot bound at recording start, never post-start live settings!
+        val aiMid = voiceBoundAiModelId
+        val boundApiUrl = voiceBoundCustomApiUrl
+        if (track == "ai" && aiMid == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
+            cancelVoiceOverlay()
+            Toast.makeText(this, "语音配置已变更，已取消上传旧录音", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dataDir = XingYuCoreHolder.dataDir(this)
+        val boundSessionGen = inputSessionGen
+        val boundVoiceGen = voiceSessionGen
+
+        voiceExecutor.execute {
+            // N04: Check cancellation BEFORE starting inference or network upload!
+            if (serviceDestroyed || voiceSessionGen != boundVoiceGen) return@execute
+            val res = AndroidVoiceEngine.transcribe(
+                dataDir = dataDir,
+                nativeHandle = h,
+                pcm16 = pcm16,
+                track = track,
+                activeLangHint = langHint,
+                isTraditional = isTw,
+                aiModelId = aiMid,
+                expectedCustomApiUrl = boundApiUrl,
+                isCancelled = { serviceDestroyed || voiceSessionGen != boundVoiceGen },
+            )
+            mainHandler.post {
+                // A05: Verify BOTH service lifecycle AND voiceSessionGen BEFORE mutating overlay UI or committing!
+                if (serviceDestroyed || voiceSessionGen != boundVoiceGen) return@post
+                voiceOverlayActive = false
+                voiceTranscribing = false
+                renderTopArea()
+                if (inputSessionGen != boundSessionGen || sensitiveField) return@post
+                if (res.ok && res.text.isNotEmpty()) {
+                    // N06: Reuse commitDirectText so any active composing preedit & core state are flushed cleanly first!
+                    commitDirectText(res.text)
+                } else {
+                    Toast.makeText(
+                        this,
+                        res.error.ifBlank { "未识别到清晰语音" },
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
     }
 
     private fun switchMobileLayout(nextLayout: String) {
@@ -2102,6 +2447,17 @@ class XingYuImeService : InputMethodService() {
 
     private fun renderTopArea() {
         if (!::toolbarRow.isInitialized) return
+        if (voiceOverlayActive && !sensitiveField) {
+            toolbarScroll.visibility = View.GONE
+            predictionBar.visibility = View.GONE
+            composingContainer.visibility = View.GONE
+            enSuggestionBar.visibility = View.GONE
+            expandedHeaderBar.visibility = View.GONE
+            accentPopupStrip.visibility = View.GONE
+            voiceOverlayBar?.visibility = View.VISIBLE
+            return
+        }
+        voiceOverlayBar?.visibility = View.GONE
         val snap = currentSnapshot
         val activeComposing = !sensitiveField && snap != null && snap.isComposing
 

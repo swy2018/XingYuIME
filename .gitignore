@@ -19,6 +19,8 @@
 **/*.exp
 **/*.lib
 *.tsbuildinfo
+__pycache__/
+*.pyc
 apps/xingyu-studio/src-tauri/gen/schemas/
 *.db
 *.db-shm

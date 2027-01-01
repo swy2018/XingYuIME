@@ -1,0 +1,867 @@
+import AVFoundation
+import SwiftUI
+
+// N15 + A09 + A15: Process-wide monotonic counters surviving SwiftUI view recreation!
+private enum VoiceSettingsSharedState {
+    private static let lock = NSLock()
+    private static var editSeq: UInt64 = 0
+    private static var micTestSeq: UInt64 = 0
+
+    static func nextEditSeq() -> UInt64 {
+        lock.lock()
+        editSeq &+= 1
+        let v = editSeq
+        lock.unlock()
+        return v
+    }
+
+    static func currentEditSeq() -> UInt64 {
+        lock.lock()
+        let v = editSeq
+        lock.unlock()
+        return v
+    }
+
+    static func nextMicTestSeq() -> UInt64 {
+        lock.lock()
+        micTestSeq &+= 1
+        let v = micTestSeq
+        lock.unlock()
+        return v
+    }
+
+    static func currentMicTestSeq() -> UInt64 {
+        lock.lock()
+        let v = micTestSeq
+        lock.unlock()
+        return v
+    }
+}
+
+private final class VoiceTestLifecycleBox: @unchecked Sendable {
+    var isVisible: Bool = false
+    var activeCaptureId: UInt64 = 0
+    var activeIsRemote: Bool = false
+    var isStartingMic: Bool = false
+    var lastCustomApiOrigin: String = ""
+}
+
+struct MacVoiceSettingsView: View {
+    let engine: XingYuEngine
+
+    @State private var baseEnabled: Bool = false
+    @State private var aiMixedEnabled: Bool = false
+    @State private var aiModelId: String = "ai_qwen3_1_7b_gguf"
+    @State private var mandarinVariant: String = "auto"
+    @State private var baseHotkey: String = "Ctrl+Alt+S"
+    @State private var aiHotkey: String = "Ctrl+Alt+V"
+    @State private var llmPolish: Bool = false
+    @State private var idleUnloadMins: Int = 5
+    @State private var downloadSource: String = "auto"
+    @State private var gpuMode: String = "auto"
+    @State private var customApiUrl: String = ""
+    @State private var customApiToken: String = ""
+    @State private var customApiModel: String = "qwen3-asr"
+    @State private var lanRelayEnabled: Bool = false
+    @State private var lanRelayPort: Int = 18793
+    @State private var lanRelayToken: String = ""
+
+    @State private var statusDict: [String: Any] = [:]
+    @State private var deployingId: String? = nil
+    @State private var noticeText: String = ""
+    @State private var noticeIsError: Bool = false
+    @State private var pollTimer: Timer? = nil
+
+    // Mic test
+    @State private var testMode: String = "ai"
+    @State private var recording: Bool = false
+    @State private var transcribing: Bool = false
+    @State private var testResultText: String = ""
+    @State private var testMetaText: String = ""
+    @State private var lifecycle = VoiceTestLifecycleBox()
+
+    // A10: Separate queues so long model downloads NEVER block status polling or mic start/stop!
+    private let deployQueue = DispatchQueue(label: "com.xingyuime.macos.voice.deploy", qos: .utility)
+    private let statusQueue = DispatchQueue(label: "com.xingyuime.macos.voice.status", qos: .userInitiated)
+    private let voiceControlQueue = DispatchQueue(label: "com.xingyuime.macos.voice.control", qos: .userInitiated)
+
+    private func normalizeApiUrl(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else { return "" }
+        // N04: Parse URL first and ONLY modify `path`, keeping `query` verbatim!
+        if !comps.path.contains("/audio/transcriptions") {
+            var basePath = comps.path
+            while basePath.hasSuffix("/") { basePath.removeLast() }
+            comps.path = basePath + "/v1/audio/transcriptions"
+        }
+        let port = comps.port ?? (scheme == "https" ? 443 : (scheme == "http" ? 80 : 0))
+        var out = "\(scheme)://\(host):\(port)\(comps.path)"
+        if let q = comps.percentEncodedQuery {
+            out += "?\(q)"
+        }
+        return out
+    }
+
+    private func urlOrigin(_ raw: String) -> String {
+        guard let u = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = u.scheme?.lowercased(),
+              let host = u.host?.lowercased() else { return "" }
+        let port = u.port ?? (scheme == "https" ? 443 : (scheme == "http" ? 80 : 0))
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    private var modelsList: [[String: Any]] {
+        (statusDict["models"] as? [[String: Any]]) ?? []
+    }
+    private var baseModels: [[String: Any]] {
+        modelsList.filter { ($0["track"] as? String) == "base" }
+    }
+    private var aiModels: [[String: Any]] {
+        modelsList.filter { ($0["track"] as? String) == "ai" }
+    }
+    private var taskDict: [String: Any] {
+        (statusDict["task"] as? [String: Any]) ?? [:]
+    }
+    private var isTaskBusy: Bool {
+        deployingId != nil || (taskDict["busy"] as? Bool) == true
+    }
+    private var totalDiskBytes: Int64 {
+        (statusDict["total_disk_bytes"] as? Int64) ?? Int64((statusDict["total_disk_bytes"] as? Int) ?? 0)
+    }
+    private var lanRelayRunning: Bool {
+        (statusDict["lan_relay_running"] as? Bool) == true
+    }
+    private var lanRelayUrls: [String] {
+        (statusDict["lan_relay_urls"] as? [String]) ?? []
+    }
+
+    private func fmtBytes(_ b: Int64) -> String {
+        if b <= 0 { return "0 MB" }
+        let gb = Double(b) / (1024.0 * 1024.0 * 1024.0)
+        if gb >= 1.0 { return String(format: "%.2f GB", gb) }
+        return String(format: "%.1f MB", Double(b) / (1024.0 * 1024.0))
+    }
+
+    var body: some View {
+        Form {
+            Section("双轨离线语音听写 · 总览与试音") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("安装包零膨胀 · 按需一键下载 · SHA-256 强校验")
+                            .font(.headline)
+                        Text("当前语音模型与引擎总占用：\(fmtBytes(totalDiskBytes))（随时可一键删除回收空间）")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("释放内存/显存") { stopVoiceServers() }
+                        .disabled(isTaskBusy)
+                    Button("刷新") { refreshAll() }
+                }
+
+                if isTaskBusy, let msg = taskDict["message"] as? String, !msg.isEmpty {
+                    let pct = (taskDict["percent"] as? Double) ?? 0.0
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(msg).font(.caption).bold()
+                            Spacer()
+                            Button("取消") {
+                                let tid = UInt64((taskDict["task_id"] as? Int) ?? 0)
+                                engine.voiceCancelDownload(taskId: tid)
+                            }
+                            .controlSize(.small)
+                        }
+                        ProgressView(value: min(1.0, max(0.0, pct / 100.0)))
+                    }
+                }
+
+                if !noticeText.isEmpty {
+                    Text(noticeText)
+                        .font(.footnote)
+                        .foregroundColor(noticeIsError ? .red : .secondary)
+                }
+
+                HStack(spacing: 8) {
+                    Picker("试音模式", selection: $testMode) {
+                        Text("基础·中文 (95MB)").tag("base_zh")
+                        Text("基础·英语 (29MB)").tag("base_en")
+                        Text("基础·日语 (46MB)").tag("base_ja")
+                        Text("AI 多语混合/方言").tag("ai")
+                    }
+                    .frame(maxWidth: 220)
+                    .disabled(recording || transcribing)
+
+                    Button(transcribing ? (lifecycle.activeIsRemote ? "正在上传转写…" : "正在离线识别…") : (recording ? "停止并识别" : "开始麦克风试音")) {
+                        toggleMicTest()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(transcribing || lifecycle.isStartingMic)
+
+                    if recording {
+                        Button("取消") {
+                            cancelOwnedMicTest()
+                        }
+                    }
+                }
+
+                if !testResultText.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(testResultText).font(.body.weight(.semibold))
+                        if !testMetaText.isEmpty {
+                            Text(testMetaText).font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("轨道 A · 基础单语极速听写（按输入法语种自动切换）") {
+                Toggle("启用基础单语极速听写（全三语合计仅 137 MB）", isOn: $baseEnabled)
+                    .onChange(of: baseEnabled) { _ in saveVoiceSettings() }
+
+                Picker("基础听写快捷键", selection: $baseHotkey) {
+                    Text("Ctrl + Option + S（默认）").tag("Ctrl+Alt+S")
+                    Text("F4").tag("F4")
+                    Text("Option + S").tag("Alt+S")
+                    Text("Ctrl + Shift + S").tag("Ctrl+Shift+S")
+                    Text("关闭").tag("none")
+                }
+                .onChange(of: baseHotkey) { _ in saveVoiceSettings() }
+
+                ForEach(Array(baseModels.enumerated()), id: \.offset) { _, m in
+                    modelRow(m, isAiTrack: false)
+                }
+            }
+
+            Section("轨道 B · AI 多语言混合与 22 种中文方言听写（独立启用）") {
+                Toggle("启用 AI 多语言混合 + 22 方言 + 两岸自适应听写", isOn: $aiMixedEnabled)
+                    .onChange(of: aiMixedEnabled) { _ in saveVoiceSettings() }
+
+                Picker("大陆普通话 / 台湾国语自适应", selection: $mandarinVariant) {
+                    Text("自动自适应（综合模式+词汇+口音）").tag("auto")
+                    Text("锁定大陆简体与大陆用词").tag("zh_cn")
+                    Text("锁定台湾正体与台湾用词").tag("zh_tw")
+                }
+                .onChange(of: mandarinVariant) { _ in
+                    // R306: Persisted save commits variant override inside Rust core; never mutate override before save!
+                    saveVoiceSettings()
+                }
+
+                Picker("AI 混合听写快捷键", selection: $aiHotkey) {
+                    Text("Ctrl + Option + V（默认）").tag("Ctrl+Alt+V")
+                    Text("F8").tag("F8")
+                    Text("Ctrl + Shift + V").tag("Ctrl+Shift+V")
+                    Text("Option + V").tag("Alt+V")
+                    Text("关闭").tag("none")
+                }
+                .onChange(of: aiHotkey) { _ in saveVoiceSettings() }
+
+                HStack {
+                    Picker("下载源", selection: $downloadSource) {
+                        Text("国内镜像优先").tag("auto")
+                        Text("官方源直连").tag("official")
+                    }
+                    .onChange(of: downloadSource) { _ in saveVoiceSettings() }
+
+                    Picker("计算后端", selection: $gpuMode) {
+                        Text("自动 Metal GPU").tag("auto")
+                        Text("仅 CPU").tag("cpu")
+                    }
+                    .onChange(of: gpuMode) { _ in saveVoiceSettings() }
+                }
+
+                Toggle("听写后可选经本机离线 AI（127.0.0.1）去除口头禅润色", isOn: $llmPolish)
+                    .onChange(of: llmPolish) { _ in saveVoiceSettings() }
+
+                Picker("空闲自动卸载显存", selection: $idleUnloadMins) {
+                    Text("常驻不卸载").tag(0)
+                    Text("3 分钟").tag(3)
+                    Text("5 分钟（默认）").tag(5)
+                    Text("15 分钟").tag(15)
+                }
+                .onChange(of: idleUnloadMins) { _ in saveVoiceSettings() }
+
+                ForEach(Array(aiModels.enumerated()), id: \.offset) { _, m in
+                    modelRow(m, isAiTrack: true)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("0 MB · 自定义私有 / 云端 ASR API").font(.subheadline.bold())
+                        Spacer()
+                        Button(aiModelId == "ai_custom_api" ? "已选用" : "选用 0 MB API") {
+                            aiModelId = "ai_custom_api"
+                            aiMixedEnabled = true
+                            saveVoiceSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                    if aiModelId == "ai_custom_api" {
+                        TextField("API 地址 (OpenAI /v1/audio/transcriptions)", text: $customApiUrl)
+                            .onChange(of: customApiUrl) { newVal in
+                                // A15: Advance shared editSeq on EVERY edit & clear Bearer token whenever API origin changes or clears!
+                                _ = VoiceSettingsSharedState.nextEditSeq()
+                                let nextOrigin = urlOrigin(newVal)
+                                let prevOrigin = lifecycle.lastCustomApiOrigin
+                                if (nextOrigin.isEmpty || prevOrigin != nextOrigin) && !customApiToken.isEmpty {
+                                    customApiToken = ""
+                                    noticeText = "⚠️ 语音 API 来源已变更，已自动清空旧 Bearer Token"
+                                    noticeIsError = false
+                                }
+                                lifecycle.lastCustomApiOrigin = nextOrigin
+                            }
+                            .onSubmit { saveVoiceSettings() }
+                        SecureField("Bearer API Token（可选）", text: $customApiToken)
+                            .onChange(of: customApiToken) { _ in
+                                _ = VoiceSettingsSharedState.nextEditSeq()
+                            }
+                            .onSubmit { saveVoiceSettings() }
+                        TextField("模型名 (如 qwen3-asr)", text: $customApiModel)
+                            .onChange(of: customApiModel) { _ in
+                                _ = VoiceSettingsSharedState.nextEditSeq()
+                            }
+                            .onSubmit { saveVoiceSettings() }
+                        Button("保存自定义 API 配置") { saveVoiceSettings() }
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            Section("局域网语音中继（供同局域网手机直连 Mac 旗舰引擎）") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(lanRelayRunning ? "中继运行中（端口 :\(lanRelayPort)）" : "未启动局域网语音中继")
+                            .font(.subheadline.bold())
+                        if lanRelayRunning, let firstUrl = lanRelayUrls.first {
+                            Text("手机端地址：\(firstUrl)\n鉴权令牌：\(lanRelayToken)")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        } else {
+                            Text("开启后手机端星语输入法可直连本机 Mac 的 Qwen3-ASR 1.7B，零手机算力占用。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button(lanRelayRunning ? "停止中继" : "启动中继") {
+                        toggleLanRelay()
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            lifecycle.isVisible = true
+            loadInitial()
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
+                if isTaskBusy {
+                    refreshStatusOnly()
+                }
+                // B09: Poll HUD state while Settings mic test is recording so 60s limit_reached auto-finishes ONLY for our own capture_id!
+                if recording && lifecycle.activeCaptureId != 0 {
+                    let cid = lifecycle.activeCaptureId
+                    voiceControlQueue.async {
+                        let snap = engine.voicePollHud()
+                        let snapCid: UInt64 = {
+                            if let u = snap["capture_id"] as? UInt64 { return u }
+                            if let i = snap["capture_id"] as? Int, i > 0 { return UInt64(i) }
+                            if let n = snap["capture_id"] as? NSNumber { return n.uint64Value }
+                            return 0
+                        }()
+                        if (snap["state"] as? String) == "limit_reached" && snapCid == cid {
+                            DispatchQueue.main.async {
+                                if recording && lifecycle.activeCaptureId == cid {
+                                    toggleMicTest()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            // A09: Advance shared micTestSeq & cancel ONLY this Settings view's own capture_id (never a HUD dictation session)!
+            lifecycle.isVisible = false
+            _ = VoiceSettingsSharedState.nextMicTestSeq()
+            let cid = lifecycle.activeCaptureId
+            lifecycle.activeCaptureId = 0
+            lifecycle.isStartingMic = false
+            recording = false
+            if cid != 0 {
+                let eng = engine
+                voiceControlQueue.async {
+                    eng.voiceCancelCapture(captureId: cid)
+                }
+            }
+            pollTimer?.invalidate()
+            pollTimer = nil
+        }
+    }
+
+    @ViewBuilder
+    private func modelRow(_ m: [String: Any], isAiTrack: Bool) -> some View {
+        let mid = (m["id"] as? String) ?? ""
+        let name = (m["name"] as? String) ?? mid
+        let badge = (m["badge"] as? String) ?? ""
+        let summary = (m["summary"] as? String) ?? ""
+        let hw = (m["hardware_req"] as? String) ?? ""
+        let lat = (m["expected_latency"] as? String) ?? ""
+        let installed = (m["installed"] as? Bool) == true
+        let sz = (m["total_size_bytes"] as? Int64) ?? Int64((m["total_size_bytes"] as? Int) ?? 0)
+        let selected = isAiTrack && aiModelId == mid
+
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(name).font(.subheadline.bold())
+                    Text(badge).font(.caption2).foregroundColor(.secondary)
+                    if selected {
+                        Text("当前选中").font(.caption2).foregroundColor(.accentColor)
+                    }
+                }
+                Text(summary).font(.caption).foregroundColor(.secondary)
+                Text("硬件：\(hw) · 体积：\(fmtBytes(sz)) · 延迟：\(lat)")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            if installed {
+                if isAiTrack {
+                    Button(selected ? "已启用" : "切换使用") {
+                        aiModelId = mid
+                        aiMixedEnabled = true
+                        saveVoiceSettings()
+                    }
+                    .controlSize(.small)
+                }
+                Button("删除") { deleteModel(mid, name: name) }
+                    .controlSize(.small)
+                    .disabled(isTaskBusy)
+            } else {
+                Button("一键部署") { deployModel(mid, name: name, isAiTrack: isAiTrack) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isTaskBusy)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func loadInitial() {
+        statusQueue.async {
+            let s = engine.settingsDict()
+            let st = engine.voiceStatus()
+            DispatchQueue.main.async {
+                if let v = s["voice"] as? [String: Any] {
+                    baseEnabled = (v["base_enabled"] as? Bool) ?? false
+                    aiMixedEnabled = (v["ai_mixed_enabled"] as? Bool) ?? false
+                    aiModelId = (v["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
+                    mandarinVariant = (v["mandarin_variant"] as? String) ?? "auto"
+                    baseHotkey = (v["base_hotkey"] as? String) ?? "Ctrl+Alt+S"
+                    aiHotkey = (v["ai_hotkey"] as? String) ?? "Ctrl+Alt+V"
+                    llmPolish = (v["llm_polish"] as? Bool) ?? false
+                    idleUnloadMins = (v["idle_unload_mins"] as? Int) ?? 5
+                    downloadSource = (v["download_source"] as? String) ?? "auto"
+                    gpuMode = (v["gpu_mode"] as? String) ?? "auto"
+                    let loadedUrl = (v["custom_api_url"] as? String) ?? ""
+                    lifecycle.lastCustomApiOrigin = urlOrigin(loadedUrl)
+                    customApiUrl = loadedUrl
+                    customApiToken = (v["custom_api_token"] as? String) ?? ""
+                    customApiModel = (v["custom_api_model"] as? String) ?? "qwen3-asr"
+                    lanRelayEnabled = (v["lan_relay_enabled"] as? Bool) ?? false
+                    lanRelayPort = (v["lan_relay_port"] as? Int) ?? 18793
+                    lanRelayToken = (v["lan_relay_token"] as? String) ?? ""
+                }
+                statusDict = st
+            }
+        }
+    }
+
+    private func refreshAll() {
+        loadInitial()
+    }
+
+    private func refreshStatusOnly() {
+        statusQueue.async {
+            let st = engine.voiceStatus()
+            DispatchQueue.main.async { statusDict = st }
+        }
+    }
+
+    private func saveVoiceSettings() {
+        let myEditSeq = VoiceSettingsSharedState.nextEditSeq()
+        let box = lifecycle
+        // N21: Normal voice settings saves NEVER overwrite LAN relay fields (owned exclusively by `toggleLanRelay()`)!
+        let vPatch: [String: Any] = [
+            "base_enabled": baseEnabled,
+            "ai_mixed_enabled": aiMixedEnabled,
+            "ai_model_id": aiModelId,
+            "mandarin_variant": mandarinVariant,
+            "trigger_mode": "toggle",
+            "base_hotkey": baseHotkey,
+            "ai_hotkey": aiHotkey,
+            "llm_polish": llmPolish,
+            "idle_unload_mins": idleUnloadMins,
+            "download_source": downloadSource,
+            "gpu_mode": gpuMode,
+            "custom_api_url": customApiUrl,
+            "custom_api_token": customApiToken,
+            "custom_api_model": customApiModel,
+        ]
+        statusQueue.async {
+            var s = engine.settingsDict()
+            var mergedVoice = (s["voice"] as? [String: Any]) ?? [:]
+            for (k, val) in vPatch {
+                mergedVoice[k] = val
+            }
+            s["voice"] = mergedVoice
+            // N03 + R306: Check authoritative updateSettingsDict return value; on failure roll back UI & variant from disk!
+            let savedOk = engine.updateSettingsDict(s)
+            VoiceDictationCoordinator.shared.refreshCachedVoiceSettings()
+            let updatedSettings = engine.settingsDict()
+            let st = engine.voiceStatus()
+            DispatchQueue.main.async {
+                statusDict = st
+                if !savedOk {
+                    noticeText = "❌ 保存语音配置失败，已恢复为磁盘上的权威配置"
+                    noticeIsError = true
+                    if let uv = updatedSettings["voice"] as? [String: Any] {
+                        baseEnabled = (uv["base_enabled"] as? Bool) ?? false
+                        aiMixedEnabled = (uv["ai_mixed_enabled"] as? Bool) ?? false
+                        aiModelId = (uv["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
+                        mandarinVariant = (uv["mandarin_variant"] as? String) ?? "auto"
+                        let savedUrl = (uv["custom_api_url"] as? String) ?? ""
+                        box.lastCustomApiOrigin = urlOrigin(savedUrl)
+                        customApiUrl = savedUrl
+                        customApiToken = (uv["custom_api_token"] as? String) ?? ""
+                    }
+                    return
+                }
+                // A15: Only reconcile token when BOTH editSeq AND current URL origin match the saved snapshot!
+                if VoiceSettingsSharedState.currentEditSeq() == myEditSeq,
+                   let uv = updatedSettings["voice"] as? [String: Any] {
+                    let savedTok = (uv["custom_api_token"] as? String) ?? ""
+                    let savedUrl = (uv["custom_api_url"] as? String) ?? ""
+                    let savedOrig = urlOrigin(savedUrl)
+                    if savedOrig == urlOrigin(customApiUrl) {
+                        box.lastCustomApiOrigin = savedOrig
+                        if savedTok != customApiToken {
+                            customApiToken = savedTok
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func deployModel(_ id: String, name: String, isAiTrack: Bool) {
+        deployingId = id
+        noticeText = ""
+        noticeIsError = false
+        let src = downloadSource
+        let gm = gpuMode
+        // N15: Capture process-wide shared editSeq so remount or mid-download edits are NEVER clobbered!
+        let preEditSeq = VoiceSettingsSharedState.currentEditSeq()
+        let box = lifecycle
+        deployQueue.async {
+            let res = engine.voiceDeployModel(modelId: id, downloadSource: src, gpuMode: gm)
+            let st = (res["status"] as? [String: Any]) ?? engine.voiceStatus()
+            DispatchQueue.main.async {
+                deployingId = nil
+                statusDict = st
+                if (res["ok"] as? Bool) == true {
+                    noticeText = "✅ 「\(name)」已通过 SHA-256 校验并部署完成！"
+                    noticeIsError = false
+                    if box.isVisible && VoiceSettingsSharedState.currentEditSeq() == preEditSeq {
+                        if isAiTrack && !aiMixedEnabled {
+                            aiModelId = id
+                            aiMixedEnabled = true
+                            saveVoiceSettings()
+                        } else if !isAiTrack && !baseEnabled {
+                            baseEnabled = true
+                            saveVoiceSettings()
+                        }
+                    }
+                } else {
+                    noticeText = "❌ 部署失败：\((res["error"] as? String) ?? "网络或校验异常")"
+                    noticeIsError = true
+                }
+            }
+        }
+    }
+
+    private func deleteModel(_ id: String, name: String) {
+        statusQueue.async {
+            let res = engine.voiceDeleteModel(id)
+            let st = (res["status"] as? [String: Any]) ?? engine.voiceStatus()
+            let ok = (res["ok"] as? Bool) == true
+            let freed = (res["freed_bytes"] as? Int64) ?? Int64((res["freed_bytes"] as? Int) ?? 0)
+            let err = (res["error"] as? String) ?? "删除失败"
+            DispatchQueue.main.async {
+                statusDict = st
+                // B19: Check actual ok result before claiming success!
+                if ok {
+                    noticeText = "已删除「\(name)」，释放空间 \(fmtBytes(freed))。"
+                    noticeIsError = false
+                } else {
+                    noticeText = "❌ 删除「\(name)」失败：\(err)"
+                    noticeIsError = true
+                }
+            }
+        }
+    }
+
+    private func stopVoiceServers() {
+        statusQueue.async {
+            let res = engine.voiceStopServer()
+            let st = (res["status"] as? [String: Any]) ?? engine.voiceStatus()
+            let ok = (res["ok"] as? Bool) == true
+            let err = (res["error"] as? String) ?? "停止语音服务失败"
+            DispatchQueue.main.async {
+                statusDict = st
+                // B19: Surface actual failure instead of unconditionally reporting success!
+                if ok {
+                    noticeText = "已停止语音推理服务并释放内存与显存。"
+                    noticeIsError = false
+                } else {
+                    noticeText = "❌ 停止语音服务失败：\(err)"
+                    noticeIsError = true
+                }
+            }
+        }
+    }
+
+    private func cancelOwnedMicTest() {
+        _ = VoiceSettingsSharedState.nextMicTestSeq()
+        let cid = lifecycle.activeCaptureId
+        lifecycle.activeCaptureId = 0
+        lifecycle.isStartingMic = false
+        recording = false
+        if cid != 0 {
+            voiceControlQueue.async {
+                engine.voiceCancelCapture(captureId: cid)
+            }
+        }
+    }
+
+    private func toggleMicTest() {
+        if !recording {
+            guard !lifecycle.isStartingMic && !transcribing else { return }
+            // A09 + N03: Wait for pending saves on statusQueue, verify FULL target (model ID + API origin),
+            // and reject cross-session preemption atomically inside Rust core (never killing an active HUD capture)!
+            let mySeq = VoiceSettingsSharedState.nextMicTestSeq()
+            lifecycle.isStartingMic = true
+            let box = lifecycle
+            let track = (testMode == "ai") ? "ai" : "base"
+            let expectedAiModel = aiModelId
+            let expectedApiOrigin = urlOrigin(customApiUrl)
+            let expectedApiUrl = customApiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expectedApiNorm = normalizeApiUrl(expectedApiUrl)
+            let lang = testMode == "base_en" ? "en" : (testMode == "base_ja" ? "ja" : "zh")
+            let isTw: Int32 = mandarinVariant == "zh_tw" ? 1 : 0
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    guard box.isVisible && VoiceSettingsSharedState.currentMicTestSeq() == mySeq else { return }
+                    guard granted else {
+                        box.isStartingMic = false
+                        noticeText = "请在系统隐私设置中授予麦克风权限"
+                        noticeIsError = true
+                        return
+                    }
+                    // N03 + N04: Barrier on statusQueue so pending settings saves finish first, then verify FULL disk URL!
+                    statusQueue.async {
+                        let liveS = engine.settingsDict()
+                        let liveV = liveS["voice"] as? [String: Any]
+                        let liveModel = (liveV?["ai_model_id"] as? String) ?? ""
+                        let liveUrl = (liveV?["custom_api_url"] as? String) ?? ""
+                        let liveNorm = normalizeApiUrl(liveUrl)
+                        if track == "ai" {
+                            if liveModel != expectedAiModel {
+                                DispatchQueue.main.async {
+                                    if VoiceSettingsSharedState.currentMicTestSeq() == mySeq {
+                                        box.isStartingMic = false
+                                        noticeText = "⚠️ 磁盘上的 AI 模型配置与当前界面不一致，请重新保存后再试音"
+                                        noticeIsError = true
+                                    }
+                                }
+                                return
+                            }
+                            if expectedAiModel == "ai_custom_api" && (liveNorm.isEmpty || liveNorm != expectedApiNorm) {
+                                DispatchQueue.main.async {
+                                    if VoiceSettingsSharedState.currentMicTestSeq() == mySeq {
+                                        box.isStartingMic = false
+                                        noticeText = "⚠️ 自定义语音 API 完整地址尚未保存或已变更，请先点击「保存自定义 API 配置」后再试音"
+                                        noticeIsError = true
+                                    }
+                                }
+                                return
+                            }
+                        }
+                        var reqDict: [String: Any] = [
+                            "track": track,
+                            "caller_tag": "settings",
+                            "owner_epoch": mySeq,
+                            "allow_preempt": false,
+                        ]
+                        if track == "ai" {
+                            reqDict["expected_model_id"] = expectedAiModel
+                            if expectedAiModel == "ai_custom_api" {
+                                reqDict["expected_api_origin"] = expectedApiOrigin
+                                reqDict["expected_api_url"] = expectedApiUrl
+                            }
+                        }
+                        let trackPayload: String = {
+                            if let data = try? JSONSerialization.data(withJSONObject: reqDict),
+                               let s = String(data: data, encoding: .utf8) {
+                                return s
+                            }
+                            return track
+                        }()
+                        voiceControlQueue.async {
+                            // A09: Re-verify visibility & sequence RIGHT BEFORE calling FFI!
+                            guard box.isVisible && VoiceSettingsSharedState.currentMicTestSeq() == mySeq else {
+                                return
+                            }
+                            let res = engine.voiceStartCapture(track: trackPayload, activeLangHint: lang, isTraditional: isTw)
+                            let ok = (res["ok"] as? Bool) == true
+                            let hud = res["hud"] as? [String: Any]
+                            let cid: UInt64 = {
+                                if let u = hud?["capture_id"] as? UInt64 { return u }
+                                if let i = hud?["capture_id"] as? Int, i > 0 { return UInt64(i) }
+                                if let n = hud?["capture_id"] as? NSNumber { return n.uint64Value }
+                                return 0
+                            }()
+                            let isRem = (hud?["is_remote"] as? Bool) == true
+                            DispatchQueue.main.async {
+                                if !box.isVisible || VoiceSettingsSharedState.currentMicTestSeq() != mySeq {
+                                    if ok && cid != 0 {
+                                        voiceControlQueue.async { engine.voiceCancelCapture(captureId: cid) }
+                                    }
+                                    return
+                                }
+                                box.isStartingMic = false
+                                if ok {
+                                    box.activeCaptureId = cid
+                                    box.activeIsRemote = isRem
+                                    recording = true
+                                    testResultText = ""
+                                    testMetaText = ""
+                                    noticeText = "正在聆听，说完请点击「停止并识别」…"
+                                    noticeIsError = false
+                                } else {
+                                    noticeText = (res["error"] as? String) ?? "启动麦克风失败"
+                                    noticeIsError = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let cid = lifecycle.activeCaptureId
+            let isRem = lifecycle.activeIsRemote
+            _ = VoiceSettingsSharedState.nextMicTestSeq()
+            lifecycle.activeCaptureId = 0
+            recording = false
+            transcribing = true
+            // N19: Reflect actual transcription target (remote Custom API vs local offline)!
+            noticeText = isRem ? "正在上传至自定义语音 API 转写…" : "正在离线识别转写…"
+            voiceControlQueue.async {
+                let res = engine.voiceStopAndTranscribe(captureId: cid)
+                DispatchQueue.main.async {
+                    transcribing = false
+                    if (res["ok"] as? Bool) == true {
+                        testResultText = (res["text"] as? String) ?? ""
+                        let mid = (res["model_id"] as? String) ?? ""
+                        let dl = (res["detected_lang"] as? String) ?? "auto"
+                        let dv = (res["detected_variant"] as? String) ?? ""
+                        let ms = (res["latency_ms"] as? Int) ?? 0
+                        testMetaText = "模型：\(mid) · 语种：\(dl) · 简繁：\(dv) · 耗时：\(ms) ms"
+                        noticeText = ""
+                    } else {
+                        noticeText = "❌ \((res["error"] as? String) ?? "转写失败")"
+                        noticeIsError = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func toggleLanRelay() {
+        let currentlyRunning = lanRelayRunning
+        let portToUse = lanRelayPort
+        var tok = lanRelayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentlyRunning && tok.count < 12 {
+            tok = "xyv_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(20)
+            lanRelayToken = tok
+        }
+        statusQueue.async {
+            if currentlyRunning {
+                let res = engine.voiceStopLanRelay()
+                var s = engine.settingsDict()
+                var v = (s["voice"] as? [String: Any]) ?? [:]
+                v["lan_relay_enabled"] = false
+                s["voice"] = v
+                let saved = engine.updateSettingsDict(s)
+                let st = (res["status"] as? [String: Any]) ?? engine.voiceStatus()
+                DispatchQueue.main.async {
+                    lanRelayEnabled = false
+                    statusDict = st
+                    if !saved {
+                        noticeText = "⚠️ 中继已停止，但持久化开关状态失败"
+                        noticeIsError = true
+                    }
+                }
+            } else {
+                // N21: Explicitly persist lan_relay_enabled=false first, bind relay, and verify second persistence commit (rolling back stop on failure)!
+                var s = engine.settingsDict()
+                var v = (s["voice"] as? [String: Any]) ?? [:]
+                v["lan_relay_enabled"] = false
+                v["lan_relay_port"] = portToUse
+                v["lan_relay_token"] = tok
+                s["voice"] = v
+                guard engine.updateSettingsDict(s) else {
+                    DispatchQueue.main.async {
+                        noticeText = "❌ 保存中继配置失败，已取消启动"
+                        noticeIsError = true
+                    }
+                    return
+                }
+                let res = engine.voiceStartLanRelay()
+                let ok = (res["ok"] as? Bool) == true
+                var commitOk = false
+                if ok {
+                    var s2 = engine.settingsDict()
+                    var v2 = (s2["voice"] as? [String: Any]) ?? [:]
+                    v2["lan_relay_enabled"] = true
+                    v2["lan_relay_port"] = portToUse
+                    v2["lan_relay_token"] = tok
+                    s2["voice"] = v2
+                    commitOk = engine.updateSettingsDict(s2)
+                    if !commitOk {
+                        _ = engine.voiceStopLanRelay()
+                    }
+                }
+                let st = engine.voiceStatus()
+                DispatchQueue.main.async {
+                    statusDict = st
+                    if !ok {
+                        lanRelayEnabled = false
+                        noticeText = "❌ 启动中继失败：\((res["error"] as? String) ?? "端口占用")"
+                        noticeIsError = true
+                    } else if !commitOk {
+                        lanRelayEnabled = false
+                        noticeText = "❌ 持久化中继启用状态失败，已自动停止局域网语音中继"
+                        noticeIsError = true
+                    } else {
+                        lanRelayEnabled = true
+                        noticeText = "✅ 局域网语音中继已启动（端口 :\(portToUse)）"
+                        noticeIsError = false
+                    }
+                }
+            }
+        }
+    }
+}

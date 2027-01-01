@@ -120,6 +120,46 @@ char* xingyu_local_ai_stop_json(XingYuHandle* handle);
 char* xingyu_local_ai_delete_model_json(XingYuHandle* handle, const char* model_id);
 char* xingyu_local_ai_uninstall_runtime_json(XingYuHandle* handle);
 char* xingyu_local_ai_quick_test_json(XingYuHandle* handle, const char* sample_input);
+char* xingyu_voice_status_json(XingYuHandle* handle);
+char* xingyu_voice_deploy_model_json(
+    XingYuHandle* handle,
+    const char* model_id,
+    const char* download_source,
+    const char* gpu_mode);
+int xingyu_voice_cancel_download(uint64_t expected_task_id);
+char* xingyu_voice_delete_model_json(XingYuHandle* handle, const char* model_id);
+char* xingyu_voice_uninstall_runtime_json(XingYuHandle* handle);
+char* xingyu_voice_stop_server_json(XingYuHandle* handle);
+char* xingyu_voice_start_capture_json(
+    XingYuHandle* handle,
+    const char* track,
+    const char* active_lang_hint,
+    int is_traditional);
+char* xingyu_voice_stop_and_transcribe_json(XingYuHandle* handle);
+char* xingyu_voice_stop_and_transcribe_capture_json(XingYuHandle* handle, uint64_t expected_capture_id);
+int xingyu_voice_cancel_capture_for_handle(XingYuHandle* handle, uint64_t expected_capture_id);
+int xingyu_voice_cancel_capture(void);
+char* xingyu_voice_poll_hud_json(void);
+char* xingyu_voice_set_variant_override_json(const char* variant);
+char* xingyu_voice_transcribe_pcm16_json(
+    XingYuHandle* handle,
+    const int16_t* pcm_ptr,
+    int sample_count,
+    int sample_rate,
+    const char* track,
+    const char* active_lang_hint,
+    int is_traditional);
+char* xingyu_voice_finalize_transcript_json(
+    XingYuHandle* handle,
+    const char* raw_text,
+    const char* api_lang,
+    const int16_t* pcm_ptr,
+    int sample_count,
+    const char* track,
+    const char* active_lang_hint,
+    int is_traditional);
+char* xingyu_voice_start_lan_relay_json(XingYuHandle* handle);
+char* xingyu_voice_stop_lan_relay_json(XingYuHandle* handle);
 char* xingyu_sync_now(XingYuHandle* handle);
 char* xingyu_get_session_json(XingYuHandle* handle);
 char* xingyu_auth_register(

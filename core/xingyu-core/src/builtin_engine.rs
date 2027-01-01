@@ -1752,6 +1752,56 @@ pub fn convert_s2tw(input: &str) -> String {
     out
 }
 
+/// B11: Reverse Traditional -> Simplified converter reusing `lex.tw2s_phrases_by_first`
+/// (`回覆->回复`, `老闆->老板`, `手錶->手表`, `複製->复制`, etc.) + `lex.tw2s_chars` from `xingyu_s2tw.tsv`,
+/// with curated Traditional -> Simplified single-char fallbacks for polysemous forms.
+pub fn convert_tw2s(input: &str) -> String {
+    let base = to_simplified_lookup_key(input);
+    static TW2S_FALLBACK: OnceLock<HashMap<char, char>> = OnceLock::new();
+    let fallback = TW2S_FALLBACK.get_or_init(|| {
+        let lex = lexicon();
+        let mut rev = HashMap::with_capacity(lex.s2tw_chars.len());
+        let mut pairs: Vec<(char, char)> = lex.s2tw_chars.iter().map(|(&s, &t)| (s, t)).collect();
+        pairs.sort_unstable_by_key(|&(s, _)| s as u32);
+        for (simp, trad) in pairs {
+            if simp != trad {
+                rev.entry(trad).or_insert(simp);
+            }
+        }
+        for (trad, simp) in [
+            ('臺', '台'), ('檯', '台'), ('颱', '台'),
+            ('裏', '里'), ('裡', '里'),
+            ('闆', '板'), ('錶', '表'),
+            ('發', '发'), ('髮', '发'),
+            ('復', '复'), ('複', '复'),
+            ('雲', '云'), ('麵', '面'), ('幹', '干'), ('乾', '干'),
+            ('後', '后'), ('歷', '历'), ('曆', '历'),
+            ('隻', '只'), ('準', '准'), ('鐘', '钟'), ('鍾', '钟'),
+            ('於', '于'), ('餘', '余'), ('與', '与'), ('為', '为'),
+            ('這', '这'), ('個', '个'), ('來', '来'), ('時', '时'),
+            ('會', '会'), ('說', '说'), ('對', '对'), ('開', '开'),
+            ('關', '关'), ('點', '点'), ('電', '电'), ('網', '网'),
+            ('機', '机'), ('體', '体'), ('軟', '软'), ('硬', '硬'),
+            ('訊', '讯'), ('資', '资'), ('記', '记'), ('憶', '忆'),
+            ('預', '预'), ('設', '设'), ('專', '专'), ('業', '业'),
+            ('經', '经'), ('過', '过'), ('還', '还'), ('沒', '没'),
+            ('麼', '么'), ('嗎', '吗'), ('們', '们'), ('讓', '让'),
+            ('給', '给'), ('從', '从'), ('進', '进'), ('運', '运'),
+            ('買', '买'), ('賣', '卖'), ('當', '当'), ('車', '车'),
+            ('書', '书'), ('語', '语'), ('學', '学'), ('寫', '写'),
+            ('聽', '听'), ('見', '见'), ('現', '现'), ('實', '实'),
+            ('際', '际'), ('問', '问'), ('題', '题'), ('應', '应'),
+            ('該', '该'), ('認', '认'), ('識', '识'), ('講', '讲'),
+        ] {
+            rev.insert(trad, simp);
+        }
+        rev
+    });
+    base.chars()
+        .map(|ch| fallback.get(&ch).copied().unwrap_or(ch))
+        .collect()
+}
+
 /// PR02: Convert Traditional Chinese commit text back to canonical Simplified lookup key for CN bigrams
 /// using phrase-level reverse rules (`回覆->回复`, `複製->复制`) before single-char fallback.
 pub fn to_simplified_lookup_key(input: &str) -> String {

@@ -141,6 +141,7 @@ pub struct FloatingBarSettings {
     pub show_punct_btn: bool,
     pub show_shape_btn: bool,
     pub show_ai_badge_btn: bool,
+    pub show_voice_btn: bool,
     pub show_symbol_btn: bool,
     pub show_settings_btn: bool,
 }
@@ -156,6 +157,7 @@ impl Default for FloatingBarSettings {
             show_punct_btn: true,
             show_shape_btn: true,
             show_ai_badge_btn: true,
+            show_voice_btn: true,
             show_symbol_btn: true,
             show_settings_btn: true,
         }
@@ -247,6 +249,73 @@ impl Default for AiSettings {
             model_label: "UnimeType 0.8B".to_string(),
             model_name: String::new(),
             send_context: false,
+        }
+    }
+}
+
+/// Dual-track Voice-to-Text settings:
+/// - Track A (`base_enabled`): ultra-small monolingual dictation (ZH 63MB / EN 29MB / JA 46MB), auto-follows active IME language mode.
+/// - Track B (`ai_mixed_enabled`): dedicated AI multilingual mixed CN+EN+JA + 22 Chinese dialects + Mainland/Taiwan adaptive dictation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceSettings {
+    /// Track A: 基础单语极速听写开关（按当前输入法中/英/日模式自动启用极小单语模型）
+    pub base_enabled: bool,
+    /// Track B: AI 多语言混合 + 方言自适应听写独立开关
+    pub ai_mixed_enabled: bool,
+    /// Track B 所选模型/引擎 ID:
+    /// "ai_qwen3_1_7b_gguf" | "ai_qwen3_0_6b_gguf" | "ai_qwen3_0_6b_onnx" | "ai_sensevoice" | "ai_custom_api"
+    pub ai_model_id: String,
+    /// 两岸普通话/国语与用词自适应模式: "auto" | "zh_cn" | "zh_tw"
+    pub mandarin_variant: String,
+    /// 录音触发方式: "hold" (按住说话) | "toggle" (点按开始/再按停止)
+    pub trigger_mode: String,
+    /// 基础单语听写热键: "ralt" | "f4" | "alt_s" | "ctrl_shift_s" | "none"
+    pub base_hotkey: String,
+    /// AI 混合听写热键: "alt_v" | "rctrl" | "ctrl_shift_v" | "f8" | "none"
+    pub ai_hotkey: String,
+    /// 语音转写后可选经本机/私有 AI 去除口头禅与口误回改（默认关闭）
+    pub llm_polish: bool,
+    /// 桌面端空闲自动卸载语音模型分钟数（0=常驻不卸载，默认 5 分钟）
+    pub idle_unload_mins: u32,
+    /// 下载源偏好: "auto" | "mirror" | "official"
+    pub download_source: String,
+    /// GPU 加速偏好: "auto" | "cpu"
+    pub gpu_mode: String,
+    /// 自定义私有 / 云端 OpenAI `/v1/audio/transcriptions` 兼容地址（或手机直连自家 PC/Mac 局域网语音中继地址）
+    pub custom_api_url: String,
+    pub custom_api_token: String,
+    pub custom_api_model: String,
+    /// 桌面端可选开启局域网语音中继（供同局域网 Android/iOS 手机直连自家 PC/Mac 旗舰模型，默认关闭）
+    pub lan_relay_enabled: bool,
+    pub lan_relay_port: u16,
+    pub lan_relay_token: String,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            base_enabled: false,
+            ai_mixed_enabled: false,
+            ai_model_id: if cfg!(any(target_os = "android", target_os = "ios")) {
+                "ai_sensevoice".to_string()
+            } else {
+                "ai_qwen3_1_7b_gguf".to_string()
+            },
+            mandarin_variant: "auto".to_string(),
+            trigger_mode: "toggle".to_string(),
+            base_hotkey: "Ctrl+Alt+S".to_string(),
+            ai_hotkey: "Ctrl+Alt+V".to_string(),
+            llm_polish: false,
+            idle_unload_mins: 5,
+            download_source: "auto".to_string(),
+            gpu_mode: "auto".to_string(),
+            custom_api_url: String::new(),
+            custom_api_token: String::new(),
+            custom_api_model: "qwen3-asr".to_string(),
+            lan_relay_enabled: false,
+            lan_relay_port: 18793,
+            lan_relay_token: String::new(),
         }
     }
 }
@@ -671,6 +740,7 @@ pub struct XingYuSettings {
     pub input: InputSettings,
     pub appearance: AppearanceSettings,
     pub ai: AiSettings,
+    pub voice: VoiceSettings,
     pub hotkeys: HotkeySettings,
     pub dict: DictSettings,
     pub app_compat: AppCompatSettings,
@@ -686,6 +756,7 @@ impl Default for XingYuSettings {
             input: InputSettings::default(),
             appearance: AppearanceSettings::default(),
             ai: AiSettings::default(),
+            voice: VoiceSettings::default(),
             hotkeys: HotkeySettings::default(),
             dict: DictSettings::default(),
             app_compat: AppCompatSettings::default(),
@@ -781,6 +852,7 @@ pub fn validate_settings_json_value_shape(val: &serde_json::Value) -> Result<(),
         }
     }
     let _ = require_opt_obj(root, "ai", "ai")?;
+    let _ = require_opt_obj(root, "voice", "voice")?;
     let _ = require_opt_obj(root, "hotkeys", "hotkeys")?;
     if let Some(dict) = require_opt_obj(root, "dict", "dict")? {
         if let Some(phrases) = require_opt_obj_array(dict, "custom_phrases", "dict.custom_phrases")? {
@@ -922,11 +994,13 @@ impl XingYuSettings {
             // R4-28 + R31-17: Preserve device-local `AiSettings`/`SyncSettings`/`AppCompatSettings`
             // and reject any remote settings snapshot violating `validate_settings_invariants`!
             let local_ai = self.ai.clone();
+            let local_voice = self.voice.clone();
             let local_sync = self.sync.clone();
             let local_app_compat = self.app_compat.clone();
             let local_custom_phrases = self.dict.custom_phrases.clone();
             let mut candidate = remote.clone();
             candidate.ai = local_ai;
+            candidate.voice = local_voice;
             candidate.sync = local_sync;
             candidate.app_compat = local_app_compat;
             if !candidate.sync.sync_prefs {

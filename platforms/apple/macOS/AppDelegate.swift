@@ -25,6 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // AP-05 + AP05/AP06: Track active IMKInputController & monotonic activation generation so late/re-entrant
     // deactivateServer never clobbers a newly activated session.
     weak static var activeController: XingYuInputController?
+    // R305: Separate monotonic generation allocator (`nextActivationGen`) from `activeActivationGen`
+    // so a late `deactivateServer` on an old controller NEVER invalidates a newer active controller!
+    static var nextActivationGen: UInt64 = 0
     static var activeActivationGen: UInt64 = 0
     // AP-10: Offload user-frequency persistence from synchronous focus-switch deactivateServer.
     static let persistenceQueue = DispatchQueue(label: "com.xingyuime.macos.persistence", qos: .utility)
@@ -124,6 +127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             AppDelegate.refreshResolvedSkin()
             AppDelegate.refreshCachedInputFlags()
+            // R303: Always refresh cached voice switches/hotkeys & stop LAN relay when disabled (Reset Defaults / E2EE / Backup)!
+            VoiceDictationCoordinator.shared.refreshCachedVoiceSettings()
+            DispatchQueue.global(qos: .utility).async {
+                let s = AppDelegate.sharedEngine.settingsDict()
+                let relayEnabled = ((s["voice"] as? [String: Any])?["lan_relay_enabled"] as? Bool) ?? false
+                if !relayEnabled {
+                    _ = AppDelegate.sharedEngine.voiceStopLanRelay()
+                }
+            }
         }
     }
 
