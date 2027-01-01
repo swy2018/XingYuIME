@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var imkServer: IMKServer?
     private var settingsWindow: NSWindow?
     private var appearanceObservation: NSKeyValueObservation?
+    private var autoUpdateTimer: Timer?
+    private var autoUpdateTickRunning: Bool = false
+    private static let autoUpdateQueue = DispatchQueue(label: "com.xingyuime.macos.autoupdate", qos: .utility)
 
     static let sharedEngine: XingYuEngine = {
         XingYuEngine(dataDir: XingYuSharedStorage.hostPrimaryDirectory())
@@ -136,6 +139,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !relayEnabled {
                     _ = AppDelegate.sharedEngine.voiceStopLanRelay()
                 }
+            }
+        }
+
+        // Scheduled auto-update checks (15s after launch + repeating 30-minute ticker honoring 8h app / 24h dicts & models).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+            self?.runScheduledAutoUpdateTick()
+        }
+        autoUpdateTimer = Timer.scheduledTimer(withTimeInterval: 30.0 * 60.0, repeats: true) { [weak self] _ in
+            self?.runScheduledAutoUpdateTick()
+        }
+    }
+
+    private func runScheduledAutoUpdateTick() {
+        Self.autoUpdateQueue.async { [weak self] in
+            guard let self = self, !self.autoUpdateTickRunning else { return }
+            self.autoUpdateTickRunning = true
+            defer { self.autoUpdateTickRunning = false }
+
+            let st = AppDelegate.sharedEngine.autoUpdateStatusDict()
+            let appSupported = (st["app_supported"] as? Bool) ?? true
+            let autoApp = (st["auto_update_app"] as? Bool) ?? true
+            let appDue = (st["app_due"] as? Bool) ?? false
+            let autoDicts = (st["auto_update_dicts"] as? Bool) ?? true
+            let dictsDue = (st["dicts_due"] as? Bool) ?? false
+
+            if appSupported && autoApp && appDue {
+                Task { @MainActor in
+                    MacUpdater.shared.checkForUpdates(autoInstallWithPrompt: true)
+                }
+            }
+
+            if autoDicts && dictsDue {
+                let res = AppDelegate.sharedEngine.updateInstalledExtraDicts()
+                let updated = ((res["report"] as? [String: Any])?["updated"] as? Int) ?? 0
+                if updated > 0 {
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(
+                            name: .xingYuSettingsDidChange,
+                            object: nil,
+                            userInfo: ["needsDiskReload": false]
+                        )
+                    }
+                }
+            }
+
+            // UP06: Re-query live auto-update status AFTER dictionary update completes
+            // so toggles or manual checks during dictionary update are always respected.
+            let liveModelStatus = AppDelegate.sharedEngine.autoUpdateStatusDict()
+            let autoModels = (liveModelStatus["auto_update_models"] as? Bool) ?? true
+            let modelsDue = (liveModelStatus["models_due"] as? Bool) ?? false
+            if autoModels && modelsDue {
+                _ = AppDelegate.sharedEngine.updateInstalledModels()
             }
         }
     }
@@ -385,7 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let view = MacSettingsView(engine: AppDelegate.sharedEngine)
             let hosting = NSHostingController(rootView: view)
             let win = NSWindow(contentViewController: hosting)
-            win.title = "星语输入法 · 设置中心 (macOS Universal)"
+            win.title = "星语输入法 设置"
             win.setContentSize(NSSize(width: 880, height: 640))
             win.minSize = NSSize(width: 760, height: 540)
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -398,6 +453,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        autoUpdateTimer?.invalidate()
+        autoUpdateTimer = nil
         ModifierTapWatcher.shared.stop()
         XingYuInputController.removeInputSourceObserver()
         appearanceObservation?.invalidate()

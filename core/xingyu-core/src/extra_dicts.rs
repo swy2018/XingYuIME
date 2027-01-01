@@ -61,7 +61,7 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         id: "huaxue",
         name: "化学词库",
         name_en: "Chemistry",
-        description: "有机/无机化合物、试剂、元素与化工专业术语（含亚甲二氧基等）",
+        description: "有机与无机化合物、化学试剂、元素及化工专业术语",
         approx_size: "1.4 MB",
         source: "wanxiang",
         license: "CC-BY-4.0",
@@ -138,7 +138,7 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         id: "mingren",
         name: "中外名人与人物全库",
         name_en: "Famous People & Entities",
-        description: "完整版中外历史人物、科学家、作家、当代名人与译名专名增量包（零遥测离线补齐）",
+        description: "中外历史人物、科学家、作家与当代人物专名",
         approx_size: "656 KB",
         source: "wanxiang",
         license: "CC-BY-4.0",
@@ -172,7 +172,7 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         id: "zhwiki",
         name: "维基百科专有名词",
         name_en: "Chinese Wikipedia",
-        description: "海量中文百科长词条：游戏、动漫、影视、科技、历史人物与地名专有名词（下载时自动清洗纯中文词条）",
+        description: "涵盖科技、文史、地理、影视与游戏等领域的中文百科专名词条",
         approx_size: "约 55 MB",
         source: "zhwiki",
         license: "Unlicense",
@@ -183,7 +183,7 @@ pub const EXTRA_DICT_CATALOG: &[ExtraDictSpec] = &[
         id: "zhwiktionary",
         name: "维基词典中文词库",
         name_en: "Chinese Wiktionary",
-        description: "维基词典中文规范词条、成语、文史与地区词汇（约 28.5 万词，桌面与 Android 推荐）",
+        description: "涵盖规范词条、成语典故、文史与地区常用词汇（约 28.5 万词）",
         approx_size: "约 5.8 MB",
         source: "zhwiki",
         license: "Unlicense",
@@ -2021,11 +2021,25 @@ pub fn list_extra_dicts_with_loaded(
         .collect()
 }
 
-/// EXTRA03: Downloads and validates/normalizes an official optional dictionary purely in memory
-/// so callers can check handle closure & commit atomically under lock before writing disk.
-pub async fn download_extra_dict_bytes(
+pub enum ConditionalDictDownload {
+    NotModified {
+        etag: Option<String>,
+    },
+    Updated {
+        spec: ExtraDictSpec,
+        url: String,
+        bytes: Vec<u8>,
+        entries: usize,
+        etag: Option<String>,
+    },
+}
+
+/// Conditional download supporting HTTP `If-None-Match` ETag validation (304 Not Modified -> 0 bytes transferred)
+/// while enforcing the exact same 80 MiB cap, UTF-8 check, and dictionary normalizers.
+pub async fn download_extra_dict_bytes_conditional(
     id: &str,
-) -> Result<(ExtraDictSpec, String, Vec<u8>, usize), String> {
+    if_none_match: Option<&str>,
+) -> Result<ConditionalDictDownload, String> {
     let spec = find_extra_dict(id).ok_or_else(|| format!("不支持的扩展词库 ID: {id}"))?;
     let url = extra_dict_download_url(spec);
     let client = reqwest::Client::builder()
@@ -2033,12 +2047,28 @@ pub async fn download_extra_dict_bytes(
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
-    let mut resp = client
+    let mut req = client
         .get(&url)
-        .header(reqwest::header::USER_AGENT, "XingYuIME/1.1")
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("XingYuIME/{}", env!("CARGO_PKG_VERSION")),
+        );
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("下载词库 {} 失败: {e}", spec.name))?;
+    let resp_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(ConditionalDictDownload::NotModified { etag: resp_etag });
+    }
     if !resp.status().is_success() {
         return Err(format!(
             "下载词库 {} 返回 HTTP {}",
@@ -2078,7 +2108,32 @@ pub async fn download_extra_dict_bytes(
             normalize_word_freq_text(spec.id, &text, default_weight)?
         }
     };
-    Ok((*spec, url, final_bytes, entries))
+    Ok(ConditionalDictDownload::Updated {
+        spec: *spec,
+        url,
+        bytes: final_bytes,
+        entries,
+        etag: resp_etag,
+    })
+}
+
+/// EXTRA03: Downloads and validates/normalizes an official optional dictionary purely in memory
+/// so callers can check handle closure & commit atomically under lock before writing disk.
+pub async fn download_extra_dict_bytes(
+    id: &str,
+) -> Result<(ExtraDictSpec, String, Vec<u8>, usize), String> {
+    match download_extra_dict_bytes_conditional(id, None).await? {
+        ConditionalDictDownload::Updated {
+            spec,
+            url,
+            bytes,
+            entries,
+            ..
+        } => Ok((spec, url, bytes, entries)),
+        ConditionalDictDownload::NotModified { .. } => {
+            Err("词库下载意外返回 304 状态".to_string())
+        }
+    }
 }
 
 pub fn write_extra_dict_bytes(

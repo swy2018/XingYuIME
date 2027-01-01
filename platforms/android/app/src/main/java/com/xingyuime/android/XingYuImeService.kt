@@ -3,6 +3,8 @@ package com.xingyuime.android
 import android.Manifest
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -63,7 +65,7 @@ import org.json.JSONObject
  */
 class XingYuImeService : InputMethodService() {
 
-    private enum class PanelMode { LETTERS, NUMBERS, SYMBOLS, EMOJI }
+    private enum class PanelMode { LETTERS, NUMBERS, SYMBOLS, EMOJI, CLIPBOARD }
 
     private var nativeHandle: Long = 0L
     private var skin: ResolvedSkin = XingYuCoreHolder.parseResolvedSkin("{}")
@@ -187,57 +189,6 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    /** Minimalist geometric vector `AI` badge drawable (zero sparkle emoji clutter, crisp on light & dark skins). */
-    private inner class MinimalAiBadgeDrawable(
-        private val fgColor: Int,
-        private val loading: Boolean,
-    ) : android.graphics.drawable.Drawable() {
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(1.4f).toFloat()
-            color = fgColor
-        }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-            textSize = dp(11.5f).toFloat()
-            letterSpacing = 0.04f
-            color = fgColor
-        }
-
-        override fun getIntrinsicWidth(): Int = dp(28)
-
-        override fun getIntrinsicHeight(): Int = dp(22)
-
-        override fun draw(canvas: Canvas) {
-            val b = bounds
-            val boxW = dp(26f).toFloat()
-            val boxH = dp(19f).toFloat()
-            val left = b.exactCenterX() - boxW / 2f
-            val top = b.exactCenterY() - boxH / 2f
-            val rect = android.graphics.RectF(left, top, left + boxW, top + boxH)
-            val r = dp(4.5f).toFloat()
-            canvas.drawRoundRect(rect, r, r, strokePaint)
-            val label = if (loading) "…" else "AI"
-            val fm = textPaint.fontMetrics
-            val baseline = rect.centerY() - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(label, rect.centerX(), baseline, textPaint)
-        }
-
-        override fun setAlpha(alpha: Int) {
-            strokePaint.alpha = alpha
-            textPaint.alpha = alpha
-        }
-
-        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-            strokePaint.colorFilter = colorFilter
-            textPaint.colorFilter = colorFilter
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
-    }
-
     private class CandSlotState {
         var downRev: Long = -1L
         var downWord: String? = null
@@ -264,10 +215,48 @@ class XingYuImeService : InputMethodService() {
     private lateinit var predictionStrip: LinearLayout
     private var predictionHairline: View? = null
     private var predictionHideBtn: TextView? = null
-    // Option B native bottom corner utility bar (bottom-left Globe, bottom-right Mic — ZERO floating capsule!)
-    private var bottomSystemBar: LinearLayout? = null
-    private var bottomGlobeBtn: ImageView? = null
+    // Single integrated bottom navigation chin bar (lives INSIDE Android's single 44dp system nav bar row,
+    // centered cleanly between SystemUI's bottom-left ⌄ and bottom-right ⌨ — packed with live status & quick tools!)
+    private var bottomChinBar: LinearLayout? = null
+    private var bottomLangModeBtn: TextView? = null
+    private var bottomTwModeBtn: TextView? = null
+    private var bottomJaModeBtn: TextView? = null
+    private var bottomClipboardBtn: ImageView? = null
     private var bottomVoiceMicBtn: ImageView? = null
+    // Pure in-memory Gboard-style clipboard state (never written to disk, never synced, never learned!)
+    private data class LiveClipSnapshot(
+        val text: String,
+        val isSensitive: Boolean,
+        val key: String,
+    )
+    private data class ActiveFreshClip(
+        val previewText: String?,
+        val isSensitive: Boolean,
+        val key: String,
+    )
+    private val clipboardHistory: ArrayDeque<String> = ArrayDeque(16)
+    private var freshClipPreview: String? = null
+    private var freshClipHasLiveSensitive: Boolean = false
+    private var freshClipSensitive: Boolean = false
+    private var freshClipKey: String? = null
+    private var freshClipRawHash: String? = null
+    private var freshClipTimeMs: Long = 0L
+    private var freshClipDismissed: Boolean = false
+    private var lastObservedPrimaryClipKey: String? = null
+    private var lastObservedPrimarySensitive: Boolean = false
+    private var lastIngestedHistoryKey: String? = null
+    private var clipboardManagerRef: ClipboardManager? = null
+    private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        mainHandler.post {
+            if (!serviceDestroyed) {
+                captureSystemClipboard(markFresh = true)
+                renderTopArea()
+                if (panelMode == PanelMode.CLIPBOARD && currentBodyKind == PanelMode.CLIPBOARD.name) {
+                    rebuildBody()
+                }
+            }
+        }
+    }
     // Embedded native voice dictation UI (replaces top bar & keyboard body seamlessly in-place)
     private var voiceOverlayBar: LinearLayout? = null
     private var voiceSegContainer: LinearLayout? = null
@@ -288,10 +277,10 @@ class XingYuImeService : InputMethodService() {
     private var voiceLastSettingsGen: Long = -1L
     private var voiceVariantSyncedOnce: Boolean = false
     private var voicePreferredTrack: String = "base"
-    private var voiceAiModelId: String = "ai_sensevoice"
+    private var voiceAiModelId: String = "ai_custom_api"
     private var voiceCustomApiUrl: String = ""
     // N04: Target snapshot bound strictly at recording start (never mutated mid-recording!)
-    private var voiceBoundAiModelId: String = "ai_sensevoice"
+    private var voiceBoundAiModelId: String = "ai_custom_api"
     private var voiceBoundCustomApiUrl: String = ""
     private var voiceActiveTrack: String = "base"
     @Volatile private var voiceOverlayActive: Boolean = false
@@ -346,12 +335,19 @@ class XingYuImeService : InputMethodService() {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
-    /** Crisp monochrome vector linear Globe icon (matching Fig 2 Option B bottom-left corner). */
-    private class GlobeIconDrawable(private val strokeColor: Int) : Drawable() {
+    /** Crisp monochrome vector Clipboard icon (with optional fresh-clip accent dot). */
+    private class ClipboardIconDrawable(
+        private val strokeColor: Int,
+        private val dotColor: Int? = null,
+    ) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
             color = strokeColor
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
         }
 
         override fun draw(canvas: Canvas) {
@@ -361,17 +357,34 @@ class XingYuImeService : InputMethodService() {
             val cx = b.exactCenterX()
             val cy = b.exactCenterY()
             val u = s / 24f
-            val r = 8.8f * u
-            paint.strokeWidth = (1.75f * u).coerceAtLeast(1.4f)
-            canvas.drawCircle(cx, cy, r, paint)
-            canvas.drawOval(RectF(cx - 4.0f * u, cy - r, cx + 4.0f * u, cy + r), paint)
-            canvas.drawLine(cx - r, cy, cx + r, cy, paint)
-            canvas.drawLine(cx - r * 0.82f, cy - r * 0.48f, cx + r * 0.82f, cy - r * 0.48f, paint)
-            canvas.drawLine(cx - r * 0.82f, cy + r * 0.48f, cx + r * 0.82f, cy + r * 0.48f, paint)
+            paint.strokeWidth = (1.85f * u).coerceAtLeast(1.5f)
+            // Board body
+            canvas.drawRoundRect(
+                RectF(cx - 6.6f * u, cy - 6.0f * u, cx + 6.6f * u, cy + 8.6f * u),
+                2.2f * u, 2.2f * u, paint
+            )
+            // Top clip clasp
+            canvas.drawRoundRect(
+                RectF(cx - 3.2f * u, cy - 8.6f * u, cx + 3.2f * u, cy - 4.4f * u),
+                1.3f * u, 1.3f * u, paint
+            )
+            // Subtle text lines
+            canvas.drawLine(cx - 3.2f * u, cy + 0.2f * u, cx + 3.2f * u, cy + 0.2f * u, paint)
+            canvas.drawLine(cx - 3.2f * u, cy + 3.8f * u, cx + 1.6f * u, cy + 3.8f * u, paint)
+            if (dotColor != null) {
+                dotPaint.color = dotColor
+                canvas.drawCircle(cx + 7.2f * u, cy - 6.6f * u, 2.4f * u, dotPaint)
+            }
         }
 
-        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
-        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+            dotPaint.alpha = alpha
+        }
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+            dotPaint.colorFilter = colorFilter
+        }
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
@@ -721,6 +734,22 @@ class XingYuImeService : InputMethodService() {
         lastSystemDark = isSystemDarkMode()
         val filter = IntentFilter(XingYuCoreHolder.ACTION_SETTINGS_UPDATED)
         ContextCompat.registerReceiver(this, settingsReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        runCatching {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboardManagerRef = cm
+            cm?.addPrimaryClipChangedListener(primaryClipListener)
+        }
+        // Stage bundled Track A built-in voice models (base_zh/base_en/base_ja) on voiceExecutor FIFO queue
+        // so any subsequent voice transcription finds staged models ready on disk.
+        val voiceAppCtx = applicationContext
+        voiceExecutor.execute {
+            if (!serviceDestroyed) {
+                AndroidVoiceEngine.ensureBuiltinVoiceModelsStaged(
+                    voiceAppCtx,
+                    XingYuCoreHolder.dataDir(voiceAppCtx),
+                )
+            }
+        }
         // AND26: Fast-attach if the shared core handle is already open (avoids waiting behind queued coreIo downloads!)
         val existing = XingYuCoreHolder.existingHandle()
         if (existing != 0L) {
@@ -813,6 +842,10 @@ class XingYuImeService : InputMethodService() {
 
     override fun onDestroy() {
         serviceDestroyed = true
+        runCatching {
+            clipboardManagerRef?.removePrimaryClipChangedListener(primaryClipListener)
+            clipboardManagerRef = null
+        }
         coreInitGen += 1L
         voiceSessionGen += 1L
         AndroidVoiceEngine.cancelRecording()
@@ -865,7 +898,7 @@ class XingYuImeService : InputMethodService() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
-            setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
+            setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, 0)
         }
         // AND-P1-05 + AND16 + Android 15/16 HyperOS bottom IME chin fix:
         // Listen on outerRoot so edge-to-edge IME navigation bar (hide chevron ∨ + gesture pill + switcher)
@@ -937,11 +970,11 @@ class XingYuImeService : InputMethodService() {
             )
         }
         rootContainer.addView(keyboardBodySlot)
-
-        // 3. Option B Native Bottom System Bar (bottom-left Globe, bottom-right linear Mic — ZERO floating capsule!)
-        val sysBar = buildBottomSystemBar()
-        bottomSystemBar = sysBar
-        rootContainer.addView(sysBar)
+        // Strict single-row bottom chin: integrates 🎤 (Voice) | borderless AI/⚙ directly inside
+        // Android's single 44dp navigation bar row (centered safely clear of SystemUI ⌄ / ⌨)!
+        val chinBar = buildBottomChinBar()
+        bottomChinBar = chinBar
+        rootContainer.addView(chinBar)
         outerRoot.addView(rootContainer)
 
         keyPopupBubble = TextView(this).apply {
@@ -997,9 +1030,30 @@ class XingYuImeService : InputMethodService() {
             rightInsetPx = nextRight
             bottomInsetPx = nextBottom
             if (::rootContainer.isInitialized) {
-                rootContainer.setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, dp(8) + bottomInsetPx)
+                rootContainer.setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, 0)
             }
+            applyBottomChinGeometry()
         }
+    }
+
+    private fun applyBottomChinGeometry() {
+        val bar = bottomChinBar ?: return
+        val hasSysChin = bottomInsetPx > 0 && !isLandscape && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val targetH = when {
+            hasSysChin -> maxOf(bottomInsetPx, dp(44))
+            isLandscape -> dp(32)
+            else -> dp(38)
+        }
+        val lp = bar.layoutParams
+        if (lp != null && lp.height != targetH) {
+            lp.height = targetH
+            bar.layoutParams = lp
+        }
+        // Keep generous 52dp horizontal clearance when Android SystemUI renders ⌄ (left) & ⌨ (right),
+        // and lift icons 6dp above the bottom gesture indicator pill!
+        val sidePad = if (hasSysChin) dp(52) else dp(12)
+        val bottomPad = if (hasSysChin) dp(6) else dp(2)
+        bar.setPadding(sidePad, dp(2), sidePad, bottomPad)
     }
 
     private fun syncInsetsFromWindow() {
@@ -1081,6 +1135,7 @@ class XingYuImeService : InputMethodService() {
             numbersAsciiSubPage = false
             panelMode = if (isNumericOnlyInput(info)) PanelMode.NUMBERS else PanelMode.LETTERS
         }
+        captureSystemClipboard(markFresh = false)
 
         // AND22: Clear candidate bindings AND core composition whenever switching fields (!sameField), not only on privacy change!
         if (!sameField || privacyChanged || sensitiveField) {
@@ -1094,6 +1149,9 @@ class XingYuImeService : InputMethodService() {
         }
 
         if (nativeHandle != 0L) {
+            if (!sensitiveField) {
+                XingYuCoreHolder.maybeTriggerImeScheduledAutoUpdates(applicationContext, nativeHandle)
+            }
             loadJaMobileLayoutPref()
             clearEnSmartTrailingSpace()
             clearEnUndoEligibility()
@@ -1129,7 +1187,8 @@ class XingYuImeService : InputMethodService() {
         val wantBodyKind = resolveExpectedBodyKind()
         val numbersStale = currentBodyKind == PanelMode.NUMBERS.name &&
             (numbersBuiltAsciiSubPage != numbersAsciiSubPage || numbersBuiltIsEn != isEn)
-        if (didReloadSettings || wasExpanded || currentBodyKind != wantBodyKind || numbersStale) {
+        val clipboardStale = currentBodyKind == PanelMode.CLIPBOARD.name
+        if (didReloadSettings || wasExpanded || currentBodyKind != wantBodyKind || numbersStale || clipboardStale) {
             rebuildBody()
         } else if (currentBodyKind == PanelMode.LETTERS.name) {
             updateLettersKeyboardDynamicLabels()
@@ -1137,8 +1196,7 @@ class XingYuImeService : InputMethodService() {
             updateT9DynamicState()
         } else if (currentBodyKind == PanelMode.NUMBERS.name) {
             enterKeyBtn?.let { btn ->
-                val lbl = resolveEnterLabel()
-                if (!btn.text.contentEquals(lbl)) btn.text = lbl
+                setAdaptiveKeyLabel(btn, resolveEnterLabel())
             }
         }
     }
@@ -1510,7 +1568,7 @@ class XingYuImeService : InputMethodService() {
         aiEnabledInSettings = (aiObj?.optBoolean("enabled", false) == true) &&
             !aiObj.optString("endpoint_url").isNullOrBlank()
         val voiceObj = settingsObj?.optJSONObject("voice")
-        voiceBaseEnabled = voiceObj?.optBoolean("base_enabled", false) == true
+        voiceBaseEnabled = voiceObj?.optBoolean("base_enabled", true) ?: true
         voiceAiMixedEnabled = voiceObj?.optBoolean("ai_mixed_enabled", false) == true
         val nextPersistedVar = voiceObj?.optString("mandarin_variant", "auto")
             ?.takeIf { it == "zh_cn" || it == "zh_tw" } ?: "auto"
@@ -1538,8 +1596,8 @@ class XingYuImeService : InputMethodService() {
         } else if (!voiceBaseEnabled && voiceAiMixedEnabled) {
             voicePreferredTrack = "ai"
         }
-        voiceAiModelId = voiceObj?.optString("ai_model_id", "ai_sensevoice")
-            ?.takeIf { it.isNotBlank() } ?: "ai_sensevoice"
+        voiceAiModelId = voiceObj?.optString("ai_model_id", "ai_custom_api")
+            ?.takeIf { it.isNotBlank() } ?: "ai_custom_api"
         voiceCustomApiUrl = voiceObj?.optString("custom_api_url", "")?.trim() ?: ""
         // N04: Cancel active voice dictation immediately if its track was disabled OR its bound AI model/API URL changed!
         if (voiceOverlayActive || voiceTranscribing) {
@@ -1665,11 +1723,15 @@ class XingYuImeService : InputMethodService() {
         predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
         expandedCollapseBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 210))
         styleExpandedHeaderTabs()
-        updateBottomSystemBarStyle()
+        updateTopVoiceMicStyle()
         styleVoiceDictationHeader()
         window?.window?.let { w ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 WindowCompat.setDecorFitsSystemWindows(w, false)
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    w.navigationBarColor = Color.TRANSPARENT
+                }
             } else {
                 @Suppress("DEPRECATION")
                 w.navigationBarColor = kbBg
@@ -1781,6 +1843,17 @@ class XingYuImeService : InputMethodService() {
                 true
             }
         }
+        val clipBtn = makeMenuChip("剪贴板") {
+            quickMenuOpen = false
+            panelMode = if (panelMode == PanelMode.CLIPBOARD) PanelMode.LETTERS else PanelMode.CLIPBOARD
+            candidateGridExpanded = false
+            if (panelMode == PanelMode.CLIPBOARD) {
+                captureSystemClipboard(markFresh = false)
+            }
+            updateTopVoiceMicStyle()
+            renderTopArea()
+            rebuildBody()
+        }
         val emojiBtn = makeMenuChip("😊") {
             quickMenuOpen = false
             panelMode = if (panelMode == PanelMode.EMOJI) PanelMode.LETTERS else PanelMode.EMOJI
@@ -1821,7 +1894,7 @@ class XingYuImeService : InputMethodService() {
 
         listOf(
             modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, punctBtn, fullBtn,
-            nmBtn, radBtn, layBtn, handBtn, symBtn, emojiBtn, imePickerBtn, settingsBtn, hideBtn, closeMenuBtn
+            nmBtn, radBtn, layBtn, handBtn, symBtn, clipBtn, emojiBtn, imePickerBtn, settingsBtn, hideBtn, closeMenuBtn
         ).forEach { row.addView(it) }
         return row
     }
@@ -1984,7 +2057,7 @@ class XingYuImeService : InputMethodService() {
         predictionHairline = pHairline
         bar.addView(pHairline)
 
-        // Single borderless chevron-down matching native top bar (voice mic lives cleanly in Option B bottom-right corner!)
+        // Subtle borderless chevron-down hide button on top-right of prediction bar
         val hideBtn = TextView(this).apply {
             text = "⌄"
             typeface = Typeface.DEFAULT
@@ -2003,46 +2076,301 @@ class XingYuImeService : InputMethodService() {
         return bar
     }
 
-    /** Option B: iOS-native bottom corner utility bar (bottom-left Globe, bottom-right linear Mic). */
-    private fun buildBottomSystemBar(): LinearLayout {
+    private fun isClipSensitive(clip: android.content.ClipData?): Boolean {
+        val extras = runCatching { clip?.description?.extras }.getOrNull() ?: return false
+        // Support Android 8–12L official compat extra AND Android 13+ ClipDescription.EXTRA_IS_SENSITIVE
+        if (runCatching { extras.getBoolean("android.content.extra.IS_SENSITIVE", false) }.getOrDefault(false)) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (runCatching { extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) }.getOrDefault(false)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun sha256Text(raw: String): String {
+        return runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            md.update(raw.toByteArray(Charsets.UTF_8))
+            md.digest().joinToString("") { "%02x".format(it) }
+        }.getOrElse { "${raw.length}:${raw.hashCode()}" }
+    }
+
+    private fun computeClipKey(clip: android.content.ClipData, raw: String): String {
+        val ts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { clip.description?.timestamp ?: 0L }.getOrDefault(0L)
+        } else {
+            0L
+        }
+        return "$ts:${raw.length}:${sha256Text(raw)}"
+    }
+
+    private fun readLiveSystemClipboard(): LiveClipSnapshot? {
+        val cm = clipboardManagerRef ?: (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager).also {
+            clipboardManagerRef = it
+        } ?: return null
+        val hasClip = runCatching { cm.hasPrimaryClip() }.getOrDefault(false)
+        if (!hasClip) return null
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (clip.itemCount <= 0) return null
+        val raw = runCatching { clip.getItemAt(0)?.coerceToText(this)?.toString() }.getOrNull()
+        if (raw.isNullOrEmpty()) return null
+        val isSensitive = isClipSensitive(clip)
+        return LiveClipSnapshot(
+            text = raw,
+            isSensitive = isSensitive,
+            key = computeClipKey(clip, raw),
+        )
+    }
+
+    private fun clearLiveClipboardCache() {
+        freshClipPreview = null
+        freshClipHasLiveSensitive = false
+        freshClipSensitive = false
+        freshClipKey = null
+        freshClipRawHash = null
+        freshClipTimeMs = 0L
+        freshClipDismissed = true
+        lastObservedPrimaryClipKey = null
+        lastObservedPrimarySensitive = false
+        // Preserve lastIngestedHistoryKey across transient empty/background reads so deleted items never resurrect.
+    }
+
+    private fun activeFreshClip(): ActiveFreshClip? {
+        val key = freshClipKey ?: return null
+        if (freshClipDismissed) return null
+        if (SystemClock.uptimeMillis() - freshClipTimeMs > 180_000L) return null
+        if (freshClipSensitive) {
+            if (!freshClipHasLiveSensitive) return null
+            return ActiveFreshClip(previewText = null, isSensitive = true, key = key)
+        }
+        val preview = freshClipPreview ?: return null
+        if (preview.isEmpty()) return null
+        return ActiveFreshClip(previewText = preview, isSensitive = false, key = key)
+    }
+
+    private fun safePrefixUtf16(s: String, maxUnits: Int): String {
+        if (maxUnits <= 0 || s.isEmpty()) return ""
+        if (s.length <= maxUnits) return s
+        var end = maxUnits
+        if (end > 0 && Character.isHighSurrogate(s[end - 1])) {
+            end -= 1
+        }
+        return s.substring(0, end)
+    }
+
+    private fun singleLineClipPreview(raw: String, maxChars: Int = 14): String {
+        val compact = raw.replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim()
+        if (compact.isEmpty()) return "(空白字符 ×${raw.length})"
+        return if (compact.length <= maxChars) compact else safePrefixUtf16(compact, maxChars) + "…"
+    }
+
+    private fun recordClipboardHistoryIfAllowed(raw: String) {
+        // Never silently truncate a pasted entry; bound in-memory history separately by entry/total size.
+        val maxHistoryItemChars = 32_768
+        val maxHistoryTotalChars = 131_072
+        if (raw.length > maxHistoryItemChars) return
+        clipboardHistory.remove(raw)
+        clipboardHistory.addFirst(raw)
+        while (clipboardHistory.size > 15) {
+            clipboardHistory.removeLast()
+        }
+        var totalChars = clipboardHistory.sumOf { it.length }
+        while (clipboardHistory.size > 1 && totalChars > maxHistoryTotalChars) {
+            totalChars -= clipboardHistory.removeLast().length
+        }
+    }
+
+    private fun captureSystemClipboard(markFresh: Boolean) {
+        val live = readLiveSystemClipboard()
+        if (live == null) {
+            clearLiveClipboardCache()
+            updateTopVoiceMicStyle()
+            return
+        }
+        val keyChanged = live.key != lastObservedPrimaryClipKey
+        val sensitiveChanged = live.isSensitive != lastObservedPrimarySensitive
+        if (live.isSensitive) {
+            // Purge matching plaintext from history immediately if marked sensitive
+            clipboardHistory.removeAll { it == live.text }
+            freshClipPreview = null
+            freshClipRawHash = null
+            freshClipHasLiveSensitive = true
+            freshClipSensitive = true
+            freshClipKey = live.key
+            if (keyChanged || sensitiveChanged || markFresh) {
+                freshClipTimeMs = SystemClock.uptimeMillis()
+                freshClipDismissed = false
+            }
+        } else {
+            freshClipHasLiveSensitive = false
+            freshClipSensitive = false
+            freshClipKey = live.key
+            freshClipRawHash = sha256Text(live.text)
+            // Keep only a tiny UTF-16-safe preview string for the chip; direct paste re-reads full verbatim clip
+            freshClipPreview = singleLineClipPreview(live.text, 14)
+            if (keyChanged || sensitiveChanged || markFresh) {
+                freshClipTimeMs = SystemClock.uptimeMillis()
+                freshClipDismissed = false
+            }
+            // AND-CLIP03: Only ingest on an actual new copy event (`markFresh`) or never-before-seen clip key.
+            // User deleting/clearing history keeps `lastIngestedHistoryKey` so unchanged OS clips are never resurrected.
+            if (markFresh || live.key != lastIngestedHistoryKey) {
+                recordClipboardHistoryIfAllowed(live.text)
+                lastIngestedHistoryKey = live.key
+            }
+        }
+        lastObservedPrimaryClipKey = live.key
+        lastObservedPrimarySensitive = live.isSensitive
+        updateTopVoiceMicStyle()
+    }
+
+    private fun pasteVerifiedLiveClipboard(expectedKey: String? = null, fallbackToHistory: Boolean = false) {
+        val live = readLiveSystemClipboard()
+        if (live == null) {
+            clearLiveClipboardCache()
+            updateTopVoiceMicStyle()
+            renderTopArea()
+            if (panelMode == PanelMode.CLIPBOARD) rebuildBody()
+            if (fallbackToHistory) {
+                val hist = clipboardHistory.firstOrNull()
+                if (!hist.isNullOrEmpty()) {
+                    pasteClipboardText(hist)
+                    return
+                }
+            }
+            Toast.makeText(this, "系统剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (live.isSensitive) {
+            clipboardHistory.removeAll { it == live.text }
+            freshClipPreview = null
+            freshClipRawHash = null
+            freshClipHasLiveSensitive = true
+            freshClipSensitive = true
+            freshClipKey = live.key
+            lastObservedPrimaryClipKey = live.key
+            lastObservedPrimarySensitive = true
+        }
+        if (expectedKey != null && live.key != expectedKey) {
+            captureSystemClipboard(markFresh = false)
+            renderTopArea()
+            if (panelMode == PanelMode.CLIPBOARD) rebuildBody()
+            Toast.makeText(this, "系统剪贴板已变更", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pasteClipboardText(live.text)
+    }
+
+    private fun pasteClipboardText(text: String) {
+        if (text.isEmpty()) return
+        freshClipDismissed = true
+        if (panelMode == PanelMode.CLIPBOARD) {
+            panelMode = PanelMode.LETTERS
+            rebuildBody()
+        }
+        commitDirectText(text)
+        updateTopVoiceMicStyle()
+        renderTopArea()
+    }
+
+    /** Single integrated bottom navigation chin bar packed cleanly between SystemUI ⌄ and ⌨:
+     *  [ 中/英 | 繁 | 日 | 📋 | 🎤 | AI/⚙ ] — all borderless, zero extra row! */
+    private fun buildBottomChinBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(2), dp(14), dp(2))
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(38),
+                dp(44),
             )
         }
-        val globe = ImageView(this).apply {
+
+        fun makeChinModeBtn(label: String, desc: String, onLongPress: (() -> Unit)? = null, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                contentDescription = desc
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = false
+                background = null
+                maxLines = 1
+                includeFontPadding = false
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener {
+                    performHaptic(it)
+                    onClick()
+                }
+                if (onLongPress != null) {
+                    setOnLongClickListener {
+                        performHaptic(it)
+                        onLongPress()
+                        true
+                    }
+                }
+            }
+        }
+
+        val langBtn = makeChinModeBtn("中", "中英切换") {
+            if (!sensitiveField) toggleModeCmd(0)
+        }
+        bottomLangModeBtn = langBtn
+        bar.addView(langBtn)
+
+        val twBtn = makeChinModeBtn("繁", "简繁切换") {
+            if (!sensitiveField) toggleModeCmd(1)
+        }
+        bottomTwModeBtn = twBtn
+        bar.addView(twBtn)
+
+        val jaBtn = makeChinModeBtn("日", "日语切换", onLongPress = {
+            if (!sensitiveField && currentSnapshot?.isJaMode == true && currentSnapshot?.isAsciiMode != true) {
+                val nextJa = if (jaMobileLayout == "flick12") "romaji" else "flick12"
+                switchJaMobileLayout(nextJa)
+            }
+        }) {
+            if (!sensitiveField) toggleModeCmd(2)
+        }
+        bottomJaModeBtn = jaBtn
+        bar.addView(jaBtn)
+
+        val clipBtn = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(7), dp(6), dp(7), dp(6))
-            contentDescription = "切换语言或输入法"
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            contentDescription = "剪贴板"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             setOnClickListener {
                 performHaptic(it)
-                if (!sensitiveField) toggleModeCmd(0)
+                quickMenuOpen = false
+                candidateGridExpanded = false
+                if (panelMode == PanelMode.CLIPBOARD) {
+                    panelMode = PanelMode.LETTERS
+                } else {
+                    captureSystemClipboard(markFresh = false)
+                    panelMode = PanelMode.CLIPBOARD
+                }
+                updateTopVoiceMicStyle()
+                renderTopArea()
+                rebuildBody()
             }
             setOnLongClickListener {
                 performHaptic(it)
-                runCatching {
-                    (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-                }
+                pasteVerifiedLiveClipboard(expectedKey = null, fallbackToHistory = true)
                 true
             }
         }
-        bottomGlobeBtn = globe
-        bar.addView(globe)
-
-        bar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        })
+        bottomClipboardBtn = clipBtn
+        bar.addView(clipBtn)
 
         val mic = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(7), dp(6), dp(7), dp(6))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
             contentDescription = "语音听写"
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             setOnClickListener {
                 if (!sensitiveField) {
                     performHaptic(it)
@@ -2053,31 +2381,103 @@ class XingYuImeService : InputMethodService() {
                 if (!sensitiveField && voiceBaseEnabled && voiceAiMixedEnabled) {
                     performHaptic(it)
                     voicePreferredTrack = if (voicePreferredTrack == "ai") "base" else "ai"
-                    updateBottomSystemBarStyle()
-                    val label = if (voicePreferredTrack == "ai") "AI 多语混输" else "基础单语极速"
-                    Toast.makeText(this@XingYuImeService, "默认语音轨道已切换：$label", Toast.LENGTH_SHORT).show()
+                    updateTopVoiceMicStyle()
+                    val label = if (voicePreferredTrack == "ai") "AI 语音" else "基础离线"
+                    Toast.makeText(this@XingYuImeService, "默认语音模式已切换：$label", Toast.LENGTH_SHORT).show()
                 }
                 true
             }
         }
         bottomVoiceMicBtn = mic
         bar.addView(mic)
-        updateBottomSystemBarStyle()
+
+        val aiOrCfg = TextView(this).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = false
+            background = null
+            maxLines = 1
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                performHaptic(it)
+                if (isBottomKeyAiMode()) {
+                    triggerAiMixedInput()
+                } else {
+                    quickMenuOpen = !quickMenuOpen
+                    renderTopArea()
+                }
+            }
+            setOnLongClickListener {
+                performHaptic(it)
+                runCatching {
+                    startActivity(Intent(this@XingYuImeService, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+                true
+            }
+        }
+        settingsToggleKeyBtn = aiOrCfg
+        bar.addView(aiOrCfg)
+
+        applyBottomChinGeometry()
+        updateTopVoiceMicStyle()
+        updateQuickMenuToggleStyle()
         return bar
     }
 
-    private fun updateBottomSystemBarStyle() {
-        val bar = bottomSystemBar ?: return
-        bar.visibility = if (voiceOverlayActive && !sensitiveField) View.GONE else View.VISIBLE
+    private fun updateTopVoiceMicStyle() {
+        applyBottomChinGeometry()
+        val hideInner = voiceOverlayActive && !sensitiveField
         val iconTint = ColorUtils.setAlphaComponent(skin.textColor, if (skin.isDark) 205 else 185)
-        bottomGlobeBtn?.setImageDrawable(GlobeIconDrawable(iconTint))
+        val mutedTint = ColorUtils.setAlphaComponent(skin.textColor, if (skin.isDark) 135 else 125)
+        val snap = currentSnapshot
+        val isEn = sensitiveField || (snap?.isAsciiMode == true)
+        val isJa = !isEn && (snap?.isJaMode == true)
+        val isTw = !isEn && !isJa && (snap?.isTraditional == true)
+        val isCn = !isEn && !isJa
 
+        bottomLangModeBtn?.let { btn ->
+            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            val want = if (isEn) "英" else "中"
+            if (!btn.text.contentEquals(want)) btn.text = want
+            btn.typeface = if (isCn || isEn) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            btn.setTextColor(if (isCn) skin.accentColor else iconTint)
+        }
+        bottomTwModeBtn?.let { btn ->
+            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            btn.typeface = if (isTw) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            btn.setTextColor(if (isTw) skin.accentColor else mutedTint)
+        }
+        bottomJaModeBtn?.let { btn ->
+            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            btn.typeface = if (isJa) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            btn.setTextColor(if (isJa) skin.accentColor else mutedTint)
+        }
+        bottomClipboardBtn?.let { btn ->
+            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            val activeClip = panelMode == PanelMode.CLIPBOARD
+            val hasFresh = activeFreshClip() != null
+            btn.setImageDrawable(
+                ClipboardIconDrawable(
+                    strokeColor = if (activeClip) skin.accentColor else iconTint,
+                    dotColor = if (hasFresh && !activeClip) skin.accentColor else null,
+                )
+            )
+        }
         val showMic = !sensitiveField && (voiceBaseEnabled || voiceAiMixedEnabled)
         bottomVoiceMicBtn?.let { mic ->
-            mic.visibility = if (showMic) View.VISIBLE else View.INVISIBLE
+            mic.visibility = when {
+                !showMic -> View.GONE
+                hideInner -> View.INVISIBLE
+                else -> View.VISIBLE
+            }
             val showAiDot = voiceAiMixedEnabled && (voicePreferredTrack == "ai" || !voiceBaseEnabled)
             mic.setImageDrawable(MicIconDrawable(iconTint, if (showAiDot) skin.accentColor else null))
         }
+        settingsToggleKeyBtn?.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+        predictionHideBtn?.visibility = View.VISIBLE
     }
 
     /** Embedded Dictation Top Header Bar (replaces topHeaderBar in-place during dictation — ZERO floating capsule!). */
@@ -2125,7 +2525,7 @@ class XingYuImeService : InputMethodService() {
         seg.addView(baseBtn)
 
         val aiBtn = TextView(this).apply {
-            text = "AI·多语混输"
+            text = "AI 语音"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -2432,17 +2832,29 @@ class XingYuImeService : InputMethodService() {
 
     private fun updateVoiceBodyLabels() {
         val isAi = voiceActiveTrack == "ai"
-        val isRemote = isAi && voiceBoundAiModelId == "ai_custom_api"
-        voiceSubLabel?.text = when {
-            isRemote -> "自定义接口 / 电脑局域网中继语音识别"
-            isAi && voiceBoundAiModelId == "ai_sensevoice" -> "SenseVoice 中英日韩粤混输 · 100% 本地离线"
-            isAi -> "中英日混输 + 22 种中文方言 · 100% 本地离线"
-            else -> "单语极速听写 · 100% 本地离线"
+        voiceSubLabel?.text = if (isAi) {
+            "局域网中继 / 远程语音接口"
+        } else {
+            "内置中、英、日离线识别"
         }
     }
 
     /** R203: When switching across local <-> remote boundary during active recording, discard old audio & restart capture cleanly! */
     private fun switchAndroidVoiceTrackInSession(nextTrack: String) {
+        if (nextTrack == "ai") {
+            if (voiceAiModelId != "ai_custom_api") {
+                Toast.makeText(
+                    this,
+                    "请先在「设置 → AI 与语音」中配置局域网中继或远程语音接口",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return
+            }
+            if (XingYuCoreHolder.voiceRemoteRevokedPending) {
+                Toast.makeText(this, "语音配置正在保存，请稍候", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
         val wasRemote = (voiceActiveTrack == "ai" && voiceBoundAiModelId == "ai_custom_api")
         val willBeRemote = (nextTrack == "ai" && voiceAiModelId == "ai_custom_api")
         voiceActiveTrack = nextTrack
@@ -2476,7 +2888,7 @@ class XingYuImeService : InputMethodService() {
             )
             if (res.isFailure) {
                 cancelVoiceOverlay()
-                Toast.makeText(this, "切换轨道重新启动麦克风失败：${res.exceptionOrNull()?.message ?: "请检查权限"}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "切换语音模式失败：${res.exceptionOrNull()?.message ?: "请检查麦克风权限"}", Toast.LENGTH_SHORT).show()
                 return
             }
         }
@@ -2491,7 +2903,7 @@ class XingYuImeService : InputMethodService() {
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "请先在星语设置 → AI 与语音中授予麦克风权限", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请先在「设置 → AI 与语音」中授予麦克风权限", Toast.LENGTH_SHORT).show()
             runCatching {
                 startActivity(Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2500,7 +2912,7 @@ class XingYuImeService : InputMethodService() {
             return
         }
         if (!voiceBaseEnabled && !voiceAiMixedEnabled) {
-            Toast.makeText(this, "请先在星语设置 → AI 与语音中启用基础听写或 AI 混合听写", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请先在「设置 → AI 与语音」中启用语音听写", Toast.LENGTH_SHORT).show()
             runCatching {
                 startActivity(Intent(this, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2514,16 +2926,24 @@ class XingYuImeService : InputMethodService() {
             voiceAiMixedEnabled -> "ai"
             else -> "base"
         }
+        // Mobile Voice Policy: Track B on Android exclusively uses LAN Relay / Remote ASR API (`ai_custom_api`).
+        if (voiceActiveTrack == "ai" && voiceAiModelId != "ai_custom_api") {
+            Toast.makeText(
+                this,
+                "请先在「设置 → AI 与语音」中配置局域网中继或远程语音接口",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
         // R304: Immediately block remote AI voice start while a revocation/URL-change save is queued!
         if (voiceActiveTrack == "ai" && voiceAiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
             Toast.makeText(this, "语音配置正在保存，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
-        // Capture current total keyboard height (body + bottom system bar) before swapping in-place for ZERO layout jump!
+        // Capture current keyboard body height before swapping in-place for ZERO layout jump!
         val curBodyH = if (::keyboardBodySlot.isInitialized) keyboardBodySlot.height else 0
-        val curSysH = bottomSystemBar?.takeIf { it.visibility == View.VISIBLE }?.height ?: dp(38)
         if (curBodyH > dp(120)) {
-            lastKeyboardTotalHeightPx = curBodyH + curSysH
+            lastKeyboardTotalHeightPx = curBodyH
         }
         // N04: Bind target AI model + custom API URL snapshot AT RECORDING START!
         voiceBoundAiModelId = voiceAiModelId
@@ -2555,7 +2975,7 @@ class XingYuImeService : InputMethodService() {
             return
         }
         voiceOverlayActive = true
-        updateBottomSystemBarStyle()
+        updateTopVoiceMicStyle()
         styleVoiceDictationHeader()
         renderTopArea()
         rebuildBody()
@@ -2568,7 +2988,7 @@ class XingYuImeService : InputMethodService() {
         voiceOverlayActive = false
         voiceTranscribing = false
         voiceWaveView?.resetIdle()
-        updateBottomSystemBarStyle()
+        updateTopVoiceMicStyle()
         renderTopArea()
         if (wasActive || currentBodyKind == "VOICE_DICTATION") {
             rebuildBody()
@@ -2587,7 +3007,7 @@ class XingYuImeService : InputMethodService() {
         voiceLiveDot?.visibility = View.GONE
         voiceSpinner?.visibility = View.VISIBLE
         val isRemote = voiceActiveTrack == "ai" && voiceBoundAiModelId == "ai_custom_api"
-        voiceStatusLabel?.text = if (isRemote) "正在上传识别转写…" else "正在本地离线识别…"
+        voiceStatusLabel?.text = if (isRemote) "正在通过远程接口识别…" else "正在本地识别…"
         voiceCommitBtn?.let { btn ->
             btn.text = "识别中…"
             btn.isEnabled = false
@@ -2633,7 +3053,7 @@ class XingYuImeService : InputMethodService() {
                 if (serviceDestroyed || voiceSessionGen != boundVoiceGen) return@post
                 voiceOverlayActive = false
                 voiceTranscribing = false
-                updateBottomSystemBarStyle()
+                updateTopVoiceMicStyle()
                 renderTopArea()
                 rebuildBody()
                 if (inputSessionGen != boundSessionGen || sensitiveField) return@post
@@ -3058,8 +3478,7 @@ class XingYuImeService : InputMethodService() {
             updateT9DynamicState()
         } else if (currentBodyKind == PanelMode.NUMBERS.name) {
             enterKeyBtn?.let { btn ->
-                val lbl = resolveEnterLabel()
-                if (!btn.text.contentEquals(lbl)) btn.text = lbl
+                setAdaptiveKeyLabel(btn, resolveEnterLabel())
             }
         }
     }
@@ -3077,11 +3496,11 @@ class XingYuImeService : InputMethodService() {
             accentPopupStrip.visibility = View.GONE
             voiceOverlayBar?.visibility = View.VISIBLE
             styleVoiceDictationHeader()
-            updateBottomSystemBarStyle()
+            updateTopVoiceMicStyle()
             return
         }
         voiceOverlayBar?.visibility = View.GONE
-        updateBottomSystemBarStyle()
+        updateTopVoiceMicStyle()
         val snap = currentSnapshot
         val activeComposing = !sensitiveField && snap != null && snap.isComposing
 
@@ -3397,24 +3816,67 @@ class XingYuImeService : InputMethodService() {
         predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
         val btn = settingsToggleKeyBtn ?: return
         val aiMode = isBottomKeyAiMode()
-        val active = aiMode || quickMenuOpen
-        styleKeyButton(btn, isSpecial = !active, isPrimary = active)
+        btn.background = null
+        btn.foreground = null
+        btn.setCompoundDrawables(null, null, null, null)
+        val mutedTint = ColorUtils.setAlphaComponent(skin.textColor, if (skin.isDark) 205 else 185)
         if (aiMode) {
-            btn.text = ""
             btn.contentDescription = "AI 混输"
-            val fg = accentTextColor()
-            val badge = MinimalAiBadgeDrawable(fg, currentSnapshot?.aiLoading == true)
-            badge.setBounds(0, 0, dp(28), dp(22))
-            btn.setCompoundDrawables(null, null, null, null)
-            btn.foreground = badge
-            btn.foregroundGravity = Gravity.CENTER
+            val wantText = if (currentSnapshot?.aiLoading == true) "…" else "AI"
+            btn.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            btn.letterSpacing = 0.04f
+            btn.maxLines = 1
+            btn.includeFontPadding = false
+            btn.setTextColor(skin.accentColor)
+            btn.setPadding(dp(4), dp(2), dp(4), dp(2))
+            btn.setAutoSizeTextTypeUniformWithConfiguration(13, 18, 1, TypedValue.COMPLEX_UNIT_SP)
+            if (!btn.text.contentEquals(wantText)) {
+                btn.text = wantText
+            }
         } else {
-            btn.foreground = null
+            btn.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE)
+            btn.letterSpacing = 0f
+            btn.typeface = Typeface.DEFAULT
+            btn.setPadding(dp(4), dp(2), dp(4), dp(2))
+            btn.setTextColor(if (quickMenuOpen) skin.accentColor else mutedTint)
             if (!btn.text.contentEquals("⚙")) {
                 btn.text = "⚙"
-                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             }
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
             btn.contentDescription = "快捷设置"
+        }
+    }
+
+    private fun makeInstantPasteChip(clip: ActiveFreshClip): TextView {
+        val label = if (clip.isSensitive) "📋 粘贴敏感内容" else "📋 ${clip.previewText.orEmpty()}"
+        return TextView(this).apply {
+            text = label
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(skin.hiliteText)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            applyRoundedBg(this, fill = skin.hiliteBg, stroke = skin.hiliteBorder, radiusDp = 14f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(32),
+            ).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setMargins(dp(4), 0, dp(6), 0)
+            }
+            setOnClickListener {
+                performHaptic(it)
+                pasteVerifiedLiveClipboard(expectedKey = clip.key, fallbackToHistory = false)
+            }
+            setOnLongClickListener {
+                performHaptic(it)
+                freshClipDismissed = true
+                updateTopVoiceMicStyle()
+                renderTopArea()
+                true
+            }
         }
     }
 
@@ -3426,6 +3888,11 @@ class XingYuImeService : InputMethodService() {
         boundRev: Long,
     ) {
         enSuggestionBar.removeAllViews()
+        if (!isComposingBar) {
+            activeFreshClip()?.let { fresh ->
+                enSuggestionBar.addView(makeInstantPasteChip(fresh))
+            }
+        }
         val boundSessionGen = inputSessionGen
         val count = slots.size.coerceAtMost(3)
         for (i in 0 until 3) {
@@ -3500,7 +3967,7 @@ class XingYuImeService : InputMethodService() {
             }
             enSuggestionBar.addView(tv)
         }
-        // Keep trailing dismiss chevron aligned with prediction bar
+        // Keep trailing dismiss chevron aligned with prediction bar (voice mic lives in the single bottom chin bar)
         enSuggestionBar.addView(View(this).apply {
             setBackgroundColor(ColorUtils.setAlphaComponent(skin.dividerColor, 145))
             layoutParams = LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), dp(20)).apply {
@@ -3523,15 +3990,21 @@ class XingYuImeService : InputMethodService() {
     private fun renderPredictionStrip(preds: List<String>, isDynamic: Boolean) {
         predictionStrip.removeAllViews()
         predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
+        val freshClip = activeFreshClip()
+        if (freshClip != null) {
+            predictionStrip.addView(makeInstantPasteChip(freshClip))
+        }
         if (preds.isEmpty()) {
-            val hint = TextView(this).apply {
-                text = if (sensitiveField) "密码安全直输" else ""
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(skin.labelColor)
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), 0, dp(8), 0)
+            if (freshClip == null) {
+                val hint = TextView(this).apply {
+                    text = if (sensitiveField) "密码安全直输" else ""
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(skin.labelColor)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), 0, dp(8), 0)
+                }
+                predictionStrip.addView(hint)
             }
-            predictionStrip.addView(hint)
             return
         }
         val boundSessionGen = inputSessionGen
@@ -3719,7 +4192,6 @@ class XingYuImeService : InputMethodService() {
         spaceKeyBtn = null
         punctKeyBtn = null
         enterKeyBtn = null
-        settingsToggleKeyBtn = null
         t9SidebarList = null
         t9Key1Btn = null
         t9ClearBtn = null
@@ -3741,6 +4213,7 @@ class XingYuImeService : InputMethodService() {
             panelMode == PanelMode.NUMBERS -> PanelMode.NUMBERS.name to buildNumbersKeyboard()
             panelMode == PanelMode.SYMBOLS -> PanelMode.SYMBOLS.name to buildSymbolsPanel()
             panelMode == PanelMode.EMOJI -> PanelMode.EMOJI.name to buildEmojiPanel()
+            panelMode == PanelMode.CLIPBOARD -> PanelMode.CLIPBOARD.name to buildClipboardPanel()
             else -> PanelMode.LETTERS.name to buildLettersKeyboard()
         }
         currentBodyKind = kind
@@ -3942,7 +4415,7 @@ class XingYuImeService : InputMethodService() {
         }
         grid.addView(centerPad)
 
-        // Right action column (⌫ | 空白 | 確定/改行 | ⚙/AI)
+        // Right action column (⌫ | 空白 | 確定/改行 2x tall; 🌐/🎤/AI/⚙ live cleanly in the single bottom chin bar!)
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
@@ -3962,36 +4435,15 @@ class XingYuImeService : InputMethodService() {
             jaFlickLastKeyIdx = -1
             handleEnterKey()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 2f).apply {
                 setMargins(dp(3), dp(2), dp(2), dp(2))
             }
         }
         jaFlickEnterBtn = ent
         enterKeyBtn = ent
-        val cfgBtn = makeKeyButton(
-            label = "⚙",
-            weight = 1f,
-            isSpecial = true,
-            isPrimary = quickMenuOpen || isBottomKeyAiMode(),
-            isPrimaryNow = { quickMenuOpen || isBottomKeyAiMode() },
-            onLongPress = { switchJaMobileLayout("romaji") }
-        ) {
-            if (isBottomKeyAiMode()) {
-                triggerAiMixedInput()
-            } else {
-                quickMenuOpen = !quickMenuOpen
-                renderTopArea()
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                setMargins(dp(3), dp(2), dp(2), dp(2))
-            }
-        }
-        settingsToggleKeyBtn = cfgBtn
         rightCol.addView(bs)
         rightCol.addView(sp)
         rightCol.addView(ent)
-        rightCol.addView(cfgBtn)
         grid.addView(rightCol)
 
         box.addView(grid)
@@ -4362,40 +4814,25 @@ class XingYuImeService : InputMethodService() {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            addView(makeKeyButton("英", 1.1f, isSpecial = true) {
-                if (!sensitiveField) toggleModeCmd(0)
-            })
-            val t9Badge = if (currentSnapshot?.isTraditional == true) "九·繁" else "九"
-            val spBtn = makeSpaceKeyButton("空格", 3.3f, t9Badge)
-            spaceKeyBtn = spBtn
-            addView(spBtn)
-            addView(makeKeyButton("26键", 1.15f, isSpecial = true) {
-                switchMobileLayout("qwerty")
-            })
-            val cfgBtn = makeKeyButton(
-                label = "⚙",
-                weight = 0.95f,
+            addView(makeKeyButton(
+                label = "英",
+                weight = 1.1f,
                 isSpecial = true,
-                isPrimary = quickMenuOpen || isBottomKeyAiMode(),
-                isPrimaryNow = { quickMenuOpen || isBottomKeyAiMode() },
                 onLongPress = {
                     runCatching {
-                        startActivity(Intent(this@XingYuImeService, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        })
+                        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
                     }
                 }
             ) {
-                if (isBottomKeyAiMode()) {
-                    triggerAiMixedInput()
-                } else {
-                    quickMenuOpen = !quickMenuOpen
-                    renderTopArea()
-                }
-            }
-            settingsToggleKeyBtn = cfgBtn
-            updateQuickMenuToggleStyle()
-            addView(cfgBtn)
+                if (!sensitiveField) toggleModeCmd(0)
+            })
+            val t9Badge = if (currentSnapshot?.isTraditional == true) "九·繁" else "九"
+            val spBtn = makeSpaceKeyButton("空格", 4.1f, t9Badge)
+            spaceKeyBtn = spBtn
+            addView(spBtn)
+            addView(makeKeyButton("26键", 1.35f, isSpecial = true) {
+                switchMobileLayout("qwerty")
+            })
         })
 
         updateT9DynamicState()
@@ -4408,8 +4845,7 @@ class XingYuImeService : InputMethodService() {
         t9Key1Btn?.text = if (composing) "分词" else "，"
         t9ClearBtn?.text = if (composing) "重输" else "？"
         t9EnterBtn?.let { btn ->
-            val lbl = resolveEnterLabel()
-            if (!btn.text.contentEquals(lbl)) btn.text = lbl
+            setAdaptiveKeyLabel(btn, resolveEnterLabel())
         }
         spaceKeyBtn?.let { btn ->
             val t9Badge = if (snap?.isTraditional == true) "九·繁" else "九"
@@ -4523,10 +4959,7 @@ class XingYuImeService : InputMethodService() {
         punctKeyBtn?.let { if (!it.text.contentEquals(punctLabel)) it.text = punctLabel }
         val enterLabel = resolveEnterLabel()
         enterKeyBtn?.let {
-            if (!it.text.contentEquals(enterLabel)) {
-                it.text = enterLabel
-                it.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (enterLabel.length > 3) 12.5f else 17.5f)
-            }
+            setAdaptiveKeyLabel(it, enterLabel)
         }
         updateQuickMenuToggleStyle()
     }
@@ -4927,7 +5360,16 @@ class XingYuImeService : InputMethodService() {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            val lBtn = makeKeyButton(if (isEn) "中" else "英", 1.05f, isSpecial = true) {
+            val lBtn = makeKeyButton(
+                label = if (isEn) "中" else "英",
+                weight = 1.05f,
+                isSpecial = true,
+                onLongPress = {
+                    runCatching {
+                        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
+                    }
+                }
+            ) {
                 // CORE01: Soft-keyboard 中/英 toggle always works regardless of hardware Shift-tap setting!
                 if (!sensitiveField) toggleModeCmd(0)
             }
@@ -4938,7 +5380,7 @@ class XingYuImeService : InputMethodService() {
             }
             commaKeyBtn = cBtn
             addView(cBtn)
-            val spBtn = makeSpaceKeyButton(spaceLabel, 3.3f, spaceBadge)
+            val spBtn = makeSpaceKeyButton(spaceLabel, 3.85f, spaceBadge)
             spaceKeyBtn = spBtn
             addView(spBtn)
             val pBtn = makeKeyButton(punctKey, 0.85f) {
@@ -4946,31 +5388,7 @@ class XingYuImeService : InputMethodService() {
             }
             punctKeyBtn = pBtn
             addView(pBtn)
-            val cfgBtn = makeKeyButton(
-                label = "⚙",
-                weight = 0.95f,
-                isSpecial = true,
-                isPrimary = quickMenuOpen || isBottomKeyAiMode(),
-                isPrimaryNow = { quickMenuOpen || isBottomKeyAiMode() },
-                onLongPress = {
-                    runCatching {
-                        startActivity(Intent(this@XingYuImeService, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        })
-                    }
-                }
-            ) {
-                if (isBottomKeyAiMode()) {
-                    triggerAiMixedInput()
-                } else {
-                    quickMenuOpen = !quickMenuOpen
-                    renderTopArea()
-                }
-            }
-            settingsToggleKeyBtn = cfgBtn
-            updateQuickMenuToggleStyle()
-            addView(cfgBtn)
-            val eBtn = makeKeyButton(resolveEnterLabel(), 1.55f, isPrimary = true) {
+            val eBtn = makeKeyButton(resolveEnterLabel(), 1.85f, isPrimary = true) {
                 handleEnterKey()
             }
             enterKeyBtn = eBtn
@@ -5099,6 +5517,115 @@ class XingYuImeService : InputMethodService() {
         return box
     }
 
+    private fun buildClipboardPanel(): View {
+        captureSystemClipboard(markFresh = false)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rowH = resolvedRowHeightDp()
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(rowH * 3 + 12)
+            )
+        }
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val cardBg = if (skin.isDark) {
+            ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.14f)
+        } else {
+            Color.WHITE
+        }
+        val cardStroke = ColorUtils.setAlphaComponent(skin.dividerColor, 140)
+
+        val liveSensKey = if (freshClipSensitive && freshClipHasLiveSensitive) freshClipKey else null
+        if (liveSensKey != null) {
+            val sensCard = TextView(this).apply {
+                text = "🔒 敏感剪贴板内容（点按实时读取粘贴，不保留历史）"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(skin.hiliteText)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                applyRoundedBg(this, fill = skin.hiliteBg, stroke = skin.hiliteBorder, radiusDp = 8f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+                setOnClickListener {
+                    performHaptic(it)
+                    pasteVerifiedLiveClipboard(expectedKey = liveSensKey, fallbackToHistory = false)
+                }
+            }
+            listBox.addView(sensCard)
+        }
+
+        if (clipboardHistory.isEmpty() && liveSensKey == null) {
+            listBox.addView(TextView(this).apply {
+                text = "暂无剪贴板内容\n在其他应用复制文字后，可直接点按顶栏或此处一键粘贴（纯内存暂存，不落盘、不上传）"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(skin.labelColor)
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(28), dp(16), dp(28))
+            })
+        } else {
+            clipboardHistory.forEach { itemText ->
+                val card = TextView(this).apply {
+                    text = when {
+                        itemText.isBlank() -> "(空白字符 ×${itemText.length})"
+                        itemText.length > 240 -> safePrefixUtf16(itemText, 240) + "…"
+                        else -> itemText
+                    }
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(skin.textColor)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    applyRoundedBg(this, fill = cardBg, stroke = cardStroke, radiusDp = 8f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                    setOnClickListener {
+                        performHaptic(it)
+                        pasteClipboardText(itemText)
+                    }
+                    setOnLongClickListener {
+                        performHaptic(it)
+                        clipboardHistory.remove(itemText)
+                        if (freshClipRawHash != null && freshClipRawHash == sha256Text(itemText)) {
+                            freshClipDismissed = true
+                        }
+                        rebuildBody()
+                        updateTopVoiceMicStyle()
+                        true
+                    }
+                }
+                listBox.addView(card)
+            }
+        }
+        scroll.addView(listBox)
+        box.addView(scroll)
+
+        box.addView(makeKeyRow().apply {
+            addView(makeKeyButton("返回键盘", 2.0f, isPrimary = true) {
+                panelMode = PanelMode.LETTERS
+                updateTopVoiceMicStyle()
+                rebuildBody()
+            })
+            addView(makeKeyButton("粘贴最新", 1.6f, isSpecial = true) {
+                pasteVerifiedLiveClipboard(expectedKey = null, fallbackToHistory = true)
+            })
+            addView(makeKeyButton("清空", 1.2f, isSpecial = true) {
+                clipboardHistory.clear()
+                freshClipDismissed = true
+                updateTopVoiceMicStyle()
+                renderTopArea()
+                rebuildBody()
+            })
+        })
+        return box
+    }
+
     private fun buildEmojiPanel(): View {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val rowH = resolvedRowHeightDp()
@@ -5223,6 +5750,28 @@ class XingYuImeService : InputMethodService() {
         applyRoundedBg(tv, keyBg, keyStroke, 7f)
     }
 
+    private fun computeMaxKeyLabelSp(label: String): Int {
+        val hasCjk = label.any { it.code >= 0x2E80 }
+        return when {
+            label.length >= 4 || (hasCjk && label.length >= 3) -> 13
+            hasCjk && label.length == 2 -> 15
+            label.length == 3 -> 15
+            else -> 18
+        }
+    }
+
+    private fun setAdaptiveKeyLabel(tv: TextView, label: String) {
+        val maxSp = computeMaxKeyLabelSp(label)
+        val minSp = if (maxSp <= 13) 9 else 10
+        tv.maxLines = 1
+        tv.includeFontPadding = false
+        tv.setPadding(dp(3), 0, dp(3), 0)
+        tv.setAutoSizeTextTypeUniformWithConfiguration(minSp, maxSp, 1, TypedValue.COMPLEX_UNIT_SP)
+        if (!tv.text.contentEquals(label)) {
+            tv.text = label
+        }
+    }
+
     private fun makeKeyButton(
         label: String,
         weight: Float,
@@ -5235,10 +5784,14 @@ class XingYuImeService : InputMethodService() {
         onClick: () -> Unit,
     ): TextView {
         return KeyCapView(this, cornerHint).apply {
-            text = label
             typeface = Typeface.DEFAULT
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (label.length > 3) 12.5f else 17.5f)
             gravity = Gravity.CENTER
+            if (label == "⚙") {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
+            } else {
+                setAdaptiveKeyLabel(this, label)
+            }
             isClickable = true
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             val curPrimary0 = isPrimaryNow?.invoke() ?: isPrimary
@@ -6444,18 +6997,18 @@ class XingYuImeService : InputMethodService() {
         val entries = ArrayList<Pair<String, () -> Unit>>(5)
         if (canMutatePrefs) {
             if (cand.isPinned) {
-                entries.add("📌 取消置顶" to { runCandidateAction("clear_word", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+                entries.add("取消置顶" to { runCandidateAction("clear_word", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
             } else {
-                entries.add("📌 固定到首位" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+                entries.add("固定到首位" to { runCandidateAction("pin", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
             }
             if (neighborPrev.isNotEmpty()) {
-                entries.add("◀ 前移一位" to { runCandidateAction("up", snap, cand.text, coreRank, neighborPrev, dialogSessionGen, dialogRev, dialogAcctKey) })
+                entries.add("前移一位" to { runCandidateAction("up", snap, cand.text, coreRank, neighborPrev, dialogSessionGen, dialogRev, dialogAcctKey) })
             }
             if (neighborNext.isNotEmpty()) {
-                entries.add("▶ 后移一位" to { runCandidateAction("down", snap, cand.text, coreRank, neighborNext, dialogSessionGen, dialogRev, dialogAcctKey) })
+                entries.add("后移一位" to { runCandidateAction("down", snap, cand.text, coreRank, neighborNext, dialogSessionGen, dialogRev, dialogAcctKey) })
             }
-            entries.add("🗑 删词隐藏" to { runCandidateAction("delete", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
-            entries.add("↺ 还原该编码默认排序" to { runCandidateAction("reset", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+            entries.add("隐藏该词" to { runCandidateAction("delete", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
+            entries.add("恢复默认排序" to { runCandidateAction("reset", snap, cand.text, coreRank, "", dialogSessionGen, dialogRev, dialogAcctKey) })
         }
         if (entries.isEmpty()) return
         val options = entries.map { it.first }.toTypedArray()

@@ -1061,6 +1061,192 @@ pub fn prepare_rime_user_config_with_extras(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RimeDeployCheck {
+    UpToDate,
+    NeedsCachedRestore,
+    NeedsColdDeploy,
+}
+
+/// R2-02 + R3-02 + RIME02 + RIME03 + RIME05: Pure read-only check classifying whether reloading `settings`
+/// into Rime is already up-to-date, needs only a fast cached prism restore, or needs a slow cold deploy.
+/// Uses the EXACT same sorting, `shared_dir` base fallback, and rendered-YAML SHA-256 rules as
+/// `sync_rime_extra_dicts` / `prepare_rime_user_config_with_extras`!
+pub fn check_rime_deploy_readonly(
+    user_dir: &Path,
+    settings: &XingYuSettings,
+    data_dir: Option<&Path>,
+    shared_dir: Option<&Path>,
+) -> RimeDeployCheck {
+    let has_dicts = user_dir.join("dicts").is_dir()
+        || shared_dir.map(|s| s.join("dicts").is_dir()).unwrap_or(false);
+    if !has_dicts {
+        return RimeDeployCheck::UpToDate;
+    }
+    if !user_dir.join("build").join("wanxiang_pro.prism.bin").is_file() {
+        return RimeDeployCheck::NeedsColdDeploy;
+    }
+    let def_yaml = render_default_custom_yaml(settings);
+    let wx_yaml = render_wanxiang_custom_yaml(settings);
+    let ja_yaml = render_jaroomaji_custom_yaml(settings);
+    let disk_def = std::fs::read_to_string(user_dir.join("default.custom.yaml")).ok();
+    let disk_wx = std::fs::read_to_string(user_dir.join("wanxiang_pro.custom.yaml")).ok();
+    let disk_ja = std::fs::read_to_string(user_dir.join("jaroomaji.custom.yaml")).ok();
+    if disk_def.as_deref() != Some(def_yaml.as_str())
+        || disk_wx.as_deref() != Some(wx_yaml.as_str())
+        || disk_ja.as_deref() != Some(ja_yaml.as_str())
+    {
+        return RimeDeployCheck::NeedsColdDeploy;
+    }
+    let prev_deployed = std::fs::read_to_string(user_dir.join(".xingyu_deployed_hash"))
+        .unwrap_or_default();
+    if prev_deployed.trim().is_empty() {
+        return RimeDeployCheck::NeedsColdDeploy;
+    }
+
+    let max_dict_bytes = crate::extra_dicts::MAX_EXTRA_DICT_BYTES;
+    let max_dst_bytes = max_dict_bytes.saturating_mul(2);
+    let extra_fp = if let Some(dd) = data_dir {
+        let mut active: Vec<(String, String)> = Vec::new();
+        let dst_dicts_dir = user_dir.join("dicts");
+        if settings.dict.use_extended_dicts {
+            let mut seen = std::collections::HashSet::new();
+            for id in &settings.dict.enabled_extra_dicts {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                let Some(src_path) = crate::extra_dicts::extra_dict_path(dd, id) else {
+                    continue;
+                };
+                let raw = match read_bounded_utf8_file(&src_path, max_dict_bytes) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return RimeDeployCheck::NeedsColdDeploy,
+                };
+                let dict_name = format!("xy_extra_{id}");
+                let out_yaml = render_rime_extra_dict_yaml(&raw, &dict_name);
+                let expected_digest = sha256_hex(out_yaml.as_bytes());
+                let dst_path = dst_dicts_dir.join(format!("{dict_name}.dict.yaml"));
+                match inspect_existing_rime_extra_file(&dst_path, max_dst_bytes) {
+                    Ok((true, _, existing_digest)) if existing_digest == expected_digest => {
+                        active.push((dict_name, expected_digest));
+                    }
+                    _ => return RimeDeployCheck::NeedsColdDeploy,
+                }
+            }
+        }
+        active.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let override_dict = user_dir.join("wanxiang_pro.dict.yaml");
+        let user_orig_backup = user_dir.join("wanxiang_pro.dict.yaml.user_orig");
+        if active.is_empty() {
+            match std::fs::read(&override_dict) {
+                Ok(b) if b.starts_with(XINGYU_MANAGED_DICT_HEADER.as_bytes()) => {
+                    return RimeDeployCheck::NeedsColdDeploy
+                }
+                Ok(b) => format!("base:{}", sha256_hex(&b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let base_fp = if let Some(sd) = shared_dir {
+                        match std::fs::read(sd.join("wanxiang_pro.dict.yaml")) {
+                            Ok(b) => sha256_hex(&b),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                            Err(_) => return RimeDeployCheck::NeedsColdDeploy,
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("base:{base_fp}")
+                }
+                Err(_) => return RimeDeployCheck::NeedsColdDeploy,
+            }
+        } else {
+            let Ok(cur_bytes) = std::fs::read(&override_dict) else {
+                return RimeDeployCheck::NeedsColdDeploy;
+            };
+            if !cur_bytes.starts_with(XINGYU_MANAGED_DICT_HEADER.as_bytes()) {
+                return RimeDeployCheck::NeedsColdDeploy;
+            }
+            let base_yaml = match std::fs::read_to_string(&user_orig_backup) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(sd) = shared_dir {
+                        match std::fs::read_to_string(sd.join("wanxiang_pro.dict.yaml")) {
+                            Ok(s) => s,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                "---\nname: wanxiang_pro\nversion: \"LTS\"\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n  - dicts/cuoyin.pro\n  - dicts/duoyin.pro\n  - dicts/diming.pro\n  - dicts/mingren.pro\n  - dicts/yiren.pro\n...\n".to_string()
+                            }
+                            Err(_) => return RimeDeployCheck::NeedsColdDeploy,
+                        }
+                    } else {
+                        "---\nname: wanxiang_pro\nversion: \"LTS\"\nsort: by_weight\nuse_preset_vocabulary: false\nimport_tables:\n  - dicts/zi.pro\n  - dicts/jichu.pro\n  - dicts/cuoyin.pro\n  - dicts/duoyin.pro\n  - dicts/diming.pro\n  - dicts/mingren.pro\n  - dicts/yiren.pro\n...\n".to_string()
+                    }
+                }
+                Err(_) => return RimeDeployCheck::NeedsColdDeploy,
+            };
+            let mut expected_merged =
+                String::with_capacity(XINGYU_MANAGED_DICT_HEADER.len() + base_yaml.len() + 256);
+            expected_merged.push_str(XINGYU_MANAGED_DICT_HEADER);
+            let mut inserted = false;
+            for line in base_yaml.lines() {
+                if !inserted && line.trim() == "..." {
+                    for (dname, _) in &active {
+                        expected_merged.push_str(&format!("  - dicts/{dname}\n"));
+                    }
+                    inserted = true;
+                }
+                expected_merged.push_str(line);
+                expected_merged.push('\n');
+            }
+            if !inserted {
+                for (dname, _) in &active {
+                    expected_merged.push_str(&format!("  - dicts/{dname}\n"));
+                }
+                expected_merged.push_str("...\n");
+            }
+            if cur_bytes != expected_merged.as_bytes() {
+                return RimeDeployCheck::NeedsColdDeploy;
+            }
+            let merged_digest = sha256_hex(expected_merged.as_bytes());
+            let fp = active
+                .iter()
+                .map(|(n, d)| format!("{n}:{d}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("merged:{merged_digest}|{fp}")
+        }
+    } else {
+        String::new()
+    };
+
+    let mut hasher = DefaultHasher::new();
+    def_yaml.hash(&mut hasher);
+    wx_yaml.hash(&mut hasher);
+    ja_yaml.hash(&mut hasher);
+    extra_fp.hash(&mut hasher);
+    let expected_hash = format!("{:016x}", hasher.finish());
+
+    if prev_deployed.trim() != expected_hash {
+        return if has_cached_build(user_dir, &expected_hash) {
+            RimeDeployCheck::NeedsCachedRestore
+        } else {
+            RimeDeployCheck::NeedsColdDeploy
+        };
+    }
+    RimeDeployCheck::UpToDate
+}
+
+pub fn rime_would_need_cold_deploy_readonly(
+    user_dir: &Path,
+    settings: &XingYuSettings,
+    data_dir: Option<&Path>,
+    shared_dir: Option<&Path>,
+) -> bool {
+    matches!(
+        check_rime_deploy_readonly(user_dir, settings, data_dir, shared_dir),
+        RimeDeployCheck::NeedsColdDeploy
+    )
+}
+
 pub fn clear_deployed_hash_res(user_dir: &Path) -> std::io::Result<()> {
     let p = user_dir.join(".xingyu_deployed_hash");
     match std::fs::remove_file(&p) {

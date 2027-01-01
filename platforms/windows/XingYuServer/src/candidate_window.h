@@ -68,7 +68,7 @@ struct RenderSettings {
     UINT hover_delay_ms = 140;
     bool show_comment_badges = false;
     bool ai_enabled = false;
-    bool voice_base_enabled = false;
+    bool voice_base_enabled = true;
     bool voice_ai_enabled = false;
     std::string voice_default_track = "base"; // "base" | "ai"
     std::string fill_style = "solid";        // "solid" | "linear"

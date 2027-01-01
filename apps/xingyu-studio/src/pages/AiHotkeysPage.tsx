@@ -45,7 +45,7 @@ export const AiHotkeysPage: React.FC<AiHotkeysPageProps> = ({
         <div>
           <h1 className="page-title">AI 混输与快捷键</h1>
           <p className="page-desc">
-            对接局域网 NAS / 本机异步中英日混输网关，支持全异步防卡顿与新击键毫秒级取消。
+            连接本地或自托管 AI 接口进行中英日混合改写，并查看常用功能快捷键。
           </p>
         </div>
         <div className="page-actions">
@@ -65,10 +65,10 @@ export const AiHotkeysPage: React.FC<AiHotkeysPageProps> = ({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">中英日 AI 混输网关</h2>
-            <p className="card-subtitle">
-              推荐连接到自托管 NAS、本机 Ollama 或 OpenAI 兼容推理服务（例如 http://127.0.0.1:18790/v1/convert），四端共用。
-            </p>
+              <h2 className="card-title">AI 混输接口</h2>
+              <p className="card-subtitle">
+                可连接本机模型、Ollama、局域网服务或 OpenAI 兼容接口。
+              </p>
           </div>
           {report && (
             <span

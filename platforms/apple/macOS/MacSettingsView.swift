@@ -26,12 +26,7 @@ struct MacSettingsView: View {
     @State private var xiaoheAuxEnabled: Bool = true
     @State private var chaifenDefaultOn: Bool = false
     @State private var fullPinyinPreedit: Bool = true
-    @State private var superJianpin: Bool = true
-    @State private var lastInitial: Bool = true
     @State private var emojiEnabled: Bool = true
-    @State private var learnFreq: Bool = true
-    @State private var learnNewWord: Bool = true
-    @State private var brandCaseAutocorrect: Bool = true
     @State private var smartPunct: Bool = true
     @State private var pairCompletion: Bool = false
     @State private var urlEmailCompletion: Bool = true
@@ -78,8 +73,12 @@ struct MacSettingsView: View {
     @State private var useExtendedDicts: Bool = true
     @State private var enabledExtraDicts: [String] = []
     @State private var extraDicts: [[String: Any]] = []
+    @State private var selectedExtraDictIds: Set<String> = []
     @State private var dictBusyId: String? = nil
+    @State private var dictBatchBusy: Bool = false
     @State private var dictStatus: String = ""
+    @State private var dictReloadFailed: Bool = false
+    @State private var dictReloadRetrying: Bool = false
     @State private var customPhrases: [CustomPhraseRow] = []
     @State private var newPhraseAbbr: String = ""
     @State private var newPhraseText: String = ""
@@ -138,6 +137,11 @@ struct MacSettingsView: View {
     @State private var newEnglishApp: String = ""
 
     // 6. State & Updater
+    @State private var autoUpdateApp: Bool = true
+    @State private var appUpdateIntervalHours: Int = 8
+    @State private var autoUpdateDicts: Bool = true
+    @State private var autoUpdateModels: Bool = true
+    @State private var modelUpdateBusy: Bool = false
     @State private var isLoading: Bool = false
     @State private var backupBusy: Bool = false
     @State private var resetStatus: String = ""
@@ -146,7 +150,7 @@ struct MacSettingsView: View {
     @State private var loadedSettingsBaseline: [String: Any] = [:]
     @State private var saveEnqueueGen: UInt64 = 0
     @State private var loadViewGen: UInt64 = 0
-    @StateObject private var updater = MacUpdater()
+    @ObservedObject private var updater = MacUpdater.shared
 
     // MAC01: Dedicated background serial queue serializing ALL settings.json mutations without blocking UI.
     // R7-03 + R7-09: Queue-owned committed settings baseline (mutated ONLY on `settingsTxQueue`
@@ -173,14 +177,14 @@ struct MacSettingsView: View {
     ]
 
     private let customizableHotkeySpecs: [(key: String, def: String, scope: String, title: String, desc: String)] = [
-        ("ai_trigger", "Tab", "composing", "AI 混输改写", "组词中按需触发（需先在「AI 与应用」页启用）"),
-        ("toggle_tw", "Ctrl+Shift+F", "global", "切换台湾正体中文", "不切系统输入法直出台湾正体字形"),
-        ("toggle_ja", "Ctrl+Shift+J", "global", "切换完整日语模式", "组词时支持 F6–F10 假名与全半角转换"),
-        ("accent_picker", "Ctrl+Shift+'", "global", "呼出欧洲变音字母选择器", "é / è / ç / ñ / ü 等变音字母"),
-        ("toggle_name_mode", "Ctrl+Shift+R", "global", "智能人名模式", "百家姓+人名用字，全拼/双拼通用，选定自动记忆"),
-        ("toggle_radical", "Shift+U", "idle_cn", "拆字与五笔画反查", "中文空闲时触发（默认 Shift+U，连打 USB/UI 自动直出英文）"),
-        ("kaomoji", "Ctrl+Shift+E", "global", "颜文字与快捷表情选择器", "按需呼出颜文字面板，日常打字零干扰"),
-        ("toggle_chaifen", "Ctrl+C", "composing", "组词中展开/收起拆字提示", "仅在中文组词中生效，平时不干扰复制"),
+        ("ai_trigger", "Tab", "composing", "AI 混输改写", "组词时触发（需先在「AI 与应用」中启用）"),
+        ("toggle_tw", "Ctrl+Shift+F", "global", "台湾正体中文", "快速切换简体与台湾正体字形"),
+        ("toggle_ja", "Ctrl+Shift+J", "global", "日语模式", "切换日语输入，组词时支持 F6–F10 假名与全半角转换"),
+        ("accent_picker", "Ctrl+Shift+'", "global", "欧洲变音字母", "呼出 é / è / ç / ñ / ü 等变音字母面板"),
+        ("toggle_name_mode", "Ctrl+Shift+R", "global", "人名模式", "优先匹配姓氏与人名用字"),
+        ("toggle_radical", "Shift+U", "idle_cn", "拆字与笔画反查", "中文空闲时按部首或笔画反查生僻字"),
+        ("kaomoji", "Ctrl+Shift+E", "global", "颜文字面板", "快速插入常用颜文字"),
+        ("toggle_chaifen", "Ctrl+C", "composing", "拆字提示", "组词时临时展开或收起拆字提示"),
     ]
 
     private let sidebarItems: [(id: Int, title: String, icon: String)] = [
@@ -276,10 +280,10 @@ struct MacSettingsView: View {
 
     private var inputTab: some View {
         Form {
-            Section("拼音输入方案与初始状态") {
-                Picker("输入模式", selection: $inputMode) {
-                    Text("全拼模式").tag("quanpin")
-                    Text("双拼模式").tag("shuangpin")
+            Section("输入方案与初始状态") {
+                Picker("拼音模式", selection: $inputMode) {
+                    Text("全拼").tag("quanpin")
+                    Text("双拼").tag("shuangpin")
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: inputMode) { _ in persistSettings() }
@@ -291,63 +295,52 @@ struct MacSettingsView: View {
                         }
                     }
                     .onChange(of: shuangpinScheme) { _ in persistSettings() }
-                    Toggle("双拼预输入展开全拼提示 [wo'shi]", isOn: $fullPinyinPreedit)
+                    Toggle("双拼展开全拼提示", isOn: $fullPinyinPreedit)
                         .onChange(of: fullPinyinPreedit) { _ in persistSettings() }
                     if shuangpinScheme == "xiaohe" {
-                        Toggle("启用小鹤双拼辅码筛选（大写或 / 触发）", isOn: $xiaoheAuxEnabled)
+                        Toggle("小鹤双拼辅码筛选（大写或 / 触发）", isOn: $xiaoheAuxEnabled)
                             .onChange(of: xiaoheAuxEnabled) { _ in persistSettings() }
                     }
-                } else {
-                    Toggle("全拼超级简拼（如 rwkk → 让我看看）", isOn: $superJianpin)
-                        .onChange(of: superJianpin) { _ in persistSettings() }
                 }
 
-                Picker("每页候选词个数", selection: $pageSize) {
+                Picker("每页候选词数量", selection: $pageSize) {
                     Text("5 个").tag(5)
                     Text("7 个").tag(7)
-                    Text("9 个（默认）").tag(9)
+                    Text("9 个").tag(9)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: pageSize) { _ in persistSettings() }
 
-                Picker("默认语言方案", selection: $schemaId) {
-                    Text("简体中文（默认）").tag("wanxiang_pro")
+                Picker("默认语言", selection: $schemaId) {
+                    Text("简体中文").tag("wanxiang_pro")
                     Text("台湾正体中文").tag("wanxiang_pro_tw")
-                    Text("完整日语输入法").tag("jaroomaji")
+                    Text("日语").tag("jaroomaji")
                 }
                 .onChange(of: schemaId) { _ in persistSettings() }
 
-                Toggle("启动时默认中文状态", isOn: $initialChinese)
+                Toggle("启动时默认中文", isOn: $initialChinese)
                     .onChange(of: initialChinese) { _ in persistSettings() }
-                Toggle("默认使用英文半角标点", isOn: $asciiPunctDefault)
+                Toggle("默认英文半角标点", isOn: $asciiPunctDefault)
                     .onChange(of: asciiPunctDefault) { _ in persistSettings() }
                 Toggle("默认全角字符", isOn: $fullShapeDefault)
                     .onChange(of: fullShapeDefault) { _ in persistSettings() }
             }
 
-            Section("智能输入、词频学习与标点") {
-                Toggle("末字首字母匹配（如 bir → 比如）", isOn: $lastInitial)
-                    .onChange(of: lastInitial) { _ in persistSettings() }
-                Toggle("默认展开小鹤拆字提示（平时可按 Ctrl+C 临时开关）", isOn: $chaifenDefaultOn)
+            Section("输入习惯与标点") {
+                Toggle("默认展开拆字提示", isOn: $chaifenDefaultOn)
                     .onChange(of: chaifenDefaultOn) { _ in persistSettings() }
-                Toggle("自动记忆个人词频", isOn: $learnFreq)
-                    .onChange(of: learnFreq) { _ in persistSettings() }
-                Toggle("自动学习新词与二元联想", isOn: $learnNewWord)
-                    .onChange(of: learnNewWord) { _ in persistSettings() }
-                Toggle("品牌与专业词大小写规范（如 iPhone / GitHub）", isOn: $brandCaseAutocorrect)
-                    .onChange(of: brandCaseAutocorrect) { _ in persistSettings() }
-                Toggle("展示 Emoji 候选", isOn: $emojiEnabled)
+                Toggle("显示 Emoji 候选", isOn: $emojiEnabled)
                     .onChange(of: emojiEnabled) { _ in persistSettings() }
-                Toggle("数字后智能半角标点（如 3.14 / 12:30）", isOn: $smartPunct)
+                Toggle("数字后使用英文标点（如 3.14、12:30）", isOn: $smartPunct)
                     .onChange(of: smartPunct) { _ in persistSettings() }
-                Toggle("中文括号/引号成对自动补全", isOn: $pairCompletion)
+                Toggle("中文括号与引号成对补全", isOn: $pairCompletion)
                     .onChange(of: pairCompletion) { _ in persistSettings() }
-                Toggle("网址与邮箱续打识别（www. / https:// / @）", isOn: $urlEmailCompletion)
+                Toggle("网址与邮箱自动识别", isOn: $urlEmailCompletion)
                     .onChange(of: urlEmailCompletion) { _ in persistSettings() }
             }
 
-            Section("模糊音容错（11 组独立勾选）") {
-                Toggle("启用模糊音总开关", isOn: $fuzzyEnabled)
+            Section("模糊音") {
+                Toggle("启用模糊音", isOn: $fuzzyEnabled)
                     .onChange(of: fuzzyEnabled) { _ in persistSettings() }
                 if fuzzyEnabled {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], alignment: .leading, spacing: 6) {
@@ -375,36 +368,36 @@ struct MacSettingsView: View {
         Form {
             Section("中英文切换与回车行为") {
                 Picker("中英文切换键", selection: $cnEnSwitch) {
-                    Text("Shift（默认）").tag("shift")
+                    Text("Shift").tag("shift")
                     Text("仅左 Shift").tag("lshift")
                     Text("仅右 Shift").tag("rshift")
                     Text("Control 轻触").tag("ctrl")
-                    Text("无（仅系统切换）").tag("none")
+                    Text("禁用").tag("none")
                 }
                 .onChange(of: cnEnSwitch) { _ in persistSettings() }
 
-                Toggle("按 Shift 切英文时自动将已输入编码上屏", isOn: $shiftCommitAscii)
+                Toggle("切英文时将已输入编码上屏", isOn: $shiftCommitAscii)
                     .onChange(of: shiftCommitAscii) { _ in persistSettings() }
 
-                Picker("输入编码时按 Enter 回车键", selection: $enterKeyBehavior) {
-                    Text("直接上屏英文编码（默认）").tag("commit_raw")
+                Picker("组词时 Enter 键行为", selection: $enterKeyBehavior) {
+                    Text("上屏原始编码").tag("commit_raw")
                     Text("上屏第一候选词").tag("commit_first")
-                    Text("清空当前编码").tag("clear")
+                    Text("清空编码").tag("clear")
                 }
                 .onChange(of: enterKeyBehavior) { _ in persistSettings() }
             }
 
-            Section("翻页、以词定字与二三候选") {
+            Section("翻页、以词定字与快捷选词") {
                 Toggle("逗号 / 句号（, .）翻页", isOn: $pageCommaPeriod)
                     .onChange(of: pageCommaPeriod) { _ in persistSettings() }
                 Toggle("减号 / 等号（- =）翻页", isOn: $pageMinusEqual)
                     .onChange(of: pageMinusEqual) { _ in persistSettings() }
                 Toggle("方括号（[ ]）以词定字（取首字 / 尾字）", isOn: $partialCommitBrackets)
                     .onChange(of: partialCommitBrackets) { _ in persistSettings() }
-                Toggle("方括号（[ ]）翻页（需关闭上方「以词定字」）", isOn: $pageBrackets)
+                Toggle("方括号（[ ]）翻页（需关闭以词定字）", isOn: $pageBrackets)
                     .disabled(partialCommitBrackets)
                     .onChange(of: pageBrackets) { _ in persistSettings() }
-                Toggle("候选窗鼠标滚轮翻页", isOn: $pageMouseWheel)
+                Toggle("候选栏滚轮翻页", isOn: $pageMouseWheel)
                     .onChange(of: pageMouseWheel) { _ in persistSettings() }
 
                 Picker("第二、三候选词快捷键", selection: $secondThirdCandKey) {
@@ -424,7 +417,7 @@ struct MacSettingsView: View {
                     customizableShortcutRow(spec: spec)
                 }
                 HStack {
-                    Text("v + 数字/算式（全拼空闲时）：V 模式万能输入（人民币大写、算式求值、日期、罗马数字）")
+                    Text("输入 v + 数字或算式可转换大写金额、日期、罗马数字及计算结果。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -436,11 +429,11 @@ struct MacSettingsView: View {
                             for spec in customizableHotkeySpecs {
                                 guard let defCanon = MacVoiceHotkeyMapper.canonicalSpec(spec.def, scope: .from(spec.scope)) else { continue }
                                 if let vb = vbCanon, vb == defCanon {
-                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「基础单语语音听写」冲突"
+                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「基础离线听写」冲突"
                                     return
                                 }
                                 if let va = vaCanon, va == defCanon {
-                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「AI 多语混输语音听写」冲突"
+                                    hotkeyError = "无法恢复默认：\(spec.def)（\(spec.title)）与「AI 语音听写」冲突"
                                     return
                                 }
                             }
@@ -454,7 +447,7 @@ struct MacSettingsView: View {
                     .controlSize(.small)
                 }
             } header: {
-                Text("自定义功能快捷键（点击按钮后按新组合键；Backspace 清空禁用，Esc 取消）")
+                Text("功能快捷键（点击录制，Backspace 禁用，Esc 取消）")
             }
         }
         .formStyle(.grouped)
@@ -612,11 +605,11 @@ struct MacSettingsView: View {
                 let vbCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["base_hotkey"] as? String) ?? "Ctrl+Alt+S", scope: .global)
                 let vaCanon = MacVoiceHotkeyMapper.canonicalSpec((voiceMap["ai_hotkey"] as? String) ?? "Ctrl+Alt+V", scope: .global)
                 if vbCanon == fc {
-                    hotkeyError = "快捷键 \(formatted) 与「基础单语语音听写」冲突，请换一个组合键"
+                    hotkeyError = "快捷键 \(formatted) 与「基础离线听写」冲突，请换一个组合键"
                     return nil
                 }
                 if vaCanon == fc {
-                    hotkeyError = "快捷键 \(formatted) 与「AI 多语混输语音听写」冲突，请换一个组合键"
+                    hotkeyError = "快捷键 \(formatted) 与「AI 语音听写」冲突，请换一个组合键"
                     return nil
                 }
             }
@@ -634,12 +627,12 @@ struct MacSettingsView: View {
         let darkSkins = skins.filter { HexColor.luminance(of: $0.panelBg) < 0.45 }
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                GroupBox("主题模式与布局（与 Windows 设置中心一致）") {
+                GroupBox("主题模式与候选栏布局") {
                     VStack(alignment: .leading, spacing: 10) {
-                        Toggle("跟随 macOS 系统浅色 / 深色自动切换皮肤", isOn: $followSystemTheme)
+                        Toggle("跟随系统深浅色外观", isOn: $followSystemTheme)
                             .onChange(of: followSystemTheme) { _ in persistSettings() }
                         if followSystemTheme {
-                            Picker("系统深色模式时使用的皮肤", selection: $darkThemeId) {
+                            Picker("深色外观主题", selection: $darkThemeId) {
                                 ForEach(darkSkins) { s in
                                     Text(s.name).tag(s.id)
                                 }
@@ -656,7 +649,7 @@ struct MacSettingsView: View {
                             .onChange(of: orientation) { _ in persistSettings() }
 
                             Spacer()
-                            Toggle("悬停微操作条", isOn: $hoverToolbarEnabled)
+                            Toggle("悬停操作条", isOn: $hoverToolbarEnabled)
                                 .onChange(of: hoverToolbarEnabled) { _ in persistSettings() }
                             Toggle("显示注释角标", isOn: $showCommentBadges)
                                 .onChange(of: showCommentBadges) { _ in persistSettings() }
@@ -689,10 +682,14 @@ struct MacSettingsView: View {
                     .padding(8)
                 }
 
-                Text(followSystemTheme
-                     ? "13 套全端统一皮肤（提示：当前已开启深色自动跟随，点击浅色皮肤将自动关闭跟随以便立即生效）"
-                     : "13 套全端统一皮肤")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("内置主题皮肤").font(.headline)
+                    if followSystemTheme {
+                        Text("已启用深浅色自动跟随；在深色外观下选择浅色皮肤将切换为固定主题。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                     ForEach(skins) { skin in
@@ -762,22 +759,22 @@ struct MacSettingsView: View {
         let thuoclItems = extraDicts.filter { ($0["source"] as? String) == "thuocl" }
 
         return Form {
-            Section("跨端零账号端到端加密同步（E2EE · 手动双向同步 · 文件夹 / WebDAV / 局域网）") {
+            Section("端到端加密同步") {
                 Picker("同步方式", selection: $e2eeMode) {
                     Text("关闭").tag("off")
-                    Text("同步文件夹 (iCloud / OneDrive)").tag("folder")
-                    Text("WebDAV (坚果云 / NAS)").tag("webdav")
-                    Text("局域网直连").tag("lan")
+                    Text("同步文件夹").tag("folder")
+                    Text("WebDAV").tag("webdav")
+                    Text("局域网").tag("lan")
                 }
                 .pickerStyle(.segmented)
                 .disabled(e2eeBusy || backupBusy || isLoading)
                 .onChange(of: e2eeMode) { _ in persistSettings() }
 
                 if e2eeMode != "off" {
-                    SecureField("端到端加密口令（各设备填写相同口令，仅存本机）", text: $e2eePassphrase)
+                    SecureField("加密口令（各设备填写相同口令，仅存于本机）", text: $e2eePassphrase)
                     if e2eeMode == "folder" {
                         HStack(spacing: 8) {
-                            TextField("iCloud Drive / OneDrive 本地同步文件夹路径", text: $e2eeFolderPath)
+                            TextField("本地同步文件夹路径（如 iCloud Drive 或 OneDrive 目录）", text: $e2eeFolderPath)
                             Button("选择文件夹") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseDirectories = true
@@ -790,7 +787,7 @@ struct MacSettingsView: View {
                             }
                         }
                     } else if e2eeMode == "webdav" {
-                        TextField("WebDAV 目录地址（如 https://dav.jianguoyun.com/dav/XingYu）", text: $e2eeWebdavUrl)
+                        TextField("WebDAV 地址（如 https://dav.example.com/dav/XingYu）", text: $e2eeWebdavUrl)
                             .onChange(of: e2eeWebdavUrl) { newVal in
                                 guard !isLoading else { return }
                                 XingYuEngine.bumpE2eeAuthRev()
@@ -801,36 +798,36 @@ struct MacSettingsView: View {
                                     e2eeWebdavPass = ""
                                     e2eeWebdavUser = ""
                                     e2eeStatus = nextOrigin.isEmpty
-                                        ? "⚠️ WebDAV 地址已清空，已自动清除旧账号密码以防误绑定新站点"
-                                        : "⚠️ WebDAV 站点已变更，已自动清空旧密码以防凭证泄露，请重新输入新站点凭据"
+                                        ? "WebDAV 地址已清空，已清除旧凭据。"
+                                        : "WebDAV 站点已变更，已清除旧凭据，请重新填写。"
                                 }
                                 savedWebdavOrigin = nextOrigin
                             }
                         HStack(spacing: 8) {
-                            TextField("WebDAV 用户名", text: $e2eeWebdavUser)
-                            SecureField("应用专用密码（含凭据时强制 HTTPS）", text: $e2eeWebdavPass)
+                            TextField("用户名", text: $e2eeWebdavUser)
+                            SecureField("密码（含凭据时需使用 HTTPS）", text: $e2eeWebdavPass)
                         }
-                        Toggle("允许私网匿名 HTTP WebDAV（带账号密码时仍强制 HTTPS）", isOn: $e2eeAllowWebdavLanHttp)
+                        Toggle("允许局域网匿名 HTTP（填写凭据时仍要求 HTTPS）", isOn: $e2eeAllowWebdavLanHttp)
                             .onChange(of: e2eeAllowWebdavLanHttp) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
                     } else if e2eeMode == "lan" {
-                        TextField("局域网对端中继地址（如 http://192.168.1.10:37890）", text: $e2eeLanPeerUrl)
-                        Toggle("允许局域网 HTTP 密文传输", isOn: $e2eeAllowLanHttp)
+                        TextField("局域网节点地址（如 http://192.168.1.10:37890）", text: $e2eeLanPeerUrl)
+                        Toggle("允许局域网 HTTP 传输", isOn: $e2eeAllowLanHttp)
                             .onChange(of: e2eeAllowLanHttp) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
                     }
-                    Toggle("同步输入方案与外观设置（自动剔除 AI 密钥）", isOn: $syncSettings)
+                    Toggle("同步输入方案与外观设置", isOn: $syncSettings)
                         .onChange(of: syncSettings) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
-                    Toggle("同步置顶 / 删词偏好与自定义短语", isOn: $syncPrefs)
+                    Toggle("同步置顶、删词偏好与自定义短语", isOn: $syncPrefs)
                         .onChange(of: syncPrefs) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
-                    Toggle("同步学习词频、二元记忆与自进化词库", isOn: $syncUserdb)
+                    Toggle("同步个人词频与学习记录", isOn: $syncUserdb)
                         .onChange(of: syncUserdb) { _ in XingYuEngine.bumpE2eeAuthRev(); persistSettings() }
                     HStack(spacing: 10) {
-                        Button(e2eeBusy ? "加密同步中…" : "保存并立即 E2EE 手动同步") {
+                        Button(e2eeBusy ? "同步中…" : "保存并立即同步") {
                             runMacE2eeSync()
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(e2eeBusy || backupBusy || isLoading)
                         if e2eeMode == "webdav" {
-                            Button("检测连通性") {
+                            Button("测试连接") {
                                 testMacE2eeWebdav()
                             }
                             .disabled(e2eeBusy || backupBusy || isLoading)
@@ -840,22 +837,22 @@ struct MacSettingsView: View {
                         Text(e2eeStatus).font(.footnote).foregroundColor(.secondary)
                     }
                 }
-                Text("默认关闭；首次开启时三类默认勾选且均可独立开关。点击按钮手动触发 Argon2id + AES-256-GCM 本地加密双向同步，无需注册账号，AI 密钥与同步凭据绝不离开本机。")
+                Text("端到端本地加密，无需账号，按需手动触发双向同步。API 密钥与同步凭据仅存于本机。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            Section("跨设备个人数据手动备份与导入（PC / Mac / Android / iOS 通用）") {
+            Section("数据备份与恢复") {
                 HStack(spacing: 10) {
-                    Button("导出个人备份 (.json)") { exportPersonalBackup() }
+                    Button("导出个人备份") { exportPersonalBackup() }
                         .buttonStyle(.borderedProminent)
                         .disabled(backupBusy)
-                    Button("导入个人备份 (.json)") { importPersonalBackup(replaceSettings: true) }
+                    Button("导入个人备份") { importPersonalBackup(replaceSettings: true) }
                         .disabled(backupBusy)
-                    Button("导入 ~/Library/Rime 旧词频") { importLegacyMacRime() }
+                    Button("导入 Rime 词频") { importLegacyMacRime() }
                         .disabled(backupBusy)
                     Spacer()
-                    Button("在 Finder 中打开数据目录") {
+                    Button("在访达中打开数据目录") {
                         NSWorkspace.shared.open(XingYuSharedStorage.hostPrimaryDirectory())
                     }
                 }
@@ -864,14 +861,14 @@ struct MacSettingsView: View {
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
-                Text("导出文件包含您的输入设置、自定义短语、置顶/删词偏好、个人词频与二元联想（纯本地文件，无需登录账号）。")
+                Text("备份文件包含输入设置、自定义短语、候选偏好与个人词频，可跨设备导入恢复。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            Section("自定义短语（支持 $year / $month / $day / $hour / $minute / $weekday）") {
+            Section("自定义短语") {
                 HStack(spacing: 8) {
-                    TextField("触发码（如 rq）", text: $newPhraseAbbr)
+                    TextField("编码（如 rq）", text: $newPhraseAbbr)
                         .frame(width: 110)
                     TextField("短语内容（如 $year-$month-$day）", text: $newPhraseText)
                     Stepper("位次 \(newPhraseRank)", value: $newPhraseRank, in: 1...9)
@@ -887,6 +884,9 @@ struct MacSettingsView: View {
                         persistSettingsAsync(overrideAi: nil, writeCustomPhrases: true, completion: nil)
                     }
                 }
+                Text("支持时间变量：$year、$month、$day、$hour、$minute、$weekday")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
                 if customPhrases.isEmpty {
                     Text("尚未添加自定义短语。").font(.caption).foregroundColor(.secondary)
                 } else {
@@ -909,15 +909,15 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("候选词置顶与删词偏好（已保存 \(activePrefs.count) 条）") {
+            Section("候选词偏好（\(activePrefs.count) 条）") {
                 HStack(spacing: 8) {
                     TextField("编码（如 nihao）", text: $newPrefCode).frame(width: 120)
                     TextField("词条（如 你好）", text: $newPrefWord)
-                    Button("固定首位") { applyManualPref(action: "pin") }
-                    Button("屏蔽删词") { applyManualPref(action: "delete") }
+                    Button("置顶") { applyManualPref(action: "pin") }
+                    Button("隐藏") { applyManualPref(action: "delete") }
                 }
                 if activePrefs.isEmpty {
-                    Text("暂无手动置顶或删词记录（打字时悬停候选词也可一键操作）。")
+                    Text("暂无置顶或隐藏记录，组词时悬停候选词也可快捷操作。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -928,7 +928,7 @@ struct MacSettingsView: View {
                         let opDict = rec["op"] as? [String: Any]
                         let kind = (opDict?["kind"] as? String) ?? ""
                         HStack {
-                            Text(kind == "Delete" ? "已删" : "置顶")
+                            Text(kind == "Delete" ? "已隐藏" : "置顶")
                                 .font(.caption2.bold())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -951,19 +951,19 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("本地自进化词库（100% 离线学习 · 隐私安全）") {
+            Section("个人学习记录") {
                 let lw = (evoStats["learned_words"] as? Int) ?? 0
                 let lb = (evoStats["learned_bigrams"] as? Int) ?? 0
                 let sp = (evoStats["synthesized_phrases"] as? Int) ?? 0
                 let cr = (evoStats["correction_rules"] as? Int) ?? 0
                 let aa = (evoStats["adapted_apps"] as? Int) ?? 0
-                Text("已学习词频 \(lw) · 二元联想 \(lb) · 自造词组 \(sp) · 纠错降权 \(cr) · 适配应用 \(aa)")
+                Text("常用词 \(lw) · 词组联想 \(lb) · 新词 \(sp) · 纠错 \(cr) · 应用适配 \(aa)")
                     .font(.subheadline)
-                Text("自动记录您的多段组词、人名、撤回重打纠错与分应用词频（严格过滤密码/数字/网址/英文凭据，仅存本机，随备份互通）。")
+                Text("输入法自动在本地记忆常用词频与搭配，自动过滤密码、数字及敏感字段。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 HStack(spacing: 8) {
-                    TextField("输入要遗忘的词条（如误打词）", text: $forgetWordInput)
+                    TextField("输入要遗忘的词条", text: $forgetWordInput)
                     Button("遗忘该词") {
                         let w = forgetWordInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !w.isEmpty else { return }
@@ -973,7 +973,7 @@ struct MacSettingsView: View {
                             DispatchQueue.main.async {
                                 evoStats = fresh
                                 forgetWordInput = ""
-                                evoStatus = ok ? "✅ 已从本机学习词库遗忘「\(w)」" : "❌ 遗忘失败"
+                                evoStatus = ok ? "已遗忘「\(w)」" : "遗忘失败"
                             }
                         }
                     }
@@ -983,7 +983,7 @@ struct MacSettingsView: View {
                             let fresh = engine.selfEvolutionStatsDict()
                             DispatchQueue.main.async {
                                 evoStats = fresh
-                                evoStatus = ok ? "✅ 已清空本机所有动态学习与自进化记录" : "❌ 清空失败"
+                                evoStatus = ok ? "已清空所有本地学习记录" : "清空失败"
                             }
                         }
                     }
@@ -994,32 +994,74 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("专业扩展词库与本地自定义导入") {
-                Toggle("启用扩展专业词库总开关", isOn: $useExtendedDicts)
+            Section("扩展词库") {
+                Toggle("启用扩展词库", isOn: $useExtendedDicts)
                     .onChange(of: useExtendedDicts) { _ in
                         persistSettingsAsync(overrideAi: nil) { _, _ in
                             refreshExtraDicts()
                         }
                     }
-                HStack {
+                HStack(spacing: 8) {
                     Button("导入本地词库 (.dict.yaml / .txt / .tsv)") { pickAndImportCustomDict() }
-                        .disabled(dictBusyId != nil)
+                        .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying)
+                    Button(dictBatchBusy ? "更新中…" : "更新已装词库") {
+                        updateInstalledExtraDictsNow(onlyIds: [])
+                    }
+                    .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying)
                     Spacer()
                     Text("已导入 \(customItems.count) 套").font(.caption).foregroundColor(.secondary)
                 }
-                if !dictStatus.isEmpty {
-                    Text(dictStatus).font(.footnote).foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    Button("全选") {
+                        selectedExtraDictIds = Set(extraDicts.compactMap { $0["id"] as? String }.filter { !$0.isEmpty })
+                    }
+                    .controlSize(.small)
+                    .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying || extraDicts.isEmpty)
+                    Button("取消全选") {
+                        selectedExtraDictIds.removeAll()
+                    }
+                    .controlSize(.small)
+                    .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying || selectedExtraDictIds.isEmpty)
+                    Text("已选 \(selectedExtraDictIds.count) 项")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("批量下载") { batchDownloadSelectedExtraDicts() }
+                        .controlSize(.small)
+                        .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying || selectedExtraDictIds.isEmpty)
+                    Button("批量更新") { batchUpdateSelectedExtraDicts() }
+                        .controlSize(.small)
+                        .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying || selectedExtraDictIds.isEmpty)
+                    Button("批量卸载") { batchRemoveSelectedExtraDicts() }
+                        .controlSize(.small)
+                        .foregroundColor(.red)
+                        .disabled(dictBusyId != nil || dictBatchBusy || dictReloadRetrying || selectedExtraDictIds.isEmpty)
+                }
+                if !dictStatus.isEmpty || dictReloadFailed {
+                    HStack(spacing: 8) {
+                        Text(dictStatus.isEmpty ? "词库已写入磁盘，但热重载失败，请点击重试重载。" : dictStatus)
+                            .font(.footnote)
+                            .foregroundColor(dictReloadFailed ? .red : .secondary)
+                        if dictReloadFailed {
+                            Spacer()
+                            Button(dictReloadRetrying ? "重载中…" : "重试重载") {
+                                retryDictDiskReload()
+                            }
+                            .controlSize(.small)
+                            .disabled(dictReloadRetrying || dictBatchBusy || dictBusyId != nil)
+                        }
+                    }
                 }
                 ForEach(Array(customItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
 
-            Section("开源专业词库（\(wanxiangItems.count) 套 · CC-BY-4.0）") {
+            Section("万象专业词库（\(wanxiangItems.count) 套）") {
                 ForEach(Array(wanxiangItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
-            Section("维基百科与维基词典（3 套 · Unlicense）") {
+            Section("百科词库（\(zhwikiItems.count) 套）") {
                 ForEach(Array(zhwikiItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
-            Section("清华开放中文词库 THUOCL（\(thuoclItems.count) 套 · MIT）") {
+            Section("清华开放中文词库 THUOCL（\(thuoclItems.count) 套）") {
                 ForEach(Array(thuoclItems.enumerated()), id: \.offset) { _, item in extraDictRow(item) }
             }
         }
@@ -1039,6 +1081,16 @@ struct MacSettingsView: View {
         let count = (item["entry_count"] as? Int) ?? 0
 
         HStack(alignment: .center, spacing: 10) {
+            Toggle("", isOn: Binding(
+                get: { selectedExtraDictIds.contains(id) },
+                set: { checked in
+                    if checked { selectedExtraDictIds.insert(id) } else { selectedExtraDictIds.remove(id) }
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .disabled(dictBusyId != nil || dictBatchBusy)
+
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(name).font(.system(size: 13.5, weight: .semibold))
@@ -1061,17 +1113,17 @@ struct MacSettingsView: View {
                 Button(enabled ? "停用" : "启用") {
                     toggleExtraDictEnabled(id: id, name: name, nextEnabled: !enabled)
                 }
-                .disabled(dictBusyId != nil)
+                .disabled(dictBusyId != nil || dictBatchBusy)
                 Button(isCustom ? "删除" : "卸载") {
                     removeExtraDict(id: id, name: name)
                 }
                 .foregroundColor(.red)
-                .disabled(dictBusyId != nil)
+                .disabled(dictBusyId != nil || dictBatchBusy)
             } else {
                 Button("下载安装") {
                     installExtraDict(id: id, name: name)
                 }
-                .disabled(dictBusyId != nil)
+                .disabled(dictBusyId != nil || dictBatchBusy)
             }
         }
         .padding(.vertical, 2)
@@ -1149,9 +1201,9 @@ struct MacSettingsView: View {
                         let applied = (res["settings_applied"] as? Bool) ?? true
                         let warning = (res["settings_warning"] as? String) ?? ""
                         if !applied {
-                            localAiNotice = "⚠️ \(warning.isEmpty ? "本机 AI 已启动于 127.0.0.1:\(port)，但部署期间 AI 网关已变动，未覆盖新配置" : warning)"
+                            localAiNotice = warning.isEmpty ? "本机 AI 已在端口 \(port) 启动，但接口配置在部署期间发生变更，已保留新配置。" : warning
                         } else {
-                            localAiNotice = "✅ 已部署并启用「\(name)」（\(backend) · 127.0.0.1:\(port)），按 Tab 即可实时混输"
+                            localAiNotice = "已启用「\(name)」（\(backend)），组词时按 Tab 即可使用 AI 混输。"
                             loadFromEngine()
                             NotificationCenter.default.post(
                                 name: .xingYuSettingsDidChange,
@@ -1161,7 +1213,7 @@ struct MacSettingsView: View {
                         }
                     } else {
                         let err = (res["error"] as? String) ?? "未知错误"
-                        localAiNotice = err.contains("取消") ? "已取消下载（断点进度已保留，下次点击可续传）" : "❌ 部署失败：\(err)"
+                        localAiNotice = err.contains("取消") ? "已取消下载（已完成进度已保留，可随时续传）" : "部署失败：\(err)"
                         loadFromEngine()
                         NotificationCenter.default.post(
                             name: .xingYuSettingsDidChange,
@@ -1197,31 +1249,35 @@ struct MacSettingsView: View {
         let runtimeNote = (hw["runtime_note"] as? String) ?? ""
 
         return Form {
-            Section("一键下载并部署本机 AI（100% 离线 · 免装 Ollama · SHA-256 校验）") {
+            Section("本机离线 AI") {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(ramGb > 0
-                             ? "本机配置：内存 \(String(format: "%.1f", ramGb)) GB · \(gpuName)"
-                             : "正在检测本机硬件配置...")
+                             ? "本机硬件：内存 \(String(format: "%.1f", ramGb)) GB · \(gpuName)"
+                             : "正在检测本机硬件…")
                             .font(.subheadline.weight(.semibold))
-                        Text("引擎状态：\(runtimeInstalled ? "llama.cpp 已就绪" : "首次部署自动下载") · 已占空间 \(fmtBytes(totalDisk)) · 服务：\(serverRunning && serverHealthy ? "运行中 (\(serverBackend))" : "未运行")")
+                        Text("推理引擎：\(runtimeInstalled ? "已就绪" : "首次部署自动安装") · 占用空间 \(fmtBytes(totalDisk)) · 状态：\(serverRunning && serverHealthy ? "运行中 (\(serverBackend))" : "未运行")")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     Spacer()
+                    Button(modelUpdateBusy ? "检查中…" : "检查模型更新") {
+                        updateInstalledModelsNow()
+                    }
+                    .disabled(taskBusy || modelUpdateBusy || aiBusy)
                     Button("刷新") { refreshLocalAiStatus() }
-                        .disabled(taskBusy)
+                        .disabled(taskBusy || modelUpdateBusy)
                 }
 
                 Picker("下载源", selection: $localAiMirrorMode) {
-                    Text("自动加速镜像（中国大陆直连优先，失败回退 HF）").tag("auto")
-                    Text("HuggingFace 官方直连").tag("hf")
+                    Text("自动选择镜像源").tag("auto")
+                    Text("Hugging Face 官方源").tag("hf")
                 }
                 .disabled(taskBusy)
 
                 Picker("推理加速", selection: $localAiGpuMode) {
-                    Text("自动 Metal GPU 加速（异常自动回退 CPU）").tag("auto")
-                    Text("仅使用 CPU 运行").tag("cpu")
+                    Text("自动（Metal 加速）").tag("auto")
+                    Text("仅 CPU").tag("cpu")
                 }
                 .disabled(taskBusy)
 
@@ -1248,13 +1304,13 @@ struct MacSettingsView: View {
                 if !localAiNotice.isEmpty {
                     Text(localAiNotice)
                         .font(.footnote)
-                        .foregroundColor(localAiNotice.hasPrefix("❌") ? .red : .secondary)
+                        .foregroundColor(localAiNotice.hasPrefix("失败") || localAiNotice.contains("失败") ? .red : .secondary)
                 }
 
                 if serverRunning || runtimeInstalled {
                     HStack(spacing: 10) {
                         if serverRunning {
-                            Button("停止本机 AI") {
+                            Button("停止服务") {
                                 guard !aiBusy, !localAiMutating else { return }
                                 localAiMutating = true
                                 let eng = engine
@@ -1268,8 +1324,8 @@ struct MacSettingsView: View {
                                             if (res["ok"] as? Bool) == true {
                                                 let dis = (res["settings_disabled"] as? Bool) ?? false
                                                 localAiNotice = dis
-                                                    ? "已停止本机 AI 服务并自动停用本机网关配置（内存已释放）"
-                                                    : "已停止本机 AI 服务（内存已释放）"
+                                                    ? "已停止本机 AI 服务并关闭关联接口配置。"
+                                                    : "已停止本机 AI 服务并释放内存。"
                                                 if dis {
                                                     loadFromEngine()
                                                     NotificationCenter.default.post(
@@ -1279,7 +1335,7 @@ struct MacSettingsView: View {
                                                     )
                                                 }
                                             } else {
-                                                localAiNotice = "❌ 停止失败：\((res["error"] as? String) ?? "未知错误")"
+                                                localAiNotice = "停止失败：\((res["error"] as? String) ?? "未知错误")"
                                             }
                                         }
                                     }
@@ -1302,7 +1358,7 @@ struct MacSettingsView: View {
                                             localAiStatus = st
                                             if (res["ok"] as? Bool) == true {
                                                 let dis = (res["settings_disabled"] as? Bool) ?? false
-                                                localAiNotice = "已卸载推理引擎（释放 \(fmtBytes(freed))，已下载模型已保留\(dis ? "，关联本机网关已停用" : "")）"
+                                                localAiNotice = "已卸载推理引擎，释放 \(fmtBytes(freed))（已下载模型已保留\(dis ? "，已停用关联接口" : "")）。"
                                                 if dis {
                                                     loadFromEngine()
                                                     NotificationCenter.default.post(
@@ -1312,7 +1368,7 @@ struct MacSettingsView: View {
                                                     )
                                                 }
                                             } else {
-                                                localAiNotice = "❌ 卸载失败：\((res["error"] as? String) ?? "未知错误")"
+                                                localAiNotice = "卸载失败：\((res["error"] as? String) ?? "未知错误")"
                                             }
                                         }
                                     }
@@ -1325,11 +1381,11 @@ struct MacSettingsView: View {
 
                 if serverRunning && serverHealthy {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("实时本机混输测试（当前模型：\(activeModelId)）")
+                        Text("本地转换测试（\(activeModelId)）")
                             .font(.caption.weight(.semibold))
                         HStack {
-                            TextField("输入中英日混输拼音或罗马音", text: $localAiSample)
-                            Button(localAiTestBusy ? "推理中..." : "实测转换") {
+                            TextField("输入拼音或中英日混输示例", text: $localAiSample)
+                            Button(localAiTestBusy ? "测试中…" : "测试转换") {
                                 localAiTestBusy = true
                                 localAiTestText = ""
                                 let sample = localAiSample
@@ -1341,9 +1397,9 @@ struct MacSettingsView: View {
                                         if (res["ok"] as? Bool) == true {
                                             let txt = (res["text"] as? String) ?? ""
                                             let ms = (res["latency_ms"] as? NSNumber)?.intValue ?? 0
-                                            localAiTestText = "✅ [\(ms) ms] \(txt)"
+                                            localAiTestText = "[\(ms) ms] \(txt)"
                                         } else {
-                                            localAiTestText = "❌ \((res["error"] as? String) ?? "推理失败")"
+                                            localAiTestText = "测试失败：\((res["error"] as? String) ?? "未知错误")"
                                         }
                                     }
                                 }
@@ -1399,7 +1455,7 @@ struct MacSettingsView: View {
                                                 localAiStatus = st
                                                 if (res["ok"] as? Bool) == true {
                                                     let dis = (res["settings_disabled"] as? Bool) ?? false
-                                                    localAiNotice = "已删除「\(name)」，释放 \(fmtBytes(freed))\(dis ? "（关联本机网关已停用）" : "")"
+                                                    localAiNotice = "已删除「\(name)」，释放 \(fmtBytes(freed))\(dis ? "（已停用关联接口）" : "")。"
                                                     if dis {
                                                         loadFromEngine()
                                                         NotificationCenter.default.post(
@@ -1409,7 +1465,7 @@ struct MacSettingsView: View {
                                                         )
                                                     }
                                                 } else {
-                                                    localAiNotice = "❌ 删除失败：\((res["error"] as? String) ?? "未知错误")"
+                                                    localAiNotice = "删除失败：\((res["error"] as? String) ?? "未知错误")"
                                                 }
                                             }
                                         }
@@ -1418,16 +1474,16 @@ struct MacSettingsView: View {
                                 .foregroundColor(.red)
                                 .disabled(taskBusy || aiBusy)
                             }
-                            Button(active ? "已部署" : (installed ? "一键启动" : "下载并部署 (\(fmtBytes(sizeBytes)))")) {
+                            Button(active ? "运行中" : (installed ? "启动" : "下载并部署 (\(fmtBytes(sizeBytes)))")) {
                                 guard !aiBusy else { return }
                                 deployLocalAiModel(mid)
                             }
                             .disabled(taskBusy || aiBusy || active || !runtimeSupported)
                         }
-                        Text("语种：\(langs) ｜ 所需配置：\(hwSum)")
+                        Text("支持语种：\(langs) ｜ 建议配置：\(hwSum)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Text("占用空间：\(diskSum) ｜ 运行内存：约 \(String(format: "%.1f–%.1f", ramMin, ramRec)) GB · \(speedHint)")
+                        Text("磁盘空间：\(diskSum) ｜ 运行内存：约 \(String(format: "%.1f–%.1f", ramMin, ramRec)) GB · \(speedHint)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -1446,19 +1502,19 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("自定义中·英·日 AI 混输网关（按需 Tab 触发 · 默认关闭零联网）") {
+            Section("AI 混输接口") {
                 Toggle("启用 Tab 键触发 AI 混输", isOn: $aiEnabled)
                     .disabled(aiBusy || taskBusy)
                     .onChange(of: aiEnabled) { _ in persistSettings() }
-                TextField("推理接口地址（支持 /v1/convert · OpenAI /chat/completions · Ollama）", text: $draftAiUrl)
+                TextField("接口地址（兼容 OpenAI / Ollama / 星语网关）", text: $draftAiUrl)
                     .disabled(aiBusy || taskBusy)
                     .onChange(of: draftAiUrl) { _ in
                         if !isLoading { aiDraftEditGen &+= 1 }
                     }
-                TextField("模型名称（OpenAI / Ollama 协议必填，如 qwen2.5:7b / gpt-4o-mini）", text: $aiModelName)
+                TextField("模型名称（如 qwen2.5:7b）", text: $aiModelName)
                     .disabled(aiBusy || taskBusy)
                     .onChange(of: aiModelName) { _ in persistSettings() }
-                SecureField("API Token（仅本地保存）", text: $draftAiToken)
+                SecureField("API 密钥（仅存于本机）", text: $draftAiToken)
                     .disabled(aiBusy || taskBusy)
                     .onChange(of: draftAiToken) { newVal in
                         if !isLoading {
@@ -1472,11 +1528,11 @@ struct MacSettingsView: View {
                             }
                         }
                     }
-                Toggle("发送近 32 字本机已上屏上文提升 AI 语义准确度（默认关，本地脱敏）", isOn: $aiSendContext)
+                Toggle("附带最近上文以提升语义准确度", isOn: $aiSendContext)
                     .disabled(aiBusy || taskBusy)
                     .onChange(of: aiSendContext) { _ in persistSettings() }
                 HStack {
-                    Text("请求超时 \(Int(aiTimeoutMs)) ms").frame(width: 130, alignment: .leading)
+                    Text("超时上限 \(Int(aiTimeoutMs)) ms").frame(width: 130, alignment: .leading)
                     Slider(value: $aiTimeoutMs, in: 1500...20000, step: 500)
                         .disabled(aiBusy || taskBusy)
                         .onChange(of: aiTimeoutMs) { _ in persistSettings() }
@@ -1484,18 +1540,18 @@ struct MacSettingsView: View {
                 HStack {
                     Button("保存配置") {
                         saveAiDraftWithOriginGuard(holdBusyOnSuccess: false) { ok, msg in
-                            aiHealthText = msg ?? (ok ? "✅ 已保存" : "❌ 保存配置失败")
+                            aiHealthText = msg ?? (ok ? "配置已保存" : "保存失败")
                         }
                     }
                     .disabled(aiBusy || taskBusy)
-                    Button("检测连通性") {
+                    Button("测试连接") {
                         saveAiDraftWithOriginGuard(holdBusyOnSuccess: true) { ok, msg in
                             guard ok else {
                                 aiBusy = false
-                                aiHealthText = msg ?? "❌ 保存配置失败，已中止检测"
+                                aiHealthText = msg ?? "保存失败，已中止测试"
                                 return
                             }
-                            aiHealthText = "检测中..."
+                            aiHealthText = "正在测试连接…"
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let rep = engine.aiHealth()
                                 let reachable = (rep["reachable"] as? Bool) ?? false
@@ -1503,7 +1559,7 @@ struct MacSettingsView: View {
                                 let detail = (rep["detail"] as? String) ?? ""
                                 DispatchQueue.main.async {
                                     aiBusy = false
-                                    aiHealthText = reachable ? "✅ 接口在线 · \(ms) ms" : "❌ 未连通：\(detail)"
+                                    aiHealthText = reachable ? "连接正常 · \(ms) ms" : "连接失败：\(detail)"
                                 }
                             }
                         }
@@ -1515,11 +1571,11 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("分应用输入状态记忆与默认英文 App") {
-                Toggle("按应用分别记忆中/英文状态", isOn: $perAppStateMemory)
+            Section("应用兼容性") {
+                Toggle("按应用记住中英文状态", isOn: $perAppStateMemory)
                     .onChange(of: perAppStateMemory) { _ in persistSettings() }
                 HStack {
-                    TextField("输入 Bundle ID（如 com.apple.Terminal）", text: $newEnglishApp)
+                    TextField("默认英文应用的 Bundle ID（如 com.apple.Terminal）", text: $newEnglishApp)
                     Button("添加") {
                         let bid = newEnglishApp.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !bid.isEmpty, !englishDefaultApps.contains(bid) else { return }
@@ -1563,17 +1619,17 @@ struct MacSettingsView: View {
 
     private var privacyTab: some View {
         Form {
-            Section("版本与应用内安全自更新") {
+            Section("软件更新") {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("星语输入法 · macOS Universal2 (Apple Silicon & Intel)")
+                        Text("星语输入法")
                             .font(.headline)
-                        Text("\(studioCreditLabel) · 当前版本：v\(updater.currentVersion) · 更新前强制校验 SHA-256 与 Apple Developer ID 签名")
+                        Text("\(studioCreditLabel) · 版本 v\(updater.currentVersion)")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     Spacer()
-                    Button(updater.isBusy ? "处理中…" : "检查更新") {
+                    Button(updater.isBusy ? "检查中…" : "检查更新") {
                         updater.checkForUpdates()
                     }
                     .disabled(updater.isBusy)
@@ -1583,11 +1639,11 @@ struct MacSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
                             Text("新版本 v\(info.latestVersion)").font(.subheadline.bold())
-                            Button("校验并一键安装更新") { updater.downloadAndInstallUpdate() }
+                            Button("下载并安装更新") { updater.downloadAndInstallUpdate() }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(updater.isBusy)
                             if let url = URL(string: info.releaseUrl) {
-                                Link("查看发布说明", destination: url).font(.caption)
+                                Link("查看更新日志", destination: url).font(.caption)
                             }
                         }
                         if !info.releaseNotes.isEmpty {
@@ -1617,7 +1673,20 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("恢复默认与本机诊断") {
+            Section("自动更新") {
+                Toggle("自动检查并安装软件更新（每 8 小时）", isOn: $autoUpdateApp)
+                    .onChange(of: autoUpdateApp) { enabled in
+                        guard !isLoading else { return }
+                        MacUpdater.shared.setAutoUpdateAppPreference(enabled)
+                        persistSettings()
+                    }
+                Toggle("每天自动更新已安装词库", isOn: $autoUpdateDicts)
+                    .onChange(of: autoUpdateDicts) { _ in persistSettings() }
+                Toggle("每天自动更新已安装模型", isOn: $autoUpdateModels)
+                    .onChange(of: autoUpdateModels) { _ in persistSettings() }
+            }
+
+            Section("数据目录与重置") {
                 HStack {
                     Text("数据目录：\(XingYuSharedStorage.hostPrimaryDirectory().path)")
                         .font(.caption)
@@ -1638,8 +1707,8 @@ struct MacSettingsView: View {
                 }
             }
 
-            Section("隐私保护与开源许可") {
-                Text("• 出品与版权：\(studioCreditLabel) · Copyright © 2026 Wanyan Su。\n• 零遥测、零广告、完全离线优先：全拼、8 套双拼、离线 Viterbi 整句、人名模式、Shift+U 拆字/笔画、完整日语、台湾正体、欧洲变音字母和本地词频记忆 100% 本机完成。\n• 个人数据纯本地存储：支持一键导出/导入 `.json` 备份与 Windows / Android / iOS 互通。\n• 密码栏自动隔离：检测到 macOS Secure Event Input 时立即完全旁路。\n• Apache-2.0 永久开源（详见 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md）。")
+            Section("隐私与许可") {
+                Text("• 版权所有：\(studioCreditLabel) · Copyright © 2026 Wanyan Su。\n• 本地优先、零遥测：核心打字、词库联想、个人词频与基础语音识别 100% 在本机离线运行，绝不上传任何按键或输入内容，密码栏自动完全隔离。\n• 可选的自动更新检查（软件更新、已安装词库与桌面端模型）默认开启以保持组件安全最新，您可随时在上方「自动更新」中全部关闭以实现零后台网络流量；在线 AI 与跨设备加密同步默认关闭，仅在您主动启用时发起网络请求。\n• 本软件采用 Apache-2.0 开源协议发布，详见随附的 LICENSE、PRIVACY.md 与 THIRD_PARTY_NOTICES.md。")
                     .font(.body)
                     .foregroundColor(.secondary)
             }
@@ -1678,12 +1747,7 @@ struct MacSettingsView: View {
             xiaoheAuxEnabled = (inp["xiaohe_aux_enabled"] as? Bool) ?? true
             chaifenDefaultOn = (inp["chaifen_default_on"] as? Bool) ?? false
             fullPinyinPreedit = (inp["full_pinyin_preedit"] as? Bool) ?? true
-            superJianpin = (inp["super_jianpin"] as? Bool) ?? true
-            lastInitial = (inp["last_initial_enabled"] as? Bool) ?? true
             emojiEnabled = (inp["emoji_enabled"] as? Bool) ?? true
-            learnFreq = (inp["learn_freq"] as? Bool) ?? true
-            learnNewWord = (inp["learn_new_word"] as? Bool) ?? true
-            brandCaseAutocorrect = (inp["brand_case_autocorrect"] as? Bool) ?? true
             smartPunct = (inp["smart_punct_after_number"] as? Bool) ?? true
             pairCompletion = (inp["symbol_pair_completion"] as? Bool) ?? false
             urlEmailCompletion = (inp["url_email_completion"] as? Bool) ?? true
@@ -1776,6 +1840,17 @@ struct MacSettingsView: View {
             perAppStateMemory = (compat["per_app_state_memory"] as? Bool) ?? true
             englishDefaultApps = (compat["english_default_apps"] as? [String]) ?? []
         }
+        if let adv = s["advanced"] as? [String: Any] {
+            autoUpdateApp = (adv["auto_update_app"] as? Bool) ?? true
+            appUpdateIntervalHours = max(1, min(168, (adv["app_update_interval_hours"] as? Int) ?? 8))
+            autoUpdateDicts = (adv["auto_update_dicts"] as? Bool) ?? true
+            autoUpdateModels = (adv["auto_update_models"] as? Bool) ?? true
+        } else {
+            autoUpdateApp = true
+            appUpdateIntervalHours = 8
+            autoUpdateDicts = true
+            autoUpdateModels = true
+        }
         loadedSettingsBaseline = s
         DispatchQueue.main.async {
             isLoading = false
@@ -1820,7 +1895,7 @@ struct MacSettingsView: View {
     private func runMacE2eeSync() {
         guard !e2eeBusy, !isLoading, !backupBusy else { return }
         e2eeBusy = true
-        e2eeStatus = "正在执行端到端加密双向同步…"
+        e2eeStatus = "正在同步…"
         // R5-06: Strict 3-phase E2EE split: save delta-only `sync` fields + Phase 1 prepare on `settingsTxQueue`,
         // run slow Argon2id + network I/O on `e2eeNetQueue`, and re-enter `settingsTxQueue` for Phase 3 commit!
         let snapE2eeMode = e2eeMode
@@ -1843,7 +1918,7 @@ struct MacSettingsView: View {
             guard XingYuEngine.currentE2eeAuthRev() == enqueueAuthRev else {
                 DispatchQueue.main.async {
                     e2eeBusy = false
-                    e2eeStatus = "❌ 同步授权已变更，已中止旧同步请求"
+                    e2eeStatus = "同步配置已变更，已中止旧同步请求"
                 }
                 return
             }
@@ -1868,7 +1943,7 @@ struct MacSettingsView: View {
                 DispatchQueue.main.async {
                     loadedSettingsBaseline = authSnap
                     e2eeBusy = false
-                    e2eeStatus = "❌ 保存同步配置失败，已取消同步"
+                    e2eeStatus = "保存同步配置失败，已取消同步"
                 }
                 return
             }
@@ -1881,10 +1956,10 @@ struct MacSettingsView: View {
             }
             let prep = eng.e2eeSyncPrepare(platform: "macos", expectedManualRev: enqueueAuthRev)
             guard (prep["ok"] as? Bool) == true, let tokNum = prep["token"] as? NSNumber else {
-                let err = (prep["error"] as? String) ?? "准备 E2EE 同步失败"
+                let err = (prep["error"] as? String) ?? "准备同步失败"
                 DispatchQueue.main.async {
                     e2eeBusy = false
-                    e2eeStatus = "❌ \(err)"
+                    e2eeStatus = "同步失败：\(err)"
                 }
                 return
             }
@@ -1896,7 +1971,7 @@ struct MacSettingsView: View {
                     let err = (execRes["error"] as? String) ?? "同步传输失败"
                     DispatchQueue.main.async {
                         e2eeBusy = false
-                        e2eeStatus = "❌ \(err)"
+                        e2eeStatus = "同步失败：\(err)"
                     }
                     return
                 }
@@ -1908,7 +1983,7 @@ struct MacSettingsView: View {
                     let errDetail = (res["error"] as? String) ?? msg
                     DispatchQueue.main.async {
                         e2eeBusy = false
-                        e2eeStatus = ok ? "✅ \(msg)" : (committed ? "⚠️ \(errDetail)" : "❌ \(errDetail)")
+                        e2eeStatus = ok ? msg : errDetail
                         if committed {
                             loadFromEngine()
                             refreshActivePrefs()
@@ -1928,7 +2003,7 @@ struct MacSettingsView: View {
     private func testMacE2eeWebdav() {
         guard !e2eeBusy, !isLoading, !backupBusy else { return }
         e2eeBusy = true
-        e2eeStatus = "正在检测 WebDAV 连通性…"
+        e2eeStatus = "正在测试 WebDAV 连接…"
         let expectedUrl = e2eeWebdavUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let enqueueAuthRev = XingYuEngine.currentE2eeAuthRev()
         let eng = engine
@@ -1938,7 +2013,7 @@ struct MacSettingsView: View {
             guard saved else {
                 DispatchQueue.main.async {
                     e2eeBusy = false
-                    e2eeStatus = "❌ 保存 WebDAV 配置失败，已取消检测"
+                    e2eeStatus = "保存 WebDAV 配置失败，已取消测试"
                 }
                 return
             }
@@ -1952,7 +2027,7 @@ struct MacSettingsView: View {
                 guard liveMode == "webdav", liveUrl == expectedUrl else {
                     DispatchQueue.main.async {
                         e2eeBusy = false
-                        e2eeStatus = "❌ 检测目标地址已变更，已取消 WebDAV 连通性测试"
+                        e2eeStatus = "目标地址已变更，已取消连接测试"
                     }
                     return
                 }
@@ -1962,7 +2037,7 @@ struct MacSettingsView: View {
                     let msg = (res["message"] as? String) ?? (res["error"] as? String) ?? ""
                     DispatchQueue.main.async {
                         e2eeBusy = false
-                        e2eeStatus = ok ? "✅ \(msg)" : "❌ \(msg)"
+                        e2eeStatus = ok ? msg : "连接失败：\(msg)"
                     }
                 }
             }
@@ -1985,7 +2060,7 @@ struct MacSettingsView: View {
                   let data = json.data(using: .utf8) else {
                 DispatchQueue.main.async {
                     backupBusy = false
-                    backupStatus = "❌ 导出失败"
+                    backupStatus = "导出失败"
                 }
                 return
             }
@@ -1993,12 +2068,12 @@ struct MacSettingsView: View {
                 try data.write(to: dst, options: .atomic)
                 DispatchQueue.main.async {
                     backupBusy = false
-                    backupStatus = "✅ 已导出个人备份至 \(dst.lastPathComponent)（可直接导入 PC / Android / iOS）"
+                    backupStatus = "已导出备份至 \(dst.lastPathComponent)"
                 }
             } catch {
                 DispatchQueue.main.async {
                     backupBusy = false
-                    backupStatus = "❌ 写入失败：\(error.localizedDescription)"
+                    backupStatus = "写入失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -2020,7 +2095,7 @@ struct MacSettingsView: View {
                 if let fsize = (attrs[.size] as? NSNumber)?.int64Value, fsize > 16 * 1024 * 1024 {
                     DispatchQueue.main.async {
                         backupBusy = false
-                        backupStatus = "❌ 备份文件超过 16 MB 限制"
+                        backupStatus = "备份文件超过 16 MB 限制"
                     }
                     return
                 }
@@ -2033,19 +2108,19 @@ struct MacSettingsView: View {
                         let f = (res["freq_entries"] as? Int) ?? 0
                         let ph = (res["phrases_total"] as? Int) ?? 0
                         let missing = (res["missing_extra_dicts"] as? [String]) ?? []
-                        let note = missing.isEmpty ? "" : "（另有 \(missing.count) 套专业词库需点击下载）"
-                        backupStatus = "✅ 导入成功：合并 \(p) 条偏好、\(f) 条词频、\(ph) 条短语\(note)"
+                        let note = missing.isEmpty ? "" : "，另有 \(missing.count) 套扩展词库可按需下载"
+                        backupStatus = "导入完成：已合并 \(p) 条偏好、\(f) 条词频、\(ph) 条短语\(note)"
                         NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil, userInfo: ["needsDiskReload": false])
                         loadFromEngine(clearBackupBusy: true)
                     } else {
                         backupBusy = false
-                        backupStatus = "❌ 导入失败：\((res["error"] as? String) ?? "未知错误")"
+                        backupStatus = "导入失败：\((res["error"] as? String) ?? "未知错误")"
                     }
                 }
             } catch {
                 DispatchQueue.main.async {
                     backupBusy = false
-                    backupStatus = "❌ 读取失败：\(error.localizedDescription)"
+                    backupStatus = "读取失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -2064,10 +2139,10 @@ struct MacSettingsView: View {
             DispatchQueue.main.async {
                 backupBusy = false
                 if count >= 0 {
-                    backupStatus = "✅ 已从 ~/Library/Rime 导入 \(count) 条词频与偏好"
+                    backupStatus = "已从 ~/Library/Rime 导入 \(count) 条词频与偏好"
                     refreshActivePrefs()
                 } else {
-                    backupStatus = "❌ 导入 ~/Library/Rime 失败"
+                    backupStatus = "导入 Rime 词频失败"
                 }
             }
         }
@@ -2080,7 +2155,7 @@ struct MacSettingsView: View {
             useExtendedDicts = true
         }
         enabledExtraDicts = list
-        dictStatus = nextEnabled ? "✅ 已启用「\(name)」" : "已停用「\(name)」"
+        dictStatus = nextEnabled ? "已启用「\(name)」" : "已停用「\(name)」"
         persistSettingsAsync(overrideAi: nil, writeExtraDicts: true) { _, _ in
             refreshExtraDicts()
         }
@@ -2097,10 +2172,10 @@ struct MacSettingsView: View {
                 dictBusyId = nil
                 extraDicts = freshList
                 if ok {
-                    dictStatus = "✅ 已安装并启用「\(name)」"
+                    dictStatus = "已安装并启用「\(name)」"
                     loadFromEngine()
                 } else {
-                    dictStatus = "❌ 安装失败：\((res["error"] as? String) ?? "未知错误")"
+                    dictStatus = "安装失败：\((res["error"] as? String) ?? "未知错误")"
                 }
             }
         }
@@ -2117,10 +2192,10 @@ struct MacSettingsView: View {
                 dictBusyId = nil
                 extraDicts = freshList
                 if ok {
-                    dictStatus = "✅ 已移除「\(name)」"
+                    dictStatus = "已移除「\(name)」"
                     loadFromEngine()
                 } else {
-                    dictStatus = "❌ 移除失败：\((res["error"] as? String) ?? "未知错误")"
+                    dictStatus = "移除失败：\((res["error"] as? String) ?? "未知错误")"
                 }
             }
         }
@@ -2148,10 +2223,289 @@ struct MacSettingsView: View {
                 dictBusyId = nil
                 extraDicts = freshList
                 if ok {
-                    dictStatus = "✅ 已导入本地词库 \(url.lastPathComponent)"
+                    dictStatus = "已导入「\(url.lastPathComponent)」"
                     loadFromEngine()
                 } else {
-                    dictStatus = "❌ 导入失败：\((res["error"] as? String) ?? "未知错误")"
+                    dictStatus = "导入失败：\((res["error"] as? String) ?? "未知错误")"
+                }
+            }
+        }
+    }
+
+    private func retryDictDiskReload() {
+        guard !dictReloadRetrying, !dictBatchBusy, dictBusyId == nil else { return }
+        dictReloadRetrying = true
+        dictStatus = "正在从磁盘重新加载扩展词库…"
+        let eng = engine
+        Self.settingsTxQueue.async {
+            // MAC03: Actually perform disk reload on sharedEngine (never skip reload on retry!).
+            let reloaded = eng.reloadSettings()
+            let freshList = eng.listExtraDicts()
+            if reloaded {
+                Self.txBaseline.committed = eng.settingsDict()
+            }
+            DispatchQueue.main.async {
+                dictReloadRetrying = false
+                extraDicts = freshList
+                if reloaded {
+                    dictReloadFailed = false
+                    dictStatus = "已从磁盘重新加载扩展词库"
+                    // `eng.reloadSettings()` already reloaded `AppDelegate.sharedEngine` from disk above;
+                    // notify observers to refresh cached flags/skin/voice state.
+                    NotificationCenter.default.post(
+                        name: .xingYuSettingsDidChange,
+                        object: nil,
+                        userInfo: ["needsDiskReload": false]
+                    )
+                } else {
+                    dictReloadFailed = true
+                    dictStatus = "重试重载词库仍失败，请检查词库文件或重新切换输入法"
+                }
+            }
+        }
+    }
+
+    private func updateInstalledExtraDictsNow(onlyIds: [String]) {
+        guard !dictBatchBusy, !dictReloadRetrying, dictBusyId == nil else { return }
+        dictBatchBusy = true
+        dictStatus = onlyIds.isEmpty ? "正在检查并更新已安装官方词库…" : "正在检查并更新所选 \(onlyIds.count) 套官方词库…"
+        let csv = onlyIds.joined(separator: ",")
+        let eng = engine
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = eng.updateInstalledExtraDicts(onlyIdsCsv: csv)
+            let ok = (res["ok"] as? Bool) == true
+            let reloadFailed = (res["reload_failed"] as? Bool) ?? false
+            let errMsg = ((res["error"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let report = (res["report"] as? [String: Any]) ?? [:]
+            let checked = (report["checked"] as? Int) ?? 0
+            let updated = (report["updated"] as? Int) ?? 0
+            let upToDate = (report["up_to_date"] as? Int) ?? 0
+            let failed = (report["failed"] as? Int) ?? 0
+            let reportSummary = ((report["summary"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary: String
+            if !reportSummary.isEmpty {
+                summary = reportSummary
+            } else if checked == 0 {
+                summary = "当前未安装可更新的官方扩展词库"
+            } else if failed > 0 && updated == 0 && upToDate == 0 {
+                summary = "检查 \(checked) 套词库均失败，请检查网络连接"
+            } else if failed > 0 {
+                summary = "已更新 \(updated) 套，\(upToDate) 套最新，\(failed) 套失败"
+            } else if updated > 0 {
+                summary = "已更新 \(updated) 套词库，\(upToDate) 套已是最新"
+            } else {
+                summary = "全部 \(upToDate) 套已安装词库均为最新"
+            }
+            let allFailed = !ok || (checked > 0 && failed == checked && updated == 0)
+            let freshList = eng.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBatchBusy = false
+                extraDicts = freshList
+                if reloadFailed {
+                    // MAC03: Surface reload failure error with priority (never hide behind a success summary!)
+                    dictReloadFailed = true
+                    let reloadErr = !errMsg.isEmpty ? errMsg : "词库已写入磁盘，但热重载失败"
+                    dictStatus = !reportSummary.isEmpty
+                        ? "重载失败：\(reloadErr)（\(reportSummary)）"
+                        : "重载失败：\(reloadErr)"
+                } else if allFailed {
+                    let detail = !errMsg.isEmpty ? errMsg : summary
+                    dictStatus = "更新失败：\(detail)"
+                } else if failed > 0 {
+                    dictStatus = "部分更新失败：\(summary)"
+                } else {
+                    if updated > 0 {
+                        dictReloadFailed = false
+                    }
+                    dictStatus = summary
+                }
+                if updated > 0 && !reloadFailed {
+                    NotificationCenter.default.post(
+                        name: .xingYuSettingsDidChange,
+                        object: nil,
+                        userInfo: ["needsDiskReload": false]
+                    )
+                }
+            }
+        }
+    }
+
+    private func batchDownloadSelectedExtraDicts() {
+        guard !dictBatchBusy, dictBusyId == nil else { return }
+        let targets: [(id: String, name: String)] = extraDicts.compactMap { item in
+            guard let id = item["id"] as? String, selectedExtraDictIds.contains(id) else { return nil }
+            let installed = (item["installed"] as? Bool) ?? false
+            let isCustom = (item["is_custom"] as? Bool) ?? false
+            guard !installed && !isCustom else { return nil }
+            return (id, (item["name"] as? String) ?? id)
+        }
+        guard !targets.isEmpty else {
+            dictStatus = "请先勾选尚未安装的官方扩展词库"
+            return
+        }
+        dictBatchBusy = true
+        dictStatus = "正在批量下载 \(targets.count) 套词库…"
+        let eng = engine
+        Self.settingsTxQueue.async {
+            var okCnt = 0
+            var failMsgs: [String] = []
+            for (idx, t) in targets.enumerated() {
+                DispatchQueue.main.async {
+                    dictStatus = "正在下载「\(t.name)」(\(idx + 1)/\(targets.count))…"
+                }
+                let res = eng.installExtraDict(t.id)
+                if (res["ok"] as? Bool) == true {
+                    okCnt += 1
+                } else {
+                    failMsgs.append("\(t.name)：\((res["error"] as? String) ?? "失败")")
+                }
+            }
+            let freshList = eng.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBatchBusy = false
+                extraDicts = freshList
+                if failMsgs.isEmpty {
+                    dictStatus = "已批量安装 \(okCnt) 套词库"
+                } else {
+                    dictStatus = "批量下载完成：成功 \(okCnt) 套，失败 \(failMsgs.count) 套（\(failMsgs.prefix(2).joined(separator: "；"))）"
+                }
+                loadFromEngine()
+            }
+        }
+    }
+
+    private func batchUpdateSelectedExtraDicts() {
+        let targets: [String] = extraDicts.compactMap { item in
+            guard let id = item["id"] as? String, selectedExtraDictIds.contains(id) else { return nil }
+            let installed = (item["installed"] as? Bool) ?? false
+            let isCustom = (item["is_custom"] as? Bool) ?? false
+            return (installed && !isCustom) ? id : nil
+        }
+        guard !targets.isEmpty else {
+            dictStatus = "请先勾选已安装的官方扩展词库"
+            return
+        }
+        updateInstalledExtraDictsNow(onlyIds: targets)
+    }
+
+    private func batchRemoveSelectedExtraDicts() {
+        guard !dictBatchBusy, dictBusyId == nil else { return }
+        var officialTargets: [(id: String, name: String)] = []
+        var customTargets: [(id: String, name: String)] = []
+        for item in extraDicts {
+            guard let id = item["id"] as? String, selectedExtraDictIds.contains(id) else { continue }
+            guard (item["installed"] as? Bool) == true else { continue }
+            let name = (item["name"] as? String) ?? id
+            let isCustom = ((item["is_custom"] as? Bool) == true) || ((item["source"] as? String) == "custom")
+            if isCustom {
+                customTargets.append((id, name))
+            } else {
+                officialTargets.append((id, name))
+            }
+        }
+        guard !officialTargets.isEmpty || !customTargets.isEmpty else {
+            dictStatus = "请先勾选已安装的词库"
+            return
+        }
+        // MAC01: Never silently delete custom user-imported dicts on bulk uninstall / "全选"!
+        if !customTargets.isEmpty {
+            let previewNames = customTargets.prefix(8).map { "• \($0.name)" }.joined(separator: "\n")
+            let listText = customTargets.count > 8
+                ? "\(previewNames)\n…等共 \(customTargets.count) 套"
+                : previewNames
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            if !officialTargets.isEmpty {
+                alert.messageText = "批量卸载确认"
+                alert.informativeText = "所选词库包含 \(customTargets.count) 套本地导入的自定义词库：\n\(listText)\n\n自定义词库删除后无法重新下载。请选择仅卸载官方词库，或连同自定义词库永久删除。"
+                alert.addButton(withTitle: "仅卸载官方词库（\(officialTargets.count) 套）")
+                let delAllBtn = alert.addButton(withTitle: "全部删除（含自定义）")
+                if #available(macOS 11.0, *) {
+                    delAllBtn.hasDestructiveAction = true
+                }
+                alert.addButton(withTitle: "取消")
+                switch alert.runModal() {
+                case .alertFirstButtonReturn:
+                    executeBatchRemoveExtraDicts(officialTargets)
+                case .alertSecondButtonReturn:
+                    executeBatchRemoveExtraDicts(officialTargets + customTargets)
+                default:
+                    return
+                }
+            } else {
+                alert.messageText = "永久删除自定义词库？"
+                alert.informativeText = "将永久删除以下 \(customTargets.count) 套本地导入的自定义词库，删除后无法恢复：\n\(listText)"
+                alert.addButton(withTitle: "取消")
+                let delBtn = alert.addButton(withTitle: "永久删除")
+                if #available(macOS 11.0, *) {
+                    delBtn.hasDestructiveAction = true
+                }
+                if alert.runModal() == .alertSecondButtonReturn {
+                    executeBatchRemoveExtraDicts(customTargets)
+                }
+            }
+            return
+        }
+        executeBatchRemoveExtraDicts(officialTargets)
+    }
+
+    private func executeBatchRemoveExtraDicts(_ targets: [(id: String, name: String)]) {
+        guard !targets.isEmpty, !dictBatchBusy, dictBusyId == nil else { return }
+        dictBatchBusy = true
+        dictStatus = "正在批量卸载 \(targets.count) 套词库…"
+        let eng = engine
+        Self.settingsTxQueue.async {
+            var okCnt = 0
+            var removedIds: Set<String> = []
+            var failCnt = 0
+            for (idx, t) in targets.enumerated() {
+                DispatchQueue.main.async {
+                    dictStatus = "正在卸载「\(t.name)」(\(idx + 1)/\(targets.count))…"
+                }
+                let res = eng.removeExtraDict(t.id)
+                if (res["ok"] as? Bool) == true {
+                    okCnt += 1
+                    removedIds.insert(t.id)
+                } else {
+                    failCnt += 1
+                }
+            }
+            let freshList = eng.listExtraDicts()
+            DispatchQueue.main.async {
+                dictBatchBusy = false
+                extraDicts = freshList
+                selectedExtraDictIds.subtract(removedIds)
+                dictStatus = failCnt == 0
+                    ? "已卸载 \(okCnt) 套词库"
+                    : "批量卸载完成：成功 \(okCnt) 套，失败 \(failCnt) 套"
+                loadFromEngine()
+            }
+        }
+    }
+
+    private func updateInstalledModelsNow() {
+        guard !modelUpdateBusy, localAiDeployingId == nil else { return }
+        modelUpdateBusy = true
+        localAiNotice = "正在检查已安装的本地模型…"
+        let eng = engine
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = eng.updateInstalledModels()
+            let st = eng.localAiStatus()
+            let ok = (res["ok"] as? Bool) == true
+            let report = (res["report"] as? [String: Any]) ?? [:]
+            let failed = (report["failed"] as? Int) ?? 0
+            let summary = (report["summary"] as? String) ?? (res["error"] as? String) ?? "检查完成"
+            DispatchQueue.main.async {
+                modelUpdateBusy = false
+                localAiStatus = st
+                if !ok {
+                    localAiNotice = "检查模型更新失败：\(summary)"
+                } else if failed > 0 {
+                    localAiNotice = "部分模型检查异常：\(summary)"
+                } else {
+                    localAiNotice = summary
                 }
             }
         }
@@ -2193,6 +2547,8 @@ struct MacSettingsView: View {
                     "toggle_radical": "Shift+U", "kaomoji": "Ctrl+Shift+E", "toggle_chaifen": "Ctrl+C",
                 ],
                 "app_compat": [
+                    "auto_game_compat": true,
+                    "disable_emoji_in_games": true,
                     "per_app_state_memory": true,
                     "english_default_apps": ["com.apple.Terminal", "com.googlecode.iterm2", "com.microsoft.VSCode"],
                 ],
@@ -2202,16 +2558,22 @@ struct MacSettingsView: View {
             if let ke = keepExtra { dictObj["enabled_extra_dicts"] = ke }
             fresh["dict"] = dictObj
             if let ka = keepAi { fresh["ai"] = ka }
+            var advObj = (cur["advanced"] as? [String: Any]) ?? [:]
+            advObj["auto_update_app"] = true
+            advObj["app_update_interval_hours"] = 8
+            advObj["auto_update_dicts"] = true
+            advObj["auto_update_models"] = true
+            fresh["advanced"] = advObj
 
             let ok = engine.updateSettingsDict(fresh)
             DispatchQueue.main.async {
                 if ok {
-                    resetStatus = "✅ 已恢复默认设置（已保留自定义短语、已选词库与 AI 配置）"
+                    resetStatus = "已恢复默认设置（已保留自定义短语、扩展词库与 AI 配置）"
                     NotificationCenter.default.post(name: .xingYuSettingsDidChange, object: nil, userInfo: ["needsDiskReload": false])
                     loadFromEngine(clearBackupBusy: true)
                 } else {
                     backupBusy = false
-                    resetStatus = "❌ 恢复默认失败"
+                    resetStatus = "恢复默认设置失败"
                 }
             }
         }
@@ -2261,7 +2623,7 @@ struct MacSettingsView: View {
         let trimmedToken = draftAiToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let newOrigin = Self.endpointOrigin(trimmedUrl)
         if newOrigin.isEmpty && !trimmedToken.isEmpty {
-            completion(false, "⚠️ 请先填写有效的推理接口地址（如 https://...），再保存 API Token")
+            completion(false, "请先填写有效的接口地址，再保存 API 密钥。")
             return
         }
         aiBusy = true
@@ -2276,9 +2638,9 @@ struct MacSettingsView: View {
                 aiBusy = false
             }
             if !ok {
-                completion(false, "❌ 保存配置失败，已保留原 AI 配置")
+                completion(false, "保存配置失败，已保留原配置。")
             } else if clearedOldToken {
-                completion(false, "⚠️ AI 接口来源已变更，为防凭证泄露已清空旧 Token，请重新输入新节点 Token 后再操作")
+                completion(false, "接口地址已变更，已清除旧 API 密钥。如需鉴权请重新填写。")
             } else {
                 completion(true, nil)
             }
@@ -2311,12 +2673,7 @@ struct MacSettingsView: View {
         let snapXiaoheAux = xiaoheAuxEnabled
         let snapChaifen = chaifenDefaultOn
         let snapFullPreedit = fullPinyinPreedit
-        let snapSuperJianpin = superJianpin
-        let snapLastInitial = lastInitial
         let snapEmoji = emojiEnabled
-        let snapLearnFreq = learnFreq
-        let snapLearnNew = learnNewWord
-        let snapBrandCase = brandCaseAutocorrect
         let snapSmartPunct = smartPunct
         let snapPairCompletion = pairCompletion
         let snapUrlComp = urlEmailCompletion
@@ -2357,6 +2714,10 @@ struct MacSettingsView: View {
         let snapAiSendContext = aiSendContext
         let snapPerApp = perAppStateMemory
         let snapEnApps = englishDefaultApps
+        let snapAutoUpdateApp = autoUpdateApp
+        let snapAppUpdateIntervalHours = appUpdateIntervalHours
+        let snapAutoUpdateDicts = autoUpdateDicts
+        let snapAutoUpdateModels = autoUpdateModels
         let snapE2eeMode = e2eeMode
         let snapE2eePass = e2eePassphrase
         let snapE2eeFolder = e2eeFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2397,12 +2758,13 @@ struct MacSettingsView: View {
             putIfChanged(&inp, "xiaohe_aux_enabled", snapXiaoheAux, baseDict: baseInp)
             putIfChanged(&inp, "chaifen_default_on", snapChaifen, baseDict: baseInp)
             putIfChanged(&inp, "full_pinyin_preedit", snapFullPreedit, baseDict: baseInp)
-            putIfChanged(&inp, "super_jianpin", snapSuperJianpin, baseDict: baseInp)
-            putIfChanged(&inp, "last_initial_enabled", snapLastInitial, baseDict: baseInp)
+            // Fixed core engine capabilities: keep silently enabled in saved settings JSON without clearing.
+            putIfChanged(&inp, "super_jianpin", true, baseDict: baseInp)
+            putIfChanged(&inp, "last_initial_enabled", true, baseDict: baseInp)
             putIfChanged(&inp, "emoji_enabled", snapEmoji, baseDict: baseInp)
-            putIfChanged(&inp, "learn_freq", snapLearnFreq, baseDict: baseInp)
-            putIfChanged(&inp, "learn_new_word", snapLearnNew, baseDict: baseInp)
-            putIfChanged(&inp, "brand_case_autocorrect", snapBrandCase, baseDict: baseInp)
+            putIfChanged(&inp, "learn_freq", true, baseDict: baseInp)
+            putIfChanged(&inp, "learn_new_word", true, baseDict: baseInp)
+            putIfChanged(&inp, "brand_case_autocorrect", true, baseDict: baseInp)
             putIfChanged(&inp, "smart_punct_after_number", snapSmartPunct, baseDict: baseInp)
             putIfChanged(&inp, "symbol_pair_completion", snapPairCompletion, baseDict: baseInp)
             putIfChanged(&inp, "url_email_completion", snapUrlComp, baseDict: baseInp)
@@ -2461,6 +2823,14 @@ struct MacSettingsView: View {
             putIfChanged(&compat, "per_app_state_memory", snapPerApp, baseDict: baseCompat)
             putIfChanged(&compat, "english_default_apps", snapEnApps, baseDict: baseCompat)
             s["app_compat"] = compat
+
+            let baseAdv = baseSnap["advanced"] as? [String: Any]
+            var adv = (s["advanced"] as? [String: Any]) ?? [:]
+            putIfChanged(&adv, "auto_update_app", snapAutoUpdateApp, baseDict: baseAdv)
+            putIfChanged(&adv, "app_update_interval_hours", snapAppUpdateIntervalHours, baseDict: baseAdv)
+            putIfChanged(&adv, "auto_update_dicts", snapAutoUpdateDicts, baseDict: baseAdv)
+            putIfChanged(&adv, "auto_update_models", snapAutoUpdateModels, baseDict: baseAdv)
+            s["advanced"] = adv
 
             let baseAi = baseSnap["ai"] as? [String: Any]
             var ai = (s["ai"] as? [String: Any]) ?? [:]

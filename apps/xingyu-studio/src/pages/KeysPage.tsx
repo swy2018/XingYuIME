@@ -28,14 +28,14 @@ const CUSTOMIZABLE_HOTKEYS: {
   title: string;
   desc: string;
 }[] = [
-  { id: "ai_trigger", defaultShortcut: "Tab", scope: "composing", title: "中英日 AI 混输改写", desc: "组词中按需触发（需先在「AI 混输」页手动启用），平时打字零干扰" },
-  { id: "toggle_tw", defaultShortcut: "Ctrl+Shift+F", scope: "global", title: "切换台湾正体中文", desc: "不切系统输入法直出台湾正体（仅转换字形，不替换地域用词）" },
-  { id: "toggle_ja", defaultShortcut: "Ctrl+Shift+J", scope: "global", title: "切换完整日语输入模式", desc: "QWERTY 罗马音/假名/汉字转换，组词时支持 F6–F10 假名与全半角转换" },
-  { id: "accent_picker", defaultShortcut: "Ctrl+Shift+'", scope: "global", title: "呼出戴帽字母面板", desc: "é / è / ê / ç / ñ / ü 等欧洲变音字母" },
-  { id: "toggle_name_mode", defaultShortcut: "Ctrl+Shift+R", scope: "global", title: "智能人名模式（百家姓+人名用字）", desc: "支持全拼与 8 套双拼专精人名组词，选中后自动记入个人词库" },
-  { id: "toggle_radical", defaultShortcut: "Shift+U", scope: "idle_cn", title: "拆字与五笔画反查（附读音）", desc: "中文空闲时触发（默认 Shift+U，连打 USB/UI 等大写缩写自动直出英文）" },
-  { id: "kaomoji", defaultShortcut: "Ctrl+Shift+E", scope: "global", title: "颜文字快捷面板", desc: "按需呼出精选颜文字面板，日常打字零干扰" },
-  { id: "toggle_chaifen", defaultShortcut: "Ctrl+C", scope: "composing", title: "组词中临时展开/收起拆字提示", desc: "仅在中文打字组词中生效，空闲时不冲突日常复制操作" },
+  { id: "ai_trigger", defaultShortcut: "Tab", scope: "composing", title: "AI 混输改写", desc: "组词时按需触发中英日智能转换（需在「AI 混输」中启用）" },
+  { id: "toggle_tw", defaultShortcut: "Ctrl+Shift+F", scope: "global", title: "切换台湾正体", desc: "在简体中文与台湾正体字形间快速切换" },
+  { id: "toggle_ja", defaultShortcut: "Ctrl+Shift+J", scope: "global", title: "切换日语输入", desc: "切换罗马音假名与汉字输入，组词时支持 F6–F10 转换" },
+  { id: "accent_picker", defaultShortcut: "Ctrl+Shift+'", scope: "global", title: "欧洲变音字母", desc: "快速输入 é、è、ê、ç、ñ、ü 等拉丁变音字母" },
+  { id: "toggle_name_mode", defaultShortcut: "Ctrl+Shift+R", scope: "global", title: "人名输入模式", desc: "优先匹配姓氏与人名常用字" },
+  { id: "toggle_radical", defaultShortcut: "Shift+U", scope: "idle_cn", title: "拆字与笔画反查", desc: "中文空闲时触发，支持部件拆字与读音查询" },
+  { id: "kaomoji", defaultShortcut: "Ctrl+Shift+E", scope: "global", title: "颜文字面板", desc: "按需打开精选颜文字面板" },
+  { id: "toggle_chaifen", defaultShortcut: "Ctrl+C", scope: "composing", title: "临时展开拆字提示", desc: "仅在中文组词时生效，不影响日常复制操作" },
 ];
 
 const CODE_TO_KEY_NAME: Record<string, string> = {
@@ -198,7 +198,7 @@ export const KeysPage: React.FC<KeysPageProps> = ({
         <div>
           <h1 className="page-title">按键与快捷键</h1>
           <p className="page-desc">
-            自定义中英文切换键、回车行为、候选翻页键、二三候选快捷键，以及全部星语功能快捷键（修改后立即生效）。
+            自定义中英文切换、候选翻页与各项功能的快捷方式，修改后立即生效。
           </p>
         </div>
       </div>
@@ -244,8 +244,8 @@ export const KeysPage: React.FC<KeysPageProps> = ({
 
         <div className="switch-list">
           <SwitchRow
-            title="中文输入过程中按 Shift 直接上屏英文并切换"
-            description="正在输入拼音时轻按 Shift，直接将当前英文字母上屏并切至英文模式"
+            title="组词时按 Shift 直接上屏字母并切回英文"
+            description="输入拼音过程中轻按 Shift，直接输出当前字母并切换至英文模式"
             checked={hk.shift_commit_ascii}
             onChange={(v) => onPatchHotkeys({ shift_commit_ascii: v })}
           />
@@ -328,8 +328,8 @@ export const KeysPage: React.FC<KeysPageProps> = ({
 
         <div className="switch-list">
           <SwitchRow
-            title="启用「以词定字」（按 [ 取首字，按 ] 取末字）"
-            description="如输入 bwjk（北京），按 [ 上屏「北」、按 ] 上屏「京」（与方括号翻页互斥）"
+            title="以词定字（按 [ 取首字，按 ] 取末字）"
+            description="选中多字词时可截取首字或末字上屏（与方括号翻页互斥）"
             checked={inp.partial_commit_brackets}
             onChange={(v) => {
               onPatchInput({ partial_commit_brackets: v });
@@ -446,7 +446,7 @@ export const KeysPage: React.FC<KeysPageProps> = ({
         </div>
 
         <p style={{ marginTop: 12, fontSize: 12, color: "var(--text-secondary)" }}>
-          说明：全拼空闲时直接输入 <code>v</code> + 数字/算式/日期即可进入 V 模式（人民币大写、四则计算、日期、罗马数字）。
+          提示：全拼状态下输入 <code>v</code> 后接数字、算式或日期，可快速转换中文大写金额、计算结果与日期格式。
         </p>
       </section>
     </div>

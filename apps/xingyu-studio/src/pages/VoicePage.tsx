@@ -8,7 +8,6 @@ import {
   Mic,
   Radio,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -59,6 +58,10 @@ import { api } from "../api";
 import { canonicalizeHotkeySpec } from "../hotkeyCanonical";
 import { SwitchRow } from "../components/SwitchRow";
 import type {
+  AdvancedSettings,
+  AssetUpdateProgress,
+  AssetUpdateReport,
+  AutoUpdateStatusView,
   VoiceHudSnapshot,
   VoiceModelView,
   VoiceSettings,
@@ -69,12 +72,32 @@ import type {
 
 interface VoicePageProps {
   settings: XingYuSettings;
+  autoUpdateStatus: AutoUpdateStatusView | null;
+  modelUpdateProgress: AssetUpdateProgress | null;
+  updatingModels: boolean;
+  modelsUpdatedVersion: number;
   onPatchVoice: (patch: Partial<VoiceSettings>) => void;
+  onPatchAdvanced: (patch: Partial<AdvancedSettings>) => void;
   onFlushSettings: () => Promise<boolean>;
+  onUpdateModels: () => Promise<AssetUpdateReport | null>;
+}
+
+function fmtVoiceModelCheckTime(ms?: number): string {
+  if (!ms || ms <= 0) return "尚未检查";
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "已检查";
+  }
 }
 
 const DEFAULT_VOICE: VoiceSettings = {
-  base_enabled: false,
+  base_enabled: true,
   ai_mixed_enabled: false,
   ai_model_id: "ai_qwen3_1_7b_gguf",
   mandarin_variant: "auto",
@@ -129,7 +152,17 @@ function extractVoiceUrlOrigin(raw: string): string {
 let globalStudioMicSeq = 0;
 let globalVoiceEditGen = 0;
 
-export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, onFlushSettings }) => {
+export const VoicePage: React.FC<VoicePageProps> = ({
+  settings,
+  autoUpdateStatus,
+  modelUpdateProgress,
+  updatingModels,
+  modelsUpdatedVersion,
+  onPatchVoice,
+  onPatchAdvanced,
+  onFlushSettings,
+  onUpdateModels,
+}) => {
   const voice: VoiceSettings = { ...DEFAULT_VOICE, ...(settings.voice ?? {}) };
   const [status, setStatus] = useState<VoiceStatus | null>(null);
   const [deployingId, setDeployingId] = useState<string | null>(null);
@@ -137,7 +170,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
   const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Live Microphone Test Bench
-  const [testMode, setTestMode] = useState<"base_zh" | "base_en" | "base_ja" | "ai">("ai");
+  const [testMode, setTestMode] = useState<"base_zh" | "base_en" | "base_ja" | "ai">("base_zh");
   const [startingMic, setStartingMic] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -201,10 +234,23 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
 
   useEffect(() => {
     void refreshStatus();
-  }, [refreshStatus]);
+  }, [refreshStatus, modelsUpdatedVersion]);
 
   const task = status?.task;
-  const isBusy = Boolean(deployingId || mutating || task?.busy);
+  const isBusy = Boolean(deployingId || mutating || updatingModels || task?.busy);
+
+  const handleCheckAndUpdateModels = async () => {
+    if (isBusy) return;
+    setNotice(null);
+    const rep = await onUpdateModels();
+    await refreshStatus();
+    if (rep && mountedRef.current) {
+      setNotice({
+        text: rep.summary || `模型更新检查完成：已检查 ${rep.checked} 项，更新 ${rep.updated} 项`,
+        isError: rep.failed > 0,
+      });
+    }
+  };
 
   useEffect(() => {
     if (!deployingId && !task?.busy) return;
@@ -282,8 +328,8 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
       }
       setNotice({
         text: wasAlreadyInstalled
-          ? `「${model.name}」与推理运行时已完成 SHA-256 校验并修复就绪！`
-          : `「${model.name}」已通过 SHA-256 校验并部署就绪！`,
+          ? `「${model.name}」校验并修复完成。`
+          : `「${model.name}」已部署就绪。`,
       });
     } catch (e) {
       if (!mountedRef.current) return;
@@ -322,25 +368,11 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
       setStatus(res.status);
       setNotice({
         text: res.stopped
-          ? "已停止本机语音推理进程并释放语音显存与内存缓存。"
-          : "已清理设置中心语音缓存（当前未检测到运行中的本机推理进程或输入法主服务）。",
+          ? "已停止语音推理进程并释放内存缓存。"
+          : "已清理语音缓存，当前无运行中的语音推理进程。",
       });
     } catch (e) {
       setNotice({ text: `释放失败：${e}`, isError: true });
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const handleUninstallSherpa = async () => {
-    if (isBusy) return;
-    setMutating(true);
-    try {
-      const res = await api.voiceUninstallRuntime();
-      setStatus(res.status);
-      setNotice({ text: `已卸载 sherpa-onnx 轻量引擎（释放 ${fmtBytes(res.freed_bytes)}）。` });
-    } catch (e) {
-      setNotice({ text: `卸载失败：${e}`, isError: true });
     } finally {
       setMutating(false);
     }
@@ -363,7 +395,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
           return;
         }
         if (!flushed) {
-          setNotice({ text: "⚠️ 语音配置尚未保存成功，请先确认配置无误后再试音。", isError: true });
+          setNotice({ text: "语音配置尚未保存成功，请确认后再试音。", isError: true });
           return;
         }
         const track: "base" | "ai" = testMode === "ai" ? "ai" : "base";
@@ -443,7 +475,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         const st = await api.voiceStartLanRelay();
         setStatus(st);
         patchVoiceTracked({ lan_relay_enabled: true });
-        setNotice({ text: `局域网语音中继已启动（端口 :${st.lan_relay_port}），手机端可直接连接！` });
+        setNotice({ text: `局域网语音中继已启动（端口 :${st.lan_relay_port}）。` });
       }
     } catch (e) {
       await refreshStatus();
@@ -550,10 +582,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">双轨离线语音听写（基础单语 × AI 多语方言）</h1>
+          <h1 className="page-title">离线语音听写</h1>
           <p className="page-desc">
-            安装包零内置、零膨胀：<strong>基础单语极速听写</strong>按当前中/英/日模式自动启用极小单语引擎（29–95 MB）；
-            <strong>AI 混合与方言听写</strong>专门独立开关，支持中英日同句混输、22 种中文方言及大陆普通话/台湾国语三层自适应。
+            内置中、英、日离线语音听写，随当前输入语种自动切换；如需多语混说或中文方言识别，可按需启用下方高级 AI 语音模型。
           </p>
         </div>
       </div>
@@ -563,23 +594,78 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Mic size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">语音引擎总览与一键试音</h2>
+            <h2 className="card-title">语音状态与试音</h2>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <span className="badge badge-ok">基础语音已就绪</span>
             <span className="badge badge-muted">
               <HardDrive size={12} style={{ marginRight: 4 }} />
-              语音占用 {fmtBytes(status?.total_disk_bytes ?? 0)}
+              扩展模型占用 {fmtBytes(status?.total_disk_bytes ?? 0)}
             </span>
             {(status?.llama_asr_running || status?.sherpa_runtime_installed) && (
               <button type="button" className="btn" disabled={isBusy} onClick={handleStopServers}>
-                <Square size={12} /> 释放内存/显存
+                <Square size={12} /> 释放内存
               </button>
             )}
+            <button
+              type="button"
+              className="btn"
+              disabled={isBusy}
+              onClick={() => void handleCheckAndUpdateModels()}
+            >
+              <RefreshCw size={13} />
+              {updatingModels ? "检查中…" : "检查模型更新"}
+            </button>
             <button type="button" className="btn" onClick={() => void refreshStatus()}>
               <RefreshCw size={13} /> 刷新
             </button>
           </div>
         </div>
+
+        <div className="switch-list" style={{ marginBottom: 12 }}>
+          <SwitchRow
+            title="自动更新已安装的本地模型"
+            description={`每日检查已安装的语音与 AI 模型更新（上次检查：${fmtVoiceModelCheckTime(autoUpdateStatus?.state.last_model_update_ms)}${autoUpdateStatus?.state.last_model_summary ? ` · ${autoUpdateStatus.state.last_model_summary}` : ""}）`}
+            checked={settings.advanced.auto_update_models ?? autoUpdateStatus?.auto_update_models ?? true}
+            disabled={isBusy}
+            onChange={(v) => onPatchAdvanced({ auto_update_models: v })}
+          />
+        </div>
+
+        {/* Live Model Auto-Update Progress Bar (UP08: isolated from dict updates) */}
+        {modelUpdateProgress &&
+          (updatingModels || modelUpdateProgress.stage === "done" || modelUpdateProgress.stage === "error") && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`progress-panel ${modelUpdateProgress.stage === "error" ? "is-error" : ""}`}
+              style={{ marginTop: 0, marginBottom: 14 }}
+            >
+              <div className="progress-head">
+                <span style={{ fontWeight: 600 }}>{modelUpdateProgress.message}</span>
+                <span className="progress-meta">
+                  {modelUpdateProgress.total > 0
+                    ? `${modelUpdateProgress.current_index}/${modelUpdateProgress.total} · `
+                    : ""}
+                  {Math.round(Math.max(0, Math.min(100, modelUpdateProgress.percent)))}%
+                </span>
+              </div>
+              {modelUpdateProgress.stage !== "error" && (
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, modelUpdateProgress.percent)))}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.max(2, Math.min(100, modelUpdateProgress.percent))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
         {/* Live Progress */}
         {task && (isBusy || task.phase === "error" || task.phase === "cancelled") && task.message && (
@@ -660,10 +746,10 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {(
                 [
-                  ["base_zh", "基础·中文 (95MB)"],
-                  ["base_en", "基础·英语 (29MB)"],
-                  ["base_ja", "基础·日语 (46MB)"],
-                  ["ai", "AI 混合 & 方言"],
+                  ["base_zh", "基础·中文"],
+                  ["base_en", "基础·英语"],
+                  ["base_ja", "基础·日语"],
+                  ["ai", "高级 AI 混合 & 方言"],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -749,18 +835,18 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         </div>
       </section>
 
-      {/* Global Hotkeys & Trigger Mode (Desktop free hotkey recorder) */}
+      {/* Global Hotkeys & Trigger Mode */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Keyboard size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">桌面端全局语音快捷键（空输入框也可原地唤起）</h2>
+            <h2 className="card-title">全局语音快捷键</h2>
           </div>
-          <span className="badge badge-muted">输入框内联听写 · 零悬浮胶囊</span>
+          <span className="badge badge-muted">光标处内联听写</span>
         </div>
 
         <p style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 12 }}>
-          平时打字可直接点击候选框右上角麦克风启动（右键切换轨道）；不打字时在任意输入框按全局快捷键，光标处原地展开与当前皮肤一致的内联语音框（按 Esc 取消）。
+          在任意输入框按下快捷键即可在光标处开始听写，也可点击候选窗右上角的麦克风按钮启动（按 Esc 取消）。
         </p>
 
         {hotkeyErr && (
@@ -914,150 +1000,104 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         </div>
       </section>
 
-      {/* Track A: Base Ultra-Small Monolingual Dictation */}
+      {/* Built-in Base Voice Dictation */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Radio size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">轨道 A · 基础单语极速听写（按输入法模式自动切换）</h2>
+            <h2 className="card-title">基础语音听写</h2>
           </div>
-          <span className="badge badge-muted">全三语总计仅 137 MB</span>
+          <span className="badge badge-ok">中 / 英 / 日 · 自动切换</span>
         </div>
 
         <SwitchRow
-          title="启用基础单语极速听写"
-          description="中文模式自动启用 95 MB 中文模型（自带标点，简/繁随模式自动同步）、英文模式自动启用 29 MB 英语模型、日语模式自动启用 46 MB 日语模型，零显卡需求、秒级出字。"
+          title="启用基础语音听写"
+          description="随当前输入语种自动切换中文、英语或日语离线识别，低资源占用、响应迅速。"
           checked={voice.base_enabled}
           onChange={(v) => patchVoiceTracked({ base_enabled: v })}
         />
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10, marginTop: 12 }}>
-          {baseModels.map((m) => (
-            <div
-              key={m.id}
-              style={{
-                padding: 12,
-                borderRadius: 11,
-                border: `1px solid ${m.installed ? "color-mix(in srgb, var(--accent) 40%, transparent)" : "var(--border-subtle)"}`,
-                background: "var(--bg-surface-subtle)",
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <strong style={{ fontSize: 13.5 }}>{m.name}</strong>
-                  <span className="badge badge-muted">{m.badge}</span>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginTop: 12 }}>
+          {baseModels.map((m) => {
+            const ready = m.installed && Boolean(status?.sherpa_runtime_installed);
+            return (
+              <div
+                key={m.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 11,
+                  border: `1px solid ${ready ? "color-mix(in srgb, var(--ok) 35%, transparent)" : "var(--border-subtle)"}`,
+                  background: "var(--bg-surface-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                    <strong style={{ fontSize: 13.5 }}>{m.name}</strong>
+                    <span className={`badge ${ready ? "badge-ok" : "badge-muted"}`}>
+                      {ready ? "已就绪" : "待补齐"}
+                    </span>
+                  </div>
+                  <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "6px 0 0" }}>{m.summary}</p>
                 </div>
-                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "6px 0" }}>{m.summary}</p>
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  硬件: {m.hardware_req} · 延迟: {m.expected_latency}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                {m.installed ? (
-                  <>
-                    {status?.sherpa_runtime_installed ? (
-                      <span style={{ fontSize: 12, color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <CheckCircle2 size={14} /> 已就绪 ({fmtBytes(m.disk_bytes)})
-                      </span>
-                    ) : (
-                      <span style={{ fontSize: 12, color: "#d97706", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        模型已下载，运行时待校验修复 ({fmtBytes(m.disk_bytes)})
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ marginLeft: "auto" }}
-                      disabled={isBusy}
-                      title="重新校验模型与运行时完整性"
-                      onClick={() => void handleDeploy(m)}
-                    >
-                      <RefreshCw size={13} /> 校验
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={isBusy}
-                      onClick={() => void handleDeleteModel(m)}
-                    >
-                      <Trash2 size={13} /> 删除
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={isBusy}
-                      onClick={() => void handleDeploy(m)}
-                    >
-                      <Download size={13} /> 一键下载 ({fmtBytes(m.total_size_bytes)})
-                    </button>
-                    {m.disk_bytes > 0 && (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+                  {ready ? (
+                    <span style={{ color: "var(--ok)", display: "inline-flex", alignItems: "center", gap: 4, fontWeight: 550 }}>
+                      <CheckCircle2 size={14} /> 已就绪
+                    </span>
+                  ) : (
+                    <>
+                      <span style={{ color: "#d97706" }}>语音资源待修复</span>
                       <button
                         type="button"
-                        className="btn"
+                        className="btn btn-sm"
                         disabled={isBusy}
-                        title="清理残留的未完成下载缓存"
-                        onClick={() => void handleDeleteModel(m)}
+                        onClick={() => void handleDeploy(m)}
                       >
-                        <Trash2 size={13} /> 清缓存 ({fmtBytes(m.disk_bytes)})
+                        <RefreshCw size={12} /> 修复
                       </button>
-                    )}
-                  </>
-                )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
-
-        {status?.sherpa_runtime_installed && (
-          <div style={{ marginTop: 10, display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--text-secondary)" }}>
-            <span>
-              <ShieldCheck size={13} style={{ verticalAlign: "middle", marginRight: 4 }} />
-              已安装轻量 sherpa-onnx {status.sherpa_runtime_version} 运行时（{fmtBytes(status.sherpa_runtime_bytes)}，SHA-256 已校验）
-            </span>
-            <button type="button" className="btn" disabled={isBusy} onClick={() => void handleUninstallSherpa()}>
-              卸载轻量引擎
-            </button>
-          </div>
-        )}
       </section>
 
-      {/* Track B: AI Multilingual Mixed + 22 Dialects + Mainland/Taiwan Adaptive */}
+      {/* Optional Advanced AI Multilingual Mixed & Dialect Dictation */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Sparkles size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">轨道 B · AI 多语言混合与 22 种中文方言听写（独立启用）</h2>
+            <h2 className="card-title">高级 AI 语音听写</h2>
           </div>
-          <span className="badge badge-accent">中英日混输 · 两岸口音自适应</span>
+          <span className="badge badge-accent">多语混输 · 方言识别</span>
         </div>
 
         <SwitchRow
-          title="启用 AI 多语言混合 + 方言自适应听写"
-          description="支持同句中/英/日自由混输、22 种中文方言（粤/川/吴/闽南/东北/河南/湖南等）以及大陆普通话/台湾国语三层自适应切换。"
+          title="启用高级 AI 多语与方言听写"
+          description="支持中、英、日同句混说、常见中文方言以及简体与台湾正体用词自适应。"
           checked={voice.ai_mixed_enabled}
           onChange={(v) => patchVoiceTracked({ ai_mixed_enabled: v })}
         />
 
         <div className="item-row">
           <div>
-            <div style={{ fontWeight: 600 }}>大陆普通话 / 台湾国语自适应模式</div>
+            <div style={{ fontWeight: 600 }}>中文口音与用词习惯</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              「自动自适应」综合输入法状态、闽南语/台湾特征词与端侧声学口音分析自动切换大陆简体或台湾正体用词（软件↔軟體、视频↔影片、地铁↔捷運）。
+              自动模式将结合输入状态与语音特征，在大陆简体与台湾正体用词间自动切换。
             </div>
           </div>
           <div style={{ display: "flex", gap: 6 }}>
             {(
               [
                 ["auto", "自动自适应"],
-                ["zh_cn", "锁定大陆简体"],
-                ["zh_tw", "锁定台湾正体"],
+                ["zh_cn", "大陆简体"],
+                ["zh_tw", "台湾正体"],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -1077,9 +1117,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
 
         <div className="item-row">
           <div>
-            <div style={{ fontWeight: 600 }}>下载源与计算后端</div>
+            <div style={{ fontWeight: 600 }}>下载源与计算加速</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              国内优先 hf-mirror 加速镜像并执行 SHA-256 强校验；GPU 加速自动复用 Vulkan / Metal。
+              优先使用加速镜像下载并自动校验文件完整性；GPU 加速异常时自动回退至 CPU。
             </div>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
@@ -1088,7 +1128,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
               value={voice.download_source}
               onChange={(e) => patchVoiceTracked({ download_source: e.target.value })}
             >
-              <option value="auto">国内镜像优先（推荐）</option>
+              <option value="auto">加速镜像优先（推荐）</option>
               <option value="official">官方源直连</option>
             </select>
             <select
@@ -1103,17 +1143,17 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         </div>
 
         <SwitchRow
-          title="听写后可选经本机离线 AI（127.0.0.1）去口头禅润色"
-          description="自动清理“呃、那个、就是说”等口语填充词并修正口误回改（仅在「AI 混输」页已启用本机环回离线 AI 时生效，绝不向公网转发本地听写文本）。"
+          title="听写后使用本地 AI 文本润色"
+          description="自动清理口语填充词并修正口误（需先在「AI 混输」中启用本地离线模型，不上传至外部网络）。"
           checked={voice.llm_polish}
           onChange={(v) => patchVoiceTracked({ llm_polish: v })}
         />
 
         <div className="item-row">
           <div>
-            <div style={{ fontWeight: 600 }}>空闲自动卸载语音模型</div>
+            <div style={{ fontWeight: 600 }}>空闲自动释放模型内存</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              长时间不使用语音听写时自动释放显存与内存（设为「常驻」可保证每次 0.2s 极速响应）。
+              长时间未使用语音听写时自动卸载模型以释放内存与显存。
             </div>
           </div>
           <select
@@ -1121,10 +1161,10 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
             value={String(voice.idle_unload_mins)}
             onChange={(e) => patchVoiceTracked({ idle_unload_mins: Number(e.target.value) })}
           >
-            <option value="0">常驻不卸载（推荐 16GB+ 显存/内存）</option>
-            <option value="3">3 分钟空闲自动卸载</option>
-            <option value="5">5 分钟空闲自动卸载（默认）</option>
-            <option value="15">15 分钟空闲自动卸载</option>
+            <option value="0">始终常驻（适合大内存设备）</option>
+            <option value="3">空闲 3 分钟后释放</option>
+            <option value="5">空闲 5 分钟后释放（默认）</option>
+            <option value="15">空闲 15 分钟后释放</option>
           </select>
         </div>
 
@@ -1220,7 +1260,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
             );
           })}
 
-          {/* 0 MB Custom API Tier */}
+          {/* Custom Speech API Tier */}
           <div
             style={{
               padding: 13,
@@ -1231,9 +1271,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div>
-                <strong>0 MB · 自定义私有 / 云端 ASR API（或局域网另一台电脑）</strong>
+                <strong>自定义语音转写接口（零本地占用）</strong>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-                  兼容 OpenAI <code>/v1/audio/transcriptions</code> 协议（如自建 GPU、阿里云 DashScope 或局域网星语语音中继），零本机硬盘占用。
+                  兼容 OpenAI <code>/v1/audio/transcriptions</code> 协议，可连接自建服务、云端接口或局域网语音中继。
                 </div>
               </div>
               <button
@@ -1241,7 +1281,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
                 className={`btn ${voice.ai_model_id === "ai_custom_api" ? "btn-primary" : ""}`}
                 onClick={() => patchVoiceTracked({ ai_model_id: "ai_custom_api", ai_mixed_enabled: true })}
               >
-                {voice.ai_model_id === "ai_custom_api" ? "已选用 0 MB API" : "选用 0 MB API"}
+                {voice.ai_model_id === "ai_custom_api" ? "已选用" : "选用自定义接口"}
               </button>
             </div>
             {voice.ai_model_id === "ai_custom_api" && (
@@ -1260,7 +1300,7 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
                     customApiOriginRef.current = nextOrigin;
                     if (originChanged && voice.custom_api_token) {
                       patchVoiceTracked({ custom_api_url: nextUrl, custom_api_token: "" });
-                      setNotice({ text: "⚠️ 语音 API 来源已变更，已自动清空旧 Bearer Token 以防凭据泄露。" });
+                      setNotice({ text: "语音接口地址已变更，已自动清空原有 API 密钥。" });
                     } else {
                       patchVoiceTracked({ custom_api_url: nextUrl });
                     }
@@ -1292,12 +1332,12 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
         </div>
       </section>
 
-      {/* Desktop LAN Voice Relay for Android / iOS */}
+      {/* Desktop LAN Voice Relay */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Wifi size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">局域网语音中继（手机直连本机旗舰 1.7B 引擎）</h2>
+            <h2 className="card-title">局域网语音中继</h2>
           </div>
           <span className={`badge ${status?.lan_relay_running ? "badge-accent" : "badge-muted"}`}>
             {status?.lan_relay_running ? `运行中 :${status.lan_relay_port}` : "未启动"}
@@ -1306,9 +1346,9 @@ export const VoicePage: React.FC<VoicePageProps> = ({ settings, onPatchVoice, on
 
         <div className="item-row" style={{ alignItems: "flex-start" }}>
           <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 600 }}>让同局域网手机零耗电享用本机电脑 GPU 语音识别</div>
+            <div style={{ fontWeight: 600 }}>共享本机高级语音识别给局域网内的移动设备</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
-              开启后本机开放带随机 Bearer 令牌校验的局域网接口（默认端口 {voice.lan_relay_port}），在 Android 端「语音输入 → 局域网直连」填入下方地址与令牌即可直连本机 Qwen3-ASR 1.7B。
+              启动后在端口 {voice.lan_relay_port} 开放带令牌鉴权的局域网接口，供同一网络下的移动设备直接调用。
             </div>
             {status?.lan_relay_running && status.lan_relay_urls.length > 0 && (
               <div style={{ marginTop: 8, padding: 10, borderRadius: 8, background: "var(--bg-surface-subtle)", fontFamily: "monospace", fontSize: 12 }}>

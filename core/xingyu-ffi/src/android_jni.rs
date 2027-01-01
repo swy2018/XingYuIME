@@ -888,3 +888,57 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_voiceFinalizeTran
     );
     cptr_to_jstring(&mut env, ptr)
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_autoUpdateStatusJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_auto_update_status_json(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_recordAppUpdateChecked(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jint {
+    crate::xingyu_record_app_update_checked(handle as *mut XingYuHandle) as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_updateInstalledExtraDictsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    only_ids_csv: JString,
+) -> jstring {
+    let csv = jstr_to_cstring(&mut env, only_ids_csv);
+    let ptr = crate::xingyu_update_installed_extra_dicts_json(
+        handle as *mut XingYuHandle,
+        csv.as_ptr(),
+    );
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_updateInstalledModelsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_update_installed_models_json(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_cleanupLegacyMobileAiModelsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jstring {
+    let ptr = crate::xingyu_cleanup_legacy_mobile_ai_models_json(handle as *mut XingYuHandle);
+    cptr_to_jstring(&mut env, ptr)
+}

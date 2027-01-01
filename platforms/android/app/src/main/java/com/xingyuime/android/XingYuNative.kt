@@ -1,11 +1,26 @@
 package com.xingyuime.android
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
 
 object XingYuNative {
     @JvmStatic external fun open(dataDir: String): Long
@@ -108,7 +123,22 @@ object XingYuNative {
         activeLangHint: String,
         isTraditional: Boolean,
     ): String
+    @JvmStatic external fun autoUpdateStatusJson(handle: Long): String
+    @JvmStatic external fun recordAppUpdateChecked(handle: Long): Int
+    @JvmStatic external fun updateInstalledExtraDictsJson(handle: Long, onlyIdsCsv: String): String
+    @JvmStatic external fun updateInstalledModelsJson(handle: Long): String
+    @JvmStatic external fun cleanupLegacyMobileAiModelsJson(handle: Long): String
 }
+
+data class AndroidUpdateInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val hasUpdate: Boolean,
+    val apkName: String,
+    val apkUrl: String,
+    val apkSize: Long,
+    val expectedSha256: String,
+)
 
 data class CandidateItem(
     val text: String,
@@ -199,6 +229,476 @@ data class SkinPresetItem(
 object XingYuCoreHolder {
     const val ACTION_SETTINGS_UPDATED = "com.xingyuime.android.SETTINGS_UPDATED"
     const val EXTRA_IN_PROCESS = "in_process"
+
+    // AND01/AND02/AND03/B05: Process-wide executors & concurrency guards surviving Activity recreation.
+    val scheduledUpdateExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor()
+    val appUpdateExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor()
+    val scheduledAutoUpdateRunning = AtomicBoolean(false)
+    val dictBatchBusy = AtomicBoolean(false)
+    // AND03: Process-level listener registry so MainActivity opened mid-batch (or recreated) ALWAYS receives
+    // dictBatchBusy completion events even when the batch was triggered by XingYuImeService without an Activity callback!
+    private val dictBatchListeners = java.util.concurrent.CopyOnWriteArraySet<(JSONArray?) -> Unit>()
+
+    fun addDictBatchListener(listener: (JSONArray?) -> Unit) {
+        dictBatchListeners.add(listener)
+    }
+
+    fun removeDictBatchListener(listener: (JSONArray?) -> Unit) {
+        dictBatchListeners.remove(listener)
+    }
+
+    fun notifyDictBatchStateChanged(refreshed: JSONArray? = null) {
+        for (listener in dictBatchListeners) {
+            runCatching { listener.invoke(refreshed) }
+        }
+    }
+    private val lastImeAutoUpdateElapsedMs = AtomicLong(0L)
+    @Volatile
+    var pendingAppUpdate: AndroidUpdateInfo? = null
+    // R2-05: Process-wide atomic app-update lock & generation surviving Activity recreation/rotation.
+    val appUpdateBusy = AtomicBoolean(false)
+    private val appUpdateGen = AtomicLong(0L)
+
+    fun tryBeginAppUpdate(): Long? {
+        if (!appUpdateBusy.compareAndSet(false, true)) return null
+        return appUpdateGen.incrementAndGet()
+    }
+
+    fun endAppUpdate(token: Long) {
+        if (appUpdateGen.get() == token) {
+            appUpdateBusy.set(false)
+        }
+    }
+
+    private const val PREFS_AUTO_UPDATE = "xingyu_autoupdate_cache"
+    private const val KEY_PENDING_UPDATE_JSON = "pending_update_json"
+    private const val KEY_LAST_NOTIFIED_VER = "last_notified_ver"
+    private const val UPDATE_NOTIF_CHANNEL_ID = "xingyu_updates"
+    private const val UPDATE_NOTIF_ID = 10410
+    private val allowedDownloadHosts = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
+
+    data class SemVer(val major: Int, val minor: Int, val patch: Int, val pre: String?) : Comparable<SemVer> {
+        override fun compareTo(other: SemVer): Int {
+            if (major != other.major) return major.compareTo(other.major)
+            if (minor != other.minor) return minor.compareTo(other.minor)
+            if (patch != other.patch) return patch.compareTo(other.patch)
+            if (pre == null && other.pre == null) return 0
+            if (pre == null) return 1
+            if (other.pre == null) return -1
+            val a = pre.split('.')
+            val b = other.pre.split('.')
+            val len = maxOf(a.size, b.size)
+            for (i in 0 until len) {
+                if (i >= a.size) return -1
+                if (i >= b.size) return 1
+                val aNum = a[i].isNotEmpty() && a[i].all { it.isDigit() }
+                val bNum = b[i].isNotEmpty() && b[i].all { it.isDigit() }
+                val cmp = when {
+                    aNum && bNum -> if (a[i].length != b[i].length) a[i].length.compareTo(b[i].length) else a[i].compareTo(b[i])
+                    aNum -> -1
+                    bNum -> 1
+                    else -> a[i].compareTo(b[i])
+                }
+                if (cmp != 0) return cmp
+            }
+            return 0
+        }
+    }
+
+    fun parseSemVer(raw: String): SemVer? {
+        val trimmed = raw.trim().trimStart('v', 'V')
+        val dash = trimmed.indexOf('-')
+        val core: String
+        val pre: String?
+        if (dash >= 0) {
+            core = trimmed.substring(0, dash)
+            pre = trimmed.substring(dash + 1)
+            val segs = pre.split('.')
+            if (pre.isEmpty() || segs.any { s ->
+                    s.isEmpty() || !s.all { it.isLetterOrDigit() || it == '-' } ||
+                        (s.length > 1 && s[0] == '0' && s.all { it.isDigit() })
+                }
+            ) return null
+        } else {
+            core = trimmed
+            pre = null
+        }
+        val parts = core.split('.')
+        if (parts.size != 3) return null
+        val major = parts[0].toIntOrNull() ?: return null
+        val minor = parts[1].toIntOrNull() ?: return null
+        val patch = parts[2].toIntOrNull() ?: return null
+        return SemVer(major, minor, patch, pre)
+    }
+
+    fun isNewerSemVer(current: String, latest: String): Boolean {
+        val c = parseSemVer(current) ?: return false
+        val l = parseSemVer(latest) ?: return false
+        return l > c
+    }
+
+    fun computeAppVersion(context: Context): String {
+        return runCatching {
+            context.applicationContext.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.4.5"
+    }
+
+    fun validateReleaseDownloadUrl(raw: String) {
+        val u = URI(raw)
+        require(u.scheme == "https") { "仅支持 HTTPS 安全下载" }
+        require(u.host == "github.com" && (u.port == -1 || u.port == 443)) { "下载地址不在官方发布域名内" }
+        require(u.userInfo == null) { "下载地址格式无效" }
+        val p = u.path ?: ""
+        require(p.startsWith("/swy2018/XingYuIME/releases/download/") && !p.contains("..")) {
+            "下载地址不在官方发布目录内"
+        }
+    }
+
+    fun openVerifiedHttps(
+        context: Context,
+        rawUrl: String,
+        allowReleaseRedirects: Boolean,
+        readTimeoutMs: Int,
+    ): HttpsURLConnection {
+        var cur = URI(rawUrl)
+        val ver = computeAppVersion(context)
+        for (hop in 0..5) {
+            require(cur.scheme == "https") { "仅支持 HTTPS 安全连接" }
+            require(cur.port == -1 || cur.port == 443) { "不支持非标准端口" }
+            require(cur.userInfo == null) { "连接地址无效" }
+            val host = cur.host ?: throw IllegalArgumentException("无效主机名")
+            if (hop == 0 && !allowReleaseRedirects) {
+                require(host == "api.github.com") { "更新接口主机不在白名单内" }
+            } else {
+                require(host in allowedDownloadHosts) { "拒绝跳转至未授权域名" }
+            }
+            val conn = (URL(cur.toString()).openConnection() as HttpsURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 12_000
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", "XingYuIME-Android/$ver")
+                if (!allowReleaseRedirects) {
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+            }
+            val code = conn.responseCode
+            if (code in 301..303 || code == 307 || code == 308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                require(allowReleaseRedirects && !loc.isNullOrBlank()) { "拒绝未授权重定向" }
+                cur = cur.resolve(loc)
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("下载重定向次数过多")
+    }
+
+    private fun readBoundedUtf8(conn: HttpsURLConnection, maxBytes: Int): String {
+        val code = conn.responseCode
+        require(code in 200..299) { "服务器返回 HTTP $code" }
+        conn.inputStream.use { ins ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                total += n
+                require(total <= maxBytes) { "响应内容超出安全上限" }
+                out.write(buf, 0, n)
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+    }
+
+    private fun parseSha256ForAsset(text: String, filename: String): String? {
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith('#')) continue
+            val wsIdx = trimmed.indexOfFirst { it.isWhitespace() }
+            if (wsIdx <= 0) continue
+            val hash = trimmed.substring(0, wsIdx).trim().lowercase()
+            val file = trimmed.substring(wsIdx).trim().removePrefix("*")
+            if (file == filename && hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return hash
+            }
+        }
+        return null
+    }
+
+    fun fetchAndroidUpdate(context: Context): AndroidUpdateInfo {
+        val appCtx = context.applicationContext
+        val currentVer = computeAppVersion(appCtx)
+        val apiConn = openVerifiedHttps(
+            appCtx,
+            "https://api.github.com/repos/swy2018/XingYuIME/releases/latest",
+            allowReleaseRedirects = false,
+            readTimeoutMs = 12_000,
+        )
+        val body = try {
+            readBoundedUtf8(apiConn, 256 * 1024)
+        } finally {
+            apiConn.disconnect()
+        }
+        val rel = JSONObject(body)
+        val latestVer = rel.optString("tag_name").trim().trimStart('v', 'V')
+        require(parseSemVer(latestVer) != null) { "无法识别版本号：$latestVer" }
+        val hasNewer = isNewerSemVer(currentVer, latestVer)
+        val expectedApk = "XingYuIME-$latestVer-Android-arm64.apk"
+        val assets = rel.optJSONArray("assets") ?: JSONArray()
+
+        var apkUrl = ""
+        var apkSize = 0L
+        var sidecarUrl = ""
+        var sumsUrl = ""
+        for (i in 0 until assets.length()) {
+            val a = assets.optJSONObject(i) ?: continue
+            when (a.optString("name")) {
+                expectedApk -> {
+                    apkUrl = a.optString("browser_download_url")
+                    apkSize = a.optLong("size", 0L)
+                }
+                "$expectedApk.sha256" -> sidecarUrl = a.optString("browser_download_url")
+                "SHA256SUMS.txt" -> sumsUrl = a.optString("browser_download_url")
+            }
+        }
+
+        if (!hasNewer) {
+            return AndroidUpdateInfo(currentVer, latestVer, false, expectedApk, "", 0L, "")
+        }
+        require(apkUrl.isNotEmpty()) {
+            "新版本 v$latestVer 暂未提供 Android 安装包，请稍后重试"
+        }
+
+        validateReleaseDownloadUrl(apkUrl)
+        var expectedSha = ""
+        for (sumUrl in listOf(sidecarUrl, sumsUrl)) {
+            if (sumUrl.isEmpty() || expectedSha.isNotEmpty()) continue
+            runCatching {
+                validateReleaseDownloadUrl(sumUrl)
+                val c = openVerifiedHttps(appCtx, sumUrl, allowReleaseRedirects = true, readTimeoutMs = 15_000)
+                val txt = try { readBoundedUtf8(c, 64 * 1024) } finally { c.disconnect() }
+                parseSha256ForAsset(txt, expectedApk)?.let { expectedSha = it }
+            }
+        }
+        require(expectedSha.length == 64) { "新版本缺少完整性校验信息，已取消更新" }
+
+        return AndroidUpdateInfo(currentVer, latestVer, true, expectedApk, apkUrl, apkSize, expectedSha)
+    }
+
+    fun persistPendingAppUpdate(context: Context, info: AndroidUpdateInfo) {
+        pendingAppUpdate = info
+        runCatching {
+            val obj = JSONObject().apply {
+                put("latest_version", info.latestVersion)
+                put("apk_name", info.apkName)
+                put("apk_url", info.apkUrl)
+                put("apk_size", info.apkSize)
+                put("expected_sha256", info.expectedSha256)
+            }
+            context.applicationContext.getSharedPreferences(PREFS_AUTO_UPDATE, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PENDING_UPDATE_JSON, obj.toString())
+                .apply()
+        }
+    }
+
+    fun clearPendingAppUpdate(context: Context) {
+        pendingAppUpdate = null
+        runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_AUTO_UPDATE, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_PENDING_UPDATE_JSON)
+                .apply()
+        }
+    }
+
+    fun loadValidPendingAppUpdate(context: Context): AndroidUpdateInfo? {
+        val appCtx = context.applicationContext
+        val curVer = computeAppVersion(appCtx)
+        val mem = pendingAppUpdate
+        if (mem != null) {
+            if (isNewerSemVer(curVer, mem.latestVersion) && mem.expectedSha256.length == 64 &&
+                runCatching { validateReleaseDownloadUrl(mem.apkUrl) }.isSuccess
+            ) {
+                return mem.copy(currentVersion = curVer, hasUpdate = true)
+            }
+            clearPendingAppUpdate(appCtx)
+            return null
+        }
+        val raw = runCatching {
+            appCtx.getSharedPreferences(PREFS_AUTO_UPDATE, Context.MODE_PRIVATE)
+                .getString(KEY_PENDING_UPDATE_JSON, null)
+        }.getOrNull() ?: return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val latestVer = obj.optString("latest_version").trim()
+        val apkName = obj.optString("apk_name").trim()
+        val apkUrl = obj.optString("apk_url").trim()
+        val apkSize = obj.optLong("apk_size", 0L)
+        val sha = obj.optString("expected_sha256").trim().lowercase()
+        val valid = latestVer.isNotEmpty() &&
+            isNewerSemVer(curVer, latestVer) &&
+            apkName == "XingYuIME-$latestVer-Android-arm64.apk" &&
+            sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' } &&
+            runCatching { validateReleaseDownloadUrl(apkUrl) }.isSuccess
+        if (!valid) {
+            clearPendingAppUpdate(appCtx)
+            return null
+        }
+        val restored = AndroidUpdateInfo(curVer, latestVer, true, apkName, apkUrl, apkSize, sha)
+        pendingAppUpdate = restored
+        return restored
+    }
+
+    private fun postUpdateNotificationIfAllowed(context: Context, info: AndroidUpdateInfo) {
+        runCatching {
+            val appCtx = context.applicationContext
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (!nm.areNotificationsEnabled()) return
+            val prefs = appCtx.getSharedPreferences(PREFS_AUTO_UPDATE, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_LAST_NOTIFIED_VER, "") == info.latestVersion) return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    UPDATE_NOTIF_CHANNEL_ID,
+                    "软件更新提醒",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "发现星语输入法新版本时的静默提醒"
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val pi = PendingIntent.getActivity(appCtx, UPDATE_NOTIF_ID, openIntent, piFlags)
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(appCtx, UPDATE_NOTIF_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(appCtx)
+            }
+            val notif = builder
+                .setSmallIcon(R.drawable.ic_launcher_fg)
+                .setContentTitle("星语输入法有新版本 v${info.latestVersion}")
+                .setContentText("点按打开设置并下载更新")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(UPDATE_NOTIF_ID, notif)
+            prefs.edit().putString(KEY_LAST_NOTIFIED_VER, info.latestVersion).apply()
+        }
+    }
+
+    /**
+     * AND01 / AND02 / AND03 / B05: Process-wide scheduled auto-update runner shared by MainActivity and XingYuImeService.
+     * - Acquires `scheduledAutoUpdateRunning` safely via CAS + try/catch on submit + try/finally inside runnable.
+     * - Runs daily extra-dict updates INDEPENDENTLY of APK update check (never early-returns when an APK update is found/fails).
+     * - Coordinates with manual/batch dict operations via atomic `dictBatchBusy`.
+     */
+    fun runScheduledAutoUpdates(
+        context: Context,
+        handle: Long,
+        postSystemNotification: Boolean,
+        onAppUpdateFound: ((AndroidUpdateInfo) -> Unit)? = null,
+        onDictsUpdated: ((JSONArray?) -> Unit)? = null,
+    ) {
+        if (handle == 0L || !nativeAvailable) return
+        if (!scheduledAutoUpdateRunning.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        try {
+            scheduledUpdateExecutor.execute {
+                try {
+                    val statusObj = runCatching { JSONObject(XingYuNative.autoUpdateStatusJson(handle)) }.getOrNull()
+                        ?: return@execute
+                    val appSupported = statusObj.optBoolean("app_supported", true)
+                    val autoApp = statusObj.optBoolean("auto_update_app", true)
+                    val appDue = statusObj.optBoolean("app_due", false)
+                    val autoDicts = statusObj.optBoolean("auto_update_dicts", true)
+                    val dictsDue = statusObj.optBoolean("dicts_due", false)
+
+                    if (appSupported && autoApp && appDue && !appUpdateBusy.get()) {
+                        val fetched = runCatching { fetchAndroidUpdate(appCtx) }.getOrNull()
+                        if (fetched != null) {
+                            runCatching { XingYuNative.recordAppUpdateChecked(handle) }
+                            // R3-06: Re-check live auto_update_app after network fetch so disabling mid-fetch never resurrects pending update/notification!
+                            val stillAutoApp = runCatching {
+                                JSONObject(XingYuNative.autoUpdateStatusJson(handle)).optBoolean("auto_update_app", true)
+                            }.getOrDefault(true)
+                            if (fetched.hasUpdate && stillAutoApp) {
+                                persistPendingAppUpdate(appCtx, fetched)
+                                if (onAppUpdateFound != null) {
+                                    onAppUpdateFound(fetched)
+                                } else if (postSystemNotification) {
+                                    postUpdateNotificationIfAllowed(appCtx, fetched)
+                                }
+                            } else {
+                                clearPendingAppUpdate(appCtx)
+                            }
+                        }
+                    }
+
+                    // AND02 + AND03: Run daily extra-dict check independently of APK update status/prompt,
+                    // and ALWAYS notify process-wide listeners + onDictsUpdated in finally AFTER clearing dictBatchBusy
+                    // so DictTab buttons never stay stuck even when triggered from IME or across Activity recreation!
+                    if (autoDicts && dictsDue && dictBatchBusy.compareAndSet(false, true)) {
+                        notifyDictBatchStateChanged(null)
+                        var refreshed: JSONArray? = null
+                        try {
+                            val dRes = runCatching {
+                                JSONObject(XingYuNative.updateInstalledExtraDictsJson(handle, ""))
+                            }.getOrNull()
+                            val updated = dRes?.optJSONObject("report")?.optInt("updated", 0) ?: 0
+                            if (updated > 0) {
+                                notifySettingsUpdated(appCtx, inProcess = true)
+                                refreshed = runCatching { JSONArray(XingYuNative.listExtraDictsJson(handle)) }.getOrNull()
+                            }
+                        } finally {
+                            dictBatchBusy.set(false)
+                            notifyDictBatchStateChanged(refreshed)
+                            runCatching { onDictsUpdated?.invoke(refreshed) }
+                        }
+                    }
+                } finally {
+                    scheduledAutoUpdateRunning.set(false)
+                }
+            }
+        } catch (_: Throwable) {
+            scheduledAutoUpdateRunning.set(false)
+        }
+    }
+
+    /**
+     * B05: Lightweight 30-minute rate-limited trigger from `XingYuImeService.onStartInputView` so
+     * keyboard-only users still receive daily extra-dict updates and APK update notifications/prompts.
+     */
+    fun maybeTriggerImeScheduledAutoUpdates(context: Context, handle: Long) {
+        if (handle == 0L || !nativeAvailable) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastImeAutoUpdateElapsedMs.get()
+        if (prev != 0L && (now - prev) < 30L * 60L * 1000L) return
+        if (!lastImeAutoUpdateElapsedMs.compareAndSet(prev, now)) return
+        runScheduledAutoUpdates(
+            context = context.applicationContext,
+            handle = handle,
+            postSystemNotification = true,
+        )
+    }
 
     // AND05/AND06/AND07: Process-wide serial core I/O queue that outlives Activity destruction so
     // queued settings writes, notifications, and sync/auth mutations always run in strict FIFO order.
@@ -426,7 +926,7 @@ object XingYuCoreHolder {
             activeVoiceDeployGen += 1L
             activeVoiceTaskId = 0L
             pendingVoiceCancelGen = 0L
-            voiceOpMessage = "正在下载并执行 SHA-256 校验：$modelName（请保持网络畅通）…"
+            voiceOpMessage = "正在下载并准备语音组件：$modelName…"
             voiceLastPct = 0
             voiceLastIndeterminate = true
             activeVoiceDeployGen
@@ -447,11 +947,11 @@ object XingYuCoreHolder {
             val ok = res?.optBoolean("ok", false) == true
             val errStr = res?.optString("error", "网络或校验异常") ?: "网络或校验异常"
             val finalMsg = if (ok) {
-                "✅ $modelName 已校验安装完成！"
+                "$modelName 已准备就绪"
             } else if (errStr.contains("已取消")) {
-                "已取消下载并清理临时文件"
+                "已取消下载"
             } else {
-                "❌ 下载失败：$errStr"
+                "下载失败：$errStr"
             }
             synchronized(voiceDeployLock) {
                 if (activeVoiceDeployGen == myGen) {
@@ -541,7 +1041,7 @@ object XingYuCoreHolder {
             AndroidVoiceEngine.unloadCachedRecognizer()
             val res = runCatching { JSONObject(XingYuNative.voiceDeleteModelJson(handle, modelId)) }.getOrNull()
             val ok = res?.optBoolean("ok", false) == true
-            val msg = if (ok) "✅ 已删除 $modelName 并回收磁盘空间" else "❌ 删除失败"
+            val msg = if (ok) "已删除 $modelName 并释放空间" else "删除失败"
             synchronized(voiceDeployLock) {
                 voiceModelBusy = false
                 voiceOpMessage = msg
@@ -627,9 +1127,13 @@ object XingYuCoreHolder {
         }
     }
 
-    fun dataDir(context: Context): File = File(context.applicationContext.filesDir, "xingyu_data")
+    fun dataDir(context: Context): File {
+        AndroidVoiceEngine.bindAppContext(context)
+        return File(context.applicationContext.filesDir, "xingyu_data")
+    }
 
     fun ensureOpen(context: Context): Long {
+        AndroidVoiceEngine.bindAppContext(context)
         val current = handle
         if (current != 0L) return current
         if (!ensureLibraryLoaded()) return 0L

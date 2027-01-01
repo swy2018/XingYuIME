@@ -16,8 +16,12 @@ import {
 import { api } from "../api";
 import { SwitchRow } from "../components/SwitchRow";
 import type {
+  AdvancedSettings,
   AiHealthReport,
   AiSettings,
+  AssetUpdateProgress,
+  AssetUpdateReport,
+  AutoUpdateStatusView,
   LocalAiActionResponse,
   LocalAiDeployResponse,
   LocalAiModelView,
@@ -28,7 +32,12 @@ import type {
 
 interface AiPageProps {
   settings: XingYuSettings;
+  autoUpdateStatus: AutoUpdateStatusView | null;
+  modelUpdateProgress: AssetUpdateProgress | null;
+  updatingModels: boolean;
+  modelsUpdatedVersion: number;
   onPatchAi: (patch: Partial<AiSettings>) => void;
+  onPatchAdvanced: (patch: Partial<AdvancedSettings>) => void;
   onTestAi: (endpoint: string, token: string) => Promise<AiHealthReport>;
   onDeployLocalAi: (
     modelId: string,
@@ -38,6 +47,21 @@ interface AiPageProps {
   onStopLocalAi: () => Promise<LocalAiActionResponse>;
   onDeleteLocalAiModel: (modelId: string) => Promise<LocalAiActionResponse>;
   onUninstallLocalAiRuntime: () => Promise<LocalAiActionResponse>;
+  onUpdateModels: () => Promise<AssetUpdateReport | null>;
+}
+
+function fmtModelCheckTime(ms?: number): string {
+  if (!ms || ms <= 0) return "尚未检查";
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "已检查";
+  }
 }
 
 function fmtBytes(bytes: number): string {
@@ -63,12 +87,18 @@ function fitBadgeClass(fit: string): string {
 
 export const AiPage: React.FC<AiPageProps> = ({
   settings,
+  autoUpdateStatus,
+  modelUpdateProgress,
+  updatingModels,
+  modelsUpdatedVersion,
   onPatchAi,
+  onPatchAdvanced,
   onTestAi,
   onDeployLocalAi,
   onStopLocalAi,
   onDeleteLocalAiModel,
   onUninstallLocalAiRuntime,
+  onUpdateModels,
 }) => {
   const ai = settings.ai;
   const [testing, setTesting] = useState(false);
@@ -83,7 +113,7 @@ export const AiPage: React.FC<AiPageProps> = ({
   const [gpuMode, setGpuMode] = useState<"auto" | "cpu">("auto");
   const [localNotice, setLocalNotice] = useState<{ text: string; isError?: boolean } | null>(null);
   const [quickSample, setQuickSample] = useState(
-    "jintian de demo yijing fa gei tokyo team le otsukaresamadeshita"
+    "mingtian shangwu de huiyi gai dao shi dian le, please check calendar"
   );
   const [quickTesting, setQuickTesting] = useState(false);
   const [quickResult, setQuickResult] = useState<LocalAiQuickTestResult | null>(null);
@@ -105,9 +135,9 @@ export const AiPage: React.FC<AiPageProps> = ({
 
   useEffect(() => {
     refreshLocalStatus();
-  }, [refreshLocalStatus]);
+  }, [refreshLocalStatus, modelsUpdatedVersion]);
 
-  const isBusy = Boolean(deployingId || mutatingLocal || localStatus?.task.busy);
+  const isBusy = Boolean(deployingId || mutatingLocal || updatingModels || localStatus?.task.busy);
 
   useEffect(() => {
     if (!isBusy) {
@@ -150,21 +180,21 @@ export const AiPage: React.FC<AiPageProps> = ({
         setLocalNotice({
           text:
             res.settings_warning ||
-            `本机 AI「${res.outcome.model_name}」已在 127.0.0.1:${res.outcome.port} 启动，但未覆盖您新修改的自定义网关配置。`,
+            `本机 AI「${res.outcome.model_name}」已启动，但保留了您当前的自定义接口配置。`,
           isError: true,
         });
       } else if (res.reload_status === "failed") {
         setLocalNotice({
-          text: `本机 AI「${res.outcome.model_name}」已启动并写入配置，但运行中的输入法进程未能热重载（旧 AI 网关可能仍在生效），请手动重启输入法服务后再试。`,
+          text: `本机 AI「${res.outcome.model_name}」已启动并保存配置，但未能通知输入法刷新，请重启输入法后再试。`,
           isError: true,
         });
       } else if (res.reload_status === "not_running") {
         setLocalNotice({
-          text: `已部署「${res.outcome.model_name}」（${res.outcome.backend} · 127.0.0.1:${res.outcome.port}）并保存配置，切换到星语输入法后即生效。`,
+          text: `已部署「${res.outcome.model_name}」（${res.outcome.backend}），切换到星语输入法后即可使用。`,
         });
       } else {
         setLocalNotice({
-          text: `已部署并热重载启用「${res.outcome.model_name}」（${res.outcome.backend} · 127.0.0.1:${res.outcome.port}），输入框按 Tab 即可实时体验本机 AI 混输！`,
+          text: `已部署并启用「${res.outcome.model_name}」（${res.outcome.backend}），组词时按 Tab 即可触发 AI 混输。`,
         });
       }
     } catch (e) {
@@ -198,14 +228,14 @@ export const AiPage: React.FC<AiPageProps> = ({
       setQuickResult(null);
       if (res.settings_disabled && res.reload_status === "failed") {
         setLocalNotice({
-          text: "已停止本机 AI 服务并停用本机网关配置，但运行中的输入法未能热重载，请重启星语服务以确保生效。",
+          text: "已停止本地 AI 服务并停用本地配置，但未能通知输入法刷新，请重启输入法后生效。",
           isError: true,
         });
       } else {
         setLocalNotice({
           text: res.settings_disabled
-            ? "已停止本机 AI 推理服务并自动停用该本机网关配置（显存与内存已立即释放）。"
-            : "已停止本机 AI 推理服务（显存与内存已立即释放）。",
+            ? "已停止本地 AI 服务并释放内存，关联本地接口已停用。"
+            : "已停止本地 AI 服务并释放内存。",
         });
       }
     } catch (e) {
@@ -225,13 +255,13 @@ export const AiPage: React.FC<AiPageProps> = ({
       setQuickResult(null);
       if (res.settings_disabled && res.reload_status === "failed") {
         setLocalNotice({
-          text: `已删除「${model.name}」（释放 ${fmtBytes(res.freed_bytes)}）并停用本机网关，但输入法热重载失败，请重启服务。`,
+          text: `已删除「${model.name}」（释放 ${fmtBytes(res.freed_bytes)}），但未能通知输入法刷新，请重启输入法。`,
           isError: true,
         });
       } else {
         setLocalNotice({
           text: `已删除「${model.name}」，释放磁盘空间 ${fmtBytes(res.freed_bytes)}${
-            res.settings_disabled ? "（关联本机 AI 配置已自动停用）" : ""
+            res.settings_disabled ? "（关联本地配置已停用）" : ""
           }。`,
         });
       }
@@ -252,13 +282,13 @@ export const AiPage: React.FC<AiPageProps> = ({
       setQuickResult(null);
       if (res.settings_disabled && res.reload_status === "failed") {
         setLocalNotice({
-          text: `已卸载本机推理引擎（释放 ${fmtBytes(res.freed_bytes)}）并停用本机网关，但输入法热重载失败，请重启服务。`,
+          text: `已卸载本地推理组件（释放 ${fmtBytes(res.freed_bytes)}），但未能通知输入法刷新，请重启输入法。`,
           isError: true,
         });
       } else {
         setLocalNotice({
-          text: `已卸载本机推理引擎（释放 ${fmtBytes(res.freed_bytes)}，已下载的模型权重文件已保留${
-            res.settings_disabled ? "，关联本机 AI 配置已自动停用" : ""
+          text: `已卸载本地推理组件（释放 ${fmtBytes(res.freed_bytes)}，已下载的模型文件已保留${
+            res.settings_disabled ? "，关联本地配置已停用" : ""
           }）。`,
         });
       }
@@ -289,6 +319,19 @@ export const AiPage: React.FC<AiPageProps> = ({
     }
   };
 
+  const handleCheckAndUpdateModels = async () => {
+    if (isBusy) return;
+    setLocalNotice(null);
+    const rep = await onUpdateModels();
+    await refreshLocalStatus();
+    if (rep) {
+      setLocalNotice({
+        text: rep.summary || `模型更新检查完成：已检查 ${rep.checked} 项，更新 ${rep.updated} 项`,
+        isError: rep.failed > 0,
+      });
+    }
+  };
+
   const hw = localStatus?.hardware;
   const task = localStatus?.task;
 
@@ -296,12 +339,21 @@ export const AiPage: React.FC<AiPageProps> = ({
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">AI 混输引擎</h1>
+          <h1 className="page-title">AI 混输</h1>
           <p className="page-desc">
-            支持一键下载并部署 100% 离线本机 AI（免装 Ollama / Python，全程 SHA-256 校验），也兼容外部 OpenAI / Ollama / 自托管网关。
+            支持一键部署离线本地模型，也可连接外部 OpenAI 或 Ollama 兼容接口进行中英日混合改写。
           </p>
         </div>
         <div className="page-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={isBusy}
+            onClick={() => void handleCheckAndUpdateModels()}
+          >
+            <RefreshCw size={14} />
+            {updatingModels ? "检查中…" : "检查模型更新"}
+          </button>
           <button
             type="button"
             className="btn"
@@ -318,7 +370,7 @@ export const AiPage: React.FC<AiPageProps> = ({
             onClick={runHealthTest}
           >
             <Activity size={15} />
-            {testing ? "测速中..." : "AI 网关实时测速"}
+            {testing ? "测试中…" : "测试连接"}
           </button>
         </div>
       </div>
@@ -329,9 +381,9 @@ export const AiPage: React.FC<AiPageProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Zap size={18} style={{ color: "var(--accent)" }} />
             <div>
-              <h2 className="card-title">一键下载并部署本机 AI（100% 离线隐私）</h2>
+              <h2 className="card-title">本地离线模型</h2>
               <p className="card-subtitle">
-                自动拉取官方 llama.cpp 推理引擎（约 17–30 MB）与所选 Apache-2.0 开源 GGUF 模型，仅监听本机回环端口（默认 18791，占用时自动避让）并生成每次部署独立的随机 Bearer 认证令牌，彻底隔离代理与外网。
+                首次部署时自动下载推理组件与所选开源模型，全部推理在本机离线运行，不上传输入内容。
               </p>
             </div>
           </div>
@@ -349,6 +401,51 @@ export const AiPage: React.FC<AiPageProps> = ({
             </span>
           )}
         </div>
+
+        <div className="switch-list" style={{ marginBottom: 12 }}>
+          <SwitchRow
+            title="自动更新已安装的本地模型"
+            description={`每日检查已安装的 AI 与语音模型更新（上次检查：${fmtModelCheckTime(autoUpdateStatus?.state.last_model_update_ms)}${autoUpdateStatus?.state.last_model_summary ? ` · ${autoUpdateStatus.state.last_model_summary}` : ""}）`}
+            checked={settings.advanced.auto_update_models ?? autoUpdateStatus?.auto_update_models ?? true}
+            disabled={isBusy}
+            onChange={(v) => onPatchAdvanced({ auto_update_models: v })}
+          />
+        </div>
+
+        {/* Live Model Auto-Update Progress Bar (UP08: isolated from dict updates) */}
+        {modelUpdateProgress &&
+          (updatingModels || modelUpdateProgress.stage === "done" || modelUpdateProgress.stage === "error") && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`progress-panel ${modelUpdateProgress.stage === "error" ? "is-error" : ""}`}
+              style={{ marginTop: 0, marginBottom: 14 }}
+            >
+              <div className="progress-head">
+                <span style={{ fontWeight: 600 }}>{modelUpdateProgress.message}</span>
+                <span className="progress-meta">
+                  {modelUpdateProgress.total > 0
+                    ? `${modelUpdateProgress.current_index}/${modelUpdateProgress.total} · `
+                    : ""}
+                  {Math.round(Math.max(0, Math.min(100, modelUpdateProgress.percent)))}%
+                </span>
+              </div>
+              {modelUpdateProgress.stage !== "error" && (
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, modelUpdateProgress.percent)))}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.max(2, Math.min(100, modelUpdateProgress.percent))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
         {/* Detected Hardware & Storage Summary Bar */}
         {hw && (
@@ -405,28 +502,28 @@ export const AiPage: React.FC<AiPageProps> = ({
         >
           <div style={{ display: "flex", flexWrap: "wrap", gap: 12, flex: 1, minWidth: 280 }}>
             <label className="field" style={{ flex: 1, minWidth: 200 }}>
-              <span className="field-label">模型下载源</span>
+              <span className="field-label">下载源</span>
               <select
                 className="select"
                 disabled={isBusy}
                 value={mirrorMode}
                 onChange={(e) => setMirrorMode(e.target.value as "auto" | "hf")}
               >
-                <option value="auto">自动优选加速镜像（中国大陆直连优先，失败回退 HF）</option>
-                <option value="hf">HuggingFace 官方直连（失败回退镜像）</option>
+                <option value="auto">加速镜像优先（推荐）</option>
+                <option value="hf">官方源直连</option>
               </select>
             </label>
 
             <label className="field" style={{ flex: 1, minWidth: 200 }}>
-              <span className="field-label">推理加速方式</span>
+              <span className="field-label">计算加速</span>
               <select
                 className="select"
                 disabled={isBusy}
                 value={gpuMode}
                 onChange={(e) => setGpuMode(e.target.value as "auto" | "cpu")}
               >
-                <option value="auto">自动 GPU 加速（Vulkan / Metal，异常自动回退 CPU）</option>
-                <option value="cpu">仅使用 CPU 运行（不占用显卡显存）</option>
+                <option value="auto">自动 GPU 加速（异常时自动回退至 CPU）</option>
+                <option value="cpu">仅使用 CPU（不占用显存）</option>
               </select>
             </label>
           </div>
@@ -544,7 +641,7 @@ export const AiPage: React.FC<AiPageProps> = ({
             }}
           >
             <div style={{ fontSize: 12.5, fontWeight: 650, marginBottom: 8 }}>
-              实时本机混输测试（当前模型：{localStatus.active_model_id} · 127.0.0.1:{localStatus.server_port}）
+              快速测试（当前模型：{localStatus.active_model_id}）
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
@@ -721,7 +818,7 @@ export const AiPage: React.FC<AiPageProps> = ({
 
         {hw && (
           <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 12 }}>
-            {hw.runtime_note} · 模型与引擎统一存放在 <code>{localStatus?.local_ai_dir}</code>，卸载或删除模型可 100% 彻底释放磁盘空间。
+            {hw.runtime_note} · 本地存储路径：<code>{localStatus?.local_ai_dir}</code>
           </div>
         )}
       </section>
@@ -732,9 +829,9 @@ export const AiPage: React.FC<AiPageProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Sparkles size={17} style={{ color: "var(--accent)" }} />
             <div>
-              <h2 className="card-title">自定义 AI 混输网关（本机 / 局域网 / 云端通用）</h2>
+              <h2 className="card-title">AI 接口配置</h2>
               <p className="card-subtitle">
-                一键部署本机 AI 后会自动填充下方配置；您也可以随时手动切换为 Ollama、局域网 NAS 或 OpenAI 兼容接口。
+                部署本地模型后会自动填入下方配置；也可手动连接 Ollama、局域网服务或 OpenAI 兼容接口。
               </p>
             </div>
           </div>
@@ -754,15 +851,15 @@ export const AiPage: React.FC<AiPageProps> = ({
 
         <div className="switch-list" style={{ marginBottom: 14 }}>
           <SwitchRow
-            title="启用 AI 混输能力"
-            description="平时正常中文打字零触发、零延迟；遇到中英日混写长句时按 Tab 一键改写"
+            title="启用 AI 混输"
+            description="常规输入不触发请求；遇到中英日混写句时按 Tab 键一键转换"
             checked={ai.enabled}
             disabled={isBusy}
             onChange={(v) => onPatchAi({ enabled: v })}
           />
           <SwitchRow
-            title="显式触发时附带本机最近上屏上下文（可选）"
-            description="默认关闭；开启后仅在您手动按 Tab 触发 AI 改写时附带最多 32 字本机已上屏前文，并经本地脱敏过滤器清洗"
+            title="触发时附带近期输入上下文"
+            description="仅在手动按 Tab 触发时附带最近少量已输入前文，自动过滤敏感内容"
             checked={Boolean(ai.send_context)}
             disabled={isBusy}
             onChange={(v) => onPatchAi({ send_context: v })}
@@ -771,7 +868,7 @@ export const AiPage: React.FC<AiPageProps> = ({
 
         <div className="grid-2">
           <label className="field">
-            <span className="field-label">推理接口地址（星语 /v1/convert · OpenAI · Ollama）</span>
+            <span className="field-label">接口地址（OpenAI / Ollama 兼容）</span>
             <input
               className="input"
               disabled={isBusy}
@@ -782,42 +879,42 @@ export const AiPage: React.FC<AiPageProps> = ({
           </label>
 
           <label className="field">
-            <span className="field-label">访问令牌 (Bearer Token，仅存本地绝不同步)</span>
+            <span className="field-label">API 密钥（仅存本机）</span>
             <input
               type="password"
               className="input"
               disabled={isBusy}
-              placeholder="本机服务留空即可（公网地址携带令牌强制 HTTPS）"
+              placeholder="本机服务可留空（公网地址携带密钥需使用 HTTPS）"
               value={ai.api_token}
               onChange={(e) => onPatchAi({ api_token: e.target.value })}
             />
           </label>
 
           <label className="field">
-            <span className="field-label">模型名称（OpenAI / Ollama / 本机 llama-server 必填）</span>
+            <span className="field-label">模型名称</span>
             <input
               className="input"
               disabled={isBusy}
-              placeholder="如 transliteration-3.4-4b / qwen3-4b / gpt-4o-mini"
+              placeholder="如 qwen3-4b / gpt-4o-mini"
               value={ai.model_name ?? ""}
               onChange={(e) => onPatchAi({ model_name: e.target.value })}
             />
           </label>
 
           <label className="field">
-            <span className="field-label">触发策略</span>
+            <span className="field-label">触发方式</span>
             <select
               className="select"
               disabled={isBusy}
               value="on_demand_tab"
               onChange={(e) => onPatchAi({ trigger_mode: e.target.value })}
             >
-              <option value="on_demand_tab">按需 Tab / AI 显式触发（零后台打扰）</option>
+              <option value="on_demand_tab">按需触发（Tab 键）</option>
             </select>
           </label>
 
           <label className="field">
-            <span className="field-label">请求超时上限 (ms)</span>
+            <span className="field-label">超时时间 (ms)</span>
             <input
               type="number"
               className="input"

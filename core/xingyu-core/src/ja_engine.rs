@@ -862,12 +862,25 @@ pub fn candidates_for_clause_reading(
     user_freq: &HashMap<String, u32>,
     limit: usize,
 ) -> Vec<String> {
+    candidates_for_clause_reading_ex(clause_hira, user_freq, limit, true)
+}
+
+/// Build ranked candidates for a single clause reading with optional Emoji suppression (e.g. inside games).
+pub fn candidates_for_clause_reading_ex(
+    clause_hira: &str,
+    user_freq: &HashMap<String, u32>,
+    limit: usize,
+    emoji_enabled: bool,
+) -> Vec<String> {
     let Some(store) = JaStore::global() else {
         return vec![clause_hira.to_string(), hiragana_to_katakana(clause_hira)];
     };
     let mut out = Vec::with_capacity(limit.min(36));
     let mut seen = HashSet::with_capacity(limit * 2);
     let mut push_u = |s: String| {
+        if !emoji_enabled && crate::contains_emoji(&s) {
+            return;
+        }
         if !s.is_empty() && out.len() < limit && seen.insert(s.clone()) {
             out.push(s);
         }
@@ -909,7 +922,7 @@ pub fn candidates_for_clause_reading(
 
 /// Segment Hiragana into authentic Japanese Bunsetsu clauses (自立語 + 付属語*) using Mozc Viterbi + POS IDs!
 pub fn segment_into_bunsetsu(hira: &str, user_freq: &HashMap<String, u32>) -> Vec<JaClause> {
-    segment_into_bunsetsu_with_raw("", hira, user_freq)
+    segment_into_bunsetsu_with_raw("", hira, user_freq, true)
 }
 
 /// JA02: Segment Hiragana into Bunsetsu clauses while merging any boundary that would split
@@ -919,6 +932,7 @@ pub fn segment_into_bunsetsu_with_raw(
     raw_input: &str,
     hira: &str,
     user_freq: &HashMap<String, u32>,
+    emoji_enabled: bool,
 ) -> Vec<JaClause> {
     if hira.is_empty() {
         return Vec::new();
@@ -933,7 +947,7 @@ pub fn segment_into_bunsetsu_with_raw(
     let Some((_, morphs)) = paths.into_iter().next() else {
         return vec![JaClause {
             reading: hira.to_string(),
-            candidates: candidates_for_clause_reading(hira, user_freq, 32),
+            candidates: candidates_for_clause_reading_ex(hira, user_freq, 32, emoji_enabled),
             selected: 0,
         }];
     };
@@ -967,7 +981,7 @@ pub fn segment_into_bunsetsu_with_raw(
     let mut clauses = Vec::with_capacity(spans.len());
     for (s, e) in spans {
         let rd = utf8_slice_by_chars(hira, &offsets, s, e).to_string();
-        let cands = candidates_for_clause_reading(&rd, user_freq, 36);
+        let cands = candidates_for_clause_reading_ex(&rd, user_freq, 36, emoji_enabled);
         clauses.push(JaClause {
             reading: rd,
             candidates: cands,
@@ -985,7 +999,7 @@ pub fn resize_bunsetsu_clause(
     delta: i32,
     user_freq: &HashMap<String, u32>,
 ) -> bool {
-    resize_bunsetsu_clause_with_raw("", clauses, active_idx, delta, user_freq)
+    resize_bunsetsu_clause_with_raw("", clauses, active_idx, delta, user_freq, true)
 }
 
 /// JA02: Resize active Bunsetsu clause boundary while refusing to split inside a multi-kana Romaji span
@@ -996,6 +1010,7 @@ pub fn resize_bunsetsu_clause_with_raw(
     active_idx: usize,
     delta: i32,
     user_freq: &HashMap<String, u32>,
+    emoji_enabled: bool,
 ) -> bool {
     if active_idx >= clauses.len() || delta == 0 {
         return false;
@@ -1052,7 +1067,7 @@ pub fn resize_bunsetsu_clause_with_raw(
 
     clauses.truncate(active_idx);
     clauses.push(JaClause {
-        candidates: candidates_for_clause_reading(&head_rd, user_freq, 36),
+        candidates: candidates_for_clause_reading_ex(&head_rd, user_freq, 36, emoji_enabled),
         reading: head_rd,
         selected: 0,
     });
@@ -1062,7 +1077,7 @@ pub fn resize_bunsetsu_clause_with_raw(
         } else {
             ""
         };
-        let mut rest_clauses = segment_into_bunsetsu_with_raw(rest_raw, rest_rd, user_freq);
+        let mut rest_clauses = segment_into_bunsetsu_with_raw(rest_raw, rest_rd, user_freq, emoji_enabled);
         clauses.append(&mut rest_clauses);
     }
     true
@@ -1091,7 +1106,7 @@ pub fn build_ja_candidates(
         if s.is_empty() {
             return;
         }
-        if !emoji_enabled && s.chars().any(|c| (c as u32) >= 0x1F000) {
+        if !emoji_enabled && crate::contains_emoji(&s) {
             return;
         }
         if seen.insert(s.clone()) {

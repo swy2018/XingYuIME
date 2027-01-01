@@ -1560,4 +1560,30 @@ public final class XingYuEngine {
         guard let h = handle else { return ["ok": false] }
         return decodeJsonDict(xingyu_voice_stop_lan_relay_json(h))
     }
+
+    // MARK: - Unified Auto-Update & Asset Update FFI
+
+    public func autoUpdateStatusDict() -> [String: Any] {
+        guard let h = handle else { return [:] }
+        return decodeJsonDict(xingyu_auto_update_status_json(h))
+    }
+
+    @discardableResult
+    public func recordAppUpdateChecked() -> Bool {
+        guard let h = handle else { return false }
+        return xingyu_record_app_update_checked(h) == 1
+    }
+
+    public func updateInstalledExtraDicts(onlyIdsCsv: String = "") -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        let ptr = onlyIdsCsv.withCString { cstr in
+            xingyu_update_installed_extra_dicts_json(h, cstr)
+        }
+        return decodeJsonDict(ptr)
+    }
+
+    public func updateInstalledModels() -> [String: Any] {
+        guard let h = handle else { return ["ok": false, "error": "Engine unavailable"] }
+        return decodeJsonDict(xingyu_update_installed_models_json(h))
+    }
 }

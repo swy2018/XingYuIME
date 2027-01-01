@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.4.5",
     [string]$StagingDir = "",
     [string]$OutputDir = ""
 )
@@ -41,6 +41,27 @@ Copy-Item -Force $iconFile (Join-Path $StagingDir 'xingyu.ico')
 Copy-Item -Force (Join-Path $RepoRoot 'LICENSE')                (Join-Path $StagingDir 'LICENSE')
 Copy-Item -Force (Join-Path $RepoRoot 'PRIVACY.md')             (Join-Path $StagingDir 'PRIVACY.md')
 Copy-Item -Force (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.md') (Join-Path $StagingDir 'THIRD_PARTY_NOTICES.md')
+
+# CI01: Built-in Track A monolingual voice bundle (base_zh + base_en + base_ja + verified sherpa-onnx runtime) is REQUIRED!
+$voiceBuiltinSrc = Join-Path $RepoRoot 'assets\voice_builtin'
+if (-not (Test-Path $voiceBuiltinSrc -PathType Container)) {
+    throw "Missing required built-in Track A voice bundle at $voiceBuiltinSrc. Run scripts/stage_voice_builtin.ps1 -Platform windows first."
+}
+foreach ($mid in @('base_zh', 'base_en', 'base_ja')) {
+    $mf = Join-Path $voiceBuiltinSrc "models\$mid\.xingyu_manifest.sha256"
+    if (-not (Test-Path $mf -PathType Leaf)) {
+        throw "Missing verified built-in voice model manifest: $mf"
+    }
+}
+$hasSherpaDll = (Get-ChildItem (Join-Path $voiceBuiltinSrc 'runtime') -Recurse -File -Filter 'sherpa-onnx-c-api.dll' -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
+$hasOrtDll = (Get-ChildItem (Join-Path $voiceBuiltinSrc 'runtime') -Recurse -File -Filter 'onnxruntime.dll' -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
+if (-not ($hasSherpaDll -and $hasOrtDll)) {
+    throw "Missing required sherpa-onnx / onnxruntime DLLs in $voiceBuiltinSrc\runtime"
+}
+$voiceBuiltinDst = Join-Path $StagingDir 'voice_builtin'
+if (Test-Path $voiceBuiltinDst) { Remove-Item -Recurse -Force $voiceBuiltinDst }
+Copy-Item -Recurse -Force $voiceBuiltinSrc $voiceBuiltinDst
+Write-Host "Staged & verified built-in Track A voice bundle -> $voiceBuiltinDst" -ForegroundColor Green
 
 # Locate Inno Setup 6 compiler (ISCC.exe)
 $isccCandidates = @(

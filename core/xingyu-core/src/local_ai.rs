@@ -82,7 +82,7 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "8 GB 内存即可 · 纯 CPU / 轻薄本核显流畅运行",
         disk_summary: "模型 0.50 GB（含引擎总计约 0.61 GB）",
         speed_hint: "极速 · 约 80–180 ms",
-        summary: "零系统提示词 IME 专精微调小模型，下载最快、内存占用最低，老旧电脑也能轻松体验本地 AI 混输。",
+        summary: "轻量级输入法专用模型，体积小、内存占用低，适合轻薄本与常规办公设备。",
     },
     LocalAiModelSpec {
         id: "transliteration-3.0-2b",
@@ -130,7 +130,7 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "16 GB 内存 · 4 GB+ 独显（Vulkan）或 16 GB+ Apple Silicon Mac",
         disk_summary: "模型 2.55 GB（含引擎总计约 2.66 GB）",
         speed_hint: "均衡高速 · 约 180–350 ms",
-        summary: "基于 Qwen3.5-4B 全参微调 + 6-bit QAT，覆盖中/英/日 12 语全能标杆，实测以一半内存超越旧版 9B 且零破坏代码与网址。",
+        summary: "面向多语输入的 4B 专用模型，覆盖中、英、日及多语混输，兼顾准确度、速度与代码网址保护。",
     },
     LocalAiModelSpec {
         id: "transliteration-3.5-zh-4b",
@@ -154,7 +154,7 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "16 GB 内存 · 4 GB+ 独显（Vulkan）或 16 GB+ Apple Silicon Mac",
         disk_summary: "模型 2.55 GB（含引擎总计约 2.66 GB）",
         speed_hint: "极速中英 · 约 150–260 ms",
-        summary: "100% 算力专攻中文拼音与行内英文代码/术语/URL 混输，对快速连打错拼、盘古空格与专业词汇的准确度极高。",
+        summary: "专注中文拼音与行内英文、代码及专业术语混输，在连打纠错与排版格式上表现突出。",
     },
     LocalAiModelSpec {
         id: "qwen3-4b",
@@ -178,7 +178,7 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "16 GB 内存 · 4 GB+ 独显（Vulkan）或 16 GB+ Apple Silicon Mac",
         disk_summary: "模型 2.33 GB（含引擎总计约 2.44 GB）",
         speed_hint: "快速 · 约 200–400 ms",
-        summary: "阿里云官方开源通用模型（自动关闭思考模式极速直出），擅长单句内同时混夹中文、英文与日语的长句改写与语境补全。",
+        summary: "通用中英日三语模型，直出响应迅速，适合单句三语混输与语境补全。",
     },
     LocalAiModelSpec {
         id: "qwen3-8b",
@@ -202,12 +202,12 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "8 GB+ 独立显存（如 RTX 3070/4060+/5070+）或 16–24 GB+ Apple Silicon Mac",
         disk_summary: "模型 4.68 GB（含引擎总计约 4.79 GB）",
         speed_hint: "旗舰精度 · 约 250–500 ms",
-        summary: "旗舰级通用中英日三语大模型（禁用思考直出），对复杂专业术语、跨语种敬语与长段上下文歧义消解能力最强。",
+        summary: "高精度通用三语模型，擅长复杂专业术语、多语敬语与长上下文语义消解。",
     },
     LocalAiModelSpec {
         id: "transliteration-3.5-zh-9b",
         name: "中英旗舰精度 9B",
-        tier_label: "中英天花板 · 媲美云端",
+        tier_label: "旗舰精度 · 中英专精",
         category: "ime_specialist",
         protocol: "unimetype-v3",
         params_label: "9B",
@@ -226,7 +226,7 @@ pub const LOCAL_AI_CATALOG: &[LocalAiModelSpec] = &[
         hardware_summary: "8 GB+ 独立显存（推荐 12 GB+）或 24 GB+ Apple Silicon Mac",
         disk_summary: "模型 5.29 GB（含引擎总计约 5.40 GB）",
         speed_hint: "旗舰精度 · 约 300–550 ms",
-        summary: "本地中英混输精度天花板，专精 9B 权重在盲测中比肩云端大模型，适合配备高性能独立显卡或大内存 Mac 的重度文字/研发用户。",
+        summary: "面向高配置桌面设备的高精度中英混输专用模型，适合专业写作与研发场景。",
     },
 ];
 
@@ -899,6 +899,257 @@ pub(crate) fn runtime_archive_path(data_dir: &Path, rt_spec: &RuntimeArtifactSpe
 
 fn models_dir(data_dir: &Path) -> PathBuf {
     local_ai_root(data_dir).join("models")
+}
+
+pub fn model_file_path(data_dir: &Path, spec: &LocalAiModelSpec) -> PathBuf {
+    models_dir(data_dir).join(spec.filename)
+}
+
+pub fn is_runtime_installed(data_dir: &Path) -> bool {
+    locate_llama_server(data_dir).is_some()
+}
+
+fn dir_has_non_temp_file(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !name.ends_with(".part") && !name.ends_with(".tmp") && !name.ends_with(".lock") {
+                    return true;
+                }
+            } else if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    false
+}
+
+/// UP02 + UP03: Inspects on-disk Local AI runtime install traces strictly matching recognizable
+/// backend specs (exact archive/dir or backend-identifiable legacy archive names, ignoring `.part`/`.tmp`).
+/// Never infers a Vulkan install from unknown/CPU/partial files!
+pub fn detect_installed_runtime_specs_for_repair(
+    data_dir: &Path,
+    _prefer_cpu: bool,
+) -> Vec<RuntimeArtifactSpec> {
+    let mut specs: Vec<RuntimeArtifactSpec> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let archives_dir = local_ai_root(data_dir).join("runtime").join("archives");
+    let archive_names: Vec<String> = fs::read_dir(&archives_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+        .filter(|n| !n.ends_with(".part") && !n.ends_with(".tmp"))
+        .collect();
+    for cpu in [false, true] {
+        if let Some(rt_spec) = resolve_runtime_spec(cpu) {
+            if !seen.insert(rt_spec.id) {
+                continue;
+            }
+            let arch = runtime_archive_path(data_dir, &rt_spec);
+            let dir = verified_runtime_subdir(data_dir, &rt_spec);
+            let legacy_archive_match = archive_names
+                .iter()
+                .any(|n| n.contains(rt_spec.id));
+            if arch.is_file()
+                || (dir.is_dir() && dir_has_non_temp_file(&dir))
+                || legacy_archive_match
+            {
+                specs.push(rt_spec);
+            }
+        }
+    }
+    specs
+}
+
+/// UP03: Independently repairs installed Local AI runtime trace(s) even when 0 GGUF models remain on disk.
+pub async fn repair_installed_runtimes_only_async(
+    data_dir: &Path,
+    gpu_mode: &str,
+) -> Result<bool, String> {
+    let _lock = LocalAiOpLock::try_acquire(data_dir)?;
+    let ctrl = controller();
+    let cancel_flag = Arc::clone(&ctrl.cancel_flag);
+    let cancel_notify = Arc::clone(&ctrl.cancel_notify);
+    let prefer_cpu = gpu_mode.eq_ignore_ascii_case("cpu");
+    let traced_specs = detect_installed_runtime_specs_for_repair(data_dir, prefer_cpu);
+    let mut repaired = false;
+    for rt_spec in traced_specs {
+        if is_specific_runtime_ready(data_dir, &rt_spec) {
+            continue;
+        }
+        let archive_path = runtime_archive_path(data_dir, &rt_spec);
+        let urls = vec![("GitHub 官方", rt_spec.url.to_string())];
+        download_resumable_verified_async(
+            &urls,
+            &archive_path,
+            rt_spec.size_bytes,
+            rt_spec.sha256,
+            "downloading_runtime",
+            rt_spec.label,
+            &cancel_flag,
+            &cancel_notify,
+        )
+        .await?;
+        let rt_d = verified_runtime_subdir(data_dir, &rt_spec);
+        let cf = Arc::clone(&cancel_flag);
+        let rt_spec_c = rt_spec;
+        tokio::task::spawn_blocking(move || {
+            extract_runtime_archive_safe(&archive_path, &rt_d, &rt_spec_c, &cf)
+        })
+        .await
+        .map_err(|e| format!("解压推理引擎线程异常: {e}"))??;
+        repaired = true;
+    }
+    Ok(repaired)
+}
+
+pub fn is_specific_runtime_ready(data_dir: &Path, rt_spec: &RuntimeArtifactSpec) -> bool {
+    let no_cancel = AtomicBool::new(false);
+    let arch = runtime_archive_path(data_dir, rt_spec);
+    let dir = verified_runtime_subdir(data_dir, rt_spec);
+    if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) != rt_spec.size_bytes
+        || find_llama_server_in_dir(&dir).is_none()
+        || !sha256_file(&arch, &no_cancel)
+            .map(|h| h.eq_ignore_ascii_case(rt_spec.sha256))
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    let Ok(manifest) = compute_expected_manifest_from_llama_archive(&arch, rt_spec, &no_cancel)
+    else {
+        return false;
+    };
+    verify_dir_matches_manifest(&dir, &manifest, &no_cancel).unwrap_or(false)
+}
+
+/// UP02 + UP03: Returns true if zero Local AI runtime traces exist (intentionally uninstalled) OR
+/// every traced backend on disk passes full archive SHA-256 + extracted manifest verification.
+pub fn installed_local_ai_runtimes_ready(data_dir: &Path, prefer_cpu: bool) -> bool {
+    let traced = detect_installed_runtime_specs_for_repair(data_dir, prefer_cpu);
+    if traced.is_empty() {
+        return true;
+    }
+    traced
+        .iter()
+        .all(|spec| is_specific_runtime_ready(data_dir, spec))
+}
+
+/// UP05 / B03: Verifies Local AI's installed runtime for the active `prefer_cpu` mode against
+/// BOTH archive SHA-256 and the complete extracted file-set manifest (or trusted Homebrew binary).
+pub fn is_local_ai_runtime_ready_for_gpu_mode(data_dir: &Path, prefer_cpu: bool) -> bool {
+    if let Some(rt_spec) = resolve_runtime_spec(prefer_cpu) {
+        return is_specific_runtime_ready(data_dir, &rt_spec);
+    }
+    locate_trusted_external_llama_server().is_some()
+}
+
+/// UP01 / UP02 / UP03 / UP05 / B03 / WIN03: Artifact-only verification & repair for an installed
+/// Local AI GGUF model (and ONLY runtime backend(s) with existing install traces on disk).
+/// NEVER resurrects a model deleted mid-sweep, and NEVER stops, cold-spawns, or rotates `llama-server`!
+pub async fn repair_local_ai_files_only_async(
+    data_dir: &Path,
+    model_id: &str,
+    mirror_mode: &str,
+    gpu_mode: &str,
+    repair_runtime_if_present: bool,
+) -> Result<bool, String> {
+    let spec = find_model_spec(model_id).ok_or_else(|| format!("未知模型 ID: {model_id}"))?;
+    let _lock = LocalAiOpLock::try_acquire(data_dir)?;
+    let ctrl = controller();
+    let cancel_flag = Arc::clone(&ctrl.cancel_flag);
+    let cancel_notify = Arc::clone(&ctrl.cancel_notify);
+    let prefer_cpu = gpu_mode.eq_ignore_ascii_case("cpu");
+    let mut repaired = false;
+
+    // 1. Verify & repair GGUF weight file on disk (never launches llama-server)
+    let model_path = models_dir(data_dir).join(spec.filename);
+    // UP01: Re-check under lock so a model deleted concurrently is NEVER resurrected!
+    if !model_path.is_file() {
+        return Ok(false);
+    }
+    let model_ok = fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0) == spec.size_bytes
+        && sha256_file(&model_path, &cancel_flag)
+            .map(|h| h.eq_ignore_ascii_case(spec.sha256))
+            .unwrap_or(false);
+    if !model_ok {
+        let mirror_url = format!(
+            "https://hf-mirror.com/{}/resolve/main/{}",
+            spec.repo, spec.filename
+        );
+        let hf_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            spec.repo, spec.filename
+        );
+        let urls: Vec<(&str, String)> =
+            if mirror_mode.eq_ignore_ascii_case("hf") || mirror_mode.eq_ignore_ascii_case("official")
+            {
+                vec![
+                    ("HuggingFace 官方", hf_url),
+                    ("中国加速镜像 (hf-mirror)", mirror_url),
+                ]
+            } else {
+                vec![
+                    ("中国加速镜像 (hf-mirror)", mirror_url),
+                    ("HuggingFace 官方", hf_url),
+                ]
+            };
+        download_resumable_verified_async(
+            &urls,
+            &model_path,
+            spec.size_bytes,
+            spec.sha256,
+            "downloading_model",
+            spec.name,
+            &cancel_flag,
+            &cancel_notify,
+        )
+        .await?;
+        repaired = true;
+    }
+
+    // 2. UP02 + UP03: Repair ONLY runtime backend(s) already present on disk (supports damaged CPU or Vulkan
+    // installs without downloading a different backend or reinstalling an intentionally uninstalled runtime!)
+    if repair_runtime_if_present {
+        let traced_specs = detect_installed_runtime_specs_for_repair(data_dir, prefer_cpu);
+        for rt_spec in traced_specs {
+            if is_specific_runtime_ready(data_dir, &rt_spec) {
+                continue;
+            }
+            let archive_path = runtime_archive_path(data_dir, &rt_spec);
+            let urls = vec![("GitHub 官方", rt_spec.url.to_string())];
+            download_resumable_verified_async(
+                &urls,
+                &archive_path,
+                rt_spec.size_bytes,
+                rt_spec.sha256,
+                "downloading_runtime",
+                rt_spec.label,
+                &cancel_flag,
+                &cancel_notify,
+            )
+            .await?;
+            let rt_d = verified_runtime_subdir(data_dir, &rt_spec);
+            let cf = Arc::clone(&cancel_flag);
+            let rt_spec_c = rt_spec;
+            tokio::task::spawn_blocking(move || {
+                extract_runtime_archive_safe(&archive_path, &rt_d, &rt_spec_c, &cf)
+            })
+            .await
+            .map_err(|e| format!("解压推理引擎线程异常: {e}"))??;
+            repaired = true;
+        }
+    }
+
+    Ok(repaired)
 }
 
 fn server_state_path(data_dir: &Path) -> PathBuf {
@@ -3529,7 +3780,9 @@ pub async fn deploy_local_ai_async_with_lock(
             "https://huggingface.co/{}/resolve/main/{}",
             spec.repo, spec.filename
         );
-        let urls: Vec<(&str, String)> = if mirror_mode.eq_ignore_ascii_case("hf") {
+        let urls: Vec<(&str, String)> =
+            if mirror_mode.eq_ignore_ascii_case("hf") || mirror_mode.eq_ignore_ascii_case("official")
+            {
             vec![
                 ("HuggingFace 官方", hf_url),
                 ("中国加速镜像 (hf-mirror)", mirror_url),

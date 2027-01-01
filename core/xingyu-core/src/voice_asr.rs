@@ -320,11 +320,11 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         lang_scope: "zh",
         engine: VoiceEngineKind::SherpaMoonshineV2,
         desktop_only: false,
-        name: "中文基础极速听写",
-        badge: "单语 · 95 MB",
-        summary: "中文模式下自动启用的 Moonshine v2 中文量化模型，自带智能标点，并随当前简/繁模式自动输出大陆简体或台湾正体。",
-        license: "MIT",
-        hardware_req: "任意 CPU / 手机（零独显需求）",
+        name: "中文基础语音",
+        badge: "内置 · 95 MB",
+        summary: "中文模式下自动启用的离线语音模型，支持自动标点，并随当前简繁体设置输出对应文字。",
+        license: "Moonshine Community License",
+        hardware_req: "通用 CPU / 移动设备",
         ram_vram_req: "约 160–240 MB 内存",
         expected_latency: "约 100–300 ms",
         total_size_bytes: 99_905_420,
@@ -336,11 +336,11 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         lang_scope: "en",
         engine: VoiceEngineKind::SherpaMoonshineV2,
         desktop_only: false,
-        name: "英语基础极速听写",
-        badge: "单语 · 29 MB",
-        summary: "英文模式下自动启用的 Moonshine v2 Tiny 量化模型，仅 28.5 MB 即可实现高准流畅英文听写。",
+        name: "英语基础语音",
+        badge: "内置 · 29 MB",
+        summary: "英文模式下自动启用的轻量离线语音模型，体积小巧，响应迅速。",
         license: "MIT",
-        hardware_req: "任意 CPU / 手机（零独显需求）",
+        hardware_req: "通用 CPU / 移动设备",
         ram_vram_req: "约 80–130 MB 内存",
         expected_latency: "约 40–120 ms",
         total_size_bytes: 29_858_559,
@@ -352,11 +352,11 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         lang_scope: "ja",
         engine: VoiceEngineKind::SherpaMoonshineV2,
         desktop_only: false,
-        name: "日语基础极速听写",
-        badge: "单语 · 46 MB",
-        summary: "日语模式下自动启用的 Moonshine v2 Tiny 日语量化模型，45.7 MB 轻巧免负担，精准识别日常假名与汉字。",
-        license: "MIT",
-        hardware_req: "任意 CPU / 手机（零独显需求）",
+        name: "日语基础语音",
+        badge: "内置 · 46 MB",
+        summary: "日语模式下自动启用的轻量离线语音模型，支持日常假名与汉字听写。",
+        license: "Moonshine Community License",
+        hardware_req: "通用 CPU / 移动设备",
         ram_vram_req: "约 100–160 MB 内存",
         expected_latency: "约 60–150 ms",
         total_size_bytes: 47_889_565,
@@ -368,12 +368,12 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         track: VoiceTrack::Ai,
         lang_scope: "multi_5",
         engine: VoiceEngineKind::SherpaSenseVoice,
-        desktop_only: false,
+        desktop_only: true,
         name: "AI 轻量五语听写 (SenseVoice)",
         badge: "中英日韩粤 · 158 MB",
-        summary: "仅 158 MB 覆盖中/英/日/韩/粤五语自动识别与标点，桌面与手机均极速秒出。",
+        summary: "覆盖中、英、日、韩、粤五语自动识别与标点，纯 CPU 即可流畅运行。",
         license: "MIT",
-        hardware_req: "4 GB+ 内存 · 纯 CPU / 手机通用",
+        hardware_req: "4 GB+ 内存 · 纯 CPU 通用",
         ram_vram_req: "约 450–700 MB 内存",
         expected_latency: "约 80–250 ms",
         total_size_bytes: 165_783_878,
@@ -384,14 +384,14 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         track: VoiceTrack::Ai,
         lang_scope: "multi_52",
         engine: VoiceEngineKind::SherpaQwen3Asr,
-        desktop_only: false,
-        name: "AI 全方言三语轻巧版 (Qwen3-ASR 0.6B ONNX)",
+        desktop_only: true,
+        name: "AI 多语方言轻巧版 (Qwen3-ASR 0.6B ONNX)",
         badge: "30 语 + 22 方言 · 838 MB",
-        summary: "中英日同句混输 + 22 种中文方言 + 台湾国语声学适应，支持热词注入，桌面纯 CPU 与旗舰 Android 手机通用。",
+        summary: "支持中英日同句混说、22 种中文方言、大陆/台湾用语自适应与热词增强，纯 CPU 即可运行。",
         license: "Apache-2.0",
-        hardware_req: "8 GB+ 内存 · 纯 CPU / 旗舰手机",
+        hardware_req: "8 GB+ 内存 · 纯 CPU 通用",
         ram_vram_req: "约 1.3–1.8 GB 内存",
-        expected_latency: "桌面 0.4–0.9 s / 手机 ~1.5 s",
+        expected_latency: "约 0.4–0.9 s",
         total_size_bytes: 878_702_423,
         files: FILES_AI_QWEN3_0_6B_ONNX,
     },
@@ -401,13 +401,13 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         lang_scope: "multi_52",
         engine: VoiceEngineKind::LlamaServerAsr,
         desktop_only: true,
-        name: "AI 全方言三语 GPU 轻享版 (Qwen3-ASR 0.6B Q8)",
+        name: "AI 多语方言 GPU 轻享版 (Qwen3-ASR 0.6B Q8)",
         badge: "GPU 加速 · 0.95 GB",
-        summary: "官方无损 Q8_0 量化，复用星语本机 llama.cpp 引擎实现 Vulkan/Metal GPU 极速加速，兼顾低显存与 22 方言混输。",
+        summary: "Q8_0 量化模型，支持 Vulkan / Metal GPU 加速，兼顾较低显存占用与多语方言混说识别。",
         license: "Apache-2.0",
         hardware_req: "8 GB 内存 · 2 GB+ 显存 / Apple Silicon",
         ram_vram_req: "约 1.3–1.6 GB 显存/内存",
-        expected_latency: "GPU 约 120–260 ms",
+        expected_latency: "约 120–260 ms",
         total_size_bytes: 804_749_536 + 214_392_544,
         files: FILES_AI_QWEN3_0_6B_GGUF,
     },
@@ -417,13 +417,13 @@ pub const VOICE_MODEL_CATALOG: &[VoiceModelSpec] = &[
         lang_scope: "multi_52",
         engine: VoiceEngineKind::LlamaServerAsr,
         desktop_only: true,
-        name: "AI 全方言三语旗舰版 (Qwen3-ASR 1.7B Q8 · 推荐)",
-        badge: "桌面旗舰免改 · 2.35 GB",
-        summary: "官方无损 Q8_0 开源天花板：中文普通话/台湾国语/22 方言 + 英语 + 日语同句混输几乎免改，支持个人热词注入与 GPU 加速。",
+        name: "AI 多语方言旗舰版 (Qwen3-ASR 1.7B Q8 · 推荐)",
+        badge: "高精度 · 2.35 GB",
+        summary: "高精度多语与方言语音模型，支持普通话、台湾国语、22 种中文方言及中英日同句混说，支持热词增强与 GPU 加速。",
         license: "Apache-2.0",
         hardware_req: "16 GB 内存 · 4 GB+ 独显 / 16 GB+ Apple Silicon",
         ram_vram_req: "约 2.8–3.4 GB 显存/内存",
-        expected_latency: "GPU 约 180–420 ms",
+        expected_latency: "约 180–420 ms",
         total_size_bytes: 2_165_035_232 + 355_709_376,
         files: FILES_AI_QWEN3_1_7B_GGUF,
     },
@@ -475,6 +475,7 @@ pub struct VoiceModelView {
     pub lang_scope: String,
     pub engine: String,
     pub desktop_only: bool,
+    pub builtin: bool,
     pub name: String,
     pub badge: String,
     pub summary: String,
@@ -505,6 +506,7 @@ pub struct VoiceTaskProgress {
 pub struct VoiceStatus {
     pub voice_dir: String,
     pub sherpa_runtime_installed: bool,
+    pub sherpa_runtime_builtin: bool,
     pub sherpa_runtime_version: String,
     pub sherpa_runtime_bytes: u64,
     pub llama_runtime_installed: bool,
@@ -601,6 +603,217 @@ pub fn sherpa_archive_path(data_dir: &Path, spec: &SherpaRuntimeSpec) -> PathBuf
 
 pub fn voice_model_dir(data_dir: &Path, model_id: &str) -> PathBuf {
     voice_root(data_dir).join("models").join(model_id)
+}
+
+/// Ordered candidate roots for bundled read-only built-in Track A voice models & verified sherpa-onnx runtime:
+/// - Windows install/portable: `<exe_dir>/voice_builtin`
+/// - macOS bundle: `XingYuIME.app/Contents/Resources/voice_builtin` (and `<exe_dir>/voice_builtin`)
+/// - Android APK-staged builtin dir: `<data_dir>/voice_builtin`
+pub fn bundled_voice_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.iter().any(|x| x == &p) {
+            out.push(p);
+        }
+    };
+    #[cfg(test)]
+    if let Some(env_dir) = std::env::var_os("XINGYU_VOICE_BUILTIN_DIR") {
+        if !env_dir.is_empty() {
+            push_unique(PathBuf::from(env_dir));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push_unique(dir.join("voice_builtin"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = dir.parent() {
+                push_unique(contents.join("Resources").join("voice_builtin"));
+            }
+        }
+    }
+    push_unique(data_dir.join("voice_builtin"));
+    out
+}
+
+fn bundled_sherpa_verified_runtime_dir(root: &Path, spec: &SherpaRuntimeSpec) -> PathBuf {
+    let prefix: String = spec.sha256.chars().take(16).collect();
+    root.join("runtime").join(format!("sherpa-{prefix}"))
+}
+
+fn bundled_sherpa_archive_path(root: &Path, spec: &SherpaRuntimeSpec) -> PathBuf {
+    root.join("runtime").join("archives").join(spec.filename)
+}
+
+fn bundled_model_archive_path(root: &Path, spec: &VoiceModelSpec) -> Option<PathBuf> {
+    let f = spec.files.first()?;
+    if !f.is_tar_bz2 {
+        return None;
+    }
+    Some(root.join("models").join("archives").join(f.filename))
+}
+
+/// B02: On macOS, bundled `sherpa-onnx` dylibs MUST live signed inside `XingYuIME.app/Contents/Frameworks/`
+/// (NOT inside an unsigned `.tar.bz2` archive in `Contents/Resources/`, which Apple `notarytool` rejects!).
+#[cfg(target_os = "macos")]
+fn find_bundled_macos_framework_sherpa_runtime() -> Option<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    let fw = contents.join("Frameworks");
+    locate_sherpa_c_api_lib_in_dir(&fw)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_bundled_macos_framework_sherpa_runtime() -> Option<(PathBuf, PathBuf)> {
+    None
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BundledArchiveCacheKey {
+    expected_sha: String,
+    size_bytes: u64,
+    mtime_ns: u128,
+}
+
+fn bundled_archive_verify_cache() -> &'static Mutex<HashMap<PathBuf, (BundledArchiveCacheKey, bool)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (BundledArchiveCacheKey, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// VOICE03: Metadata-cached check for bundled `.tar.bz2` archives during frequent UI status polls
+/// (avoids re-hashing ~170 MiB every 300ms on macOS while extraction still runs full uncached SHA-256!).
+fn find_verified_bundled_model_archive_cached(
+    data_dir: &Path,
+    spec: &VoiceModelSpec,
+) -> Option<PathBuf> {
+    let f = spec.files.first()?;
+    if !f.is_tar_bz2 {
+        return None;
+    }
+    for root in bundled_voice_roots(data_dir) {
+        let Some(arch) = bundled_model_archive_path(&root, spec) else {
+            continue;
+        };
+        let Ok(md) = fs::metadata(&arch) else {
+            continue;
+        };
+        if md.len() != f.size_bytes {
+            continue;
+        }
+        let mtime_ns = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = BundledArchiveCacheKey {
+            expected_sha: f.sha256.to_ascii_lowercase(),
+            size_bytes: md.len(),
+            mtime_ns,
+        };
+        if let Ok(guard) = bundled_archive_verify_cache().lock() {
+            if let Some((ck, ok)) = guard.get(&arch) {
+                if *ck == key {
+                    if *ok {
+                        return Some(arch);
+                    }
+                    continue;
+                }
+            }
+        }
+        let ok = verify_file_sha256(&arch, f.sha256).unwrap_or(false);
+        if let Ok(mut guard) = bundled_archive_verify_cache().lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(arch.clone(), (key, ok));
+        }
+        if ok {
+            return Some(arch);
+        }
+    }
+    None
+}
+
+/// CI03: Checks for a compile-time SHA-256-verified bundled `.tar.bz2` model archive under `voice_builtin/models/archives/`
+/// (used on macOS to keep the signed `.app` under the 250 MiB legacy updater cap while keeping Track A 100% offline!).
+fn find_verified_bundled_model_archive(data_dir: &Path, spec: &VoiceModelSpec) -> Option<PathBuf> {
+    let f = spec.files.first()?;
+    if !f.is_tar_bz2 {
+        return None;
+    }
+    for root in bundled_voice_roots(data_dir) {
+        if let Some(arch) = bundled_model_archive_path(&root, spec) {
+            if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == f.size_bytes
+                && verify_file_sha256(&arch, f.sha256).unwrap_or(false)
+            {
+                return Some(arch);
+            }
+        }
+    }
+    None
+}
+
+/// Fast existence/size check for bundled model archive (used in UI status polls without hashing 170 MB every poll).
+/// VOICE01: Resolves the active model directory. Track A built-in models prefer a manifest-verified
+/// bundled `voice_builtin/models/<id>` directory read-only (zero duplication into user AppData) and
+/// fall back to `data_dir/voice_asr/models/<id>` whenever the bundled copy is missing or damaged.
+pub fn resolve_voice_model_dir(data_dir: &Path, spec: &VoiceModelSpec) -> PathBuf {
+    if spec.track == VoiceTrack::Base {
+        let expected_arch_sha = spec.files.first().map(|f| f.sha256);
+        for root in bundled_voice_roots(data_dir) {
+            let cand = root.join("models").join(spec.id);
+            if is_voice_model_dir_valid(&cand, spec)
+                && verify_voice_model_manifest(&cand, expected_arch_sha)
+            {
+                return cand;
+            }
+        }
+    }
+    voice_model_dir(data_dir, spec.id)
+}
+
+/// VOICE01: Ensures an extracted, manifest-verified directory exists for `spec` (extracting from a
+/// SHA-256-verified bundled `.tar.bz2` archive atomically into `data_dir/voice_asr/models/<id>` on
+/// first use or when the bundled directory is missing/damaged).
+pub fn ensure_voice_model_ready_dir(data_dir: &Path, spec: &VoiceModelSpec) -> Result<PathBuf, String> {
+    let dir = resolve_voice_model_dir(data_dir, spec);
+    let expected_arch_sha = spec.files.first().map(|f| f.sha256);
+    let dir_ready = match spec.engine {
+        VoiceEngineKind::LlamaServerAsr => is_voice_model_dir_valid(&dir, spec),
+        _ => {
+            is_voice_model_dir_valid(&dir, spec)
+                && (spec.track != VoiceTrack::Base
+                    || verify_voice_model_manifest(&dir, expected_arch_sha))
+        }
+    };
+    if dir_ready {
+        return Ok(dir);
+    }
+    if spec.track == VoiceTrack::Base {
+        if let Some(arch) = find_verified_bundled_model_archive(data_dir, spec) {
+            let _lock = local_ai::acquire_blocking_dir_lock(
+                &voice_root(data_dir).join(format!(".voice_model_{}.lock", spec.id)),
+            )?;
+            let recheck = resolve_voice_model_dir(data_dir, spec);
+            if is_voice_model_dir_valid(&recheck, spec)
+                && verify_voice_model_manifest(&recheck, expected_arch_sha)
+            {
+                return Ok(recheck);
+            }
+            let dest = voice_model_dir(data_dir, spec.id);
+            extract_tar_bz2_to_dir(&arch, &dest, None, expected_arch_sha)?;
+            if is_voice_model_dir_valid(&dest, spec)
+                && verify_voice_model_manifest(&dest, expected_arch_sha)
+            {
+                return Ok(dest);
+            }
+        }
+        return Err(format!(
+            "内置基础语音模型「{}」缺失或校验失败，请检查应用安装目录中的内置语音资源",
+            spec.name
+        ));
+    }
+    Err(format!("语音模型「{}」尚未下载，请先在设置中一键安装", spec.name))
 }
 
 fn voice_server_state_path(data_dir: &Path) -> PathBuf {
@@ -814,10 +1027,19 @@ fn locate_sherpa_c_api_lib_in_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// R301 + N22: Strictly locates Sherpa libraries ONLY inside the hash-addressed verified runtime directory
-/// (NEVER falling back to legacy unverified `voice_asr/runtime/sherpa-onnx`!).
+/// R301 + N22: Strictly locates Sherpa libraries ONLY inside hash-addressed verified runtime directories
+/// (checking bundled read-only `voice_builtin` first, then writable `data_dir/voice_asr`).
 pub fn locate_sherpa_c_api_lib(data_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some(pair) = find_bundled_macos_framework_sherpa_runtime() {
+        return Some(pair);
+    }
     let rs = resolve_sherpa_runtime_spec()?;
+    for root in bundled_voice_roots(data_dir) {
+        let imm = bundled_sherpa_verified_runtime_dir(&root, &rs);
+        if let Some(pair) = locate_sherpa_c_api_lib_in_dir(&imm) {
+            return Some(pair);
+        }
+    }
     let imm = sherpa_verified_runtime_dir(data_dir, &rs);
     locate_sherpa_c_api_lib_in_dir(&imm)
 }
@@ -874,8 +1096,7 @@ fn find_dir_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
     walk(dir, target_name, 0)
 }
 
-pub fn is_voice_model_installed(data_dir: &Path, spec: &VoiceModelSpec) -> bool {
-    let dir = voice_model_dir(data_dir, spec.id);
+fn is_voice_model_dir_valid(dir: &Path, spec: &VoiceModelSpec) -> bool {
     if !dir.exists() {
         return false;
     }
@@ -885,38 +1106,301 @@ pub fn is_voice_model_installed(data_dir: &Path, spec: &VoiceModelSpec) -> bool 
             .iter()
             .all(|f| dir.join(f.filename).is_file()),
         VoiceEngineKind::SherpaTransducer => {
-            find_file_in_dir(&dir, |n| n.starts_with("encoder") && n.ends_with(".onnx")).is_some()
-                && find_file_in_dir(&dir, |n| n.starts_with("decoder") && n.ends_with(".onnx"))
+            find_file_in_dir(dir, |n| n.starts_with("encoder") && n.ends_with(".onnx")).is_some()
+                && find_file_in_dir(dir, |n| n.starts_with("decoder") && n.ends_with(".onnx"))
                     .is_some()
-                && find_file_in_dir(&dir, |n| n.starts_with("joiner") && n.ends_with(".onnx"))
+                && find_file_in_dir(dir, |n| n.starts_with("joiner") && n.ends_with(".onnx"))
                     .is_some()
-                && find_file_in_dir(&dir, |n| n == "tokens.txt").is_some()
+                && find_file_in_dir(dir, |n| n == "tokens.txt").is_some()
         }
         VoiceEngineKind::SherpaMoonshineV2 => {
-            find_file_in_dir(&dir, |n| {
+            find_file_in_dir(dir, |n| {
                 n.starts_with("encoder") && (n.ends_with(".ort") || n.ends_with(".onnx"))
             })
             .is_some()
-                && find_file_in_dir(&dir, |n| {
+                && find_file_in_dir(dir, |n| {
                     n.starts_with("decoder") && (n.ends_with(".ort") || n.ends_with(".onnx"))
                 })
                 .is_some()
-                && find_file_in_dir(&dir, |n| n == "tokens.txt").is_some()
+                && find_file_in_dir(dir, |n| n == "tokens.txt").is_some()
         }
         VoiceEngineKind::SherpaSenseVoice => {
-            find_file_in_dir(&dir, |n| n.ends_with(".onnx")).is_some()
-                && find_file_in_dir(&dir, |n| n == "tokens.txt").is_some()
+            find_file_in_dir(dir, |n| n.ends_with(".onnx")).is_some()
+                && find_file_in_dir(dir, |n| n == "tokens.txt").is_some()
         }
         VoiceEngineKind::SherpaQwen3Asr => {
-            find_file_in_dir(&dir, |n| n.contains("conv_frontend") && n.ends_with(".onnx"))
+            find_file_in_dir(dir, |n| n.contains("conv_frontend") && n.ends_with(".onnx"))
                 .is_some()
-                && find_file_in_dir(&dir, |n| n.starts_with("encoder") && n.ends_with(".onnx"))
+                && find_file_in_dir(dir, |n| n.starts_with("encoder") && n.ends_with(".onnx"))
                     .is_some()
-                && find_file_in_dir(&dir, |n| n.starts_with("decoder") && n.ends_with(".onnx"))
+                && find_file_in_dir(dir, |n| n.starts_with("decoder") && n.ends_with(".onnx"))
                     .is_some()
-                && find_dir_in_dir(&dir, "tokenizer").is_some()
+                && find_dir_in_dir(dir, "tokenizer").is_some()
         }
     }
+}
+
+pub const VOICE_MODEL_MANIFEST_FILE: &str = ".xingyu_manifest.sha256";
+
+fn path_to_manifest_rel(p: &Path) -> String {
+    p.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn write_voice_model_manifest(dir: &Path, archive_sha256: Option<&str>) -> Result<(), String> {
+    let no_cancel = AtomicBool::new(false);
+    let mut map = local_ai::collect_dir_file_sha256_map(dir, &no_cancel)?;
+    map.remove(Path::new(VOICE_MODEL_MANIFEST_FILE));
+    let mut entries: Vec<(String, String)> = map
+        .into_iter()
+        .map(|(p, sha)| (path_to_manifest_rel(&p), sha))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    if let Some(asha) = archive_sha256 {
+        out.push_str(&format!("# archive-sha256: {}\n", asha.to_ascii_lowercase()));
+    }
+    for (rel, sha) in entries {
+        let sz = fs::metadata(dir.join(&rel)).map(|m| m.len()).unwrap_or(0);
+        out.push_str(&format!("{sz} {sha} {rel}\n"));
+    }
+    atomic_write_bytes(&dir.join(VOICE_MODEL_MANIFEST_FILE), out.as_bytes())
+        .map_err(|e| format!("写入模型校验清单失败: {e}"))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ManifestCacheKey {
+    expected_arch_sha: Option<String>,
+    entries: Vec<(String, u64, u128)>,
+}
+
+fn manifest_verify_cache() -> &'static Mutex<HashMap<PathBuf, (ManifestCacheKey, bool)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (ManifestCacheKey, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// VOICE03: Captures sorted `(relative_path, size_bytes, mtime_ns)` for EVERY regular file in `dir`
+/// so renaming, truncating, adding, deleting, or editing any file immediately invalidates the cache!
+fn stat_dir_fingerprint(dir: &Path) -> Option<Vec<(String, u64, u128)>> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let rd = fs::read_dir(&cur).ok()?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let md = fs::symlink_metadata(&p).ok()?;
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file() {
+                let rel = p.strip_prefix(dir).ok()?;
+                let mtime_ns = md
+                    .modified()
+                    .ok()
+                    .and_then(|mt| mt.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|dur| dur.as_nanos())
+                    .unwrap_or(0);
+                entries.push((path_to_manifest_rel(rel), md.len(), mtime_ns));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
+}
+
+/// UP06 + AND04 + CI05 + VOICE03: Cryptographically verifies every file in an extracted ONNX model directory
+/// against `.xingyu_manifest.sha256` (including archive digest match, size, SHA-256, and zero extra/missing files),
+/// caching the verified result keyed by full per-file `(rel_path, size, mtime)` fingerprint!
+pub fn verify_voice_model_manifest(dir: &Path, expected_archive_sha: Option<&str>) -> bool {
+    let want_key = stat_dir_fingerprint(dir).map(|entries| ManifestCacheKey {
+        expected_arch_sha: expected_archive_sha.map(|s| s.to_ascii_lowercase()),
+        entries,
+    });
+    if let Some(ref k) = want_key {
+        if let Ok(guard) = manifest_verify_cache().lock() {
+            if let Some((cached_k, cached_ok)) = guard.get(dir) {
+                if cached_k == k {
+                    return *cached_ok;
+                }
+            }
+        }
+    }
+    let ok = verify_voice_model_manifest_uncached(dir, expected_archive_sha);
+    if let Some(k) = want_key {
+        if let Ok(mut guard) = manifest_verify_cache().lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(dir.to_path_buf(), (k, ok));
+        }
+    }
+    ok
+}
+
+fn verify_voice_model_manifest_uncached(dir: &Path, expected_archive_sha: Option<&str>) -> bool {
+    let mf_path = dir.join(VOICE_MODEL_MANIFEST_FILE);
+    let Ok(raw) = fs::read_to_string(&mf_path) else {
+        return false;
+    };
+    let mut declared_archive_sha: Option<String> = None;
+    let mut expected: HashMap<String, (u64, String)> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# archive-sha256:") {
+            declared_archive_sha = Some(rest.trim().to_ascii_lowercase());
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, ' ');
+        let Some(sz_s) = parts.next() else { return false };
+        let Some(sha) = parts.next() else { return false };
+        let Some(rel) = parts.next() else { return false };
+        let Ok(sz) = sz_s.parse::<u64>() else { return false };
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        expected.insert(rel.to_string(), (sz, sha.to_ascii_lowercase()));
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    if let Some(want_arch) = expected_archive_sha {
+        if declared_archive_sha.as_deref() != Some(want_arch.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+    }
+    let no_cancel = AtomicBool::new(false);
+    let Ok(mut actual_raw) = local_ai::collect_dir_file_sha256_map(dir, &no_cancel) else {
+        return false;
+    };
+    actual_raw.remove(Path::new(VOICE_MODEL_MANIFEST_FILE));
+    let actual: HashMap<String, String> = actual_raw
+        .into_iter()
+        .map(|(p, sha)| (path_to_manifest_rel(&p), sha))
+        .collect();
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for (rel, (exp_sz, exp_sha)) in &expected {
+        let Some(act_sha) = actual.get(rel) else {
+            return false;
+        };
+        let act_sz = fs::metadata(dir.join(rel)).map(|m| m.len()).unwrap_or(0);
+        if act_sz != *exp_sz || !act_sha.eq_ignore_ascii_case(exp_sha) {
+            return false;
+        }
+    }
+    true
+}
+
+/// UP06 / B03 / AND07: Full cryptographic integrity check for ANY voice model (GGUF SHA-256 or ONNX manifest/bundled archive).
+pub fn verify_voice_model_integrity(data_dir: &Path, spec: &VoiceModelSpec) -> bool {
+    let dir = resolve_voice_model_dir(data_dir, spec);
+    match spec.engine {
+        VoiceEngineKind::LlamaServerAsr => spec.files.iter().all(|f| {
+            let p = dir.join(f.filename);
+            fs::metadata(&p).map(|m| m.len()).unwrap_or(0) == f.size_bytes
+                && verify_file_sha256(&p, f.sha256).unwrap_or(false)
+        }),
+        _ => {
+            let expected_arch_sha = spec.files.first().map(|f| f.sha256);
+            if is_voice_model_dir_valid(&dir, spec)
+                && verify_voice_model_manifest(&dir, expected_arch_sha)
+            {
+                return true;
+            }
+            if spec.track == VoiceTrack::Base
+                && find_verified_bundled_model_archive(data_dir, spec).is_some()
+            {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+pub fn is_voice_model_installed(data_dir: &Path, spec: &VoiceModelSpec) -> bool {
+    if spec.track == VoiceTrack::Base {
+        return verify_voice_model_integrity(data_dir, spec);
+    }
+    let dir = resolve_voice_model_dir(data_dir, spec);
+    is_voice_model_dir_valid(&dir, spec)
+}
+
+/// UP04: Detects whether a Track B model has any real install trace on disk (ignoring `.part`/`.tmp`/`.lock`
+/// files left by an interrupted download so unfinished multi-GB downloads are never auto-resumed!).
+pub fn has_voice_model_install_trace(data_dir: &Path, spec: &VoiceModelSpec) -> bool {
+    if is_voice_model_installed(data_dir, spec) {
+        return true;
+    }
+    let dir = voice_model_dir(data_dir, spec.id);
+    if !dir.is_dir() {
+        return false;
+    }
+    let mut stack = vec![(dir, 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if p.is_file() {
+                if !name.ends_with(".part") && !name.ends_with(".tmp") && !name.ends_with(".lock") {
+                    return true;
+                }
+            } else if p.is_dir() && depth < 2 {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// B10 + AND06: Removes stranded legacy local Track B (`ai_*`) model directories AND cached/partial
+/// download artifacts on mobile devices upgrading from <=v1.4.0, reporting freed bytes strictly on
+/// verified removal and surfacing any removal errors.
+pub fn cleanup_legacy_mobile_ai_models(data_dir: &Path) -> (u64, Vec<String>) {
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+    let cache_dir = voice_root(data_dir).join("downloads");
+    for spec in VOICE_MODEL_CATALOG {
+        if spec.track == VoiceTrack::Ai {
+            let dir = voice_model_dir(data_dir, spec.id);
+            if dir.exists() {
+                let sz = dir_size_bytes(&dir);
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => freed = freed.saturating_add(sz),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => errors.push(format!("{}: {e}", dir.display())),
+                }
+            }
+            for f in spec.files {
+                let part_appended = format!("{}.part", f.filename);
+                for cand in [
+                    cache_dir.join(f.filename),
+                    cache_dir.join(f.filename).with_extension("part"),
+                    cache_dir.join(&part_appended),
+                ] {
+                    if cand.exists() {
+                        let sz = fs::metadata(&cand).map(|m| m.len()).unwrap_or(0);
+                        match fs::remove_file(&cand) {
+                            Ok(()) => freed = freed.saturating_add(sz),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => errors.push(format!("{}: {e}", cand.display())),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (freed, errors)
 }
 
 // ============================================================================
@@ -1205,15 +1689,17 @@ fn unpack_tar_bz2_into_staging(
     check_cancel()
 }
 
-/// B04: Cancellable tar.bz2 extraction for model directories with RAII TempDirGuard.
+/// B04 + UP06: Cancellable tar.bz2 extraction for model directories with RAII TempDirGuard & `.xingyu_manifest.sha256`.
 fn extract_tar_bz2_to_dir(
     archive_path: &Path,
     dest_dir: &Path,
     cancel_task_id: Option<u64>,
+    archive_sha256: Option<&str>,
 ) -> Result<(), String> {
     let stage_dir = dest_dir.with_extension(format!("stage_{}", uuid::Uuid::new_v4().simple()));
     let mut guard = TempDirGuard::new(stage_dir.clone());
     unpack_tar_bz2_into_staging(archive_path, &stage_dir, cancel_task_id)?;
+    write_voice_model_manifest(&stage_dir, archive_sha256)?;
     if let Some(parent) = dest_dir.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标父目录失败: {e}"))?;
     }
@@ -1225,18 +1711,99 @@ fn extract_tar_bz2_to_dir(
     Ok(())
 }
 
-/// R301 + N07 + N22: Under cross-process `.sherpa_rt.lock`, verifies the compile-time SHA-256-pinned
-/// Sherpa runtime archive, unpacks into clean staging, builds the exact file-by-file SHA-256 manifest,
-/// and ONLY reuses `sherpa-<sha16>` if EVERY extracted DLL/dylib matches the manifest bit-for-bit with
-/// ZERO missing, modified, or extra rogue files (never trusting any writable `.verified` marker!).
+fn verify_sherpa_pair_readonly(
+    arch: &Path,
+    imm: &Path,
+    rs: &SherpaRuntimeSpec,
+    cancel: &AtomicBool,
+) -> Option<(PathBuf, PathBuf)> {
+    let pair = locate_sherpa_c_api_lib_in_dir(imm)?;
+    if fs::metadata(arch).map(|m| m.len()).unwrap_or(0) != rs.size_bytes
+        || !verify_file_sha256(arch, rs.sha256).unwrap_or(false)
+    {
+        return None;
+    }
+    let manifest_opt = local_ai::runtime_manifest_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(rs.sha256).cloned());
+    let manifest = match manifest_opt {
+        Some(m) => m,
+        None => {
+            let tmp = std::env::temp_dir().join(format!(
+                "xy_sherpa_mf_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let _guard = TempDirGuard::new(tmp.clone());
+            if unpack_tar_bz2_into_staging(arch, &tmp, None).is_err() {
+                return None;
+            }
+            let Ok(m) = local_ai::collect_dir_file_sha256_map(&tmp, cancel) else {
+                return None;
+            };
+            if let Ok(mut g) = local_ai::runtime_manifest_cache().lock() {
+                g.insert(rs.sha256.to_string(), m.clone());
+            }
+            m
+        }
+    };
+    if local_ai::verify_dir_matches_manifest(imm, &manifest, cancel).unwrap_or(false) {
+        Some(pair)
+    } else {
+        None
+    }
+}
+
+fn find_verified_bundled_sherpa_runtime(
+    data_dir: &Path,
+    rs: &SherpaRuntimeSpec,
+    cancel: &AtomicBool,
+) -> Option<(PathBuf, PathBuf)> {
+    for root in bundled_voice_roots(data_dir) {
+        let arch = bundled_sherpa_archive_path(&root, rs);
+        let imm = bundled_sherpa_verified_runtime_dir(&root, rs);
+        if let Some(pair) = verify_sherpa_pair_readonly(&arch, &imm, rs, cancel) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn find_verified_bundled_sherpa_archive(
+    data_dir: &Path,
+    rs: &SherpaRuntimeSpec,
+) -> Option<PathBuf> {
+    for root in bundled_voice_roots(data_dir) {
+        let arch = bundled_sherpa_archive_path(&root, rs);
+        if fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rs.size_bytes
+            && verify_file_sha256(&arch, rs.sha256).unwrap_or(false)
+        {
+            return Some(arch);
+        }
+    }
+    None
+}
+
+/// R301 + N07 + N22: Checks read-only bundled `voice_builtin/runtime` first with the exact same
+/// compile-time SHA-256 archive + file-by-file manifest verification (zero Program Files writes).
+/// Falls back to unpacking a bundled verified archive (macOS codesign-safe) or writable `data_dir/voice_asr/runtime` under `.sherpa_rt.lock`.
 fn ensure_verified_sherpa_runtime(
     data_dir: &Path,
     cancel_task_id: Option<u64>,
 ) -> Result<(PathBuf, PathBuf), String> {
+    if let Some(pair) = find_bundled_macos_framework_sherpa_runtime() {
+        return Ok(pair);
+    }
     let rs = resolve_sherpa_runtime_spec()
         .ok_or_else(|| "当前平台不支持 sherpa-onnx 桌面动态库".to_string())?;
+    let no_cancel = AtomicBool::new(false);
+    if let Some(pair) = find_verified_bundled_sherpa_runtime(data_dir, &rs, &no_cancel) {
+        return Ok(pair);
+    }
     let _lock = local_ai::acquire_blocking_dir_lock(&voice_root(data_dir).join(".sherpa_rt.lock"))?;
-    let arch = sherpa_archive_path(data_dir, &rs);
+    let arch = find_verified_bundled_sherpa_archive(data_dir, &rs)
+        .unwrap_or_else(|| sherpa_archive_path(data_dir, &rs));
     if !arch.is_file() {
         return Err("未找到已校验的 sherpa-onnx 语音引擎归档，请先在「语音输入」中点击一键下载".to_string());
     }
@@ -1315,46 +1882,24 @@ fn ensure_verified_sherpa_runtime(
     Ok((ort, api))
 }
 
-/// R301 + N22: Verify BOTH archive SHA-256 AND the full extracted file-set manifest of `sherpa-<sha16>`!
-fn is_sherpa_runtime_ready(data_dir: &Path) -> bool {
+/// R301 + N22 + B02: Verify bundled signed macOS Frameworks dylibs first, then read-only bundled runtime/archive,
+/// then writable `sherpa-<sha16>` archive + file-set manifest!
+pub fn is_sherpa_runtime_ready(data_dir: &Path) -> bool {
+    if find_bundled_macos_framework_sherpa_runtime().is_some() {
+        return true;
+    }
     let Some(rs) = resolve_sherpa_runtime_spec() else {
         return true;
     };
+    let no_cancel = AtomicBool::new(false);
+    if find_verified_bundled_sherpa_runtime(data_dir, &rs, &no_cancel).is_some()
+        || find_verified_bundled_sherpa_archive(data_dir, &rs).is_some()
+    {
+        return true;
+    }
     let arch = sherpa_archive_path(data_dir, &rs);
     let imm = sherpa_verified_runtime_dir(data_dir, &rs);
-    if locate_sherpa_c_api_lib_in_dir(&imm).is_none()
-        || fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) != rs.size_bytes
-        || !verify_file_sha256(&arch, rs.sha256).unwrap_or(false)
-    {
-        return false;
-    }
-    let no_cancel = AtomicBool::new(false);
-    let manifest_opt = local_ai::runtime_manifest_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(rs.sha256).cloned());
-    let manifest = match manifest_opt {
-        Some(m) => m,
-        None => {
-            let tmp = std::env::temp_dir().join(format!(
-                "xy_sherpa_mf_{}_{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let _guard = TempDirGuard::new(tmp.clone());
-            if unpack_tar_bz2_into_staging(&arch, &tmp, None).is_err() {
-                return false;
-            }
-            let Ok(m) = local_ai::collect_dir_file_sha256_map(&tmp, &no_cancel) else {
-                return false;
-            };
-            if let Ok(mut g) = local_ai::runtime_manifest_cache().lock() {
-                g.insert(rs.sha256.to_string(), m.clone());
-            }
-            m
-        }
-    };
-    local_ai::verify_dir_matches_manifest(&imm, &manifest, &no_cancel).unwrap_or(false)
+    verify_sherpa_pair_readonly(&arch, &imm, &rs, &no_cancel).is_some()
 }
 
 fn spawn_task_cancel_bridge(task_id: u64) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
@@ -1389,6 +1934,9 @@ pub async fn deploy_voice_model_async(
 ) -> Result<VoiceStatus, String> {
     let spec = find_voice_model(model_id)
         .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
+    if cfg!(any(target_os = "android", target_os = "ios")) && spec.track == VoiceTrack::Ai {
+        return Err("移动端仅内置基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
+    }
     let task_id = begin_voice_task(model_id, &format!("准备部署「{}」…", spec.name))?;
     // R701 + R801: Track exact `(pid, pid_start_id)` and any process cleanup failure OUTSIDE the async block
     // so ALL cancellation paths flow through ONE single cleanup handler and NEVER mask cleanup errors as cancelled!
@@ -1413,11 +1961,18 @@ pub async fn deploy_voice_model_async(
         } else {
             None
         };
-        let sherpa_need_download = sherpa_spec.is_some_and(|rs| {
-            let arch = sherpa_archive_path(data_dir, &rs);
-            !(fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rs.size_bytes
-                && verify_file_sha256(&arch, rs.sha256).unwrap_or(false))
-        });
+        let sherpa_bundled_ready = find_bundled_macos_framework_sherpa_runtime().is_some()
+            || sherpa_spec.is_some_and(|rs| {
+                let no_cancel = AtomicBool::new(false);
+                find_verified_bundled_sherpa_runtime(data_dir, &rs, &no_cancel).is_some()
+                    || find_verified_bundled_sherpa_archive(data_dir, &rs).is_some()
+            });
+        let sherpa_need_download = !sherpa_bundled_ready
+            && sherpa_spec.is_some_and(|rs| {
+                let arch = sherpa_archive_path(data_dir, &rs);
+                !(fs::metadata(&arch).map(|m| m.len()).unwrap_or(0) == rs.size_bytes
+                    && verify_file_sha256(&arch, rs.sha256).unwrap_or(false))
+            });
 
         let prefer_cpu = gpu_mode.eq_ignore_ascii_case("cpu");
         let llama_rt_spec = if spec.engine == VoiceEngineKind::LlamaServerAsr {
@@ -1456,38 +2011,40 @@ pub async fn deploy_voice_model_async(
 
         // 1. Ensure runtime (A26 + A28 + N07 + R301 + N22: isolated runtime dirs + full cryptographic verification!)
         if let Some(rs) = sherpa_spec {
-            let arc_path = sherpa_archive_path(data_dir, &rs);
-            if sherpa_need_download {
-                download_verified_file(
-                    &client,
-                    &[rs.url],
-                    &arc_path,
-                    rs.sha256,
-                    rs.size_bytes,
-                    task_id,
-                    base_done,
-                    grand_total,
-                    "sherpa-onnx 语音引擎",
-                )
-                .await?;
-                base_done = base_done.saturating_add(rs.size_bytes);
+            if !sherpa_bundled_ready {
+                let arc_path = sherpa_archive_path(data_dir, &rs);
+                if sherpa_need_download {
+                    download_verified_file(
+                        &client,
+                        &[rs.url],
+                        &arc_path,
+                        rs.sha256,
+                        rs.size_bytes,
+                        task_id,
+                        base_done,
+                        grand_total,
+                        "sherpa-onnx 语音引擎",
+                    )
+                    .await?;
+                    base_done = base_done.saturating_add(rs.size_bytes);
+                }
+                if is_task_cancelled(task_id) {
+                    return Err("已取消下载".to_string());
+                }
+                // R401: Keep Step 1 runtime extraction proportional to grand_total (NEVER jump to 95% before model download!)
+                let rt_pct = ((base_done as f64 * 94.0) / grand_total.max(1) as f64).clamp(0.0, 94.0) as f32;
+                update_voice_task(task_id, |p| {
+                    p.phase = "extracting".to_string();
+                    p.percent = p.percent.max(rt_pct);
+                    p.message = "正在安全校验并准备 sherpa-onnx 推理库…".to_string();
+                });
+                let dd = data_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    ensure_verified_sherpa_runtime(&dd, Some(task_id)).map(|_| ())
+                })
+                .await
+                .map_err(|e| format!("解压线程异常: {e}"))??;
             }
-            if is_task_cancelled(task_id) {
-                return Err("已取消下载".to_string());
-            }
-            // R401: Keep Step 1 runtime extraction proportional to grand_total (NEVER jump to 95% before model download!)
-            let rt_pct = ((base_done as f64 * 94.0) / grand_total.max(1) as f64).clamp(0.0, 94.0) as f32;
-            update_voice_task(task_id, |p| {
-                p.phase = "extracting".to_string();
-                p.percent = p.percent.max(rt_pct);
-                p.message = "正在安全校验并准备 sherpa-onnx 推理库…".to_string();
-            });
-            let dd = data_dir.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                ensure_verified_sherpa_runtime(&dd, Some(task_id)).map(|_| ())
-            })
-            .await
-            .map_err(|e| format!("解压线程异常: {e}"))??;
         } else if let Some(rt_spec) = llama_rt_spec {
             let arc_path = local_ai::voice_llama_archive_path(data_dir, &rt_spec);
             if llama_need_download {
@@ -1587,9 +2144,10 @@ pub async fn deploy_voice_model_async(
                 });
                 let dest_clone = dest.clone();
                 let mdir_clone = model_dir.clone();
-                // B04: Cancellable model extraction — aborts cleanly before replacing model_dir!
+                let exp_sha = f.sha256;
+                // B04 + UP06: Cancellable model extraction with persisted `.xingyu_manifest.sha256`!
                 tokio::task::spawn_blocking(move || {
-                    extract_tar_bz2_to_dir(&dest_clone, &mdir_clone, Some(task_id))
+                    extract_tar_bz2_to_dir(&dest_clone, &mdir_clone, Some(task_id), Some(exp_sha))
                 })
                 .await
                 .map_err(|e| format!("解压模型线程异常: {e}"))??;
@@ -1711,8 +2269,11 @@ pub async fn deploy_voice_model_async(
 pub fn delete_voice_model(data_dir: &Path, model_id: &str) -> Result<u64, String> {
     let spec = find_voice_model(model_id)
         .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
-    // B08: Hold the SAME cross-process `.voice_srv.lock` across stop AND model deletion so another
-    // process mid-startup (during the 45s ready window) can NEVER race with model deletion!
+    if spec.track == VoiceTrack::Base {
+        return Err("基础单语语音模型为内置核心组件，不可卸载".to_string());
+    }
+    // B08 + UP01: Hold `.voice_srv.lock` (if LlamaServerAsr) AND per-model `.voice_model_<id>.lock`
+    // across stop & model deletion so neither concurrent startup nor concurrent background repair can race!
     let _srv_lock = if spec.engine == VoiceEngineKind::LlamaServerAsr {
         Some(local_ai::acquire_blocking_dir_lock(
             &voice_root(data_dir).join(".voice_srv.lock"),
@@ -1720,6 +2281,9 @@ pub fn delete_voice_model(data_dir: &Path, model_id: &str) -> Result<u64, String
     } else {
         None
     };
+    let _model_lock = local_ai::acquire_blocking_dir_lock(
+        &voice_root(data_dir).join(format!(".voice_model_{}.lock", spec.id)),
+    )?;
     if spec.engine == VoiceEngineKind::LlamaServerAsr {
         let mut rt = llama_asr_runtime()
             .lock()
@@ -1748,32 +2312,285 @@ pub fn delete_voice_model(data_dir: &Path, model_id: &str) -> Result<u64, String
     Ok(freed)
 }
 
-/// N07: Uninstall ONLY sherpa-onnx runtime directories & archives under `.sherpa_rt.lock`
-/// (never deleting isolated `voice_asr/runtime/llama-*` or `llama_archives`!).
-pub fn uninstall_sherpa_runtime(data_dir: &Path) -> Result<u64, String> {
-    unload_all_sherpa_recognizers();
-    let _lock = local_ai::acquire_blocking_dir_lock(&voice_root(data_dir).join(".sherpa_rt.lock"))?;
-    let rt_root = voice_root(data_dir).join("runtime");
-    if !rt_root.exists() {
-        return Ok(0);
+/// Built-in Track A monolingual dictation depends on sherpa-onnx runtime, so runtime uninstallation is disallowed.
+pub fn uninstall_sherpa_runtime(_data_dir: &Path) -> Result<u64, String> {
+    Err("基础语音听写运行时为内置核心组件，不可卸载".to_string())
+}
+
+/// UP05 / UP06 / B03 / WIN03: Artifact-only verification & repair for voice models (+ matching runtime ONLY if needed).
+/// NEVER stops, cold-spawns, or rotates ports/tokens of `llama-server`, and NEVER downloads Track B on mobile!
+pub async fn repair_voice_model_files_only_async(
+    data_dir: &Path,
+    model_id: &str,
+    download_source: &str,
+    gpu_mode: &str,
+) -> Result<bool, String> {
+    let spec = find_voice_model(model_id)
+        .ok_or_else(|| format!("未知语音模型: {model_id}"))?;
+    if cfg!(any(target_os = "android", target_os = "ios")) && spec.track == VoiceTrack::Ai {
+        return Err("移动端仅内置基础离线语音，高级 AI 语音请通过远程或局域网中继部署，不支持本地下载".to_string());
     }
-    let mut freed = 0u64;
-    if let Ok(rd) = fs::read_dir(&rt_root) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("sherpa-") || name == "archives" {
-                freed = freed.saturating_add(dir_size_bytes(&p));
-                if p.is_dir() {
-                    fs::remove_dir_all(&p)
-                        .map_err(|e| format!("卸载 sherpa-onnx 引擎失败: {e}"))?;
-                } else if p.is_file() {
-                    fs::remove_file(&p).map_err(|e| format!("清理 sherpa-onnx 文件失败: {e}"))?;
+    let prefer_cpu = gpu_mode.eq_ignore_ascii_case("cpu");
+
+    // Track A built-in model: prefer offline re-extraction from verified bundled archive if writable copy is damaged
+    if spec.track == VoiceTrack::Base {
+        if verify_voice_model_integrity(data_dir, spec) {
+            return Ok(false);
+        }
+        if let Some(arch) = find_verified_bundled_model_archive(data_dir, spec) {
+            let dest = voice_model_dir(data_dir, spec.id);
+            let exp_sha = spec.files.first().map(|f| f.sha256);
+            tokio::task::spawn_blocking(move || {
+                extract_tar_bz2_to_dir(&arch, &dest, None, exp_sha)
+            })
+            .await
+            .map_err(|e| format!("解压内置语音模型线程异常: {e}"))??;
+            return Ok(true);
+        }
+        return Err(format!("内置基础语音模型「{}」校验不完整，请重新安装软件以恢复完整内置资源", spec.name));
+    }
+
+    // Track B optional model on desktop: check weights + runtime integrity without starting/stopping daemons
+    let model_ok = verify_voice_model_integrity(data_dir, spec);
+    let rt_ok = match spec.engine {
+        VoiceEngineKind::LlamaServerAsr => local_ai::is_voice_llama_runtime_ready(data_dir, prefer_cpu),
+        _ => is_sherpa_runtime_ready(data_dir),
+    };
+    if model_ok && rt_ok {
+        return Ok(false);
+    }
+
+    let task_id = begin_voice_task(model_id, &format!("正在校验与修复「{}」…", spec.name))?;
+    let res: Result<bool, String> = async {
+        // UP01: Re-check install trace after entering serialized task so a concurrently deleted model is never resurrected!
+        if !has_voice_model_install_trace(data_dir, spec) {
+            return Ok(false);
+        }
+        let client = build_download_client()?;
+        let cache_dir = voice_root(data_dir).join("downloads");
+        fs::create_dir_all(&cache_dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+
+        if !rt_ok {
+            if spec.engine == VoiceEngineKind::LlamaServerAsr {
+                if let Some(rt_spec) = local_ai::resolve_runtime_spec(prefer_cpu) {
+                    let no_cancel = AtomicBool::new(false);
+                    let _ = local_ai::sync_voice_llama_archive_from_local_ai(
+                        data_dir, &rt_spec, &no_cancel,
+                    );
+                    let arc_path = local_ai::voice_llama_archive_path(data_dir, &rt_spec);
+                    let need_dl = !(fs::metadata(&arc_path).map(|m| m.len()).unwrap_or(0)
+                        == rt_spec.size_bytes
+                        && verify_file_sha256(&arc_path, rt_spec.sha256).unwrap_or(false));
+                    if need_dl {
+                        download_verified_file(
+                            &client,
+                            &[rt_spec.url],
+                            &arc_path,
+                            rt_spec.sha256,
+                            rt_spec.size_bytes,
+                            task_id,
+                            0,
+                            rt_spec.size_bytes.saturating_add(spec.total_size_bytes),
+                            "llama.cpp 推理引擎",
+                        )
+                        .await?;
+                    }
+                    let dd = data_dir.to_path_buf();
+                    let (cf, bd) = spawn_task_cancel_bridge(task_id);
+                    let cf2 = cf.clone();
+                    let ex = tokio::task::spawn_blocking(move || {
+                        local_ai::ensure_verified_llama_server_for_voice(&dd, prefer_cpu, &cf2)
+                            .map(|_| ())
+                    })
+                    .await
+                    .map_err(|e| format!("解压 llama.cpp 引擎异常: {e}"))?;
+                    bd.store(true, Ordering::Relaxed);
+                    ex?;
+                }
+            } else if cfg!(any(target_os = "windows", target_os = "macos")) {
+                if let Some(rs) = resolve_sherpa_runtime_spec() {
+                    let arc_path = sherpa_archive_path(data_dir, &rs);
+                    let bundled_ok = find_bundled_macos_framework_sherpa_runtime().is_some()
+                        || find_verified_bundled_sherpa_archive(data_dir, &rs).is_some();
+                    if !bundled_ok {
+                        let need_dl = !(fs::metadata(&arc_path).map(|m| m.len()).unwrap_or(0)
+                            == rs.size_bytes
+                            && verify_file_sha256(&arc_path, rs.sha256).unwrap_or(false));
+                        if need_dl {
+                            download_verified_file(
+                                &client,
+                                &[rs.url],
+                                &arc_path,
+                                rs.sha256,
+                                rs.size_bytes,
+                                task_id,
+                                0,
+                                rs.size_bytes.saturating_add(spec.total_size_bytes),
+                                "sherpa-onnx 语音引擎",
+                            )
+                            .await?;
+                        }
+                    }
+                    let dd = data_dir.to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        ensure_verified_sherpa_runtime(&dd, Some(task_id)).map(|_| ())
+                    })
+                    .await
+                    .map_err(|e| format!("解压 sherpa-onnx 线程异常: {e}"))??;
                 }
             }
         }
+
+        if !model_ok {
+            // UP01: Use a UUID-isolated per-invocation staging dir (never colliding across concurrent Server
+            // and Studio processes whose task_id counters both start at 1!), then acquire `.voice_model_<id>.lock`,
+            // re-verify trace + integrity under lock, and replace atomically without deleting target first!
+            let stage_dir = cache_dir.join(format!(
+                "repair_{}_{}",
+                spec.id,
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时暂存目录失败: {e}"))?;
+            let prefer_mirror = !download_source.eq_ignore_ascii_case("official");
+            let mut base_done = 0u64;
+            let mut staged_files = Vec::new();
+            let dl_res: Result<(), String> = async {
+                for f in spec.files {
+                    if is_task_cancelled(task_id) {
+                        return Err("已取消更新".to_string());
+                    }
+                    let urls: Vec<&str> = if f.mirror_url == f.official_url {
+                        vec![f.official_url]
+                    } else if prefer_mirror {
+                        vec![f.mirror_url, f.official_url]
+                    } else {
+                        vec![f.official_url, f.mirror_url]
+                    };
+                    let dest = stage_dir.join(f.filename);
+                    download_verified_file(
+                        &client,
+                        &urls,
+                        &dest,
+                        f.sha256,
+                        f.size_bytes,
+                        task_id,
+                        base_done,
+                        spec.total_size_bytes,
+                        spec.name,
+                    )
+                    .await?;
+                    base_done = base_done.saturating_add(f.size_bytes);
+                    staged_files.push((f, dest));
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = dl_res {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
+            let dd_commit = data_dir.to_path_buf();
+            let committed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                let _model_lock = local_ai::acquire_blocking_dir_lock(
+                    &voice_root(&dd_commit).join(format!(".voice_model_{}.lock", spec.id)),
+                )?;
+                if !has_voice_model_install_trace(&dd_commit, spec) {
+                    return Ok(false);
+                }
+                // UP01: If a concurrent process already finished repairing this model while we downloaded, skip!
+                if verify_voice_model_integrity(&dd_commit, spec) {
+                    return Ok(false);
+                }
+                let model_dir = voice_model_dir(&dd_commit, spec.id);
+                fs::create_dir_all(&model_dir)
+                    .map_err(|e| format!("创建模型目录失败: {e}"))?;
+                for (f, staged) in &staged_files {
+                    if !staged.is_file() {
+                        return Err(format!("暂存模型文件缺失: {}", staged.display()));
+                    }
+                    if f.is_tar_bz2 {
+                        extract_tar_bz2_to_dir(staged, &model_dir, Some(task_id), Some(f.sha256))?;
+                    } else {
+                        let target = model_dir.join(f.filename);
+                        let tmp_target = model_dir.join(format!(
+                            ".{}.new.{}",
+                            f.filename,
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        // Stage onto target filesystem BEFORE touching `target` (never delete or move `target` away first!)
+                        let copied_cross_fs = if fs::rename(staged, &tmp_target).is_err() {
+                            let copy_res = (|| -> std::io::Result<()> {
+                                let mut src = fs::File::open(staged)?;
+                                let mut dst = fs::File::create(&tmp_target)?;
+                                std::io::copy(&mut src, &mut dst)?;
+                                dst.sync_all()?;
+                                Ok(())
+                            })();
+                            if let Err(e) = copy_res {
+                                let _ = fs::remove_file(&tmp_target);
+                                return Err(format!("跨分区暂存并同步语音模型文件失败: {e}"));
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if copied_cross_fs {
+                            let size_ok = fs::metadata(&tmp_target)
+                                .map(|m| f.size_bytes == 0 || m.len() == f.size_bytes)
+                                .unwrap_or(false);
+                            let hash_ok = verify_file_sha256(&tmp_target, f.sha256)
+                                .unwrap_or(false);
+                            if !size_ok || !hash_ok {
+                                let _ = fs::remove_file(&tmp_target);
+                                return Err(format!(
+                                    "跨分区复制后语音模型校验失败: {}",
+                                    f.filename
+                                ));
+                            }
+                            let _ = fs::remove_file(staged);
+                        }
+                        if let Err(e) = crate::settings::replace_file_atomic(&tmp_target, &target) {
+                            let _ = fs::remove_file(&tmp_target);
+                            return Err(format!("原子替换语音模型文件失败: {e}"));
+                        }
+                    }
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(|e| format!("提交语音模型修复异常: {e}"))?;
+            let _ = fs::remove_dir_all(&stage_dir);
+            if !committed? {
+                return Ok(false);
+            }
+            unload_cached_sherpa_recognizer(spec.id);
+        }
+        Ok(true)
     }
-    Ok(freed)
+    .await;
+
+    // VOICE02: Always close the cancel window before returning so cancel_voice_task never hangs
+    // waiting on a finished repair task_id!
+    let cancel_accepted = close_voice_task_cancel_window(task_id);
+    if cancel_accepted || is_task_cancelled(task_id) {
+        finish_voice_task_progress(task_id, "cancelled", "已取消更新");
+        return Err("已取消更新".to_string());
+    }
+
+    match res {
+        Ok(true) => {
+            finish_voice_task_progress(task_id, "done", &format!("「{}」文件已校验并更新完成", spec.name));
+            Ok(true)
+        }
+        Ok(false) => {
+            finish_voice_task_progress(task_id, "done", &format!("「{}」已移除，已跳过修复", spec.name));
+            Ok(false)
+        }
+        Err(e) => {
+            finish_voice_task_progress(task_id, "error", &e);
+            Err(e)
+        }
+    }
 }
 
 pub fn inspect_voice_status(data_dir: &Path, settings: &VoiceSettings) -> VoiceStatus {
@@ -1801,22 +2618,40 @@ pub fn inspect_voice_status(data_dir: &Path, settings: &VoiceSettings) -> VoiceS
     let (relay_running, relay_port, relay_urls) = active_lan_relay_info_for(data_dir, settings);
 
     let cache_dir = voice_root(data_dir).join("downloads");
-    let mut total_disk = sherpa_bytes.saturating_add(llama_rt_bytes);
+    let mut total_disk = llama_rt_bytes;
     let mut models = Vec::with_capacity(VOICE_MODEL_CATALOG.len());
     for spec in VOICE_MODEL_CATALOG {
-        let installed = is_voice_model_installed(data_dir, spec);
-        let mut disk = dir_size_bytes(&voice_model_dir(data_dir, spec.id));
+        let builtin = spec.track == VoiceTrack::Base;
+        let resolved_dir = resolve_voice_model_dir(data_dir, spec);
+        // VOICE01 + VOICE03: Track A built-in models verify cryptographic manifest (cached by dir metadata
+        // fingerprint so repeated polls take <0.1ms instead of re-hashing ~776 MB!) without double-resolving!
+        let installed = if builtin {
+            let expected_arch_sha = spec.files.first().map(|f| f.sha256);
+            (is_voice_model_dir_valid(&resolved_dir, spec)
+                && verify_voice_model_manifest(&resolved_dir, expected_arch_sha))
+                || find_verified_bundled_model_archive_cached(data_dir, spec).is_some()
+        } else {
+            is_voice_model_dir_valid(&resolved_dir, spec)
+        };
+        let mut user_disk = dir_size_bytes(&voice_model_dir(data_dir, spec.id));
         for f in spec.files {
             for cand in [
                 cache_dir.join(f.filename),
                 cache_dir.join(f.filename).with_extension("part"),
             ] {
                 if let Ok(md) = fs::metadata(&cand) {
-                    disk = disk.saturating_add(md.len());
+                    user_disk = user_disk.saturating_add(md.len());
                 }
             }
         }
-        total_disk = total_disk.saturating_add(disk);
+        if !builtin {
+            total_disk = total_disk.saturating_add(user_disk);
+        }
+        let disk = if installed {
+            dir_size_bytes(&resolved_dir).max(user_disk)
+        } else {
+            user_disk
+        };
         let active = match spec.track {
             VoiceTrack::Base => settings.base_enabled && installed,
             VoiceTrack::Ai => {
@@ -1831,6 +2666,7 @@ pub fn inspect_voice_status(data_dir: &Path, settings: &VoiceSettings) -> VoiceS
             lang_scope: spec.lang_scope.to_string(),
             engine: format!("{:?}", spec.engine),
             desktop_only: spec.desktop_only,
+            builtin,
             name: spec.name.to_string(),
             badge: spec.badge.to_string(),
             summary: spec.summary.to_string(),
@@ -1848,6 +2684,7 @@ pub fn inspect_voice_status(data_dir: &Path, settings: &VoiceSettings) -> VoiceS
     VoiceStatus {
         voice_dir: voice_root(data_dir).to_string_lossy().into_owned(),
         sherpa_runtime_installed: sherpa_installed,
+        sherpa_runtime_builtin: true,
         sherpa_runtime_version: SHERPA_ONNX_VERSION.to_string(),
         sherpa_runtime_bytes: sherpa_bytes,
         llama_runtime_installed: llama_installed,
@@ -2423,10 +3260,7 @@ fn transcribe_with_sherpa(
     samples_16k: &[f32],
     hotwords_csv: &str,
 ) -> Result<(String, String), String> {
-    let model_dir = voice_model_dir(data_dir, spec.id);
-    if !is_voice_model_installed(data_dir, spec) {
-        return Err(format!("语音模型「{}」尚未下载，请先在设置中一键安装", spec.name));
-    }
+    let model_dir = ensure_voice_model_ready_dir(data_dir, spec)?;
     let mut pool = sherpa_pool()
         .lock()
         .map_err(|_| "语音引擎锁异常".to_string())?;
@@ -6013,12 +6847,17 @@ mod tests {
         assert!(relay_res.ok && relay_res.text.to_ascii_lowercase().contains("hello"), "LAN relay text mismatch: {relay_res:?}");
         stop_voice_lan_relay();
 
-        // Full cleanup verification
-        for mid in ["base_en", "base_ja", "base_zh", "ai_sensevoice"] {
-            delete_voice_model(&tmp_root, mid).expect("delete model");
+        // Full cleanup verification: built-in Track A base models & runtime refuse uninstall; optional AI deletes cleanly!
+        for mid in ["base_en", "base_ja", "base_zh"] {
+            assert!(delete_voice_model(&tmp_root, mid).is_err(), "{mid} must refuse uninstall");
         }
+        assert!(uninstall_sherpa_runtime(&tmp_root).is_err(), "sherpa runtime must refuse uninstall");
+        delete_voice_model(&tmp_root, "ai_sensevoice").expect("delete optional ai model");
         let st = inspect_voice_status(&tmp_root, &cfg);
-        assert!(st.models.iter().all(|m| !m.installed), "all models must be cleanly deleted");
+        assert!(
+            st.models.iter().filter(|m| m.track == "ai").all(|m| !m.installed),
+            "optional ai models must be cleanly deleted"
+        );
         let _ = fs::remove_dir_all(&tmp_root);
     }
 
@@ -6085,5 +6924,66 @@ mod tests {
         assert!(r_en.ok && r_en.text.to_ascii_lowercase().contains("hello"), "EN failed: {r_en:?}");
         assert!(r_ja.ok && r_ja.text.contains("渋谷"), "JA failed: {r_ja:?}");
         assert!(r_mix.ok && r_mix.text.to_ascii_lowercase().contains("pull request") && r_mix.text.contains("ラーメン"), "MIX trilingual failed: {r_mix:?}");
+    }
+
+    #[test]
+    fn builtin_base_voice_models_resolve_and_refuse_uninstall() {
+        let root = std::env::temp_dir().join(format!("xy_voice_builtin_{}", uuid::Uuid::new_v4().simple()));
+        let data_dir = root.join("data");
+        let builtin_dir = data_dir.join("voice_builtin");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Populate valid manifest-verified Moonshine v2 layout inside `<data_dir>/voice_builtin/models/{base_zh,base_en,base_ja}`
+        for mid in ["base_zh", "base_en", "base_ja"] {
+            let spec = find_voice_model(mid).expect(mid);
+            let mdir = builtin_dir.join("models").join(mid);
+            fs::create_dir_all(&mdir).unwrap();
+            fs::write(mdir.join("encoder_model.ort"), b"stub").unwrap();
+            fs::write(mdir.join("decoder_model_merged.ort"), b"stub").unwrap();
+            fs::write(mdir.join("tokens.txt"), b"0 <blank>\n").unwrap();
+            write_voice_model_manifest(&mdir, Some(spec.files[0].sha256)).unwrap();
+        }
+
+        // Also seed an optional Track B model + stale download artifact under writable `voice_asr/`
+        let sv_dir = voice_model_dir(&data_dir, "ai_sensevoice");
+        fs::create_dir_all(&sv_dir).unwrap();
+        fs::write(sv_dir.join("model.int8.onnx"), b"stub").unwrap();
+        fs::write(sv_dir.join("tokens.txt"), b"0 <blank>\n").unwrap();
+        let dl_dir = voice_root(&data_dir).join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let sv_spec = find_voice_model("ai_sensevoice").unwrap();
+        let stale_part = dl_dir.join(format!("{}.part", sv_spec.files[0].filename));
+        fs::write(&stale_part, b"partial-bytes").unwrap();
+
+        let cfg = VoiceSettings::default();
+        assert!(cfg.base_enabled, "Track A built-in dictation must default to enabled");
+        let st = inspect_voice_status(&data_dir, &cfg);
+        assert!(st.sherpa_runtime_builtin);
+        for mid in ["base_zh", "base_en", "base_ja"] {
+            let mv = st.models.iter().find(|m| m.id == mid).expect(mid);
+            assert!(mv.builtin, "{mid} must be marked builtin");
+            assert!(mv.installed, "{mid} must resolve from bundled voice_builtin");
+            assert!(mv.active, "{mid} must be active by default");
+            assert!(delete_voice_model(&data_dir, mid).is_err(), "{mid} must refuse uninstall");
+        }
+        assert!(uninstall_sherpa_runtime(&data_dir).is_err(), "built-in sherpa runtime must refuse uninstall");
+
+        // VOICE01: Tampering a bundled Track A file MUST invalidate resolve/installed immediately!
+        fs::write(builtin_dir.join("models").join("base_zh").join("encoder_model.ort"), b"").unwrap();
+        let base_zh_spec = find_voice_model("base_zh").unwrap();
+        assert!(!is_voice_model_installed(&data_dir, base_zh_spec), "tampered base_zh must NOT report installed");
+        assert!(ensure_voice_model_ready_dir(&data_dir, base_zh_spec).is_err(), "tampered base_zh must fail ready check");
+
+        // AND06: Legacy mobile AI cleanup removes Track B dirs AND partial download caches cleanly
+        let (freed, errs) = cleanup_legacy_mobile_ai_models(&data_dir);
+        assert!(errs.is_empty(), "legacy cleanup errors: {errs:?}");
+        assert!(freed > 0, "legacy cleanup must report verified freed bytes");
+        assert!(!sv_dir.exists() && !stale_part.exists(), "legacy Track B dir & .part must be deleted");
+
+        let st2 = inspect_voice_status(&data_dir, &cfg);
+        let sv = st2.models.iter().find(|m| m.id == "ai_sensevoice").unwrap();
+        assert!(!sv.builtin && !sv.installed);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

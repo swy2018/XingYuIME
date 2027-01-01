@@ -318,14 +318,33 @@ void XingYuCandidateUIElement::UpdateSnapshot(const UiLessSnapshot& snap, uint32
 STDMETHODIMP XingYuCandidateUIElement::QueryInterface(REFIID riid, void** ppvObj) {
     if (!ppvObj) return E_INVALIDARG;
     *ppvObj = nullptr;
-    if (IsEqualIID(riid, IID_IUnknown) ||
-        IsEqualIID(riid, IID_ITfUIElement) ||
-        IsEqualIID(riid, IID_ITfCandidateListUIElement) ||
-        IsEqualIID(riid, IID_ITfCandidateListUIElementBehavior)) {
+    if (IsEqualIID(riid, IID_IUnknown)) {
+        qi_mask_ |= 0x01u;
         *ppvObj = static_cast<ITfCandidateListUIElementBehavior*>(this);
         AddRef();
         return S_OK;
     }
+    if (IsEqualIID(riid, IID_ITfUIElement)) {
+        qi_mask_ |= 0x02u;
+        *ppvObj = static_cast<ITfCandidateListUIElementBehavior*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (IsEqualIID(riid, IID_ITfCandidateListUIElement)) {
+        qi_mask_ |= 0x04u;
+        *ppvObj = static_cast<ITfCandidateListUIElementBehavior*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (IsEqualIID(riid, IID_ITfCandidateListUIElementBehavior)) {
+        qi_mask_ |= 0x08u;
+        *ppvObj = static_cast<ITfCandidateListUIElementBehavior*>(this);
+        AddRef();
+        return S_OK;
+    }
+    qi_mask_ |= 0x10u;
+    has_unknown_qi_ = true;
+    last_unknown_qi_ = riid;
     return E_NOINTERFACE;
 }
 
@@ -369,6 +388,7 @@ STDMETHODIMP XingYuCandidateUIElement::IsShown(BOOL* pbShow) {
 
 STDMETHODIMP XingYuCandidateUIElement::GetUpdatedFlags(DWORD* pdwFlags) {
     if (!pdwFlags) return E_INVALIDARG;
+    ++get_flags_calls_;
     *pdwFlags = TF_CLUIE_DOCUMENTMGR | TF_CLUIE_COUNT | TF_CLUIE_SELECTION |
                 TF_CLUIE_STRING | TF_CLUIE_PAGEINDEX | TF_CLUIE_CURRENTPAGE;
     return S_OK;
@@ -376,6 +396,7 @@ STDMETHODIMP XingYuCandidateUIElement::GetUpdatedFlags(DWORD* pdwFlags) {
 
 STDMETHODIMP XingYuCandidateUIElement::GetDocumentMgr(ITfDocumentMgr** ppdim) {
     if (!ppdim) return E_INVALIDARG;
+    ++get_doc_mgr_calls_;
     *ppdim = doc_mgr_;
     if (doc_mgr_) doc_mgr_->AddRef();
     return doc_mgr_ ? S_OK : E_FAIL;
@@ -383,12 +404,14 @@ STDMETHODIMP XingYuCandidateUIElement::GetDocumentMgr(ITfDocumentMgr** ppdim) {
 
 STDMETHODIMP XingYuCandidateUIElement::GetCount(UINT* puCount) {
     if (!puCount) return E_INVALIDARG;
+    ++get_count_calls_;
     *puCount = static_cast<UINT>(snap_.candidates.size());
     return S_OK;
 }
 
 STDMETHODIMP XingYuCandidateUIElement::GetSelection(UINT* puIndex) {
     if (!puIndex) return E_INVALIDARG;
+    ++get_sel_calls_;
     if (snap_.candidates.empty()) {
         *puIndex = 0;
         return S_OK;
@@ -403,15 +426,25 @@ STDMETHODIMP XingYuCandidateUIElement::GetString(UINT uIndex, BSTR* pstr) {
     *pstr = nullptr;
     if (uIndex >= snap_.candidates.size()) return E_INVALIDARG;
     *pstr = SysAllocString(snap_.candidates[uIndex].c_str());
-    return *pstr ? S_OK : E_OUTOFMEMORY;
+    if (!*pstr) return E_OUTOFMEMORY;
+    uint32_t calls = ++get_string_calls_;
+    if (calls == 1) {
+        auto cb = on_host_read_candidates;
+        if (cb) {
+            AddRef();
+            cb();
+            Release();
+        }
+    }
+    return S_OK;
 }
 
 STDMETHODIMP XingYuCandidateUIElement::GetPageIndex(UINT* pIndex, UINT uSize, UINT* puPageCnt) {
     if (!puPageCnt) return E_INVALIDARG;
-    *puPageCnt = snap_.candidates.empty() ? 0 : 1;
-    if (!pIndex) return S_OK;
-    if (*puPageCnt == 0) return S_OK;
-    if (uSize < 1) return E_INVALIDARG;
+    ++get_page_index_calls_;
+    const UINT page_cnt = snap_.candidates.empty() ? 0u : 1u;
+    *puPageCnt = page_cnt;
+    if (!pIndex || page_cnt == 0 || uSize == 0) return S_OK;
     pIndex[0] = 0;
     return S_OK;
 }

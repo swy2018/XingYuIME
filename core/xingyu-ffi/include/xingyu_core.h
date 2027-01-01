@@ -38,6 +38,7 @@ char* xingyu_stage_custom_dict_file(XingYuHandle* handle, const char* display_na
 char* xingyu_remove_extra_dict(XingYuHandle* handle, const char* dict_id);
 uint64_t xingyu_get_state_revision(XingYuHandle* handle);
 char* xingyu_focus_app(XingYuHandle* handle, const char* process_name_utf8);
+char* xingyu_set_host_draw_mode(XingYuHandle* handle, int host_draw);
 char* xingyu_shift_tap(XingYuHandle* handle);
 char* xingyu_ctrl_tap(XingYuHandle* handle);
 char* xingyu_toggle_mode(XingYuHandle* handle, unsigned int mode_cmd);
@@ -160,6 +161,16 @@ char* xingyu_voice_finalize_transcript_json(
     int is_traditional);
 char* xingyu_voice_start_lan_relay_json(XingYuHandle* handle);
 char* xingyu_voice_stop_lan_relay_json(XingYuHandle* handle);
+char* xingyu_auto_update_status_json(XingYuHandle* handle);
+int xingyu_record_app_update_checked(XingYuHandle* handle);
+char* xingyu_update_installed_extra_dicts_json(
+    XingYuHandle* handle,
+    const char* only_ids_csv);
+char* xingyu_cleanup_legacy_mobile_ai_models_json(XingYuHandle* handle);
+char* xingyu_update_installed_models_json(XingYuHandle* handle);
+char* xingyu_check_windows_update_if_due_json(
+    XingYuHandle* handle,
+    const char* current_version);
 char* xingyu_sync_now(XingYuHandle* handle);
 char* xingyu_get_session_json(XingYuHandle* handle);
 char* xingyu_auth_register(

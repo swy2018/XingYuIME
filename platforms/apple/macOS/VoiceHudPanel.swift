@@ -307,7 +307,7 @@ final class VoiceDictationCoordinator {
             let mv = (v["mandarin_variant"] as? String) ?? "auto"
             let mid = ((v["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf").trimmingCharacters(in: .whitespacesAndNewlines)
             return VoiceHotkeyConfig(
-                baseEnabled: (v["base_enabled"] as? Bool) ?? false,
+                baseEnabled: (v["base_enabled"] as? Bool) ?? true,
                 aiMixedEnabled: (v["ai_mixed_enabled"] as? Bool) ?? false,
                 baseHotkey: (v["base_hotkey"] as? String) ?? "Ctrl+Alt+S",
                 aiHotkey: (v["ai_hotkey"] as? String) ?? "Ctrl+Alt+V",
@@ -317,7 +317,7 @@ final class VoiceDictationCoordinator {
             )
         }
         return VoiceHotkeyConfig(
-            baseEnabled: false,
+            baseEnabled: true,
             aiMixedEnabled: false,
             baseHotkey: "Ctrl+Alt+S",
             aiHotkey: "Ctrl+Alt+V",
@@ -549,8 +549,8 @@ final class VoiceDictationCoordinator {
             if !self.isListening {
                 // B18: Enforce track enable toggle consistently for both hotkey & menu invocation!
                 guard self.isTrackEnabled(track) else {
-                    let lbl = (track == "ai") ? "AI 多语/方言听写" : "基础单语听写"
-                    self.showTransientError("请先在「星语设置 → 语音听写」中开启\(lbl)")
+                    let lbl = (track == "ai") ? "AI 语音听写" : "基础离线听写"
+                    self.showTransientError("请先在「偏好设置 → 语音听写」中开启\(lbl)")
                     return
                 }
                 guard let c = client, let ctrl = controller,
@@ -671,10 +671,10 @@ final class VoiceDictationCoordinator {
             isError: false,
             bothTracksEnabled: currentHotkeyConfig.baseEnabled && currentHotkeyConfig.aiMixedEnabled && !(boundTriggerMode == "hold" && startedViaKeyCode != nil),
             track: track,
-            trackBadge: (track == "ai") ? "AI·三语混输" : "基础·单语",
+            trackBadge: (track == "ai") ? "AI 语音" : "基础离线",
             variantBadge: currentVariantBadge(),
             statusText: "正在打开麦克风…",
-            subtitleText: "正在准备语音引擎…",
+            subtitleText: "正在准备语音识别…",
             hotkeyHint: "Esc 取消",
             bars: Array(repeating: 0.16, count: 12),
             durationSec: 0
@@ -767,15 +767,12 @@ final class VoiceDictationCoordinator {
                 self.isListening = true
                 let listenSub: String = {
                     if isRem {
-                        return "正在聆听… 完成后将发送至自定义语音 API"
+                        return "正在聆听… 完成后将发送至远程语音接口"
                     }
                     if track == "ai" {
-                        if self.boundAiModelId == "ai_sensevoice" {
-                            return "正在聆听… SenseVoice 中英日韩粤混输（本地离线）"
-                        }
-                        return "正在聆听… 中英日混输 + 22 方言自适应"
+                        return "正在聆听… 本地 AI 多语与方言识别"
                     }
-                    return "正在聆听… 本地单语极速听写"
+                    return "正在聆听… 本地离线识别"
                 }()
                 self.inlineState = VoiceInlinePresentation(
                     listening: true,
@@ -783,7 +780,7 @@ final class VoiceDictationCoordinator {
                     isError: false,
                     bothTracksEnabled: self.currentHotkeyConfig.baseEnabled && self.currentHotkeyConfig.aiMixedEnabled && !(self.boundTriggerMode == "hold" && self.startedViaKeyCode != nil),
                     track: track,
-                    trackBadge: (track == "ai") ? "AI·三语混输" : "基础·单语",
+                    trackBadge: (track == "ai") ? "AI 语音" : "基础离线",
                     variantBadge: self.currentVariantBadge(),
                     statusText: listenSub,
                     subtitleText: listenSub,
@@ -860,8 +857,8 @@ final class VoiceDictationCoordinator {
         inlineState.isError = false
         inlineState.bothTracksEnabled = false
         // N19 + V05: Reflect actual transcription target (remote Custom API vs local offline)!
-        inlineState.statusText = isRem ? "正在上传至自定义语音 API 转写…" : "正在本地离线识别转写…"
-        inlineState.subtitleText = isRem ? "正在请求外部自定义语音 API（非离线）" : "100% 本地离线推理 · 零音频上传"
+        inlineState.statusText = isRem ? "正在通过远程接口识别…" : "正在本地识别…"
+        inlineState.subtitleText = isRem ? "通过远程语音接口处理" : "本地离线识别"
         inlineState.hotkeyHint = "Esc 中止"
         presentInlineAtBoundCaret()
 

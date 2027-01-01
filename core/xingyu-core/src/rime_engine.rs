@@ -147,6 +147,9 @@ pub struct CompositionSnapshot {
     pub is_raw_passthrough: bool,
     #[serde(default)]
     pub digit_appends: bool,
+    /// TSF02: Live indicator of whether librime is currently active for this snapshot.
+    #[serde(default)]
+    pub rime_active: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1255,6 +1258,7 @@ impl RimeEngine {
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
                     digit_appends: false,
+                    rime_active: true,
                 },
                 Vec::new(),
                 "123456789".into(),
@@ -1336,6 +1340,7 @@ impl RimeEngine {
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
                     digit_appends: false,
+                    rime_active: true,
                 },
                 sources,
                 "123456789".to_string(),
@@ -1413,6 +1418,7 @@ impl RimeEngine {
             prefs,
             ai_candidates,
             custom_phrases,
+            self.get_option("emoji"),
         );
 
         let max_items = (page_size as usize).max(1);
@@ -1540,6 +1546,7 @@ impl RimeEngine {
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: true,
                     digit_appends: true,
+                    rime_active: true,
                 },
                 page_srcs,
                 select_keys,
@@ -1578,6 +1585,7 @@ impl RimeEngine {
                 next_word_predictions: Vec::new(),
                 is_raw_passthrough,
                 digit_appends: is_raw_passthrough,
+                rime_active: true,
             },
             displayed_sources,
             select_keys,
@@ -1594,6 +1602,7 @@ impl RimeEngine {
         prefs: &CandidatePrefStore,
         ai_candidates: &[CandidateItem],
         custom_phrases: &[(usize, CandidateItem)],
+        emoji_enabled: bool,
     ) -> (Vec<CandidateItem>, Vec<CandidateSource>) {
         let mut combined_items: Vec<CandidateItem> = Vec::with_capacity(raw_cands.len() + custom_phrases.len());
         let mut combined_sources: Vec<CandidateSource> = Vec::with_capacity(raw_cands.len() + custom_phrases.len());
@@ -1643,6 +1652,18 @@ impl RimeEngine {
                 final_cands.push(item);
                 final_sources.push(src);
             }
+        }
+        if !emoji_enabled {
+            let mut keep_cands = Vec::with_capacity(final_cands.len());
+            let mut keep_sources = Vec::with_capacity(final_sources.len());
+            for (c, s) in final_cands.into_iter().zip(final_sources.into_iter()) {
+                if !crate::contains_emoji(&c.text) {
+                    keep_cands.push(c);
+                    keep_sources.push(s);
+                }
+            }
+            final_cands = keep_cands;
+            final_sources = keep_sources;
         }
         (final_cands, final_sources)
     }
@@ -1703,6 +1724,7 @@ impl RimeEngine {
             prefs,
             ai_candidates,
             custom_phrases,
+            self.get_option("emoji"),
         );
         let overflow_pages = if page_no == 0 {
             final_cands.len().div_ceil(page_size).saturating_sub(1)

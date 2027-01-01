@@ -74,8 +74,11 @@ jobs:
           cmake --build platforms/windows/build --config Release
           cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32
           cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/stage_voice_builtin.ps1 -Platform windows
+          if ($LASTEXITCODE -ne 0) { throw "stage_voice_builtin.ps1 failed with exit code $LASTEXITCODE" }
           pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version $ver
-          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md")) {
+          if ($LASTEXITCODE -ne 0) { throw "build_installer.ps1 failed with exit code $LASTEXITCODE" }
+          foreach ($f in @("xingyu_ffi.dll","XingYuServer.exe","XingYuTSF.dll","XingYuTSFCore.dll","x86\XingYuTSF.dll","x86\XingYuTSFCore.dll","xingyu-studio.exe","xingyu.ico","LICENSE","THIRD_PARTY_NOTICES.md","PRIVACY.md","voice_builtin\models\base_zh\.xingyu_manifest.sha256","voice_builtin\models\base_en\.xingyu_manifest.sha256","voice_builtin\models\base_ja\.xingyu_manifest.sha256")) {
             if (-not (Test-Path "dist-win\$f")) { throw "Missing required Windows release file: $f" }
           }
           New-Item -ItemType Directory -Force -Path release-win-out | Out-Null
@@ -177,6 +180,7 @@ jobs:
             fi
           done
           echo "Verified ${#KT_FNS[@]}/${#KT_FNS[@]} exact JNI FUNC exports in libxingyu_ffi.so"
+          bash scripts/stage_voice_builtin.sh android platforms/android/app/src/main/assets/voice_builtin
           (cd platforms/android && gradle assembleRelease --no-daemon -PxingyuVersionName="${VER}" -PxingyuVersionCode="${VER_CODE}")
           RAW_APK="platforms/android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ZIP_LIST="$(unzip -l "${RAW_APK}")"
@@ -302,11 +306,29 @@ jobs:
             build
           PROD_DIR="platforms/apple/build/macos/Build/Products/Release"
           APP="${PROD_DIR}/XingYuIME.app"
+          if [[ "${GITHUB_REF_NAME:-}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            TAG_VER="${BASH_REMATCH[1]}"
+            PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
+            if [[ "${PLIST_VER}" != "${TAG_VER}" ]]; then
+              echo "ERROR: XingYuIME.app CFBundleShortVersionString '${PLIST_VER}' != tag version '${TAG_VER}'" >&2
+              exit 1
+            fi
+          fi
           lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch arm64
           lipo "${APP}/Contents/MacOS/XingYuIME" -verify_arch x86_64
           test -f "${APP}/Contents/Resources/LICENSE"
           test -f "${APP}/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -f "${APP}/Contents/Resources/PRIVACY.md"
+          bash scripts/stage_voice_builtin.sh macos "${APP}/Contents/Resources/voice_builtin" "${RUNNER_TEMP}/xy_voice_cache" "${APP}/Contents/Frameworks"
+          test -f "${APP}/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
+          test -f "${APP}/Contents/Frameworks/libonnxruntime.dylib"
+          test -f "${APP}/Contents/Resources/voice_builtin/models/archives/sherpa-onnx-moonshine-base-zh-quantized-2026-02-27.tar.bz2"
+          test -f "${APP}/Contents/Resources/voice_builtin/models/archives/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27.tar.bz2"
+          test -f "${APP}/Contents/Resources/voice_builtin/models/archives/sherpa-onnx-moonshine-tiny-ja-quantized-2026-02-27.tar.bz2"
+          if [[ -d "${APP}/Contents/Resources/voice_builtin/runtime" ]]; then
+            echo "ERROR: macOS Resources must NOT contain unsigned runtime archives!" >&2
+            exit 1
+          fi
           mkdir -p macos-staging
           (cd "${PROD_DIR}" && ditto -c -k --keepParent XingYuIME.app "${GITHUB_WORKSPACE}/macos-staging/XingYuIME-unsigned.zip")
           cp platforms/apple/macOS/XingYuIME.entitlements macos-staging/
@@ -351,6 +373,11 @@ jobs:
           mkdir -p "${WORK_DIR}"
           ditto -x -k macos-staging/XingYuIME-unsigned.zip "${WORK_DIR}"
           APP="${WORK_DIR}/XingYuIME.app"
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
+          if [[ "${PLIST_VER}" != "${VER}" ]]; then
+            echo "ERROR: XingYuIME.app CFBundleShortVersionString '${PLIST_VER}' != release tag version '${VER}'" >&2
+            exit 1
+          fi
           cp macos-staging/LICENSE macos-staging/THIRD_PARTY_NOTICES.md macos-staging/PRIVACY.md "${WORK_DIR}/"
 
           HAS_API_KEY=0
@@ -375,7 +402,14 @@ jobs:
             security import "${P12_PATH}" -P "${CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
             security list-keychain -d user -s "${KEYCHAIN_PATH}"
-            codesign --force --deep --options runtime --timestamp \
+            # B02 + R3-11: Inside-out Developer ID sign every regular dylib in Contents/Frameworks BEFORE signing the .app bundle!
+            # NEVER pass --deep on the outer .app sign, which would overwrite dylib signatures with app entitlements!
+            for dylib in "${APP}"/Contents/Frameworks/*.dylib; do
+              if [[ -f "${dylib}" && ! -L "${dylib}" ]]; then
+                codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${dylib}"
+              fi
+            done
+            codesign --force --options runtime --timestamp \
               --entitlements macos-staging/XingYuIME.entitlements \
               --sign "${SIGN_ID}" "${APP}"
             codesign --verify --deep --strict --verbose=2 "${APP}"

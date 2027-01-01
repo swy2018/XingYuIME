@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Download, FileUp, Pin, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { Download, FileUp, Pin, Plus, RefreshCw, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { SwitchRow } from "../components/SwitchRow";
 import type {
+  AdvancedSettings,
+  AssetUpdateProgress,
+  AssetUpdateReport,
+  AutoUpdateStatusView,
   CustomPhraseEntry,
   DictSettings,
   ExtraDictStatus,
@@ -16,7 +20,12 @@ interface DictPageProps {
   settings: XingYuSettings;
   prefs: PrefRecord[];
   syncSaveVersion: number;
+  autoUpdateStatus: AutoUpdateStatusView | null;
+  dictUpdateProgress: AssetUpdateProgress | null;
+  updatingDicts: boolean;
+  extraDictsSyncSnapshot: { seq: number; dicts: ExtraDictStatus[] } | null;
   onPatchDict: (patch: Partial<DictSettings>) => void;
+  onPatchAdvanced: (patch: Partial<AdvancedSettings>) => void;
   onPatchSync: (patch: Partial<SyncSettings>) => void;
   onE2eeSyncNow: () => Promise<void>;
   onTestE2eeWebdav: () => Promise<string>;
@@ -24,6 +33,14 @@ interface DictPageProps {
   onInstallExtraDict: (id: string, name: string, approxSize: string) => Promise<ExtraDictStatus[] | null>;
   onImportCustomDict: () => Promise<ExtraDictStatus[] | null>;
   onRemoveExtraDict: (id: string, name: string) => Promise<ExtraDictStatus[] | null>;
+  onUpdateExtraDicts: (
+    dictIds?: string[]
+  ) => Promise<{
+    report: AssetUpdateReport;
+    dicts: ExtraDictStatus[];
+    reload_failed?: boolean;
+    reload_error?: string;
+  } | null>;
   onPinWord: (schemaId: string, code: string, word: string) => Promise<void>;
   onDeleteWord: (schemaId: string, code: string, word: string) => Promise<void>;
   onClearPref: (schemaId: string, code: string, word: string) => Promise<void>;
@@ -32,11 +49,41 @@ interface DictPageProps {
   onImportBackup: (replaceSettings: boolean) => Promise<void>;
 }
 
+interface DictBatchOp {
+  kind: "install" | "remove";
+  current: number;
+  total: number;
+  currentName: string;
+}
+
+function isCustomDictEntry(d: ExtraDictStatus): boolean {
+  return Boolean(d.is_custom || d.source === "custom");
+}
+
+function fmtDictCheckTime(ms?: number): string {
+  if (!ms || ms <= 0) return "尚未检查";
+  try {
+    return new Date(ms).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "已检查";
+  }
+}
+
 export const DictPage: React.FC<DictPageProps> = ({
   settings,
   prefs,
   syncSaveVersion,
+  autoUpdateStatus,
+  dictUpdateProgress,
+  updatingDicts,
+  extraDictsSyncSnapshot,
   onPatchDict,
+  onPatchAdvanced,
   onPatchSync,
   onE2eeSyncNow,
   onTestE2eeWebdav,
@@ -44,6 +91,7 @@ export const DictPage: React.FC<DictPageProps> = ({
   onInstallExtraDict,
   onImportCustomDict,
   onRemoveExtraDict,
+  onUpdateExtraDicts,
   onPinWord,
   onDeleteWord,
   onClearPref,
@@ -64,6 +112,11 @@ export const DictPage: React.FC<DictPageProps> = ({
   const [busy, setBusy] = useState(false);
   const [extraDicts, setExtraDicts] = useState<ExtraDictStatus[]>([]);
   const [busyDictId, setBusyDictId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchOp, setBatchOp] = useState<DictBatchOp | null>(null);
+  const [batchNotice, setBatchNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [confirmBatchIds, setConfirmBatchIds] = useState<string[] | null>(null);
+  const [confirmCustomDeleteId, setConfirmCustomDeleteId] = useState<string | null>(null);
   const [evoStats, setEvoStats] = useState<SelfEvolutionStats | null>(null);
   const [forgetWordInput, setForgetWordInput] = useState("");
   const [evoStatus, setEvoStatus] = useState("");
@@ -73,6 +126,23 @@ export const DictPage: React.FC<DictPageProps> = ({
   >("all");
   const listReqSeqRef = useRef<number>(0);
   const relayReqSeqRef = useRef<number>(0);
+  const lastAppliedSyncSeqRef = useRef<number>(extraDictsSyncSnapshot?.seq ?? 0);
+  const mountedRef = useRef<boolean>(true);
+  const confirmTimerRef = useRef<number | null>(null);
+  const confirmBatchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+      }
+      if (confirmBatchTimerRef.current !== null) {
+        window.clearTimeout(confirmBatchTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -122,67 +192,346 @@ export const DictPage: React.FC<DictPageProps> = ({
     };
   }, [dict.enabled_extra_dicts]);
 
+  // Keep DictPage list in sync when background daily auto-update completes in App.tsx (ignore snapshots predating mount)
+  useEffect(() => {
+    if (!extraDictsSyncSnapshot || extraDictsSyncSnapshot.seq <= lastAppliedSyncSeqRef.current) {
+      return;
+    }
+    lastAppliedSyncSeqRef.current = extraDictsSyncSnapshot.seq;
+    listReqSeqRef.current += 1;
+    setExtraDicts(extraDictsSyncSnapshot.dicts);
+  }, [extraDictsSyncSnapshot]);
+
+  // Safely reconcile selectedIds whenever the dict catalog changes (e.g. removed custom dicts)
+  useEffect(() => {
+    const validIds = new Set(extraDicts.map((d) => d.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [extraDicts]);
+
+  const isDictOpBusy = busyDictId !== null || batchOp !== null || updatingDicts;
+
+  const clearConfirmBatch = () => {
+    setConfirmBatchIds(null);
+    if (confirmBatchTimerRef.current !== null) {
+      window.clearTimeout(confirmBatchTimerRef.current);
+      confirmBatchTimerRef.current = null;
+    }
+  };
+
+  const clearConfirmRemove = () => {
+    clearConfirmBatch();
+    setConfirmCustomDeleteId(null);
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+  };
+
+  // ST01: Always clear batch delete confirmation whenever selection changes (including catalog reconciliation).
+  useEffect(() => {
+    clearConfirmBatch();
+  }, [selectedIds]);
+
+  const toggleSelectDict = (id: string) => {
+    clearConfirmRemove();
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const handleInstallExtraDict = async (item: ExtraDictStatus) => {
+    if (isDictOpBusy) return;
     setBusyDictId(item.id);
     try {
       const list = await onInstallExtraDict(item.id, item.name, item.approx_size);
-      if (list) {
+      if (list && mountedRef.current) {
         listReqSeqRef.current += 1;
         setExtraDicts(list);
       }
     } finally {
-      setBusyDictId(null);
+      if (mountedRef.current) setBusyDictId(null);
     }
   };
 
   const handleImportCustomDict = async () => {
+    if (isDictOpBusy) return;
     setBusyDictId("__custom_import__");
     try {
       const list = await onImportCustomDict();
-      if (list) {
+      if (list && mountedRef.current) {
         listReqSeqRef.current += 1;
         setExtraDicts(list);
       }
     } finally {
-      setBusyDictId(null);
+      if (mountedRef.current) setBusyDictId(null);
     }
   };
 
   const visibleExtraDicts = useMemo(() => {
     if (dictSourceFilter === "all") return extraDicts;
     return extraDicts.filter((d) => {
-      if (dictSourceFilter === "custom") return Boolean(d.is_custom || d.source === "custom");
+      if (dictSourceFilter === "custom") return isCustomDictEntry(d);
       return (d.source || "wanxiang") === dictSourceFilter;
     });
   }, [extraDicts, dictSourceFilter]);
 
   const customDictCount = useMemo(
-    () => extraDicts.filter((d) => Boolean(d.is_custom || d.source === "custom")).length,
+    () => extraDicts.filter((d) => isCustomDictEntry(d)).length,
     [extraDicts]
   );
+
+  const selectedUninstalledOfficial = useMemo(
+    () => extraDicts.filter((d) => selectedIds.has(d.id) && !d.installed && !isCustomDictEntry(d)),
+    [extraDicts, selectedIds]
+  );
+
+  const selectedInstalledOfficial = useMemo(
+    () => extraDicts.filter((d) => selectedIds.has(d.id) && d.installed && !isCustomDictEntry(d)),
+    [extraDicts, selectedIds]
+  );
+
+  const selectedInstalledAll = useMemo(
+    () => extraDicts.filter((d) => selectedIds.has(d.id) && d.installed),
+    [extraDicts, selectedIds]
+  );
+
+  const selectedInstalledIdsSorted = useMemo(
+    () => selectedInstalledAll.map((d) => d.id).sort(),
+    [selectedInstalledAll]
+  );
+
+  const isBatchRemoveArmedForCurrent = useMemo(() => {
+    if (!confirmBatchIds || confirmBatchIds.length !== selectedInstalledIdsSorted.length) {
+      return false;
+    }
+    return confirmBatchIds.every((id, idx) => id === selectedInstalledIdsSorted[idx]);
+  }, [confirmBatchIds, selectedInstalledIdsSorted]);
+
+  const handleSelectVisibleAll = () => {
+    clearConfirmRemove();
+    setSelectedIds(new Set(visibleExtraDicts.map((d) => d.id)));
+  };
+
+  const handleSelectVisibleInstalled = () => {
+    clearConfirmRemove();
+    setSelectedIds(new Set(visibleExtraDicts.filter((d) => d.installed).map((d) => d.id)));
+  };
+
+  const handleClearSelection = () => {
+    clearConfirmRemove();
+    setSelectedIds(new Set());
+  };
+
+  const handleUpdateAllInstalledDicts = async () => {
+    if (isDictOpBusy) return;
+    clearConfirmRemove();
+    setBatchNotice(null);
+    const res = await onUpdateExtraDicts();
+    if (!mountedRef.current) return;
+    if (res) {
+      listReqSeqRef.current += 1;
+      setExtraDicts(res.dicts);
+      const baseText =
+        res.report.summary || `已检查 ${res.report.checked} 套词库，更新 ${res.report.updated} 套`;
+      setBatchNotice({
+        text: res.reload_failed
+          ? res.reload_error
+            ? `${baseText}；${res.reload_error}，请点击顶部「重试刷新」或重启输入法`
+            : `${baseText}；但未能通知输入法重载新词库，请点击顶部「重试刷新」或重启输入法`
+          : baseText,
+        isError: res.report.failed > 0 || Boolean(res.reload_failed),
+      });
+    }
+  };
+
+  const handleBatchInstall = async () => {
+    const targets = selectedUninstalledOfficial;
+    if (targets.length === 0 || isDictOpBusy) return;
+    clearConfirmRemove();
+    setBatchNotice(null);
+    let succeeded = 0;
+    let failed = 0;
+    const succeededIds = new Set<string>();
+    for (let i = 0; i < targets.length; i++) {
+      const item = targets[i];
+      if (mountedRef.current) {
+        setBatchOp({
+          kind: "install",
+          current: i + 1,
+          total: targets.length,
+          currentName: item.name,
+        });
+      }
+      const list = await onInstallExtraDict(item.id, item.name, item.approx_size);
+      if (list) {
+        succeeded += 1;
+        succeededIds.add(item.id);
+        if (mountedRef.current) {
+          listReqSeqRef.current += 1;
+          setExtraDicts(list);
+        }
+      } else {
+        failed += 1;
+      }
+    }
+    if (!mountedRef.current) return;
+    setBatchOp(null);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of succeededIds) next.delete(id);
+      return next;
+    });
+    setBatchNotice({
+      text:
+        failed > 0
+          ? `批量下载安装完成：成功 ${succeeded} 套，失败 ${failed} 套（失败项已保留勾选以便重试）`
+          : `批量下载安装完成：已安装并启用 ${succeeded} 套扩展词库`,
+      isError: failed > 0,
+    });
+  };
+
+  const handleBatchUpdate = async () => {
+    const targetIds = selectedInstalledOfficial.map((d) => d.id);
+    if (targetIds.length === 0 || isDictOpBusy) return;
+    clearConfirmRemove();
+    setBatchNotice(null);
+    const res = await onUpdateExtraDicts(targetIds);
+    if (!mountedRef.current) return;
+    if (res) {
+      listReqSeqRef.current += 1;
+      setExtraDicts(res.dicts);
+      if (res.report.failed === 0) {
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of targetIds) next.delete(id);
+          return next;
+        });
+      }
+      const baseText =
+        res.report.summary || `批量检查 ${res.report.checked} 套词库，更新 ${res.report.updated} 套`;
+      setBatchNotice({
+        text: res.reload_failed
+          ? res.reload_error
+            ? `${baseText}；${res.reload_error}，请点击顶部「重试刷新」或重启输入法`
+            : `${baseText}；但未能通知输入法重载新词库，请点击顶部「重试刷新」或重启输入法`
+          : baseText,
+        isError: res.report.failed > 0 || Boolean(res.reload_failed),
+      });
+    }
+  };
+
+  const handleBatchRemove = async () => {
+    const targets = selectedInstalledAll;
+    if (targets.length === 0 || isDictOpBusy) return;
+    const currentTargetIdsSorted = targets.map((d) => d.id).sort();
+    const matchesArmed =
+      confirmBatchIds !== null &&
+      confirmBatchIds.length === currentTargetIdsSorted.length &&
+      confirmBatchIds.every((id, idx) => id === currentTargetIdsSorted[idx]);
+    // ST01: Bind confirmation strictly to the exact sorted target ID set; if targets changed during the
+    // 4.5s window (e.g., another checked dict became installed), re-arm without deleting and reset timer.
+    if (!matchesArmed) {
+      clearConfirmRemove();
+      setConfirmBatchIds(currentTargetIdsSorted);
+      confirmBatchTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setConfirmBatchIds(null);
+        confirmBatchTimerRef.current = null;
+      }, 4500);
+      return;
+    }
+    clearConfirmRemove();
+    setBatchNotice(null);
+    let succeeded = 0;
+    let failed = 0;
+    const removedIds = new Set<string>();
+    for (let i = 0; i < targets.length; i++) {
+      const item = targets[i];
+      if (mountedRef.current) {
+        setBatchOp({
+          kind: "remove",
+          current: i + 1,
+          total: targets.length,
+          currentName: item.name,
+        });
+      }
+      const list = await onRemoveExtraDict(item.id, item.name);
+      if (list) {
+        succeeded += 1;
+        removedIds.add(item.id);
+        if (mountedRef.current) {
+          listReqSeqRef.current += 1;
+          setExtraDicts(list);
+        }
+      } else {
+        failed += 1;
+      }
+    }
+    if (!mountedRef.current) return;
+    setBatchOp(null);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of removedIds) next.delete(id);
+      return next;
+    });
+    setBatchNotice({
+      text:
+        failed > 0
+          ? `批量卸载/删除完成：成功 ${succeeded} 套，失败 ${failed} 套（失败项已保留勾选）`
+          : `批量卸载/删除完成：已移除 ${succeeded} 套扩展词库`,
+      isError: failed > 0,
+    });
+  };
 
   const handleToggleExtraDict = (item: ExtraDictStatus, enable: boolean) => {
     const cur = dict.enabled_extra_dicts ?? [];
     const next = enable
       ? Array.from(new Set([...cur, item.id]))
       : cur.filter((id) => id !== item.id);
-    onPatchDict({ enabled_extra_dicts: next });
+    if (enable && !dict.use_extended_dicts) {
+      onPatchDict({ use_extended_dicts: true, enabled_extra_dicts: next });
+    } else {
+      onPatchDict({ enabled_extra_dicts: next });
+    }
   };
 
   const handleRemoveExtraDict = async (item: ExtraDictStatus) => {
+    if (isDictOpBusy) return;
+    // R2-08 + R3-10: Require explicit two-step confirmation before permanently deleting locally imported custom dicts.
+    if (isCustomDictEntry(item) && confirmCustomDeleteId !== item.id) {
+      clearConfirmRemove();
+      setConfirmCustomDeleteId(item.id);
+      confirmTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setConfirmCustomDeleteId(null);
+        confirmTimerRef.current = null;
+      }, 5000);
+      return;
+    }
+    clearConfirmRemove();
     setBusyDictId(item.id);
     try {
       const list = await onRemoveExtraDict(item.id, item.name);
-      if (list) {
+      if (list && mountedRef.current) {
         listReqSeqRef.current += 1;
         setExtraDicts(list);
       }
     } finally {
-      setBusyDictId(null);
+      if (mountedRef.current) setBusyDictId(null);
     }
   };
 
-  // Custom phrases form (Sogou 自定义短语)
+  // Custom phrases form
   const [phraseAbbr, setPhraseAbbr] = useState("");
   const [phraseRank, setPhraseRank] = useState(1);
   const [phraseText, setPhraseText] = useState("");
@@ -252,9 +601,9 @@ export const DictPage: React.FC<DictPageProps> = ({
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">词库、自定义短语与置顶删词</h1>
+          <h1 className="page-title">词库与同步</h1>
           <p className="page-desc">
-            管理专业扩展词库、自定义短语与本机置顶/删词偏好（默认 100% 离线保存在本机，仅在您主动开启并点击 E2EE 同步时经本地端到端加密同步至自选目录或节点）。
+            管理扩展词库、自定义短语、置顶屏蔽词及本地个人数据；全部数据默认仅保存在本机。
           </p>
         </div>
         <div className="page-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -272,7 +621,7 @@ export const DictPage: React.FC<DictPageProps> = ({
             disabled={busy}
           >
             <Download size={15} />
-            导出个人备份 (.json)
+            导出备份
           </button>
           <button
             type="button"
@@ -286,10 +635,10 @@ export const DictPage: React.FC<DictPageProps> = ({
               }
             }}
             disabled={busy}
-            title="从 PC / Mac / Android / iOS 导出的备份文件恢复设置、短语、置顶删词与词频"
+            title="从其他设备导出的备份文件恢复设置、短语与词频"
           >
             <FileUp size={15} />
-            导入个人备份
+            导入备份
           </button>
           <button
             type="button"
@@ -298,29 +647,29 @@ export const DictPage: React.FC<DictPageProps> = ({
             disabled={busy}
           >
             <Download size={15} />
-            导入旧版 Rime 词频
+            导入外部词频
           </button>
         </div>
       </div>
 
-      {/* 0. 跨端零账号端到端加密自动同步（Folder / WebDAV / LAN） */}
+      {/* 0. 跨设备私有加密同步 */}
       <section className="card">
         <div className="card-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <ShieldCheck size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="card-title">跨端零账号端到端加密同步（E2EE）</h2>
+            <h2 className="card-title">私有加密同步</h2>
           </div>
-          <span className="badge badge-ok">Argon2id + AES-256-GCM</span>
+          <span className="badge badge-ok">端到端加密</span>
         </div>
         <p className="field-hint" style={{ marginBottom: 12 }}>
-          无需注册星语账号，点击「立即 E2EE 双向同步」时在本地以 Argon2id + AES-256-GCM 加密后与您的 OneDrive / iCloud Drive / WebDAV 或局域网节点手动双向合并（默认关闭，绝不后台静默联网，AI 密钥与本机应用列表绝不离开本机）。
+          无需账号，数据在本机加密后按需同步至自选目录、WebDAV 或局域网设备；AI 密钥与本机应用列表不参与同步。
         </p>
 
-        <div className="segmented" role="group" aria-label="E2EE 同步方式" style={{ marginBottom: 12 }}>
+        <div className="segmented" role="group" aria-label="同步方式" style={{ marginBottom: 12 }}>
           {[
             { id: "off", label: "关闭" },
-            { id: "folder", label: "同步文件夹 (OneDrive/iCloud)" },
-            { id: "webdav", label: "WebDAV (坚果云/NAS)" },
+            { id: "folder", label: "同步文件夹" },
+            { id: "webdav", label: "WebDAV" },
             { id: "lan", label: "局域网直连" },
           ].map((m) => (
             <button
@@ -388,11 +737,11 @@ export const DictPage: React.FC<DictPageProps> = ({
         {(sync.e2ee_mode || "off") !== "off" && (
           <div className="stack" style={{ gap: 10 }}>
             <label className="field">
-              <span className="field-label">端到端加密口令（各设备填写相同口令，仅存本机绝不上传）</span>
+              <span className="field-label">加密口令（各设备保持一致，仅存本机）</span>
               <input
                 className="input"
                 type="password"
-                placeholder="至少 4 位，建议 10 位以上混合口令"
+                placeholder="至少 4 位，建议 10 位以上"
                 value={sync.e2ee_passphrase || ""}
                 onChange={(e) => onPatchSync({ e2ee_passphrase: e.target.value })}
               />
@@ -401,7 +750,7 @@ export const DictPage: React.FC<DictPageProps> = ({
             {sync.e2ee_mode === "folder" && (
               <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
                 <label className="field" style={{ flex: 1 }}>
-                  <span className="field-label">同步文件夹路径（如 OneDrive\XingYuIME 或 iCloud Drive 目录）</span>
+                  <span className="field-label">同步目录路径（如 OneDrive 或 iCloud Drive 文件夹）</span>
                   <input
                     className="input"
                     type="text"
@@ -426,11 +775,11 @@ export const DictPage: React.FC<DictPageProps> = ({
             {sync.e2ee_mode === "webdav" && (
               <>
                 <label className="field">
-                  <span className="field-label">WebDAV 目录地址（含用户名/密码时强制 HTTPS；如 https://dav.jianguoyun.com/dav/XingYu）</span>
+                  <span className="field-label">WebDAV 目录地址（填写凭据时需使用 HTTPS）</span>
                   <input
                     className="input"
                     type="url"
-                    placeholder="https://dav.jianguoyun.com/dav/XingYu"
+                    placeholder="https://dav.example.com/xingyu"
                     value={sync.e2ee_webdav_url || ""}
                     onChange={(e) => {
                       const nextUrl = e.target.value;
@@ -462,7 +811,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                 </label>
                 <div className="grid-2" style={{ gap: 8 }}>
                   <label className="field">
-                    <span className="field-label">WebDAV 用户名</span>
+                    <span className="field-label">用户名</span>
                     <input
                       className="input"
                       type="text"
@@ -471,7 +820,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                     />
                   </label>
                   <label className="field">
-                    <span className="field-label">应用专用密码（仅存本机，跨站修改地址自动清空）</span>
+                    <span className="field-label">应用专用密码（切换服务器地址时自动清空）</span>
                     <input
                       className="input"
                       type="password"
@@ -481,8 +830,8 @@ export const DictPage: React.FC<DictPageProps> = ({
                   </label>
                 </div>
                 <SwitchRow
-                  title="允许局域网匿名 HTTP WebDAV（不含账号密码）"
-                  description="仅针对无认证的 192.168.x.x / 10.x.x.x / .local 内网节点；填写用户名或密码时始终强制 HTTPS"
+                  title="允许局域网匿名 HTTP WebDAV"
+                  description="仅限无账号密码的内网地址；配置用户名或密码时强制使用 HTTPS"
                   checked={!!sync.allow_webdav_lan_http}
                   onChange={(v) => onPatchSync({ allow_webdav_lan_http: v })}
                 />
@@ -492,7 +841,7 @@ export const DictPage: React.FC<DictPageProps> = ({
             {sync.e2ee_mode === "lan" && (
               <>
                 <label className="field">
-                  <span className="field-label">对端局域网中继地址（例如 http://192.168.1.10:37890）</span>
+                  <span className="field-label">局域网对端地址（如 http://192.168.1.10:37890）</span>
                   <input
                     className="input"
                     type="url"
@@ -502,8 +851,8 @@ export const DictPage: React.FC<DictPageProps> = ({
                   />
                 </label>
                 <SwitchRow
-                  title="允许局域网 HTTP 中继通信"
-                  description="同一家庭 Wi-Fi 下启用（载荷本身全程 AES-256-GCM 端到端加密）"
+                  title="允许局域网 HTTP 传输"
+                  description="在同一局域网内同步时启用（同步内容全程保持端到端加密）"
                   checked={sync.allow_lan_http}
                   onChange={(v) => onPatchSync({ allow_lan_http: v })}
                 />
@@ -522,10 +871,10 @@ export const DictPage: React.FC<DictPageProps> = ({
                       }
                     }}
                   >
-                    {relayRunning ? "停止本机局域网中继" : "在本机启动局域网中继 (:37890)"}
+                    {relayRunning ? "停止本机局域网中继" : "启动本机局域网中继 (:37890)"}
                   </button>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    供 Mac / Android / iPhone 填写本机局域网 IP 一键拉取/合并密文
+                    供同一局域网下的其他设备连接同步
                   </span>
                 </div>
               </>
@@ -533,22 +882,22 @@ export const DictPage: React.FC<DictPageProps> = ({
 
             {/* R2-42 + R3-04: Granular per-category E2EE consent toggles (`e2ee_sync_*`, decoupled from iCloud) */}
             <div className="stack" style={{ gap: 6, padding: "8px 10px", borderRadius: 8, background: "var(--bg-subtle)" }}>
-              <span className="field-label">同步数据类别（关闭的类别绝不上传，也不覆盖远端数据）</span>
+              <span className="field-label">同步内容</span>
               <SwitchRow
-                title="同步输入法与外观设置"
-                description="拼音/双拼方案、外观主题与快捷键（始终剔除本机 AI 密钥与应用列表）"
+                title="输入法与外观设置"
+                description="拼音方案、外观主题与快捷键（不含 AI 密钥与应用列表）"
                 checked={sync.e2ee_sync_settings ?? true}
                 onChange={(v) => onPatchSync({ e2ee_sync_settings: v })}
               />
               <SwitchRow
-                title="同步候选偏好与自定义短语"
-                description="置顶/排序/删词记录、个人自定义短语及删除墓碑"
+                title="候选偏好与自定义短语"
+                description="置顶、屏蔽词与个人自定义短语"
                 checked={sync.e2ee_sync_prefs ?? true}
                 onChange={(v) => onPatchSync({ e2ee_sync_prefs: v })}
               />
               <SwitchRow
-                title="同步学习词频与自进化数据"
-                description="个人词频、二元记忆、自造词、纠错降权、遗忘与清空墓碑"
+                title="个人词频与学习记忆"
+                description="常用词频、上下文联想与已遗忘词条记录"
                 checked={sync.e2ee_sync_userdb ?? true}
                 onChange={(v) => onPatchSync({ e2ee_sync_userdb: v })}
               />
@@ -561,7 +910,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                 disabled={e2eeBusy}
                 onClick={async () => {
                   setE2eeBusy(true);
-                  setE2eeMsg("正在执行端到端加密双向合并...");
+                  setE2eeMsg("正在执行加密同步…");
                   try {
                     await onE2eeSyncNow();
                     setE2eeMsg("");
@@ -570,7 +919,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                   }
                 }}
               >
-                {e2eeBusy ? "加密同步中..." : "立即 E2EE 双向同步"}
+                {e2eeBusy ? "同步中…" : "立即同步"}
               </button>
               {sync.e2ee_mode === "webdav" && (
                 <button
@@ -589,7 +938,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                     }
                   }}
                 >
-                  检测 WebDAV 连通性
+                  测试连接
                 </button>
               )}
               {(e2eeMsg || sync.e2ee_last_status) && (
@@ -602,60 +951,13 @@ export const DictPage: React.FC<DictPageProps> = ({
         )}
       </section>
 
-      {/* 1. 词库自动更新与专业词库 */}
+      {/* 1. 个人学习记录管理 */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">主词库与扩展词库</h2>
+            <h2 className="card-title">个人学习记录</h2>
             <p className="card-subtitle">
-              内置高精度拼音主词库、完整日语词库与个人词频记忆，支持一键导入已有词库。
-            </p>
-          </div>
-          <span className="badge badge-ok">离线优先 · 隐私安全</span>
-        </div>
-
-        <p className="field-hint" style={{ marginBottom: 12 }}>
-          以下 23 套开源合规专业词库（万象 CC-BY-4.0 / 维基百科与词典 Unlicense / 清华 THUOCL MIT）均不随软件后台自动下载，仅在您主动点击「下载安装」时按需获取；同时支持导入本机自定义 Rime <code>.dict.yaml</code>（如白霜、雾凇或开源转换词库）或纯中文词表 <code>.txt</code>。
-        </p>
-
-        <div className="switch-list">
-          <SwitchRow
-            title="启用细胞 / 专业扩展词库（游戏、学术、二次元、IT）"
-            description="按领域按需扩展游戏、学术、开发与流行新词，保持精准出词"
-            checked={dict.use_extended_dicts}
-            onChange={(v) => onPatchDict({ use_extended_dicts: v })}
-          />
-        </div>
-
-        <div
-          style={{
-            marginTop: 14,
-            padding: "10px 12px",
-            borderRadius: 10,
-            background: "var(--bg-surface-subtle)",
-            border: "1px solid var(--border-subtle)",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            fontSize: 12.5,
-            color: "var(--text-secondary)",
-          }}
-        >
-          <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-          <span>
-            <strong>默认纯本地离线存储 · 零账号零遥测：</strong>
-            Windows / macOS / Android 无需注册账号，您的个人词频、二元联想、自定义短语与置顶/删词记忆默认 100% 仅保存在本机目录；仅当您主动开启并点击上方 E2EE 手动同步时，才会先在本机以 Argon2id + AES-256-GCM 加密后写入您自选的同步文件夹、WebDAV 服务器或局域网节点，公开安装包中不包含任何个人词库。
-          </span>
-        </div>
-      </section>
-
-      {/* 1.2 本地自进化词库管理（100% 离线隐私安全） */}
-      <section className="card">
-        <div className="card-head">
-          <div>
-            <h2 className="card-title">本地自进化词库（100% 离线学习）</h2>
-            <p className="card-subtitle">
-              自动从多段组词、人名、撤回重打纠错与分应用词频中持续进化；严格过滤密码、数字、网址、邮箱与英文凭据。默认仅保存在本机并可通过手动备份互通；仅当您在上方主动开启 E2EE 同步且勾选「学习词频、二元记忆与自进化词库」时，相关进化记录（含分应用词频、自造词与纠错规则）才会以本机加密密文同步至您指定的存储位置，可随时取消勾选关闭。
+              输入法在本地持续记录您的常用词频与组词习惯，密码、网址与邮箱内容会自动过滤，可随时遗忘单词或全部清空。
             </p>
           </div>
           <span className="badge badge-ok">
@@ -667,9 +969,9 @@ export const DictPage: React.FC<DictPageProps> = ({
 
         {evoStats && (
           <p className="field-hint" style={{ marginBottom: 10 }}>
-            二元联想：{evoStats.learned_bigrams} 条 · 已自适应应用：{evoStats.adapted_apps} 个
+            上下文联想 {evoStats.learned_bigrams} 条 · 已适配应用 {evoStats.adapted_apps} 个
             {evoStats.top_phrases.length > 0
-              ? ` · 近期高频自造词：${evoStats.top_phrases
+              ? ` · 近期常用：${evoStats.top_phrases
                   .slice(0, 6)
                   .map((p) => p.word)
                   .join("、")}`
@@ -699,8 +1001,8 @@ export const DictPage: React.FC<DictPageProps> = ({
                 setForgetWordInput("");
                 setEvoStatus(
                   res.reload_status === "failed"
-                    ? `⚠️ 已从磁盘遗忘「${w}」，但通知正在运行的输入法服务重载失败，请稍后重试或重启输入法`
-                    : `已从本机学习词库遗忘「${w}」`
+                    ? `已遗忘「${w}」，但未能通知输入法刷新，请稍后重试或重启输入法`
+                    : `已遗忘「${w}」`
                 );
               } catch (err) {
                 setEvoStatus(`遗忘失败：${String(err)}`);
@@ -716,7 +1018,7 @@ export const DictPage: React.FC<DictPageProps> = ({
             className="btn btn-danger"
             disabled={evoBusy}
             onClick={async () => {
-              if (!window.confirm("确认清空本机所有动态词频、二元联想、自造词组与纠错降权记录？（不影响自定义短语与扩展词库）")) {
+              if (!window.confirm("确认清空本机所有动态词频、联想记忆与自造词记录？（不影响自定义短语与扩展词库）")) {
                 return;
               }
               setEvoBusy(true);
@@ -725,8 +1027,8 @@ export const DictPage: React.FC<DictPageProps> = ({
                 setEvoStats(res.data);
                 setEvoStatus(
                   res.reload_status === "failed"
-                    ? "⚠️ 已清空磁盘学习记录，但通知正在运行的输入法服务重载失败，请稍后重试或重启输入法"
-                    : "已清空本机全部动态学习与自进化记录"
+                    ? "已清空本地学习记录，但未能通知输入法刷新，请稍后重试或重启输入法"
+                    : "已清空本机学习记录"
                 );
               } catch (err) {
                 setEvoStatus(`清空失败：${String(err)}`);
@@ -746,39 +1048,141 @@ export const DictPage: React.FC<DictPageProps> = ({
         )}
       </section>
 
-      {/* 1.5 专业扩展词库与本地自定义导入 */}
+      {/* 1.5 专业扩展词库与本地导入 */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">专业扩展词库与本地导入</h2>
+            <h2 className="card-title">扩展词库</h2>
             <p className="card-subtitle">
-              内置开源合规专业词库（CC-BY-4.0）、维基百科/词典（Unlicense）、清华 THUOCL（MIT）共 {extraDicts.filter((d) => !d.is_custom).length || 23} 套开源合规词库，并支持导入任意本地 Rime <code>.dict.yaml</code> 或中文词表 <code>.txt</code>。
+              按需下载开源专业词库，或导入本地 <code>.dict.yaml</code>、<code>.tsv</code> 与纯文本词表。
             </p>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
             <span className="badge badge-accent">
               已启用 {extraDicts.filter((d) => d.enabled).length} / {extraDicts.length || 23}
             </span>
             <button
               type="button"
+              className="btn btn-sm"
+              disabled={isDictOpBusy}
+              onClick={() => void handleUpdateAllInstalledDicts()}
+            >
+              <RefreshCw size={13} />
+              {updatingDicts ? "更新中…" : "更新已装词库"}
+            </button>
+            <button
+              type="button"
               className="btn btn-sm btn-primary"
-              disabled={busyDictId !== null}
+              disabled={isDictOpBusy}
               onClick={handleImportCustomDict}
             >
               <FileUp size={13} />
-              {busyDictId === "__custom_import__" ? "导入中..." : "导入本地词库"}
+              {busyDictId === "__custom_import__" ? "导入中…" : "导入本地词库"}
             </button>
           </div>
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+        <div className="switch-list" style={{ marginBottom: 12 }}>
+          <SwitchRow
+            title="启用已安装的扩展词库"
+            description="关闭后将临时停用所有已安装的扩展词库，保留本地文件"
+            checked={dict.use_extended_dicts}
+            disabled={isDictOpBusy}
+            onChange={(v) => onPatchDict({ use_extended_dicts: v })}
+          />
+          <SwitchRow
+            title="自动更新已安装的扩展词库"
+            description={`每日检查已安装词库更新（上次检查：${fmtDictCheckTime(autoUpdateStatus?.state.last_dict_update_ms)}${autoUpdateStatus?.state.last_dict_summary ? ` · ${autoUpdateStatus.state.last_dict_summary}` : ""}）`}
+            checked={settings.advanced.auto_update_dicts ?? autoUpdateStatus?.auto_update_dicts ?? true}
+            disabled={isDictOpBusy}
+            onChange={(v) => onPatchAdvanced({ auto_update_dicts: v })}
+          />
+        </div>
+
+        {dictUpdateProgress &&
+          (updatingDicts || dictUpdateProgress.stage === "done" || dictUpdateProgress.stage === "error") && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`progress-panel ${dictUpdateProgress.stage === "error" ? "is-error" : ""}`}
+              style={{ marginTop: 0, marginBottom: 12 }}
+            >
+              <div className="progress-head">
+                <span style={{ fontWeight: 600 }}>{dictUpdateProgress.message}</span>
+                <span className="progress-meta">
+                  {dictUpdateProgress.total > 0
+                    ? `${dictUpdateProgress.current_index}/${dictUpdateProgress.total} · `
+                    : ""}
+                  {Math.round(Math.max(0, Math.min(100, dictUpdateProgress.percent)))}%
+                </span>
+              </div>
+              {dictUpdateProgress.stage !== "error" && (
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(Math.max(0, Math.min(100, dictUpdateProgress.percent)))}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.max(2, Math.min(100, dictUpdateProgress.percent))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+        {batchOp && (
+          <div role="status" aria-live="polite" className="progress-panel" style={{ marginTop: 0, marginBottom: 12 }}>
+            <div className="progress-head">
+              <span style={{ fontWeight: 600 }}>
+                {batchOp.kind === "install" ? "正在批量下载安装" : "正在批量卸载/删除"}：{batchOp.currentName}
+              </span>
+              <span className="progress-meta">
+                {batchOp.current} / {batchOp.total}
+              </span>
+            </div>
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={batchOp.total}
+              aria-valuenow={batchOp.current}
+            >
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.max(4, Math.round((batchOp.current / Math.max(1, batchOp.total)) * 100))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {batchNotice && (
+          <div
+            role="status"
+            style={{
+              padding: "9px 12px",
+              borderRadius: 10,
+              marginBottom: 12,
+              fontSize: 12.5,
+              background: batchNotice.isError ? "var(--danger-soft)" : "var(--bg-surface-subtle)",
+              border: `1px solid ${batchNotice.isError ? "color-mix(in srgb, var(--danger) 40%, transparent)" : "var(--border-subtle)"}`,
+              color: batchNotice.isError ? "var(--danger)" : "var(--text-primary)",
+            }}
+          >
+            {batchNotice.text}
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
           {(
             [
               ["all", `全部 (${extraDicts.length || 23})`],
-              ["custom", `本机导入 (${customDictCount})`],
-              ["wanxiang", `专业与实体词库 · CC-BY-4.0 (${extraDicts.filter((d) => d.source === "wanxiang").length || 10})`],
-              ["zhwiki", `维基百科与词典 · Unlicense (${extraDicts.filter((d) => d.source === "zhwiki").length || 3})`],
-              ["thuocl", `清华 THUOCL · MIT (${extraDicts.filter((d) => d.source === "thuocl").length || 10})`],
+              ["custom", `本地导入 (${customDictCount})`],
+              ["wanxiang", `专业词库 (${extraDicts.filter((d) => d.source === "wanxiang").length || 10})`],
+              ["zhwiki", `百科词典 (${extraDicts.filter((d) => d.source === "zhwiki").length || 3})`],
+              ["thuocl", `清华 THUOCL (${extraDicts.filter((d) => d.source === "thuocl").length || 10})`],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -792,34 +1196,118 @@ export const DictPage: React.FC<DictPageProps> = ({
           ))}
         </div>
 
+        <div className="dict-quick-bar">
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={isDictOpBusy || visibleExtraDicts.length === 0}
+              onClick={handleSelectVisibleAll}
+            >
+              全选当前列表
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={isDictOpBusy || visibleExtraDicts.every((d) => !d.installed)}
+              onClick={handleSelectVisibleInstalled}
+            >
+              仅选已安装
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={isDictOpBusy || selectedIds.size === 0}
+              onClick={handleClearSelection}
+            >
+              取消全选
+            </button>
+          </div>
+          {selectedIds.size > 0 && (
+            <span className="badge badge-accent">已选 {selectedIds.size} 项</span>
+          )}
+        </div>
+
+        {selectedIds.size > 0 && (
+          <div className="dict-batch-bar" role="region" aria-label="词库批量操作栏">
+            <span style={{ fontSize: 13, fontWeight: 600 }}>
+              批量操作（已勾选 {selectedIds.size} 项）
+            </span>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={isDictOpBusy || selectedUninstalledOfficial.length === 0}
+                onClick={() => void handleBatchInstall()}
+              >
+                <Download size={13} />
+                批量下载安装 ({selectedUninstalledOfficial.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isDictOpBusy || selectedInstalledOfficial.length === 0}
+                onClick={() => void handleBatchUpdate()}
+              >
+                <RefreshCw size={13} />
+                批量更新 ({selectedInstalledOfficial.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={isDictOpBusy || selectedInstalledAll.length === 0}
+                onClick={() => void handleBatchRemove()}
+              >
+                <Trash2 size={13} />
+                {isBatchRemoveArmedForCurrent
+                  ? selectedInstalledAll.some((d) => isCustomDictEntry(d))
+                    ? `再次点击确认永久删除（含 ${selectedInstalledAll.filter((d) => isCustomDictEntry(d)).length} 套本地自定义词库，共 ${selectedInstalledAll.length} 套）`
+                    : `再次点击确认卸载 (${selectedInstalledAll.length})`
+                  : `批量卸载/删除 (${selectedInstalledAll.length})`}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div>
           {visibleExtraDicts.length === 0 && (
             <p className="field-hint" style={{ padding: "12px 0" }}>
               {dictSourceFilter === "custom"
-                ? "尚未导入本机自定义词库。点击右上角「导入本地词库」即可导入白霜/雾凇/万象 .dict.yaml、词+拼音 .tsv 或纯中文词表 .txt。"
-                : "正在加载词库目录..."}
+                ? "尚未导入本地词库。点击右上角「导入本地词库」可导入 .dict.yaml、.tsv 或纯中文词表 .txt。"
+                : "正在加载词库列表…"}
             </p>
           )}
           {visibleExtraDicts.map((item) => {
             const isWorking = busyDictId === item.id;
-            const licenseLabel = item.license || (item.is_custom ? "本地导入" : "CC-BY-4.0");
+            const licenseLabel = item.license || (isCustomDictEntry(item) ? "本地导入" : "CC-BY-4.0");
+            const isSelected = selectedIds.has(item.id);
             return (
               <div key={item.id} className="item-row" style={{ gap: 12 }}>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
-                    <span className="code-chip">{item.id}</span>
-                    <span className="badge badge-muted">{licenseLabel}</span>
-                    <span className="badge badge-muted">{item.approx_size}</span>
-                    {item.installed && (
-                      <span className={`badge ${item.enabled ? "badge-ok" : "badge-muted"}`}>
-                        {item.enabled ? "已启用" : "已下载(未启用)"}
-                        {item.entry_count > 0 ? ` · ${item.entry_count.toLocaleString()} 词` : ""}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 3 }}>
-                    {item.description}
+                <div className="dict-check-wrap">
+                  <input
+                    type="checkbox"
+                    className="dict-checkbox"
+                    aria-label={`选择词库 ${item.name}`}
+                    checked={isSelected}
+                    disabled={isDictOpBusy}
+                    onChange={() => toggleSelectDict(item.id)}
+                  />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
+                      <span className="code-chip">{item.id}</span>
+                      <span className="badge badge-muted">{licenseLabel}</span>
+                      <span className="badge badge-muted">{item.approx_size}</span>
+                      {item.installed && (
+                        <span className={`badge ${item.enabled ? "badge-ok" : "badge-muted"}`}>
+                          {item.enabled ? "已启用" : "已下载(未启用)"}
+                          {item.entry_count > 0 ? ` · ${item.entry_count.toLocaleString()} 词` : ""}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 3 }}>
+                      {item.description}
+                    </div>
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -827,7 +1315,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
-                      disabled={busyDictId !== null}
+                      disabled={isDictOpBusy}
                       onClick={() => handleInstallExtraDict(item)}
                     >
                       <Download size={13} />
@@ -838,7 +1326,7 @@ export const DictPage: React.FC<DictPageProps> = ({
                       <button
                         type="button"
                         className={`btn btn-sm ${item.enabled ? "" : "btn-primary"}`}
-                        disabled={busyDictId !== null}
+                        disabled={isDictOpBusy}
                         onClick={() => handleToggleExtraDict(item, !item.enabled)}
                       >
                         {item.enabled ? "停用" : "启用"}
@@ -846,11 +1334,15 @@ export const DictPage: React.FC<DictPageProps> = ({
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        disabled={busyDictId !== null}
+                        disabled={isDictOpBusy}
                         onClick={() => handleRemoveExtraDict(item)}
                       >
                         <Trash2 size={13} />
-                        {item.is_custom ? "删除" : "卸载"}
+                        {isCustomDictEntry(item)
+                          ? confirmCustomDeleteId === item.id
+                            ? "确认永久删除"
+                            : "删除"
+                          : "卸载"}
                       </button>
                     </>
                   )}
@@ -861,13 +1353,13 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
       </section>
 
-      {/* 2. 自定义短语（符号快捷码与日期时间宏） */}
+      {/* 2. 自定义短语 */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">自定义短语设置</h2>
+            <h2 className="card-title">自定义短语</h2>
             <p className="card-subtitle">
-              输入缩写直出符号、邮箱或动态日期（支持 $year / $month / $day / $hour / $minute），本地持久化保存。
+              输入缩写快速输出常用文本、符号或日期宏（支持 $year / $month / $day / $hour / $minute）。
             </p>
           </div>
           <span className="badge badge-accent">{dict.custom_phrases.length} 条</span>
@@ -943,13 +1435,13 @@ export const DictPage: React.FC<DictPageProps> = ({
         </div>
       </section>
 
-      {/* 3. CRDT 置顶与删词管理 */}
+      {/* 3. 置顶与屏蔽词 */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">置顶与删词记忆（本机偏好管理）</h2>
+            <h2 className="card-title">置顶与屏蔽词</h2>
             <p className="card-subtitle">
-              按「方案 + 编码」精准隔离；打字时鼠标悬停在候选词上也能直接操作。
+              按方案与编码单独记录；打字时鼠标悬停候选词也可直接置顶或隐藏。
             </p>
           </div>
           <div style={{ position: "relative", minInlineSize: 210 }}>

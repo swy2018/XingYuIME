@@ -1,19 +1,22 @@
 package com.xingyuime.android
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineQwen3AsrModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
@@ -22,9 +25,9 @@ import kotlin.math.sqrt
 /**
  * Android Dual-Track Offline Voice-to-Text Engine:
  * - Captures 16 kHz mono PCM16 via native AudioRecord with live normalized amplitude callback.
- * - Executes Track A (base_zh 63MB / base_en 29MB / base_ja 46MB) and Track B on-device models
- *   (SenseVoice 158MB / Qwen3-ASR 0.6B 838MB) via official 16KB-aligned sherpa-onnx v2.0.4 JNI.
- * - Supports Track B LAN Relay (connects directly to user's PC/Mac Qwen3-ASR 1.7B) & custom API via Rust FFI.
+ * - Executes built-in Track A monolingual models (base_zh / base_en / base_ja) via official 16KB-aligned sherpa-onnx JNI.
+ * - Mobile Voice Policy: Track B routes exclusively to LAN Relay (user's PC/Mac Qwen3-ASR 1.7B) or Remote ASR API
+ *   (`ai_custom_api`) via Rust FFI; desktop-only local Track B models (`ai_sensevoice` / `ai_qwen3_*`) are refused.
  * - Feeds ALL transcripts through Rust `voiceFinalizeTranscriptJson` for identical 3-layer Mainland/Taiwan
  *   adaptive routing, s2twp Taiwan vocabulary alignment, and CJK/EN/JA mixed formatting.
  */
@@ -58,8 +61,348 @@ object AndroidVoiceEngine {
 
     private val recognizerLock = Any()
     private var cachedModelId: String = ""
-    private var cachedHotwordsSig: String = ""
     private var cachedRecognizer: OfflineRecognizer? = null
+
+    private val builtinStageLock = Any()
+    @Volatile private var builtinStageCompletedStamp: String? = null
+    @Volatile private var appContextRef: Context? = null
+    private val allowedBuiltinVoiceModels = setOf("base_zh", "base_en", "base_ja")
+    // AND07: Official archive digests for bundled Track A models matching Rust `VOICE_MODEL_CATALOG`
+    private val expectedBuiltinArchiveSha256 = mapOf(
+        "base_zh" to "6495d4240f66bcdd2bbbbfefaa687c463150d467854001270934e88940b733c1",
+        "base_en" to "9ec31b342d8fa3240c3b81b8f82e1cf7e3ac467c93ca5a999b741d5887164f8d",
+        "base_ja" to "880305c9a6c33572ab269ff9731977ea42ca34c8cffcdd5d99558a9ea2b47cc2",
+    )
+    // On-disk manifest filename required by Rust `verify_voice_model_manifest`
+    private const val VOICE_MODEL_MANIFEST_FILE = ".xingyu_manifest.sha256"
+    // AND01: Non-hidden filename packaged into Android APK assets/ so AAPT2 does not strip it
+    private const val VOICE_MODEL_ASSET_MANIFEST_FILE = "xingyu_manifest.sha256"
+
+    fun bindAppContext(context: Context) {
+        appContextRef = context.applicationContext
+    }
+
+    private fun sha256HexFile(file: File): String? {
+        if (!file.isFile) return null
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            FileInputStream(file).use { ins ->
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        }.getOrNull()
+    }
+
+    private fun verifyManifestFile(
+        dir: File,
+        manifestFile: File,
+        expectedArchiveSha256: String? = null,
+        verifySha256: Boolean = true,
+    ): Boolean {
+        if (!dir.isDirectory || !manifestFile.isFile) return false
+        val lines = runCatching { manifestFile.readLines(Charsets.UTF_8) }.getOrNull() ?: return false
+        var declaredArchiveSha: String? = null
+        val expected = HashMap<String, Pair<Long, String>>()
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("# archive-sha256:")) {
+                declaredArchiveSha = trimmed.substring(17).trim().lowercase()
+                continue
+            }
+            if (trimmed.startsWith("#")) continue
+            val parts = trimmed.split(" ", limit = 3)
+            if (parts.size != 3) return false
+            val sz = parts[0].toLongOrNull() ?: return false
+            val sha = parts[1].lowercase()
+            val rel = parts[2]
+            if (sz < 0L || sha.length != 64 || !sha.all { it in '0'..'9' || it in 'a'..'f' }) return false
+            if (rel.isEmpty() || rel.startsWith("/") || rel.contains('\\') ||
+                rel.split('/').any { it.isEmpty() || it == ".." || it == "." }
+            ) {
+                return false
+            }
+            if (expected.containsKey(rel)) return false
+            expected[rel] = sz to sha
+        }
+        if (expected.isEmpty()) return false
+        if (expectedArchiveSha256 != null &&
+            !declaredArchiveSha.equals(expectedArchiveSha256, ignoreCase = true)
+        ) {
+            return false
+        }
+
+        val rootPath = runCatching { dir.canonicalPath.trimEnd(File.separatorChar) }.getOrNull() ?: return false
+        val rootPrefix = rootPath + File.separator
+        val manifestCanon = runCatching { manifestFile.canonicalPath }.getOrNull() ?: return false
+        val actualFiles = HashMap<String, File>()
+        for (f in dir.walkTopDown()) {
+            if (!f.isFile) continue
+            val canon = runCatching { f.canonicalPath }.getOrNull() ?: return false
+            if (canon == manifestCanon) continue
+            if (!canon.startsWith(rootPrefix)) return false
+            val rel = canon.removePrefix(rootPrefix).replace(File.separatorChar, '/')
+            actualFiles[rel] = f
+        }
+        if (actualFiles.size != expected.size) return false
+        for ((rel, exp) in expected) {
+            val f = actualFiles[rel] ?: return false
+            if (f.length() != exp.first) return false
+            if (verifySha256) {
+                val actualSha = sha256HexFile(f) ?: return false
+                if (!actualSha.equals(exp.second, ignoreCase = true)) return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Validates that a model directory contains non-empty Moonshine encoder + merged decoder + tokens.txt,
+     * AND verifies `.xingyu_manifest.sha256` (including full SHA-256 digests and archive digest when requested).
+     */
+    private fun isModelDirValid(
+        dir: File,
+        modelId: String? = null,
+        verifyManifestSha256: Boolean = true,
+        requireManifest: Boolean = true,
+    ): Boolean {
+        if (!dir.isDirectory) return false
+        val enc = findFile(dir) {
+            it.startsWith("encoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
+        } ?: return false
+        val dec = findFile(dir) {
+            it.startsWith("decoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
+        } ?: return false
+        val tok = findFile(dir) { it == "tokens.txt" } ?: return false
+        if (enc.length() <= 0L || dec.length() <= 0L || tok.length() <= 0L) return false
+        val mf = File(dir, VOICE_MODEL_MANIFEST_FILE)
+        if (!mf.isFile) return !requireManifest
+        return verifyManifestFile(
+            dir = dir,
+            manifestFile = mf,
+            expectedArchiveSha256 = modelId?.let { expectedBuiltinArchiveSha256[it] },
+            verifySha256 = verifyManifestSha256,
+        )
+    }
+
+    /**
+     * AND01 / AND04 / AND07 / B06: Stages bundled built-in voice models (`base_zh`, `base_en`, `base_ja`) atomically:
+     * when `apkStamp` changes or a model fails full SHA-256 manifest verification, stages into `<model>.stage`,
+     * copies `xingyu_manifest.sha256` from APK assets to `.xingyu_manifest.sha256`, verifies every extracted file's
+     * exact SHA-256 digest against it, removes obsolete `<model>` directories, and atomically swaps
+     * `<model>.stage` -> `<model>`.
+     */
+    fun ensureBuiltinVoiceModelsStaged(context: Context, dataDir: File): Boolean {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
+        val apkStamp = computeApkStamp(appCtx)
+        val destModelsRoot = File(File(dataDir, "voice_builtin"), "models")
+        if (builtinStageCompletedStamp == apkStamp &&
+            allowedBuiltinVoiceModels.all {
+                isModelDirValid(File(destModelsRoot, it), modelId = it, verifyManifestSha256 = false, requireManifest = true)
+            }
+        ) {
+            return false
+        }
+        synchronized(builtinStageLock) {
+            if (builtinStageCompletedStamp == apkStamp &&
+                allowedBuiltinVoiceModels.all {
+                    isModelDirValid(File(destModelsRoot, it), modelId = it, verifyManifestSha256 = false, requireManifest = true)
+                }
+            ) {
+                return false
+            }
+            return restageBuiltinModelsLocked(
+                appCtx = appCtx,
+                dataDir = dataDir,
+                targetModelIds = null,
+                forceRestage = false,
+            )
+        }
+    }
+
+    /**
+     * Must be called while holding `builtinStageLock` (and NEVER while holding `recognizerLock`!).
+     * Lock ordering across AndroidVoiceEngine is strictly `builtinStageLock` -> `recognizerLock`.
+     */
+    private fun restageBuiltinModelsLocked(
+        appCtx: Context,
+        dataDir: File,
+        targetModelIds: Set<String>?,
+        forceRestage: Boolean,
+    ): Boolean {
+        val apkStamp = computeApkStamp(appCtx)
+        val destModelsRoot = File(File(dataDir, "voice_builtin"), "models")
+        val am = appCtx.assets
+        val topModels = runCatching { am.list("voice_builtin/models") }.getOrNull()
+            ?.filter { it in allowedBuiltinVoiceModels && (targetModelIds == null || it in targetModelIds) }
+            .orEmpty()
+        if (topModels.isEmpty()) {
+            return false
+        }
+        destModelsRoot.mkdirs()
+
+        // Clean any interrupted leftovers from previous crashes
+        destModelsRoot.listFiles()?.forEach { child ->
+            if (child.name.endsWith(".stage") || child.name.endsWith(".old")) {
+                child.deleteRecursively()
+            }
+        }
+
+        val stampFile = File(destModelsRoot, ".staged_apk_stamp")
+        val diskStampMatches = runCatching {
+            stampFile.isFile && stampFile.readText(Charsets.UTF_8).trim() == apkStamp
+        }.getOrDefault(false)
+
+        var copiedAny = false
+        var hadError = false
+
+        fun copySingleAsset(assetPath: String, target: File): Boolean {
+            val parent = target.parentFile ?: return false
+            if (!parent.exists() && !parent.mkdirs()) return false
+            return runCatching {
+                am.open(assetPath).use { ins ->
+                    FileOutputStream(target).use { fos ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                        }
+                        fos.fd.sync()
+                    }
+                }
+            }.isSuccess
+        }
+
+        fun copyAssetTree(assetPath: String, target: File, skipRootManifestFiles: Boolean = false): Boolean {
+            val children = runCatching { am.list(assetPath) }.getOrNull()
+            if (!children.isNullOrEmpty()) {
+                if (!target.exists() && !target.mkdirs()) return false
+                for (child in children) {
+                    if (child.isEmpty() || child == "." || child == ".." || child.contains('/') || child.contains('\\')) {
+                        continue
+                    }
+                    if (skipRootManifestFiles &&
+                        (child == VOICE_MODEL_ASSET_MANIFEST_FILE || child == VOICE_MODEL_MANIFEST_FILE)
+                    ) {
+                        continue
+                    }
+                    if (!copyAssetTree("$assetPath/$child", File(target, child), skipRootManifestFiles = false)) {
+                        return false
+                    }
+                }
+                return true
+            }
+            return copySingleAsset(assetPath, target)
+        }
+
+        for (modelName in topModels) {
+            val targetDir = File(destModelsRoot, modelName)
+            val assetModelPath = "voice_builtin/models/$modelName"
+            val assetEntries = runCatching { am.list(assetModelPath)?.toSet() }.getOrNull().orEmpty()
+            val assetManifestName = when {
+                VOICE_MODEL_ASSET_MANIFEST_FILE in assetEntries -> VOICE_MODEL_ASSET_MANIFEST_FILE
+                VOICE_MODEL_MANIFEST_FILE in assetEntries -> VOICE_MODEL_MANIFEST_FILE
+                else -> null
+            }
+            if (assetManifestName == null) {
+                hadError = true
+                continue
+            }
+
+            // AND07: Skip re-staging ONLY when not forced, APK stamp matches, AND target model passes FULL SHA-256 manifest verification!
+            if (!forceRestage &&
+                diskStampMatches &&
+                isModelDirValid(targetDir, modelId = modelName, verifyManifestSha256 = true, requireManifest = true)
+            ) {
+                continue
+            }
+
+            val stageDir = File(destModelsRoot, "$modelName.stage")
+            val backupDir = File(destModelsRoot, "$modelName.old")
+            stageDir.deleteRecursively()
+            backupDir.deleteRecursively()
+
+            val copyFilesOk = copyAssetTree(assetModelPath, stageDir, skipRootManifestFiles = true)
+            val copyManifestOk = copySingleAsset(
+                "$assetModelPath/$assetManifestName",
+                File(stageDir, VOICE_MODEL_MANIFEST_FILE),
+            )
+            // AND07: Cryptographically verify EVERY extracted file's SHA-256 digest before atomic swap!
+            val validStage = copyFilesOk &&
+                copyManifestOk &&
+                isModelDirValid(stageDir, modelId = modelName, verifyManifestSha256 = true, requireManifest = true)
+            if (!validStage) {
+                stageDir.deleteRecursively()
+                hadError = true
+                continue
+            }
+
+            // Release cached recognizer if it currently points to this model before replacing its directory
+            synchronized(recognizerLock) {
+                if (cachedModelId == modelName) {
+                    runCatching { cachedRecognizer?.release() }
+                    cachedRecognizer = null
+                    cachedModelId = ""
+                }
+            }
+
+            var movedOld = false
+            if (targetDir.exists()) {
+                if (targetDir.renameTo(backupDir)) {
+                    movedOld = true
+                } else {
+                    targetDir.deleteRecursively()
+                }
+            }
+            if (stageDir.renameTo(targetDir)) {
+                backupDir.deleteRecursively()
+                copiedAny = true
+            } else {
+                if (movedOld && backupDir.exists() && !targetDir.exists()) {
+                    backupDir.renameTo(targetDir)
+                }
+                stageDir.deleteRecursively()
+                hadError = true
+            }
+        }
+        if (hadError) {
+            builtinStageCompletedStamp = null
+        } else if (targetModelIds == null) {
+            val tmpStamp = File(destModelsRoot, ".staged_apk_stamp.part")
+            runCatching {
+                FileOutputStream(tmpStamp).use { fos ->
+                    fos.write(apkStamp.toByteArray(Charsets.UTF_8))
+                    fos.fd.sync()
+                }
+                if (!tmpStamp.renameTo(stampFile)) {
+                    if (stampFile.exists()) stampFile.delete()
+                    tmpStamp.renameTo(stampFile)
+                }
+            }.onFailure { tmpStamp.delete() }
+            builtinStageCompletedStamp = apkStamp
+        }
+        return copiedAny
+    }
+
+    @Suppress("DEPRECATION")
+    private fun computeApkStamp(context: Context): String {
+        return runCatching {
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            val verCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+            "$verCode:${pi.lastUpdateTime}"
+        }.getOrDefault("unknown")
+    }
 
     fun isRecording(): Boolean = activeSession?.active?.get() == true
 
@@ -218,27 +561,7 @@ object AndroidVoiceEngine {
             runCatching { cachedRecognizer?.release() }
             cachedRecognizer = null
             cachedModelId = ""
-            cachedHotwordsSig = ""
         }
-    }
-
-    /** B16: Extract up to 24 enabled local personal phrases strictly for on-device Qwen3-ASR hotword biasing (never external API). */
-    private fun collectLocalHotwordsCsv(nativeHandle: Long): String {
-        if (nativeHandle == 0L) return ""
-        val root = runCatching { JSONObject(XingYuNative.getSettingsJson(nativeHandle)) }.getOrNull()
-            ?: return ""
-        val arr = root.optJSONObject("dict")?.optJSONArray("custom_phrases") ?: return ""
-        val words = ArrayList<String>(24)
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            if (!item.optBoolean("enabled", true)) continue
-            val t = item.optString("text", "").trim()
-            if (t.isNotEmpty() && t.length <= 16) {
-                words.add(t)
-                if (words.size >= 24) break
-            }
-        }
-        return words.joinToString(",")
     }
 
     private fun findFile(dir: File, pred: (String) -> Boolean): File? {
@@ -249,101 +572,86 @@ object AndroidVoiceEngine {
         return null
     }
 
-    private fun findDir(dir: File, name: String): File? {
-        if (!dir.isDirectory) return null
-        dir.walkTopDown().maxDepth(4).forEach { f ->
-            if (f.isDirectory && f.name == name) return f
+    /**
+     * AND07: Must be called while holding `builtinStageLock` (and NEVER while holding `recognizerLock`!).
+     * Verifies full SHA-256 manifest integrity of the built-in model directory; if missing or corrupted
+     * (including same-length bit flips), forces verified re-extraction from APK assets before atomic swap,
+     * and ONLY returns a directory that passes full SHA-256 integrity verification!
+     */
+    private fun resolveVerifiedModelDirLocked(dataDir: File, modelId: String): File {
+        if (modelId !in allowedBuiltinVoiceModels) {
+            error("请先在「设置 → AI 与语音」中配置局域网中继或远程语音接口")
         }
-        return null
+        val builtinDir = File(File(dataDir, "voice_builtin"), "models/$modelId")
+        if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
+            return builtinDir
+        }
+        // Staged built-in copy is missing or failed full SHA-256 check: force verified re-extraction from APK assets!
+        val ctx = appContextRef
+        if (ctx != null) {
+            restageBuiltinModelsLocked(
+                appCtx = ctx,
+                dataDir = dataDir,
+                targetModelIds = setOf(modelId),
+                forceRestage = true,
+            )
+            if (isModelDirValid(builtinDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
+                return builtinDir
+            }
+        }
+        // Fallback to user-repaired directory ONLY if it also passes full SHA-256 manifest verification!
+        val userDir = File(File(File(dataDir, "voice_asr"), "models"), modelId)
+        if (isModelDirValid(userDir, modelId = modelId, verifyManifestSha256 = true, requireManifest = true)) {
+            return userDir
+        }
+        error("离线语音组件校验失败或尚未就绪，请在设置中修复语音资源")
     }
 
-    /** Must be called while holding `recognizerLock`! */
-    private fun getOrCreateRecognizerLocked(dataDir: File, modelId: String, hotwordsCsv: String): OfflineRecognizer {
-        val effHwSig = if (modelId == "ai_qwen3_0_6b_onnx") hotwordsCsv else ""
-        if (cachedModelId == modelId && cachedHotwordsSig == effHwSig && cachedRecognizer != null) {
-            return cachedRecognizer!!
+    /**
+     * AND07: Loads & caches a cryptographically verified OfflineRecognizer for `modelId` using strict lock ordering
+     * (`builtinStageLock` -> `recognizerLock`) so staging swaps can never race with model loading or deadlock.
+     */
+    private fun ensureRecognizerLoaded(dataDir: File, modelId: String) {
+        synchronized(builtinStageLock) {
+            val alreadyLoaded = synchronized(recognizerLock) {
+                cachedModelId == modelId && cachedRecognizer != null
+            }
+            if (alreadyLoaded) return
+
+            val modelDir = resolveVerifiedModelDirLocked(dataDir, modelId)
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val enc = findFile(modelDir) {
+                it.startsWith("encoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
+            } ?: error("离线语音组件不完整，请重新安装应用")
+            val dec = findFile(modelDir) {
+                it.startsWith("decoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
+            } ?: error("离线语音组件不完整，请重新安装应用")
+            val tok = findFile(modelDir) { it == "tokens.txt" }
+                ?: error("离线语音组件不完整，请重新安装应用")
+            val modelCfg = OfflineModelConfig(
+                moonshine = OfflineMoonshineModelConfig(
+                    encoder = enc.absolutePath,
+                    mergedDecoder = dec.absolutePath,
+                ),
+                tokens = tok.absolutePath,
+                numThreads = threads,
+                provider = "cpu",
+            )
+            val cfg = OfflineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                modelConfig = modelCfg,
+                decodingMethod = "greedy_search",
+            )
+            synchronized(recognizerLock) {
+                if (cachedModelId == modelId && cachedRecognizer != null) return
+                runCatching { cachedRecognizer?.release() }
+                cachedRecognizer = null
+                cachedModelId = ""
+                val rec = OfflineRecognizer(assetManager = null, config = cfg)
+                cachedRecognizer = rec
+                cachedModelId = modelId
+            }
         }
-        runCatching { cachedRecognizer?.release() }
-        cachedRecognizer = null
-        cachedModelId = ""
-        cachedHotwordsSig = ""
-
-        val modelDir = File(File(File(dataDir, "voice_asr"), "models"), modelId)
-        require(modelDir.isDirectory) { "语音模型「$modelId」尚未下载，请先在星语设置 → AI 与语音中一键安装" }
-
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        val modelCfg = when (modelId) {
-            "base_zh", "base_en", "base_ja" -> {
-                val enc = findFile(modelDir) {
-                    it.startsWith("encoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
-                } ?: error("缺少 Moonshine encoder")
-                val dec = findFile(modelDir) {
-                    it.startsWith("decoder") && (it.endsWith(".ort") || it.endsWith(".onnx"))
-                } ?: error("缺少 Moonshine merged decoder")
-                val tok = findFile(modelDir) { it == "tokens.txt" }
-                    ?: error("缺少 tokens.txt")
-                OfflineModelConfig(
-                    moonshine = OfflineMoonshineModelConfig(
-                        encoder = enc.absolutePath,
-                        mergedDecoder = dec.absolutePath,
-                    ),
-                    tokens = tok.absolutePath,
-                    numThreads = threads,
-                    provider = "cpu",
-                )
-            }
-            "ai_sensevoice" -> {
-                val model = findFile(modelDir) { it.endsWith(".onnx") }
-                    ?: error("缺少 SenseVoice model.onnx")
-                val tok = findFile(modelDir) { it == "tokens.txt" }
-                    ?: error("缺少 tokens.txt")
-                OfflineModelConfig(
-                    senseVoice = OfflineSenseVoiceModelConfig(
-                        model = model.absolutePath,
-                        language = "auto",
-                        useInverseTextNormalization = true,
-                    ),
-                    tokens = tok.absolutePath,
-                    numThreads = threads,
-                    provider = "cpu",
-                )
-            }
-            "ai_qwen3_0_6b_onnx" -> {
-                val conv = findFile(modelDir) { it.contains("conv_frontend") && it.endsWith(".onnx") }
-                    ?: error("缺少 conv_frontend.onnx")
-                val enc = findFile(modelDir) { it.startsWith("encoder") && it.endsWith(".onnx") }
-                    ?: error("缺少 encoder.onnx")
-                val dec = findFile(modelDir) { it.startsWith("decoder") && it.endsWith(".onnx") }
-                    ?: error("缺少 decoder.onnx")
-                val tokDir = findDir(modelDir, "tokenizer")
-                    ?: error("缺少 tokenizer 目录")
-                OfflineModelConfig(
-                    qwen3Asr = OfflineQwen3AsrModelConfig(
-                        convFrontend = conv.absolutePath,
-                        encoder = enc.absolutePath,
-                        decoder = dec.absolutePath,
-                        tokenizer = tokDir.absolutePath,
-                        maxTotalLen = 512,
-                        maxNewTokens = 128,
-                        hotwords = effHwSig,
-                    ),
-                    numThreads = threads,
-                    provider = "cpu",
-                )
-            }
-            else -> error("移动端本机不支持模型 $modelId，请改选 SenseVoice / Qwen3-ASR 0.6B 或局域网直连 PC/Mac")
-        }
-
-        val cfg = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-            modelConfig = modelCfg,
-            decodingMethod = "greedy_search",
-        )
-        val rec = OfflineRecognizer(assetManager = null, config = cfg)
-        cachedRecognizer = rec
-        cachedModelId = modelId
-        cachedHotwordsSig = effHwSig
-        return rec
     }
 
     fun transcribe(
@@ -373,29 +681,33 @@ object AndroidVoiceEngine {
             return VoiceResult(false, "", error = "未检测到清晰人声")
         }
 
-        // Track B custom/LAN relay routes directly through Rust FFI (handles WAV + multipart + Bearer + 3-layer router)
-        if (track == "ai" && (aiModelId == "ai_custom_api" || aiModelId.endsWith("_gguf"))) {
+        // Mobile Voice Policy: Track B on Android routes EXCLUSIVELY to remote / LAN Relay (`ai_custom_api`).
+        // Local desktop Track B models (`ai_sensevoice` / `ai_qwen3_*`) are strictly refused on mobile!
+        if (track == "ai") {
+            if (aiModelId != "ai_custom_api") {
+                return VoiceResult(
+                    ok = false,
+                    text = "",
+                    modelId = aiModelId,
+                    latencyMs = System.currentTimeMillis() - t0,
+                    error = "请先在「设置 → AI 与语音」中配置局域网中继或远程语音接口",
+                )
+            }
             // N04 + R304: Reject immediately if cancelled or if a remote-voice revocation save is pending!
             if (isCancelled()) {
                 return VoiceResult(false, "", error = "录音已取消")
             }
-            if (aiModelId == "ai_custom_api" && XingYuCoreHolder.voiceRemoteRevokedPending) {
-                return VoiceResult(false, "", error = "语音配置已变更或正在保存，已取消上传旧录音")
+            if (XingYuCoreHolder.voiceRemoteRevokedPending) {
+                return VoiceResult(false, "", error = "语音配置正在更新，已取消本次识别")
             }
-            val expectedOrigin = if (aiModelId == "ai_custom_api") {
-                extractVoiceUrlOrigin(expectedCustomApiUrl)
-            } else {
-                ""
-            }
+            val expectedOrigin = extractVoiceUrlOrigin(expectedCustomApiUrl)
             // N04: Pass FULL normalized URL (not just origin!) so Rust FFI atomically reads fresh persisted settings
             // under its handle lock and rejects same-origin path changes too!
             val trackSpec = JSONObject().apply {
                 put("track", "ai")
-                put("expected_model_id", aiModelId)
-                if (aiModelId == "ai_custom_api") {
-                    put("expected_api_origin", expectedOrigin)
-                    put("expected_api_url", expectedCustomApiUrl.trim())
-                }
+                put("expected_model_id", "ai_custom_api")
+                put("expected_api_origin", expectedOrigin)
+                put("expected_api_url", expectedCustomApiUrl.trim())
             }.toString()
             val rawJson = XingYuNative.voiceTranscribePcm16Json(
                 nativeHandle,
@@ -419,34 +731,45 @@ object AndroidVoiceEngine {
             )
         }
 
-        // On-device sherpa-onnx execution for Track A (base_zh/en/ja) & Track B (ai_sensevoice / ai_qwen3_0_6b_onnx)
-        val modelId = if (track == "base") {
-            when (activeLangHint.lowercase()) {
-                "en" -> "base_en"
-                "ja" -> "base_ja"
-                else -> "base_zh"
-            }
-        } else {
-            aiModelId
+        // On-device sherpa-onnx execution strictly for built-in Track A monolingual models (base_zh / base_en / base_ja)
+        val modelId = when (activeLangHint.lowercase()) {
+            "en" -> "base_en"
+            "ja" -> "base_ja"
+            else -> "base_zh"
         }
 
         return runCatching {
-            val hotwordsCsv = if (modelId == "ai_qwen3_0_6b_onnx") collectLocalHotwordsCsv(nativeHandle) else ""
             val samples = FloatArray(pcm16.size) { i -> pcm16[i] / 32768.0f }
-            // A06: Hold recognizerLock across create/decode/getResult/releaseStream so unloadCachedRecognizer()
-            // on model deletion or service destruction can NEVER free the native JNI object mid-decode!
-            val (rawText, rawLang) = synchronized(recognizerLock) {
-                val recognizer = getOrCreateRecognizerLocked(dataDir, modelId, hotwordsCsv)
-                val stream = recognizer.createStream()
-                try {
-                    stream.acceptWaveform(samples, SAMPLE_RATE)
-                    recognizer.decode(stream)
-                    val res = recognizer.getResult(stream)
-                    res.text to res.lang
-                } finally {
-                    stream.release()
+            // A06 + AND07: Load verified recognizer outside recognizerLock (strict lock order: builtinStageLock -> recognizerLock),
+            // then hold recognizerLock across create/decode/getResult/releaseStream so unloadCachedRecognizer() can never
+            // free the native JNI object mid-decode!
+            var decoded: Pair<String, String>? = null
+            for (attempt in 0 until 2) {
+                val cachedNow = synchronized(recognizerLock) {
+                    if (cachedModelId == modelId) cachedRecognizer else null
                 }
+                if (cachedNow == null) {
+                    ensureRecognizerLoaded(dataDir, modelId)
+                }
+                decoded = synchronized(recognizerLock) {
+                    val recognizer = if (cachedModelId == modelId) cachedRecognizer else null
+                    if (recognizer == null) {
+                        null
+                    } else {
+                        val stream = recognizer.createStream()
+                        try {
+                            stream.acceptWaveform(samples, SAMPLE_RATE)
+                            recognizer.decode(stream)
+                            val res = recognizer.getResult(stream)
+                            res.text to res.lang
+                        } finally {
+                            stream.release()
+                        }
+                    }
+                }
+                if (decoded != null) break
             }
+            val (rawText, rawLang) = decoded ?: error("离线语音组件正在重新加载，请重试")
             // Finalize through shared Rust 3-layer Mainland/Taiwan router + CJK/EN/JA formatter
             val finJson = XingYuNative.voiceFinalizeTranscriptJson(
                 nativeHandle,

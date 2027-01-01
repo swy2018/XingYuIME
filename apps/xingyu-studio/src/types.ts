@@ -184,6 +184,7 @@ export interface VoiceModelView {
   lang_scope: string;
   engine: string;
   desktop_only: boolean;
+  builtin?: boolean;
   name: string;
   badge: string;
   summary: string;
@@ -212,6 +213,7 @@ export interface VoiceTaskProgress {
 export interface VoiceStatus {
   voice_dir: string;
   sherpa_runtime_installed: boolean;
+  sherpa_runtime_builtin?: boolean;
   sherpa_runtime_version: string;
   sherpa_runtime_bytes: number;
   llama_runtime_installed: boolean;
@@ -316,6 +318,7 @@ export interface DictSettings {
 
 export interface AppCompatSettings {
   auto_game_compat: boolean;
+  disable_emoji_in_games: boolean;
   per_app_state_memory: boolean;
   non_inline_apps: string[];
   english_default_apps: string[];
@@ -326,6 +329,10 @@ export interface AdvancedSettings {
   local_typing_stats: boolean;
   clipboard_quick_paste: boolean;
   start_on_boot: boolean;
+  auto_update_app: boolean;
+  app_update_interval_hours: number;
+  auto_update_dicts: boolean;
+  auto_update_models: boolean;
 }
 
 export interface SyncSettings {
@@ -588,6 +595,48 @@ export interface AppUpdateProgress {
   speed_bps: number;
   percent: number;
   message: string;
+}
+
+export interface AutoUpdateState {
+  last_app_check_ms: number;
+  last_dict_update_ms: number;
+  last_model_update_ms: number;
+  last_dict_summary: string;
+  last_model_summary: string;
+}
+
+export interface AutoUpdateStatusView {
+  app_supported: boolean;
+  auto_update_app: boolean;
+  app_update_interval_hours: number;
+  auto_update_dicts: boolean;
+  auto_update_models: boolean;
+  app_due: boolean;
+  dicts_due: boolean;
+  models_due: boolean;
+  state: AutoUpdateState;
+}
+
+export interface AssetUpdateProgress {
+  kind: "dicts" | "models" | string;
+  current_index: number;
+  total: number;
+  current_name: string;
+  percent: number;
+  stage: "checking" | "updating" | "done" | "error" | string;
+  message: string;
+}
+
+export interface AssetUpdateReport {
+  kind: "dicts" | "models" | string;
+  checked: number;
+  updated: number;
+  up_to_date: number;
+  failed: number;
+  updated_ids: string[];
+  errors: string[];
+  summary: string;
+  checked_at_ms: number;
 }
 
 export interface BootstrapState {

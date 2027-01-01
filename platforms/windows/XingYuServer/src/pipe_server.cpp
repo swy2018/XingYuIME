@@ -250,6 +250,8 @@ void PipeServer::Stop() {
 }
 
 void PipeServer::RunLoop() {
+    // PERF-02: Keep pipe listener at THREAD_PRIORITY_HIGHEST so focus-switch reconnects never stall under 100% CPU!
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     auto signal_start = [&](bool ok) {
         start_ok_.store(ok);
         if (start_event_) SetEvent(start_event_);

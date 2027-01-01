@@ -1,4 +1,5 @@
 pub mod ai_client;
+pub mod auto_updater;
 pub mod builtin_engine;
 pub mod e2ee_sync;
 pub mod en_engine;
@@ -37,6 +38,65 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use tokio::runtime::Runtime;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// Returns `true` when `s` contains Unicode Emoji / Emoji-presentation sequences that render as
+/// tofu boxes (`□□`) in bitmap/game fonts lacking color Emoji glyph tables.
+/// EM05: Strictly matches Unicode `Emoji_Presentation` codepoints plus VS16 (`U+FE0F`) / Keycap (`U+20E3`) /
+/// ZWJ (`U+200D`) sequences — preserving text symbols & Kaomoji glyphs (`✓`, `✧`, `☞`, `✿`, `★`, `☆`, `♪`, `α`, `∑`, `△`).
+pub fn contains_emoji(s: &str) -> bool {
+    s.chars().any(|c| {
+        let cp = c as u32;
+        (0x1F000..=0x1FAFF).contains(&cp)
+            || cp == 0xFE0F
+            || cp == 0x20E3
+            || cp == 0x200D
+            || matches!(
+                cp,
+                0x231A
+                    | 0x231B
+                    | 0x23E9..=0x23EC
+                    | 0x23F0
+                    | 0x23F3
+                    | 0x25FD
+                    | 0x25FE
+                    | 0x2614
+                    | 0x2615
+                    | 0x2648..=0x2653
+                    | 0x267F
+                    | 0x2693
+                    | 0x26A1
+                    | 0x26AA
+                    | 0x26AB
+                    | 0x26BD
+                    | 0x26BE
+                    | 0x26C4
+                    | 0x26C5
+                    | 0x26CE
+                    | 0x26D4
+                    | 0x26EA
+                    | 0x26F2
+                    | 0x26F3
+                    | 0x26F5
+                    | 0x26FA
+                    | 0x26FD
+                    | 0x2705
+                    | 0x270A
+                    | 0x270B
+                    | 0x2728
+                    | 0x274C
+                    | 0x274E
+                    | 0x2753..=0x2755
+                    | 0x2757
+                    | 0x2795..=0x2797
+                    | 0x27B0
+                    | 0x27BF
+                    | 0x2B1B
+                    | 0x2B1C
+                    | 0x2B50
+                    | 0x2B55
+            )
+    })
+}
 
 pub struct PreparedRimeAttach {
     engine: RimeEngine,
@@ -970,6 +1030,14 @@ struct AiOverlayState {
     status: String,
 }
 
+struct PendingRimeAttach {
+    prepared: PreparedRimeAttach,
+    snapshot_epoch: u64,
+    snapshot_input_json: Option<String>,
+    snapshot_dict_json: Option<String>,
+    snapshot_hotkeys_json: Option<String>,
+}
+
 pub struct XingYuCore {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -1010,6 +1078,7 @@ pub struct XingYuCore {
     wake_cb: Arc<WakeRegistry>,
     app_ascii_memory: HashMap<String, bool>,
     current_app: Option<String>,
+    host_draw_mode: bool,
     rime_dll_path: Option<PathBuf>,
     rime_user_dir: Option<PathBuf>,
     rime_shared_dir: Option<PathBuf>,
@@ -1026,6 +1095,9 @@ pub struct XingYuCore {
     rime_raw_url: Option<RimeRawUrlState>,
     /// WIN04: True while xingyu_attach_rime is warming up librime off-lock; suppresses concurrent Rime init/deploy.
     rime_attaching: bool,
+    /// RIME01: Prepared Rime engine parked when background attach finishes mid-composition, promoted seamlessly
+    /// the instant composition commits, clears, or resets (re-verifying epoch & schema settings on promotion!).
+    pending_rime_attach: Option<PendingRimeAttach>,
 }
 
 impl XingYuCore {
@@ -1131,6 +1203,7 @@ impl XingYuCore {
             wake_cb: Arc::new(WakeRegistry::default()),
             app_ascii_memory: HashMap::new(),
             current_app: None,
+            host_draw_mode: false,
             rime_dll_path: None,
             rime_user_dir: None,
             rime_shared_dir: None,
@@ -1143,6 +1216,7 @@ impl XingYuCore {
             special_mode: special_modes::SpecialOverlayMode::None,
             rime_raw_url: None,
             rime_attaching: false,
+            pending_rime_attach: None,
         })
     }
 
@@ -1246,7 +1320,7 @@ impl XingYuCore {
     > {
         enum LockStep {
             Swapped(
-                builtin_engine::ExtraDictStore,
+                Option<builtin_engine::ExtraDictStore>,
                 std::collections::HashMap<String, (usize, bool)>,
                 bool,
                 Vec<String>,
@@ -1287,7 +1361,12 @@ impl XingYuCore {
                         self.settings.dict.enabled_extra_dicts = disk_en.clone();
                         self.last_saved_settings.dict.use_extended_dicts = disk_u;
                         self.last_saved_settings.dict.enabled_extra_dicts = disk_en.clone();
-                        let old = self.builtin.swap_extra_dict_maps(b_sig.clone(), store, stats.clone());
+                        let old = if self.rime.is_some() {
+                            // R3-03: Rime serves Chinese — store UI stats only and keep Builtin maps empty!
+                            self.builtin.set_extra_dict_stats_only(stats.clone())
+                        } else {
+                            Some(self.builtin.swap_extra_dict_maps(b_sig.clone(), store, stats.clone()))
+                        };
                         self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
                         self.displayed_history.clear();
                         self.bump_revision();
@@ -1826,17 +1905,142 @@ impl XingYuCore {
         self.displayed_history.push_back((rev, sources));
     }
 
+    fn is_known_game_process(norm_app: &str) -> bool {
+        matches!(
+            norm_app,
+            "league of legends.exe"
+                | "leagueclientux.exe"
+                | "com.riotgames.league-of-legends"
+                | "valorant.exe"
+                | "valorant-win64-shipping.exe"
+                | "cs2.exe"
+                | "csgo.exe"
+                | "dota2.exe"
+                | "wow.exe"
+                | "wowclassic.exe"
+                | "ffxiv.exe"
+                | "ffxiv_dx11.exe"
+                | "yysls.exe"
+                | "genshinimpact.exe"
+                | "yuanshen.exe"
+                | "starrail.exe"
+                | "zenlesszonezero.exe"
+                | "honkai3rd.exe"
+                | "bh3.exe"
+                | "overwatch.exe"
+                | "r5apex.exe"
+                | "r5apex_dx12.exe"
+                | "tslgame.exe"
+                | "narakabladepoint.exe"
+                | "dnf.exe"
+                | "crossfire.exe"
+                | "deltaforceclient-win64-shipping.exe"
+                | "marvel-win64-shipping.exe"
+                | "b1-win64-shipping.exe"
+                | "eldenring.exe"
+                | "helldivers2.exe"
+                | "destiny2.exe"
+                | "diablo iv.exe"
+                | "pathofexile.exe"
+                | "pathofexilesteam.exe"
+                | "pathofexile_x64.exe"
+                | "pathofexile2.exe"
+                | "pathofexile2steam.exe"
+                | "rainbowsix.exe"
+                | "rainbowsix_vulkan.exe"
+                | "warframe.x64.exe"
+                | "gta5.exe"
+                | "rdr2.exe"
+                | "wuthering waves.exe"
+                | "client-win64-shipping.exe"
+                | "palworld-win64-shipping.exe"
+                | "monsterhunterwilds.exe"
+                | "monsterhunterworld.exe"
+                | "monsterhunterrise.exe"
+                | "deadlock.exe"
+                | "warcraft iii.exe"
+                | "sc2_x64.exe"
+                | "hearthstone.exe"
+        )
+    }
+
+    pub fn is_current_app_game(&self) -> bool {
+        if self.host_draw_mode {
+            return true;
+        }
+        let Some(app) = self.current_app.as_deref() else {
+            return false;
+        };
+        // EM04: Separate non_inline_apps (which users may customize for ordinary desktop apps)
+        // from game detection: only TSF UI-Less HostDraw games and known game processes trigger game Emoji suppression.
+        self.settings.app_compat.auto_game_compat && Self::is_known_game_process(app)
+    }
+
+    pub fn effective_emoji_enabled(&self) -> bool {
+        if !self.settings.input.emoji_enabled {
+            return false;
+        }
+        !(self.settings.app_compat.disable_emoji_in_games && self.is_current_app_game())
+    }
+
+    fn sync_runtime_emoji_option(&mut self) {
+        let eff = self.effective_emoji_enabled();
+        let suppress_for_game = self.settings.input.emoji_enabled && !eff;
+        self.builtin.sync_emoji_state(
+            suppress_for_game,
+            eff,
+            usize::from(self.settings.input.page_size),
+        );
+        if let Some(r) = self.rime.as_mut() {
+            r.set_option("emoji", eff);
+        }
+    }
+
+    /// Updates runtime HostDraw (TSF UI-Less game) flag. Returns `true` when effective Emoji
+    /// visibility changed while composing (including overlay/accent modes) so the caller can push
+    /// a refreshed candidate snapshot.
+    pub fn set_host_draw_mode(&mut self, host_draw: bool) -> bool {
+        if self.host_draw_mode == host_draw {
+            return false;
+        }
+        let before = self.effective_emoji_enabled();
+        self.host_draw_mode = host_draw;
+        let after = self.effective_emoji_enabled();
+        self.sync_runtime_emoji_option();
+        if before != after {
+            let accent_active = self
+                .rime
+                .as_ref()
+                .map(|r| r.is_accent_mode())
+                .unwrap_or_else(|| self.builtin.is_accent_mode());
+            let composing =
+                !self.active_raw_input().is_empty() || self.special_mode.is_active() || accent_active;
+            if composing {
+                self.displayed_history.clear();
+                self.bump_revision();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn apply_runtime_options(&mut self, preserved_ascii: Option<bool>) {
         self.recent_at_email_active = false;
         let prev_schema = self.active_schema_id();
         let schema_id = self.settings.input.schema_id.clone();
         let chaifen = self.settings.input.chaifen_default_on;
-        let emoji = self.settings.input.emoji_enabled;
+        let emoji = self.effective_emoji_enabled();
+        let suppress_for_game = self.settings.input.emoji_enabled && !emoji;
         let ascii_punct = self.settings.input.ascii_punct_default;
         let full_shape = self.settings.input.full_shape_default;
         let initial_ascii = !self.settings.input.initial_chinese;
         let ephemeral = self.ephemeral_no_learn;
         self.builtin.apply_settings(&self.settings, preserved_ascii);
+        self.builtin.sync_emoji_state(
+            suppress_for_game,
+            emoji,
+            usize::from(self.settings.input.page_size),
+        );
         self.builtin.set_ephemeral_no_learn(ephemeral);
         if let Some(r) = self.rime.as_mut() {
             r.set_ephemeral_no_learn(ephemeral);
@@ -1885,7 +2089,14 @@ impl XingYuCore {
     pub fn apply_settings_delta(&mut self, prev: &XingYuSettings) {
         let prev_schema = self.active_schema_id();
         let ephemeral = self.ephemeral_no_learn;
+        let emoji = self.effective_emoji_enabled();
+        let suppress_for_game = self.settings.input.emoji_enabled && !emoji;
         self.builtin.apply_settings_delta(prev, &self.settings);
+        self.builtin.sync_emoji_state(
+            suppress_for_game,
+            emoji,
+            usize::from(self.settings.input.page_size),
+        );
         self.builtin.set_ephemeral_no_learn(ephemeral);
         if let Some(r) = self.rime.as_mut() {
             r.set_ephemeral_no_learn(ephemeral);
@@ -1899,7 +2110,7 @@ impl XingYuCore {
                 r.set_option("s2tw", self.settings.input.schema_id == "wanxiang_pro_tw");
             }
             r.set_option("chaifen_switch", self.settings.input.chaifen_default_on);
-            r.set_option("emoji", self.settings.input.emoji_enabled);
+            r.set_option("emoji", emoji);
             if prev.input.schema_id != self.settings.input.schema_id
                 || prev.input.input_mode != self.settings.input.input_mode
                 || prev.input.super_jianpin != self.settings.input.super_jianpin
@@ -1968,7 +2179,8 @@ impl XingYuCore {
     ) {
         let (was_ascii, was_ja, was_tw, was_punct, was_full) = live;
         let chaifen = self.settings.input.chaifen_default_on;
-        let emoji = self.settings.input.emoji_enabled;
+        let emoji = self.effective_emoji_enabled();
+        let suppress_for_game = self.settings.input.emoji_enabled && !emoji;
         let punct = if preserve_punct {
             was_punct
         } else {
@@ -2015,6 +2227,11 @@ impl XingYuCore {
         }
         // Keep BuiltinEngine state aligned as well
         self.builtin.apply_settings(&self.settings, Some(was_ascii));
+        self.builtin.sync_emoji_state(
+            suppress_for_game,
+            emoji,
+            usize::from(self.settings.input.page_size),
+        );
         self.builtin.set_ephemeral_no_learn(ephemeral);
         if target_ja {
             self.builtin.select_schema("jaroomaji");
@@ -2036,6 +2253,7 @@ impl XingYuCore {
 
     pub fn begin_rime_attach(&mut self) {
         self.rime = None;
+        self.pending_rime_attach = None;
         self.clear_ai_state();
         self.displayed_history.clear();
         self.rime_attaching = true;
@@ -2044,6 +2262,7 @@ impl XingYuCore {
 
     pub fn abort_rime_attach(&mut self, dll_path: PathBuf, shared_dir: PathBuf, user_dir: PathBuf) {
         self.rime_attaching = false;
+        self.pending_rime_attach = None;
         self.rime_dll_path = Some(dll_path);
         self.rime_shared_dir = Some(shared_dir);
         self.rime_user_dir = Some(user_dir);
@@ -2110,17 +2329,99 @@ impl XingYuCore {
         })
     }
 
-    pub fn finish_rime_attach(&mut self, prepared: PreparedRimeAttach) {
+    fn install_prepared_rime_now(
+        &mut self,
+        prepared: PreparedRimeAttach,
+    ) -> Option<builtin_engine::ExtraDictStore> {
         let live_now = self.capture_live_runtime_state();
         self.clear_ai_state();
         self.displayed_history.clear();
+        self.builtin.clear();
         self.rime_dll_path = Some(prepared.dll_path);
         self.rime_shared_dir = Some(prepared.shared_dir);
         self.rime_user_dir = Some(prepared.user_dir);
         self.rime = Some(prepared.engine);
         self.rime_attaching = false;
+        // R2-03: Bump extra_dict_epoch so any concurrent off-lock Builtin extra-dict builder is superseded!
+        self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
+        // PERF-MEM + R2-03: Return ~180 MB duplicate Builtin extra-dict HashMaps to drop OFF-LOCK!
+        let old_extra = self.builtin.clear_extra_dicts_maps_keep_stats();
         self.restore_rebuilt_rime_state(live_now, true, true, true);
         self.bump_revision();
+        old_extra
+    }
+
+    pub fn finish_rime_attach(
+        &mut self,
+        prepared: PreparedRimeAttach,
+    ) -> Option<builtin_engine::ExtraDictStore> {
+        // RIME01: Never wipe an active Builtin composition mid-sentence! Park the prepared Rime engine
+        // and seamlessly promote it the moment composition commits, clears, or resets.
+        let active_comp = self.builtin.is_composing()
+            || self.special_mode.is_active()
+            || self.rime_raw_url.is_some();
+        if active_comp {
+            self.rime_dll_path = Some(prepared.dll_path.clone());
+            self.rime_shared_dir = Some(prepared.shared_dir.clone());
+            self.rime_user_dir = Some(prepared.user_dir.clone());
+            self.pending_rime_attach = Some(PendingRimeAttach {
+                prepared,
+                snapshot_epoch: self.extra_dict_epoch,
+                snapshot_input_json: serde_json::to_string(&self.settings.input).ok(),
+                snapshot_dict_json: serde_json::to_string(&self.settings.dict).ok(),
+                snapshot_hotkeys_json: serde_json::to_string(&self.settings.hotkeys).ok(),
+            });
+            self.rime_attaching = false;
+            return None;
+        }
+        self.install_prepared_rime_now(prepared)
+    }
+
+    /// RIME01: Promotes a parked `PendingRimeAttach` once Builtin is idle ONLY if `extra_dict_epoch`
+    /// and schema settings have not drifted while parked; drops stale engine or old maps off-lock!
+    pub fn try_promote_pending_rime_attach(&mut self) -> bool {
+        if self.pending_rime_attach.is_some()
+            && !self.builtin.is_composing()
+            && !self.special_mode.is_active()
+            && self.rime_raw_url.is_none()
+        {
+            if let Some(pending) = self.pending_rime_attach.take() {
+                let drifted = self.extra_dict_epoch != pending.snapshot_epoch
+                    || serde_json::to_string(&self.settings.input).ok() != pending.snapshot_input_json
+                    || serde_json::to_string(&self.settings.dict).ok() != pending.snapshot_dict_json
+                    || serde_json::to_string(&self.settings.hotkeys).ok() != pending.snapshot_hotkeys_json;
+                if drifted {
+                    let stale = pending.prepared;
+                    let _ = std::thread::Builder::new()
+                        .name("xy-drop-stale-rime".into())
+                        .spawn(move || drop(stale));
+                    return false;
+                }
+                if let Some(old_extra) = self.install_prepared_rime_now(pending.prepared) {
+                    let _ = std::thread::Builder::new()
+                        .name("xy-drop-extra".into())
+                        .spawn(move || drop(old_extra));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_rime_attaching(&self) -> bool {
+        self.rime_attaching
+    }
+
+    pub fn rime_paths(&self) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        Some((
+            self.rime_dll_path.clone()?,
+            self.rime_shared_dir.clone()?,
+            self.rime_user_dir.clone()?,
+        ))
+    }
+
+    pub fn has_rime_attached(&self) -> bool {
+        self.rime.is_some()
     }
 
     pub fn attach_rime(
@@ -2171,6 +2472,7 @@ impl XingYuCore {
         self.rime_user_dir = Some(user_dir.to_path_buf());
         self.rime_shared_dir = Some(shared_dir.to_path_buf());
         self.rime = Some(engine);
+        let _ = self.builtin.clear_extra_dicts_maps_keep_stats();
         self.apply_runtime_options(None);
         self.bump_revision();
         Ok(())
@@ -2309,11 +2611,34 @@ impl XingYuCore {
         })
     }
 
+    /// R3-01: Atomic reload that evaluates cold Rime redeploy / reattach directly on the freshly loaded
+    /// `new_settings` inside `settings.lock`. Only calls `begin_rime_attach()` AFTER reload commits cleanly,
+    /// returning `Ok(Some((dll, shared, user)))` when the caller should spawn the off-lock redeploy thread.
+    pub fn reload_from_disk_deferrable(
+        &mut self,
+        reload_builtin_extra_dicts: bool,
+        defer_rime_deploy: bool,
+    ) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
+        let data_dir = self.data_dir.clone();
+        settings::with_settings_lock(&data_dir, || {
+            self.reload_from_disk_in_lock_ex(reload_builtin_extra_dicts, defer_rime_deploy)
+        })
+    }
+
     /// R7-17: Reload consistent snapshot for callers ALREADY holding `with_settings_lock(&self.data_dir)`.
     pub fn reload_from_disk_in_lock(
         &mut self,
         reload_builtin_extra_dicts: bool,
     ) -> Result<(), String> {
+        self.reload_from_disk_in_lock_ex(reload_builtin_extra_dicts, false)
+            .map(|_| ())
+    }
+
+    fn reload_from_disk_in_lock_ex(
+        &mut self,
+        reload_builtin_extra_dicts: bool,
+        defer_rime_deploy: bool,
+    ) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
         recover_e2ee_tx_journal_in_lock(&self.data_dir)?;
         // AP02: Validate active_profile_key.txt FIRST before mutating any state!
         let new_profile_marker = read_active_profile_marker(&self.data_dir)?;
@@ -2382,11 +2707,41 @@ impl XingYuCore {
                 .map_err(|e| format!("切换个人词频目录前刷盘失败: {e}"))?;
         }
 
-        // RUST04B + WIN04: If a previous deploy failure dropped self.rime (and no off-lock attach is active),
-        // re-initialize it so reload can recover! While rime_attaching is true, skip Rime init/deploy cleanly
-        // because the active attach loop will observe the updated settings/epoch and re-deploy off-lock.
+        // R3-01 + RIME03 + RIME05: When caller requests deferred cold deploy (`defer_rime_deploy == true`),
+        // classify Rime state ONCE on the exact loaded `new_settings` inside `settings.lock`:
+        // - `UpToDate`: skip redundant on-lock `prepare_rime_user_config_with_extras`!
+        // - `NeedsColdDeploy` (or `self.rime.is_none()`): defer to off-lock background attach!
+        // - `NeedsCachedRestore`: attempt fast cached prism restore; if corrupted/fails, defer cold deploy off-lock!
+        self.pending_rime_attach = None;
+        let mut deferred_rime_paths: Option<(PathBuf, PathBuf, PathBuf)> = None;
+        let mut rime_already_up_to_date = false;
+        if defer_rime_deploy && !self.rime_attaching {
+            if let Some((dll, shared, user)) = self.rime_paths() {
+                if self.rime.is_none() {
+                    deferred_rime_paths = Some((dll, shared, user));
+                } else {
+                    match schema_compiler::check_rime_deploy_readonly(
+                        &user,
+                        &new_settings,
+                        Some(&self.data_dir),
+                        Some(&shared),
+                    ) {
+                        schema_compiler::RimeDeployCheck::UpToDate => {
+                            rime_already_up_to_date = true;
+                        }
+                        schema_compiler::RimeDeployCheck::NeedsColdDeploy => {
+                            deferred_rime_paths = Some((dll, shared, user));
+                        }
+                        schema_compiler::RimeDeployCheck::NeedsCachedRestore => {}
+                    }
+                }
+            }
+        }
+
+        // RUST04B + WIN04: If a previous deploy failure dropped self.rime (and no off-lock attach is active/deferred),
+        // re-initialize it so reload can recover! While rime_attaching is true or deferred, skip Rime init/deploy cleanly.
         let mut rime_reinitialized = false;
-        if !self.rime_attaching && self.rime.is_none() {
+        if !self.rime_attaching && deferred_rime_paths.is_none() && self.rime.is_none() {
             if let (Some(dll), Some(shared), Some(user)) = (
                 self.rime_dll_path.clone(),
                 self.rime_shared_dir.clone(),
@@ -2400,7 +2755,10 @@ impl XingYuCore {
             }
         }
 
-        if let Some(user_dir) = (!self.rime_attaching).then(|| self.rime_user_dir.clone()).flatten() {
+        if let Some(user_dir) = (!self.rime_attaching && deferred_rime_paths.is_none() && !rime_already_up_to_date)
+            .then(|| self.rime_user_dir.clone())
+            .flatten()
+        {
             let has_dicts = user_dir.join("dicts").is_dir()
                 || self
                     .rime_shared_dir
@@ -2429,14 +2787,21 @@ impl XingYuCore {
                 // CFG01: Both cached-build reinit_session() and deploy_workspace() recreate the Rime session!
                 rime_reinitialized = true;
                 // Fast-path: restore cached compiled prism (<50ms instant Quanpin <-> Shuangpin switch!)
-                let deploy_res = if schema_compiler::restore_cached_build(&user_dir, &prep.hash)
+                let cached_ok = schema_compiler::restore_cached_build(&user_dir, &prep.hash)
                     && r.reinit_session().is_ok()
-                    && r.has_valid_session()
-                {
-                    schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
-                        .map_err(|e| format!("写入部署标记失败: {e}"))
+                    && r.has_valid_session();
+                if cached_ok {
+                    if let Err(e) = schema_compiler::mark_deployed_hash(&user_dir, &prep.hash) {
+                        return Err(format!("写入部署标记失败: {e}"));
+                    }
+                } else if defer_rime_deploy {
+                    // RIME03: Cached prism restore failed/corrupted while deferred mode is active — NEVER
+                    // run a 47s synchronous `deploy_workspace` on the engine lock! Hand off to background attach!
+                    schema_compiler::clear_deployed_hash(&user_dir);
+                    self.rime = None;
+                    deferred_rime_paths = self.rime_paths();
                 } else {
-                    r.deploy_workspace(true).and_then(|()| {
+                    let deploy_res = r.deploy_workspace(true).and_then(|()| {
                         if !r.has_valid_session() {
                             Err("部署后会话失效".into())
                         } else {
@@ -2444,9 +2809,8 @@ impl XingYuCore {
                             schema_compiler::mark_deployed_hash(&user_dir, &prep.hash)
                                 .map_err(|e| format!("写入部署标记失败: {e}"))
                         }
-                    })
-                };
-                if let Err(err_msg) = deploy_res {
+                    });
+                    if let Err(err_msg) = deploy_res {
                     // RUST04 + DICT02 + CFG01: Unified rollback restoring prev_settings AND full live runtime state!
                     schema_compiler::clear_deployed_hash(&user_dir);
                     let mut rollback_note = String::new();
@@ -2481,6 +2845,7 @@ impl XingYuCore {
                     self.prefs = prev_prefs;
                     self.restore_rebuilt_rime_state(live_before, true, true, true);
                     return Err(format!("方案热部署失败: {err_msg}{rollback_note}"));
+                }
                 }
             }
         }
@@ -2527,7 +2892,10 @@ impl XingYuCore {
             self.clear_composition_and_history();
         }
         self.extra_dict_epoch = self.extra_dict_epoch.wrapping_add(1);
-        if reload_builtin_extra_dicts {
+        if self.rime.is_some() {
+            // PERF-MEM: Keep Builtin Chinese extra-dict HashMaps unloaded while librime handles Chinese!
+            let _ = self.builtin.clear_extra_dicts_maps_keep_stats();
+        } else if reload_builtin_extra_dicts {
             self.builtin.reload_extra_dicts(
                 &self.data_dir,
                 self.settings.dict.use_extended_dicts,
@@ -2562,7 +2930,11 @@ impl XingYuCore {
         if prev_settings.voice.mandarin_variant != self.settings.voice.mandarin_variant {
             voice_asr::sync_voice_variant_from_settings(&self.settings.voice.mandarin_variant);
         }
-        Ok(())
+        // R3-01: Only enter attaching state AFTER full reload succeeds (zero torn Rime state on error!).
+        if deferred_rime_paths.is_some() {
+            self.begin_rime_attach();
+        }
+        Ok(deferred_rime_paths)
     }
 
     /// Saves outgoing app's CN/EN state, clears stale composition/AI (A06), and restores incoming app's CN/EN preference.
@@ -2580,6 +2952,7 @@ impl XingYuCore {
             }
         }
         if app_changed || norm.is_empty() {
+            self.host_draw_mode = false;
             if let Some(r) = self.rime.as_mut() {
                 r.clear();
             }
@@ -2596,6 +2969,7 @@ impl XingYuCore {
             self.current_app = None;
             // R16-02: Clear active app learning context when focus leaves to an empty/unknown app!
             self.builtin.set_active_app("");
+            self.sync_runtime_emoji_option();
             self.bump_revision();
             return;
         }
@@ -2633,6 +3007,7 @@ impl XingYuCore {
             r.set_option("ascii_mode", target_ascii);
         }
         self.builtin.set_option("ascii_mode", target_ascii);
+        self.sync_runtime_emoji_option();
         self.displayed_history.clear();
         self.bump_revision();
     }
@@ -4045,6 +4420,7 @@ impl XingYuCore {
                     let next = !self.builtin.get_option("s2tw");
                     self.builtin.set_option("s2tw", next);
                 }
+                self.sync_runtime_emoji_option();
             }
             2 => {
                 if let Some(r) = self.rime.as_mut() {
@@ -4100,6 +4476,7 @@ impl XingYuCore {
                         self.builtin.select_schema("jaroomaji");
                     }
                 }
+                self.sync_runtime_emoji_option();
             }
             3 => {
                 if let Some(r) = self.rime.as_mut() {
@@ -4158,6 +4535,7 @@ impl XingYuCore {
                             self.builtin.select_schema("wanxiang_pro");
                         }
                     }
+                    self.sync_runtime_emoji_option();
                     let seed: String = carry
                         .chars()
                         .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
@@ -4242,6 +4620,7 @@ impl XingYuCore {
         self.clear_ai_state();
         self.displayed_history.clear();
         self.bump_revision();
+        self.try_promote_pending_rime_attach();
     }
 
     fn reset_sync_rev_unlocked(&mut self) -> std::io::Result<()> {
@@ -4503,6 +4882,7 @@ impl XingYuCore {
         self.clear_ai_state();
         self.displayed_history.clear();
         self.bump_revision();
+        self.try_promote_pending_rime_attach();
     }
 
     pub fn clear_ja_override(&mut self) {
@@ -4773,7 +5153,11 @@ impl XingYuCore {
 
     fn current_custom_phrases(&self) -> Vec<(usize, CandidateItem)> {
         let raw = self.active_raw_input();
-        match_custom_phrases(&self.settings.dict.custom_phrases, &raw)
+        let mut items = match_custom_phrases(&self.settings.dict.custom_phrases, &raw);
+        if !self.effective_emoji_enabled() {
+            items.retain(|(_, item)| !contains_emoji(&item.text));
+        }
+        items
     }
 
     pub fn select_displayed_candidate(&mut self, display_index: usize) -> Option<String> {
@@ -4941,6 +5325,9 @@ impl XingYuCore {
         };
         self.displayed_history.clear();
         self.bump_revision();
+        if self.pending_rime_attach.is_some() {
+            self.try_promote_pending_rime_attach();
+        }
         out
     }
 
@@ -4951,6 +5338,19 @@ impl XingYuCore {
     /// Processes a key event with full commercial bindings: global mode shortcuts, async Tab AI,
     /// `[ ]` select-char, custom phrase expansion, CRDT pin/delete selection mapping, and sensitive-field guard.
     pub fn process_key_mapped_ex(
+        &mut self,
+        keycode: i32,
+        mask: i32,
+        sensitive: bool,
+    ) -> (bool, Option<String>) {
+        let res = self.process_key_mapped_ex_inner(keycode, mask, sensitive);
+        if self.pending_rime_attach.is_some() {
+            self.try_promote_pending_rime_attach();
+        }
+        res
+    }
+
+    fn process_key_mapped_ex_inner(
         &mut self,
         keycode: i32,
         mask: i32,
@@ -5660,7 +6060,7 @@ impl XingYuCore {
                         && self.ja_override.is_none()
                         && snap.page_no == 0
                         && snap.highlighted_index == 0
-                        && self.builtin.enter_ja_clause_mode()
+                        && self.builtin.enter_ja_clause_mode(&self.settings)
                     {
                         self.displayed_history.clear();
                         self.bump_revision();
@@ -6400,12 +6800,15 @@ impl XingYuCore {
     /// Captures snapshot, candidate source mapping, and state_revision atomically under overlay lock
     /// so async AI completions cannot tear revision vs candidates (IPC04).
     pub fn snapshot_atomic(&mut self) -> (u64, Option<CompositionSnapshot>) {
-        if let Some((snap, sources)) = self.special_mode_snapshot() {
+        let rime_on = self.rime.is_some();
+        if let Some((mut snap, sources)) = self.special_mode_snapshot() {
+            snap.rime_active = rime_on;
             let rev = self.state_revision.load(Ordering::Acquire);
             self.record_displayed_sources(rev, sources);
             return (rev, Some(snap));
         }
-        if let Some((snap, sources)) = self.rime_raw_url_snapshot() {
+        if let Some((mut snap, sources)) = self.rime_raw_url_snapshot() {
+            snap.rime_active = rime_on;
             let rev = self.state_revision.load(Ordering::Acquire);
             self.record_displayed_sources(rev, sources);
             return (rev, Some(snap));
@@ -6441,16 +6844,20 @@ impl XingYuCore {
             )
         };
         drop(overlay);
+        snap.rime_active = rime_on;
         self.apply_ja_override(&mut snap, &mut sources);
         self.record_displayed_sources(rev, sources);
         (rev, Some(snap))
     }
 
     pub fn snapshot(&self) -> Option<CompositionSnapshot> {
-        if let Some((snap, _)) = self.special_mode_snapshot() {
+        let rime_on = self.rime.is_some();
+        if let Some((mut snap, _)) = self.special_mode_snapshot() {
+            snap.rime_active = rime_on;
             return Some(snap);
         }
-        if let Some((snap, _)) = self.rime_raw_url_snapshot() {
+        if let Some((mut snap, _)) = self.rime_raw_url_snapshot() {
+            snap.rime_active = rime_on;
             return Some(snap);
         }
         let custom_phrases = self.current_custom_phrases();
@@ -6482,6 +6889,7 @@ impl XingYuCore {
                 status,
             )
         };
+        snap.rime_active = rime_on;
         self.apply_ja_override(&mut snap, &mut sources);
         Some(snap)
     }
@@ -6651,6 +7059,7 @@ impl XingYuCore {
             next_word_predictions: Vec::new(),
             is_raw_passthrough: false,
             digit_appends: false,
+            rime_active: self.rime.is_some(),
         };
         Some((snap, sources))
     }
@@ -6741,6 +7150,7 @@ impl XingYuCore {
             next_word_predictions: Vec::new(),
             is_raw_passthrough: true,
             digit_appends: true,
+            rime_active: self.rime.is_some(),
         };
         Some((snap, sources))
     }
@@ -16007,6 +16417,128 @@ mod grapheme_tests {
             assert!(core.ja_input_kana("あ"));
         }
         assert!(!core.ja_input_kana("い"), "JA06: 65th kana must return false (capacity reached)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_emoji_suppression_works_for_known_and_hostdraw_games() {
+        use super::contains_emoji;
+        let dir = std::env::temp_dir().join(format!("xingyu_game_emoji_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+        assert!(core.settings.input.emoji_enabled);
+        assert!(core.settings.app_compat.disable_emoji_in_games);
+
+        // contains_emoji accuracy: catches SMP + BMP emojis without breaking CJK/Greek/Math/Kaomoji
+        assert!(contains_emoji("👋"));
+        assert!(contains_emoji("✅"));
+        assert!(contains_emoji("❤️"));
+        assert!(contains_emoji("✨"));
+        assert!(contains_emoji("⭐"));
+        assert!(contains_emoji("1️⃣"));
+        assert!(!contains_emoji("你好"));
+        assert!(!contains_emoji("α"));
+        assert!(!contains_emoji("∑"));
+        assert!(!contains_emoji("△"));
+        assert!(!contains_emoji("(ง •̀_•́)ง"));
+
+        // 1. Desktop app (notepad.exe): Emoji candidates & emoji custom phrase (`dui` -> ✅) ARE shown
+        core.focus_app("notepad.exe");
+        assert!(core.effective_emoji_enabled());
+        for ch in "nihao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let s_desk = core.snapshot_atomic().1.unwrap();
+        assert!(
+            s_desk.candidates.iter().any(|c| contains_emoji(&c.text)),
+            "desktop notepad.exe must still include emoji candidate for nihao: {:?}",
+            s_desk.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        core.clear_composition_and_history();
+        for ch in "dui".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let s_dui_desk = core.snapshot_atomic().1.unwrap();
+        assert!(s_dui_desk.candidates.iter().any(|c| c.text == "✅"));
+
+        // 2. Known game (League of Legends.exe): Emoji candidates & ✅ custom phrase are suppressed
+        core.focus_app("League of Legends.exe");
+        assert!(core.is_current_app_game());
+        assert!(!core.effective_emoji_enabled());
+        for ch in "nihao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let s_lol = core.snapshot_atomic().1.unwrap();
+        assert!(
+            !s_lol.candidates.iter().any(|c| contains_emoji(&c.text)),
+            "League of Legends.exe must NOT show any emoji candidates: {:?}",
+            s_lol.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert_eq!(s_lol.candidates[0].text, "你好");
+        core.clear_composition_and_history();
+        for ch in "dui".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        let s_dui_lol = core.snapshot_atomic().1.unwrap();
+        assert!(!s_dui_lol.candidates.iter().any(|c| contains_emoji(&c.text)));
+
+        // 3. Unknown game negotiating HostDraw (TSF UI-Less) mid-composition suppresses Emoji immediately!
+        core.focus_app("brand_new_indie_game.exe");
+        assert!(!core.is_current_app_game());
+        assert!(core.effective_emoji_enabled());
+        for ch in "nihao".chars() {
+            assert!(core.process_key_mapped(ch as i32, 0).0);
+        }
+        assert!(core.snapshot_atomic().1.unwrap().candidates.iter().any(|c| contains_emoji(&c.text)));
+        assert!(core.set_host_draw_mode(true));
+        assert!(!core.effective_emoji_enabled());
+        let s_hd = core.snapshot_atomic().1.unwrap();
+        assert!(!s_hd.candidates.iter().any(|c| contains_emoji(&c.text)));
+
+        // 4. User disables `disable_emoji_in_games` via save+reload -> Emoji re-enabled in games immediately
+        core.settings.app_compat.disable_emoji_in_games = false;
+        core.save_settings().unwrap();
+        core.reload_from_disk().unwrap();
+        assert!(core.effective_emoji_enabled());
+        assert!(core.snapshot_atomic().1.unwrap().candidates.iter().any(|c| contains_emoji(&c.text)));
+
+        // 5. Re-enable & verify R2/R3/R4 invariants while still in game:
+        core.settings.app_compat.disable_emoji_in_games = true;
+        core.save_settings().unwrap();
+        core.reload_from_disk().unwrap();
+        assert!(!core.effective_emoji_enabled());
+
+        // R3: AI candidate with emoji is filtered out in BuiltinEngine game mode
+        let ai_emoji = vec![
+            super::CandidateItem { text: "你好👋".into(), comment: "AI".into(), kind: "ai".into(), is_pinned: false },
+            super::CandidateItem { text: "你好呀".into(), comment: "AI".into(), kind: "ai".into(), is_pinned: false },
+        ];
+        let snap_ai = core
+            .builtin
+            .snapshot_with_sources(&core.settings, &core.prefs, &ai_emoji, &[], false, "")
+            .0;
+        assert!(snap_ai.is_composing);
+        assert!(!snap_ai.candidates.iter().any(|c| contains_emoji(&c.text)));
+        assert!(snap_ai.candidates.iter().any(|c| c.text == "你好呀"));
+
+        // R4: Japanese Bunsetsu clause candidates filter emoji when emoji_enabled == false
+        let ja_no_emoji = crate::ja_engine::candidates_for_clause_reading_ex("はーと", &std::collections::HashMap::new(), 36, false);
+        assert!(!ja_no_emoji.iter().any(|s| contains_emoji(s)));
+        assert!(!ja_no_emoji.is_empty());
+
+        // R2: Leaving Japanese mode into Name Mode (toggle_mode(6)) keeps emoji suppressed in-game
+        core.toggle_mode(2); // enter jaroomaji
+        core.toggle_mode(6); // enter Name Mode (switches jaroomaji -> wanxiang_pro)
+        core.toggle_mode(6); // exit Name Mode
+        assert!(!core.effective_emoji_enabled());
+        if let Some(r) = core.rime.as_ref() {
+            assert!(!r.get_option("emoji"), "R2: librime emoji option must remain false after Name Mode schema switch");
+        }
+
+        // 6. Switch back to desktop app -> host_draw_mode resets and Emoji works normally
+        core.focus_app("chrome.exe");
+        assert!(!core.is_current_app_game());
+        assert!(core.effective_emoji_enabled());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

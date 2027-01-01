@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 use xingyu_core::ai_client::{AiClient, AiHealthReport};
+use xingyu_core::auto_updater::{
+    AssetUpdateProgress, AssetUpdateReport, AutoUpdateState, AutoUpdateStatusView,
+};
 use xingyu_core::prefs::{CandidatePrefStore, PrefRecord};
 use xingyu_core::settings::XingYuSettings;
 use xingyu_core::skins::{builtin_skins, SkinPreset};
@@ -15,9 +19,21 @@ pub struct AppState {
     pub ai: Arc<AiClient>,
     pub data_dir: PathBuf,
     pub cached_update: Mutex<Option<AppUpdateInfo>>,
+    pub auto_update_launch: AtomicBool,
     pub lan_relay: Arc<Mutex<Option<xingyu_core::e2ee_sync::LanE2eeRelayHandle>>>,
     /// R3-09: Serialize E2EE sync transactions within Studio so two concurrent syncs can never overwrite `.xy_e2ee_commit.json`!
     pub e2ee_sync_mu: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtraDictsUpdateOutcome {
+    pub report: AssetUpdateReport,
+    pub dicts: Vec<xingyu_core::extra_dicts::ExtraDictStatus>,
+    pub settings: XingYuSettings,
+    pub reload_status: &'static str,
+    pub reload_failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,19 +128,78 @@ fn detect_hostname() -> String {
         .unwrap_or_else(|_| format!("XingYu-{}", current_platform_tag()))
 }
 
-fn resolve_data_dir(app: &tauri::App) -> PathBuf {
+fn resolve_windows_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let dir = PathBuf::from(local_app_data).join("XingYuIME");
             if std::fs::create_dir_all(&dir).is_ok() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_data_dir_headless() -> PathBuf {
+    if let Some(dir) = resolve_windows_data_dir() {
+        return dir;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let dir = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("dev.xingyu.ime.studio");
+            if std::fs::create_dir_all(&dir).is_ok() {
                 return dir;
             }
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let dir = PathBuf::from(xdg).join("dev.xingyu.ime.studio");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let dir = PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("dev.xingyu.ime.studio");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+    PathBuf::from(".").join("XingYuIME")
+}
+
+fn resolve_data_dir(app: &tauri::App) -> PathBuf {
+    if let Some(dir) = resolve_windows_data_dir() {
+        return dir;
+    }
     app.path()
         .app_local_data_dir()
         .unwrap_or_else(|_| PathBuf::from(".").join("XingYuIME"))
+}
+
+fn run_headless_auto_update_models() {
+    let data_dir = resolve_data_dir_headless();
+    let settings = XingYuSettings::load_or_default(&data_dir.join("settings.json"));
+    if !settings.advanced.auto_update_models {
+        return;
+    }
+    let status = xingyu_core::auto_updater::inspect_auto_update_status(&data_dir, &settings);
+    if !status.auto_update_models || !status.models_due {
+        return;
+    }
+    let _ = tauri::async_runtime::block_on(
+        xingyu_core::auto_updater::update_installed_models_async(&data_dir, &settings, |_| {}),
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -1295,21 +1370,21 @@ async fn launch_direct2d_demo() -> Result<String, String> {
             .await
             .map_err(|e| e.to_string())?;
         if signaled {
-            return Ok("已在运行中的 Direct2D 悬浮窗上打开交互演示".into());
+            return Ok("已打开桌面候选窗交互演示".into());
         }
         let exe = find_windows_server_exe()
-            .ok_or_else(|| "未找到 XingYuServer.exe，请将其放置在程序同目录".to_string())?;
+            .ok_or_else(|| "未找到星语输入法后台服务组件，请尝试重新安装".to_string())?;
         let work_dir = exe.parent().unwrap_or_else(|| Path::new("."));
         std::process::Command::new(&exe)
             .arg("--demo")
             .current_dir(work_dir)
             .spawn()
-            .map_err(|e| format!("启动 Direct2D 悬浮窗失败: {e}"))?;
-        Ok("已拉起实机 Direct2D 悬浮候选窗（将鼠标停在候选词上即可体验悬停微操作条）".into())
+            .map_err(|e| format!("启动候选窗演示失败: {e}"))?;
+        Ok("已打开候选窗演示，将鼠标悬停在候选词上即可体验置顶与隐藏操作".into())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("实机 Direct2D 悬浮窗演示仅在 Windows 端可用".into())
+        Err("桌面候选窗演示仅在 Windows 端可用".into())
     }
 }
 
@@ -2012,10 +2087,19 @@ async fn remove_extra_dict(
 }
 
 #[tauri::command]
-async fn notify_ime_reload() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(|| send_pipe_command(7))
-        .await
-        .map_err(|e| e.to_string())
+async fn notify_ime_reload(state: State<'_, AppState>) -> Result<bool, String> {
+    let core_arc = state.core.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let local_res = sync_studio_extra_dicts_from_disk(&core_arc, &data_dir, None, None);
+        let server_ok = send_pipe_command(7);
+        if let Err(e) = local_res {
+            return Err(format!("本地重载扩展词库失败: {e}"));
+        }
+        Ok(server_ok)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// BAR01: Pure non-mutating readiness probe (MsgType::Ping = 8) so launching Demo never clobbers Demo state!
@@ -2072,6 +2156,146 @@ fn launch_elevated_installer(installer_path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn get_auto_update_status(state: State<'_, AppState>) -> Result<AutoUpdateStatusView, String> {
+    let settings = state
+        .core
+        .lock()
+        .map_err(|_| "core lock poisoned".to_string())?
+        .settings
+        .clone();
+    Ok(xingyu_core::auto_updater::inspect_auto_update_status(
+        &state.data_dir,
+        &settings,
+    ))
+}
+
+#[tauri::command]
+async fn record_app_update_checked(state: State<'_, AppState>) -> Result<AutoUpdateState, String> {
+    xingyu_core::auto_updater::record_app_update_checked(&state.data_dir)
+}
+
+#[tauri::command]
+fn consume_auto_update_launch_flag(state: State<'_, AppState>) -> bool {
+    state.auto_update_launch.swap(false, Ordering::AcqRel)
+}
+
+#[tauri::command]
+async fn update_installed_extra_dicts(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    dict_ids: Option<Vec<String>>,
+) -> Result<ExtraDictsUpdateOutcome, String> {
+    let settings = state
+        .core
+        .lock()
+        .map_err(|_| "core lock poisoned".to_string())?
+        .settings
+        .clone();
+    let data_dir = state.data_dir.clone();
+    let only_ids = dict_ids.filter(|v| !v.is_empty());
+    let report = xingyu_core::auto_updater::update_installed_extra_dicts_async(
+        &data_dir,
+        &settings,
+        only_ids.as_deref(),
+        |prog: AssetUpdateProgress| {
+            let _ = app.emit("asset-update-progress", &prog);
+        },
+    )
+    .await?;
+
+    let (dicts, latest_settings, reload_status, reload_failed, reload_error) = if report.updated > 0 {
+        let core_arc = state.core.clone();
+        let dd = data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // ST03: Disk dict update already succeeded — if Studio's own local reload fails,
+            // do NOT early-return Err (which would skip notifying XingYuServer and lose `report`).
+            let (dicts, latest_settings, local_reload_err) =
+                match sync_studio_extra_dicts_from_disk(&core_arc, &dd, None, None) {
+                    Ok((d, s, _)) => (d, s, None),
+                    Err(err) => {
+                        let (d, s) = match core_arc.lock() {
+                            Ok(mut core) => {
+                                let _ = core.builtin.clear_extra_dicts_memory();
+                                (core.list_extra_dicts(), core.settings.clone())
+                            }
+                            Err(_) => {
+                                let fallback = XingYuSettings::load_or_default(&dd.join("settings.json"));
+                                let list = xingyu_core::extra_dicts::list_extra_dicts(
+                                    &dd,
+                                    fallback.dict.use_extended_dicts,
+                                    &fallback.dict.enabled_extra_dicts,
+                                );
+                                (list, fallback)
+                            }
+                        };
+                        (d, s, Some(err))
+                    }
+                };
+            let server_reload_status = notify_server_reload_status();
+            let (reload_status, reload_failed, reload_error) = match local_reload_err {
+                Some(local_err) => {
+                    let combined = match server_reload_status {
+                        "failed" => format!("本地重载词库失败（{local_err}），且通知输入法服务重载失败"),
+                        "not_running" => format!("本地重载词库失败（{local_err}）；输入法服务当前未运行"),
+                        _ => format!("本地重载词库失败（{local_err}）；已通知输入法服务重载"),
+                    };
+                    let status = if server_reload_status == "failed" {
+                        "failed"
+                    } else {
+                        "dict_reload_failed"
+                    };
+                    (status, true, Some(combined))
+                }
+                None => (
+                    server_reload_status,
+                    server_reload_status == "failed",
+                    None,
+                ),
+            };
+            (dicts, latest_settings, reload_status, reload_failed, reload_error)
+        })
+        .await
+        .map_err(|e| format!("刷新词库线程异常: {e}"))?
+    } else {
+        let core = state
+            .core
+            .lock()
+            .map_err(|_| "core lock poisoned".to_string())?;
+        (core.list_extra_dicts(), core.settings.clone(), "ok", false, None)
+    };
+
+    Ok(ExtraDictsUpdateOutcome {
+        report,
+        dicts,
+        settings: latest_settings,
+        reload_status,
+        reload_failed,
+        reload_error,
+    })
+}
+
+#[tauri::command]
+async fn update_installed_models(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AssetUpdateReport, String> {
+    let settings = state
+        .core
+        .lock()
+        .map_err(|_| "core lock poisoned".to_string())?
+        .settings
+        .clone();
+    xingyu_core::auto_updater::update_installed_models_async(
+        &state.data_dir,
+        &settings,
+        |prog: AssetUpdateProgress| {
+            let _ = app.emit("asset-update-progress", &prog);
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3243,12 +3467,12 @@ async fn voice_start_lan_relay(
                     Ok(())
                 });
                 if let Err(e) = rb_res {
-                    notes.push(format!("回滚 lan_relay_enabled 失败({e})"));
+                    notes.push(format!("恢复中继开关失败({e})"));
                 }
                 if send_stop {
                     let (stop_pst, _) = send_pipe_command_with_payload(25, b"lan_relay_stop", 2000);
                     if stop_pst == PipeSendStatus::CommFailed {
-                        notes.push("补偿停机 IPC 失败".to_string());
+                        notes.push("通知后台服务停止中继失败".to_string());
                     }
                 }
                 if notes.is_empty() {
@@ -3262,7 +3486,7 @@ async fn voice_start_lan_relay(
                 // N21: Roll back persisted enabled flag AND verify both rollback save & compensating stop!
                 let rb_note = rollback_and_compensate(pst == PipeSendStatus::CommFailed);
                 let base_err = if pst == PipeSendStatus::NotRunning {
-                    "星语输入法桌面服务（XingYuServer）未运行，请先切换至星语输入法后再启动局域网语音中继"
+                    "星语输入法桌面服务尚未运行，请先切换至星语输入法后再启动局域网语音中继"
                 } else {
                     "启动局域网语音中继失败（端口可能被占用或防火墙拦截）"
                 };
@@ -3272,7 +3496,7 @@ async fn voice_start_lan_relay(
             if !st.lan_relay_running {
                 let rb_note = rollback_and_compensate(true);
                 return Err(format!(
-                    "XingYuServer 未能成功监听局域网语音中继端口，请检查端口占用后重试{rb_note}"
+                    "未能成功监听局域网语音中继端口，请检查端口占用后重试{rb_note}"
                 ));
             }
             return Ok(st);
@@ -3323,7 +3547,7 @@ async fn voice_stop_lan_relay(
         {
             let (pst, _) = send_pipe_command_with_payload(25, b"lan_relay_stop", 3000);
             if pst == PipeSendStatus::CommFailed {
-                return Err("通知输入法主服务（XingYuServer）停止局域网语音中继失败，请重试".to_string());
+                return Err("通知星语输入法后台服务停止局域网语音中继失败，请重试".to_string());
             }
         }
         let st = xingyu_core::voice_asr::inspect_voice_status(&data_dir, &voice_cfg);
@@ -3338,6 +3562,13 @@ async fn voice_stop_lan_relay(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // UP05: Headless single-shot model check when delegated via `--auto-update-models`
+    // (e.g. from elevated XingYuServer): never create any Studio window or linger!
+    if std::env::args().any(|a| a == "--auto-update-models") {
+        run_headless_auto_update_models();
+        return;
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let data_dir = resolve_data_dir(app);
@@ -3349,6 +3580,9 @@ pub fn run() {
                 ai,
                 data_dir,
                 cached_update: Mutex::new(None),
+                auto_update_launch: AtomicBool::new(
+                    std::env::args().any(|a| a == "--auto-update"),
+                ),
                 lan_relay: Arc::new(Mutex::new(None)),
                 e2ee_sync_mu: Arc::new(Mutex::new(())),
             });
@@ -3396,6 +3630,11 @@ pub fn run() {
             remove_extra_dict,
             notify_ime_reload,
             ping_ime_server,
+            get_auto_update_status,
+            record_app_update_checked,
+            consume_auto_update_launch_flag,
+            update_installed_extra_dicts,
+            update_installed_models,
             check_app_update,
             download_and_launch_update,
             get_self_evolution_stats,

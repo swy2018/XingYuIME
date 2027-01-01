@@ -254,8 +254,8 @@ impl Default for AiSettings {
 }
 
 /// Dual-track Voice-to-Text settings:
-/// - Track A (`base_enabled`): ultra-small monolingual dictation (ZH 63MB / EN 29MB / JA 46MB), auto-follows active IME language mode.
-/// - Track B (`ai_mixed_enabled`): dedicated AI multilingual mixed CN+EN+JA + 22 Chinese dialects + Mainland/Taiwan adaptive dictation.
+/// - Track A (`base_enabled`): built-in ultra-small monolingual dictation (ZH 95MB / EN 29MB / JA 46MB), auto-follows active IME language mode.
+/// - Track B (`ai_mixed_enabled`): dedicated optional AI multilingual mixed CN+EN+JA + 22 Chinese dialects + Mainland/Taiwan adaptive dictation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VoiceSettings {
@@ -295,10 +295,10 @@ pub struct VoiceSettings {
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
-            base_enabled: false,
+            base_enabled: true,
             ai_mixed_enabled: false,
             ai_model_id: if cfg!(any(target_os = "android", target_os = "ios")) {
-                "ai_sensevoice".to_string()
+                "ai_custom_api".to_string()
             } else {
                 "ai_qwen3_1_7b_gguf".to_string()
             },
@@ -598,7 +598,7 @@ pub struct DictSettings {
 impl Default for DictSettings {
     fn default() -> Self {
         Self {
-            auto_update_hours: 8,
+            auto_update_hours: 24,
             use_extended_dicts: true,
             custom_phrases: vec![
                 CustomPhraseEntry { abbr: "rq".into(), rank: 2, text: "$year-$month-$day".into(), enabled: true, updated_at_ms: 0 },
@@ -618,6 +618,8 @@ impl Default for DictSettings {
 pub struct AppCompatSettings {
     /// Automatically enable DirectX / fullscreen game UI-Less + non-inline compatibility for all games
     pub auto_game_compat: bool,
+    /// Suppress Emoji candidates inside games (HostDraw / known game processes) to avoid tofu boxes in game fonts
+    pub disable_emoji_in_games: bool,
     /// Remember independent CN/EN state per foreground app window
     pub per_app_state_memory: bool,
     pub non_inline_apps: Vec<String>,
@@ -628,6 +630,7 @@ impl Default for AppCompatSettings {
     fn default() -> Self {
         Self {
             auto_game_compat: true,
+            disable_emoji_in_games: true,
             per_app_state_memory: true,
             non_inline_apps: Vec::new(),
             english_default_apps: vec![
@@ -648,6 +651,14 @@ pub struct AdvancedSettings {
     pub local_typing_stats: bool,
     pub clipboard_quick_paste: bool,
     pub start_on_boot: bool,
+    /// Auto-check software updates every 8 hours on Windows / macOS / Android (disabled on iOS)
+    pub auto_update_app: bool,
+    /// Hours between automatic software update checks (default 8; clamped 1..=168)
+    pub app_update_interval_hours: u32,
+    /// Auto-update installed extra dictionaries daily (every 24 hours)
+    pub auto_update_dicts: bool,
+    /// Auto-update installed optional AI & Voice models daily (every 24 hours)
+    pub auto_update_models: bool,
 }
 
 impl Default for AdvancedSettings {
@@ -657,6 +668,10 @@ impl Default for AdvancedSettings {
             local_typing_stats: true,
             clipboard_quick_paste: true,
             start_on_boot: true,
+            auto_update_app: true,
+            app_update_interval_hours: 8,
+            auto_update_dicts: true,
+            auto_update_models: true,
         }
     }
 }
@@ -1033,7 +1048,7 @@ pub fn backup_corrupt_file(path: &Path) {
 }
 
 #[cfg(windows)]
-fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
@@ -1057,7 +1072,7 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_atomic(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
 }
 

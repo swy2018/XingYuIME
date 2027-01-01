@@ -75,6 +75,13 @@ public:
     bool IsPreeditSeqCurrent(uint32_t expected_doc_epoch, uint64_t expected_gen, uint64_t expected_seq) const {
         return doc_epoch_ == expected_doc_epoch && comp_gen_ == expected_gen && preedit_seq_ == expected_seq;
     }
+    bool ShouldSuppressInlinePreedit() const {
+        return cached_no_inline_preedit_ &&
+               ui_policy_ != xingyu::ipc::UiPolicy::HostDraw &&
+               !host_silent_hostdraw_fallback_;
+    }
+    void OnAsyncHostDrawCompositionStarted(uint32_t expected_doc_epoch);
+    void DispatchHostDrawUiRefresh(uint32_t expected_doc_epoch);
     void SetActiveComposition(ITfComposition* comp, ITfContext* ctx);
     void SetPendingEndComposition(ITfComposition* comp, ITfContext* ctx, bool needs_clear = false);
     void ClearPendingEndComposition(ITfComposition* expected);
@@ -148,15 +155,22 @@ private:
     bool ShouldEatKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, const BYTE ks[256], bool is_test_phase, ContextSensitivity* out_sens = nullptr);
     bool TrySendOpenSettings();
     void ApplyStateFlags(uint32_t flags, bool composing, uint32_t revision);
+    void SyncInputModeCompartments();
     bool HandleServerReply(ITfContext* pic, const IpcReply& reply, bool allow_commit_reserve = true, bool is_mouse_drain_reply = false);
 
     void BindLocalFocusDoc(ITfDocumentMgr* pdim);
     void BindLocalContext(ITfContext* pic);
     void SendFocusIn(ITfDocumentMgr* pdim);
     void SendFocusOut();
-    bool QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force_query);
-    void SendCaretRect(ITfContext* pic);
-    void SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision);
+    bool QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force_query, bool ignore_host_draw = false, bool allow_chat_fallback = false);
+    void SendCaretRect(ITfContext* pic, bool ignore_host_draw = false, bool allow_chat_fallback = false);
+    IpcReply SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision);
+    void ArmHostDrawVerifyTimer(uint32_t revision);
+    void CancelHostDrawVerifyTimer();
+    void ResetHostDrawProbes();
+    void OnHostDrawVerifyTimer();
+    void PromoteToHostDrawOnHostRead(uint32_t expected_doc_epoch);
+    void WriteHostDrawDiag(const char* event_tag, HRESULT begin_hr, BOOL begin_show, DWORD cid, const RECT* caret_rc = nullptr) const;
     void SelectCandidateFromHost(UINT index, uint32_t expected_revision);
     void AbortCompositionFromHost();
     void ToggleModeFromLangBar(uint32_t mode_cmd = 0);
@@ -250,6 +264,25 @@ private:
     DWORD last_pipe_server_pid_ = 0;
     bool pending_mouse_drain_ = false;
     bool in_host_show_ = false;
+    bool in_host_verify_ = false;
+    bool in_host_comp_refresh_ = false;
+    int poll_wnd_depth_ = 0;
+    bool host_verify_timer_armed_ = false;
+    bool host_reads_candidates_ = false;
+    bool host_silent_hostdraw_fallback_ = false;
+    bool host_comp_reannounced_ = false;
+    uint32_t host_verify_doc_epoch_ = 0;
+    uint32_t host_verify_revision_ = 0;
+    int host_verify_retries_ = 0;
+    mutable int host_diag_opt_in_ = -1;
+    mutable uint32_t host_diag_lines_ = 0;
+    bool compartment_synced_ = false;
+    bool in_compartment_sync_ = false;
+    bool comp_sync_dirty_ = false;
+    uint64_t comp_sync_gen_ = 1;
+    uint64_t ui_sync_gen_ = 1;
+    LONG last_open_close_ = -1;
+    LONG last_conv_mode_ = -1;
 
     XingYuCandidateUIElement* cand_elem_ = nullptr;
     XingYuReadingUIElement* reading_elem_ = nullptr;

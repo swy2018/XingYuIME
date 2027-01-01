@@ -373,7 +373,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 {mode === "login" ? "登录星语账号" : "注册新的星语账号"}
               </h2>
               <p className="card-subtitle">
-                密码采用 Argon2id 强哈希保护，鉴权令牌仅驻留于本地 Rust 安全内核，不向前端脚本暴露。
+                账户密码与登录凭据均经安全加密保护，仅在本地安全保存。
               </p>
             </div>
             <div className="segmented" role="group" aria-label="登录或注册">
@@ -489,25 +489,25 @@ export const AccountPage: React.FC<AccountPageProps> = ({
         <div className="switch-list">
           <SwitchRow
             title="同步方案、外观皮肤与快捷键配置"
-            description="基于时间戳 LWW 合并，且本地私密 AI Token 不会泄露覆盖"
+            description="保留最新修改，本地私密 AI 密钥不参与同步"
             checked={settings.sync.sync_settings}
             onChange={(v) => onPatchSync({ sync_settings: v })}
           />
           <SwitchRow
-            title="同步置顶与删词 CRDT 偏好"
-            description="带墓碑标记的无冲突合并，手机删词后电脑同样同步隐藏"
+            title="同步置顶与屏蔽词偏好"
+            description="多设备同步合并候选排序与屏蔽记录"
             checked={settings.sync.sync_prefs}
             onChange={(v) => onPatchSync({ sync_prefs: v })}
           />
           <SwitchRow
-            title="同步个人常用词频快照（仅本人账号私有）"
-            description="未登录时仅存本机；登录后仅按您本人账号 ID 私有隔离同步，绝不共享给其他用户"
+            title="同步个人常用词频"
+            description="仅在当前账号下私有同步，不与其他用户共享"
             checked={settings.sync.sync_userdb}
             onChange={(v) => onPatchSync({ sync_userdb: v })}
           />
           <SwitchRow
-            title="允许局域网自托管节点使用 HTTP 明文连接（高阶）"
-            description="默认强制 HTTPS/TLS 加密；仅当您使用内网自托管 NAS（如 10.x / 192.168.x / .local）且未配 TLS 时显式开启"
+            title="允许局域网节点使用 HTTP 连接"
+            description="默认使用 HTTPS；仅在使用内网自托管服务且未配置证书时开启"
             checked={Boolean(settings.sync.allow_lan_http)}
             onChange={(v) => onPatchSync({ allow_lan_http: v })}
           />

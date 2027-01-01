@@ -63,7 +63,7 @@ BrowseDialogTitle=浏览文件夹
 BrowseDialogLabel=请在下方列表中选择一个文件夹，然后点击“确定”。
 NewFolderName=新建文件夹
 WelcomeLabel1=欢迎使用 [name] 安装向导
-WelcomeLabel2=即将把 [name/ver] 安装到你的电脑。%n%n星语输入法（Windows 版）是一款开源免费、零遥测、零广告的专业级中英日三语输入法，包含 64 位与 32 位系统 TSF 组件与星语设置中心。
+WelcomeLabel2=即将把 [name/ver] 安装到你的电脑。%n%n星语输入法是一款开源免费、纯离线隐私优先的中英日三语输入法，包含系统输入法组件与星语设置中心。
 ClickFinish=点击“完成”退出安装向导。
 WizardLicense=开源许可协议 (Apache-2.0)
 LicenseLabel=在继续安装前，请先阅读以下开源许可协议。
@@ -125,7 +125,7 @@ UninstallDataCorrupted="%1" 文件已损坏，无法卸载。
 
 [CustomMessages]
 TaskDesktop=在桌面创建「星语设置中心 (XingYu Studio)」快捷方式
-TaskAutoStart=开机自动以高权限启动星语候选服务（支持管理员窗口与全屏游戏防吞键）
+TaskAutoStart=开机自动以高权限启动星语候选服务（支持管理员窗口与全屏游戏）
 TaskStartMenu=创建开始菜单程序组
 LaunchStudio=安装完成后立即打开「星语设置中心 (XingYu Studio)」
 StatusRegisterTSF=正在注册 64 位 / 32 位 TSF 输入法服务...

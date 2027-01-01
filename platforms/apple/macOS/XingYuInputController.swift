@@ -536,10 +536,10 @@ final class XingYuInputController: IMKInputController {
         menu.addItem(withTitle: "拆字与五笔画反查 (\(Self.formatMenuShortcut(hk["toggle_radical"] ?? "Shift+U")))", action: #selector(menuToggleRadicalMode(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "变音欧洲字母选择器 (\(Self.formatMenuShortcut(hk["accent_picker"] ?? "Ctrl+Shift+'")))", action: #selector(menuToggleAccent(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "基础单语语音听写", action: #selector(menuVoiceBase(_:)), keyEquivalent: "")
-        menu.addItem(withTitle: "AI 多语/方言语音听写", action: #selector(menuVoiceAi(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "基础离线听写", action: #selector(menuVoiceBase(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "AI 语音听写", action: #selector(menuVoiceAi(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "打开星语设置中心…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "偏好设置…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
         return menu
     }
 

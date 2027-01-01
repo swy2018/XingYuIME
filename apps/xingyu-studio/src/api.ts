@@ -2,6 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AiHealthReport,
   AppUpdateInfo,
+  AssetUpdateReport,
+  AutoUpdateState,
+  AutoUpdateStatusView,
   BootstrapState,
   E2eeSyncReport,
   ExtraDictStatus,
@@ -11,6 +14,7 @@ import type {
   LocalAiStatus,
   MigrationOutcome,
   PrefRecord,
+  ReloadStatus,
   SaveOutcome,
   SelfEvolutionStats,
   VoiceActionResponse,
@@ -121,6 +125,19 @@ export const api = {
   checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
   downloadAndLaunchUpdate: (expectedVersion: string) =>
     invoke<string>("download_and_launch_update", { expectedVersion }),
+  getAutoUpdateStatus: () => invoke<AutoUpdateStatusView>("get_auto_update_status"),
+  recordAppUpdateChecked: () => invoke<AutoUpdateState>("record_app_update_checked"),
+  consumeAutoUpdateLaunchFlag: () => invoke<boolean>("consume_auto_update_launch_flag"),
+  updateInstalledExtraDicts: (dictIds?: string[]) =>
+    invoke<{
+      report: AssetUpdateReport;
+      dicts: ExtraDictStatus[];
+      settings: XingYuSettings;
+      reload_status: ReloadStatus;
+      reload_failed: boolean;
+      reload_error?: string;
+    }>("update_installed_extra_dicts", { dictIds: dictIds ?? null }),
+  updateInstalledModels: () => invoke<AssetUpdateReport>("update_installed_models"),
   getSelfEvolutionStats: () => invoke<SelfEvolutionStats>("get_self_evolution_stats"),
   forgetLearnedWord: (word: string) =>
     invoke<SaveOutcome<SelfEvolutionStats>>("forget_learned_word", { word }),

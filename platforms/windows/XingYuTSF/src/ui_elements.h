@@ -44,17 +44,42 @@ public:
         has_host_selection_ = false;
         host_selection_invalidated_ = false;
         host_selected_text_.clear();
+        ResetHostReadStats();
     }
+    void ResetHostReadStats() {
+        qi_mask_ = 0;
+        get_count_calls_ = 0;
+        get_sel_calls_ = 0;
+        get_string_calls_ = 0;
+        get_page_index_calls_ = 0;
+        get_doc_mgr_calls_ = 0;
+        get_flags_calls_ = 0;
+        has_unknown_qi_ = false;
+        last_unknown_qi_ = {};
+    }
+    bool HasCandidates() const { return !snap_.candidates.empty(); }
+    uint32_t CandidateCount() const { return static_cast<uint32_t>(snap_.candidates.size()); }
+    uint32_t QiMask() const { return qi_mask_; }
+    uint32_t GetCountCalls() const { return get_count_calls_; }
+    uint32_t GetSelectionCalls() const { return get_sel_calls_; }
+    uint32_t GetStringCalls() const { return get_string_calls_; }
+    uint32_t GetPageIndexCalls() const { return get_page_index_calls_; }
+    uint32_t GetDocMgrCalls() const { return get_doc_mgr_calls_; }
+    uint32_t GetFlagsCalls() const { return get_flags_calls_; }
+    bool HasUnknownQi() const { return has_unknown_qi_; }
+    const GUID& LastUnknownQi() const { return last_unknown_qi_; }
     void SetShown(BOOL shown) { shown_ = shown; }
     void ClearCallbacks() {
         on_finalize = nullptr;
         on_abort = nullptr;
         on_host_show = nullptr;
+        on_host_read_candidates = nullptr;
     }
 
     std::function<void(UINT, uint32_t)> on_finalize;
     std::function<void()> on_abort;
     std::function<void(BOOL)> on_host_show;
+    std::function<void()> on_host_read_candidates;
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -91,6 +116,15 @@ private:
     bool has_host_selection_ = false;
     bool host_selection_invalidated_ = false;
     std::wstring host_selected_text_;
+    uint32_t qi_mask_ = 0;
+    uint32_t get_count_calls_ = 0;
+    uint32_t get_sel_calls_ = 0;
+    uint32_t get_string_calls_ = 0;
+    uint32_t get_page_index_calls_ = 0;
+    uint32_t get_doc_mgr_calls_ = 0;
+    uint32_t get_flags_calls_ = 0;
+    bool has_unknown_qi_ = false;
+    GUID last_unknown_qi_{};
 };
 
 // Implements ITfUIElement + ITfReadingInformationUIElement for games displaying reading/preedit HUD

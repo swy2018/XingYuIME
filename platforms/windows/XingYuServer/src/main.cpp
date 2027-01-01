@@ -64,6 +64,7 @@ struct FfiApi {
     decltype(&xingyu_set_wake_callback) set_wake_callback = nullptr;
     decltype(&xingyu_get_state_revision) get_state_revision = nullptr;
     decltype(&xingyu_focus_app) focus_app = nullptr;
+    decltype(&xingyu_set_host_draw_mode) set_host_draw_mode = nullptr;
     decltype(&xingyu_shift_tap) shift_tap = nullptr;
     decltype(&xingyu_ctrl_tap) ctrl_tap = nullptr;
     decltype(&xingyu_toggle_mode) toggle_mode = nullptr;
@@ -89,6 +90,10 @@ struct FfiApi {
     decltype(&xingyu_voice_set_variant_override_json) voice_set_variant_override_json = nullptr;
     decltype(&xingyu_voice_start_lan_relay_json) voice_start_lan_relay_json = nullptr;
     decltype(&xingyu_voice_stop_lan_relay_json) voice_stop_lan_relay_json = nullptr;
+    decltype(&xingyu_auto_update_status_json) auto_update_status_json = nullptr;
+    decltype(&xingyu_check_windows_update_if_due_json) check_windows_update_if_due_json = nullptr;
+    decltype(&xingyu_update_installed_extra_dicts_json) update_installed_extra_dicts_json = nullptr;
+    decltype(&xingyu_update_installed_models_json) update_installed_models_json = nullptr;
 
     bool Load(const std::wstring& dll_path) {
         mod = LoadLibraryW(dll_path.c_str());
@@ -103,6 +108,7 @@ struct FfiApi {
         set_wake_callback = reinterpret_cast<decltype(set_wake_callback)>(GetProcAddress(mod, "xingyu_set_wake_callback"));
         get_state_revision = reinterpret_cast<decltype(get_state_revision)>(GetProcAddress(mod, "xingyu_get_state_revision"));
         focus_app = reinterpret_cast<decltype(focus_app)>(GetProcAddress(mod, "xingyu_focus_app"));
+        set_host_draw_mode = reinterpret_cast<decltype(set_host_draw_mode)>(GetProcAddress(mod, "xingyu_set_host_draw_mode"));
         shift_tap = reinterpret_cast<decltype(shift_tap)>(GetProcAddress(mod, "xingyu_shift_tap"));
         ctrl_tap = reinterpret_cast<decltype(ctrl_tap)>(GetProcAddress(mod, "xingyu_ctrl_tap"));
         toggle_mode = reinterpret_cast<decltype(toggle_mode)>(GetProcAddress(mod, "xingyu_toggle_mode"));
@@ -126,6 +132,10 @@ struct FfiApi {
         voice_cancel_capture = reinterpret_cast<decltype(voice_cancel_capture)>(GetProcAddress(mod, "xingyu_voice_cancel_capture"));
         voice_poll_hud_json = reinterpret_cast<decltype(voice_poll_hud_json)>(GetProcAddress(mod, "xingyu_voice_poll_hud_json"));
         voice_set_variant_override_json = reinterpret_cast<decltype(voice_set_variant_override_json)>(GetProcAddress(mod, "xingyu_voice_set_variant_override_json"));
+        auto_update_status_json = reinterpret_cast<decltype(auto_update_status_json)>(GetProcAddress(mod, "xingyu_auto_update_status_json"));
+        check_windows_update_if_due_json = reinterpret_cast<decltype(check_windows_update_if_due_json)>(GetProcAddress(mod, "xingyu_check_windows_update_if_due_json"));
+        update_installed_extra_dicts_json = reinterpret_cast<decltype(update_installed_extra_dicts_json)>(GetProcAddress(mod, "xingyu_update_installed_extra_dicts_json"));
+        update_installed_models_json = reinterpret_cast<decltype(update_installed_models_json)>(GetProcAddress(mod, "xingyu_update_installed_models_json"));
         voice_start_lan_relay_json = reinterpret_cast<decltype(voice_start_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_start_lan_relay_json"));
         voice_stop_lan_relay_json = reinterpret_cast<decltype(voice_stop_lan_relay_json)>(GetProcAddress(mod, "xingyu_voice_stop_lan_relay_json"));
         return free_string && open && close && process_key && candidate_action;
@@ -1177,6 +1187,8 @@ struct AppContext {
     DWORD cached_non_inline_pid = 0;
     bool cached_non_inline_result = false;
     std::atomic<bool> wake_pending{ false };
+    std::atomic<bool> ui_update_pending{ false };
+    std::atomic<bool> bar_update_pending{ false };
     std::atomic<bool> open_settings_pending{ false };
     std::atomic<bool> tray_menu_pending{ false };
     bool in_tray_menu = false;
@@ -1185,16 +1197,74 @@ struct AppContext {
     std::mutex tray_pt_mu;
     std::atomic<bool> shutting_down{ false };
     std::atomic<bool> rime_init_done{ true };
-    std::atomic<bool> rime_active{ false };
+    mutable std::atomic<bool> rime_active{ false };
     std::atomic<bool> smart_punct_after_number{ true };
     std::atomic<bool> page_mouse_wheel{ true };
+    // PERF-02: Dynamically manage EVENT_OBJECT_LOCATIONCHANGE strictly on UI thread (disabled when FloatingBar is off,
+    // and scoped strictly to current foreground PID when on) so background apps never flood XingYuServer's UI queue!
+    HWINEVENTHOOK loc_hook = nullptr;
+    DWORD loc_hook_pid = 0;
+    bool floating_bar_enabled_cfg = false;
+    std::atomic<bool> in_host_draw_atomic{ false };
+
+    void PostUiUpdate() {
+        if (!ui_update_pending.exchange(true, std::memory_order_acq_rel)) {
+            HWND h = host_hwnd.load(std::memory_order_acquire);
+            if (!h || !PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0)) {
+                ui_update_pending.store(false, std::memory_order_release);
+            }
+        }
+    }
+
+    void PostBarUpdate() {
+        if (!bar_update_pending.exchange(true, std::memory_order_acq_rel)) {
+            HWND h = host_hwnd.load(std::memory_order_acquire);
+            if (!h || !PostMessageW(h, WM_XINGYU_UPDATE_BAR, 0, 0)) {
+                bar_update_pending.store(false, std::memory_order_release);
+            }
+        }
+    }
+
+    void SyncLocationHookOnUiThread(WINEVENTPROC proc) {
+        if (!floating_bar_enabled_cfg) {
+            if (loc_hook) {
+                UnhookWinEvent(loc_hook);
+                loc_hook = nullptr;
+                loc_hook_pid = 0;
+            }
+            return;
+        }
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+        if (fg_pid == 0 || fg_pid == GetCurrentProcessId()) {
+            if (loc_hook) {
+                UnhookWinEvent(loc_hook);
+                loc_hook = nullptr;
+                loc_hook_pid = 0;
+            }
+            return;
+        }
+        if (loc_hook && loc_hook_pid == fg_pid) return;
+        if (loc_hook) {
+            UnhookWinEvent(loc_hook);
+            loc_hook = nullptr;
+            loc_hook_pid = 0;
+        }
+        loc_hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+            proc, fg_pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if (loc_hook) {
+            loc_hook_pid = fg_pid;
+        }
+    }
     // Atomically packed configured AI trigger (bit 63 = valid & ai.enabled, bits 32..62 = mod_mask, bits 0..31 = x11 keycode)
     // for zero-tearing W06 unverified-context blocking synchronized under tx_mu on startup and ReloadSettings.
     std::atomic<uint64_t> ai_trigger_packed{ 0 };
     ULONGLONG last_studio_launch_tick = 0;
 
     // Dual-track Voice-to-Text runtime state (inline inside CandidateWindow — ZERO standalone floating capsule!)
-    bool voice_base_enabled = false;
+    bool voice_base_enabled = true;
     bool voice_ai_enabled = false;
     bool voice_lan_relay_running = false;
     std::string voice_base_hotkey = "Ctrl+Alt+S";
@@ -1817,11 +1887,11 @@ struct AppContext {
         JsonValue root;
         if (!JsonParser(settings_str).Parse(root) || !root.IsObject()) return;
         const JsonValue* v = root.Get("voice");
-        bool next_base = false, next_ai = false, next_relay = false;
+        bool next_base = true, next_ai = false, next_relay = false;
         std::string next_bhk = "Ctrl+Alt+S", next_ahk = "Ctrl+Alt+V";
         std::string next_trig = "toggle", next_var = "auto", next_ai_model = "ai_qwen3_1_7b_gguf";
         if (v && v->IsObject()) {
-            if (auto* x = v->Get("base_enabled")) next_base = x->AsBool(false);
+            if (auto* x = v->Get("base_enabled")) next_base = x->AsBool(true);
             if (auto* x = v->Get("ai_mixed_enabled")) next_ai = x->AsBool(false);
             if (auto* x = v->Get("lan_relay_enabled")) next_relay = x->AsBool(false);
             if (auto* x = v->Get("base_hotkey")) next_bhk = x->AsString("Ctrl+Alt+S");
@@ -2004,7 +2074,7 @@ struct AppContext {
                 return;
             }
             if (bound_conn == 0 || bound_pid == 0 || bound_sid == 0 || fg_pid != bound_pid) {
-                ShowVoiceInlineErrorOnUiThread(L"语音", L"请先点击一个支持星语输入法的输入框后再听写", 2000);
+                ShowVoiceInlineErrorOnUiThread(L"语音", L"请先点击任意输入框后再开始语音输入", 2000);
                 return;
             }
             uint64_t my_gen = voice_session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -2677,7 +2747,16 @@ struct AppContext {
         if (smart_punct_after_number.load(std::memory_order_acquire)) {
             flags |= xingyu::ipc::kRespFlagSmartPunctNum;
         }
-        if (!rime_active.load(std::memory_order_acquire)) {
+        // TSF02: Read live `rime_active` atomically from the FFI snapshot (reflecting parked/redeploy/fallback
+        // transitions immediately!) and sync `rime_active` cache for any subsequent snap==nullptr responses.
+        bool is_rime = rime_active.load(std::memory_order_acquire);
+        if (snap && snap->IsObject()) {
+            if (auto* ra = snap->Get("rime_active")) {
+                is_rime = ra->AsBool(is_rime);
+                rime_active.store(is_rime, std::memory_order_release);
+            }
+        }
+        if (!is_rime) {
             flags |= xingyu::ipc::kRespFlagMixedUpperStart;
         }
         if (!cn_en_switch.empty()) {
@@ -2771,6 +2850,7 @@ struct AppContext {
                     cached_non_inline_result = false;
                 }
                 cached_fullscreen_valid = false;
+                floating_bar_enabled_cfg = fb_cfg.show_floating_bar;
                 if (float_bar_ready) {
                     // BAR01: Compute active-IME suppression BEFORE ApplyStyle so enabled floating bar never flashes at startup!
                     RefreshFloatingBarSuppressionOnUiThread(true);
@@ -2966,9 +3046,10 @@ struct AppContext {
     // WinSta0\Default + user environment block) -> desktop Explorer COM IShellDispatch2::ShellExecute fallback.
     // R07 fail-closed: never falls through to direct ShellExecuteW unless TokenElevation confirms NOT elevated,
     // and enforces unelevated shell token verification on BOTH Method A and Method B unless TokenElevationTypeDefault is confirmed!
-    static bool LaunchExecutableDeElevated(const std::wstring& exe_path) {
+    static bool LaunchExecutableDeElevated(const std::wstring& exe_path, const std::wstring& args = L"") {
         std::wstring work_dir = std::filesystem::path(exe_path).parent_path().wstring();
         const wchar_t* work_dir_ptr = work_dir.empty() ? nullptr : work_dir.c_str();
+        const wchar_t* args_ptr = args.empty() ? nullptr : args.c_str();
 
         HANDLE cur_tok = nullptr;
         bool confirmed_not_elevated = false;
@@ -2990,7 +3071,7 @@ struct AppContext {
         }
         if (confirmed_not_elevated) {
             AllowSetForegroundWindow(ASFW_ANY);
-            HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, work_dir_ptr, SW_SHOWNORMAL);
+            HINSTANCE res = ShellExecuteW(nullptr, L"open", exe_path.c_str(), args_ptr, work_dir_ptr, SW_SHOWNORMAL);
             return reinterpret_cast<INT_PTR>(res) > 32;
         }
         const bool require_unelevated_shell = !confirmed_non_split_default;
@@ -3037,6 +3118,10 @@ struct AppContext {
                             si.wShowWindow = SW_SHOWNORMAL;
                             PROCESS_INFORMATION pi{};
                             std::wstring cmdline = L"\"" + exe_path + L"\"";
+                            if (!args.empty()) {
+                                cmdline += L" ";
+                                cmdline += args;
+                            }
                             BOOL ok = CreateProcessWithTokenW(
                                 hprim, 0, exe_path.c_str(), cmdline.data(),
                                 create_flags, env_block, work_dir_ptr, &si, &pi);
@@ -3107,6 +3192,10 @@ struct AppContext {
                                                 BSTR bFile = SysAllocString(exe_path.c_str());
                                                 VARIANT vArgs{}, vDir{}, vVerb{}, vShow{};
                                                 VariantInit(&vArgs);
+                                                if (!args.empty()) {
+                                                    vArgs.vt = VT_BSTR;
+                                                    vArgs.bstrVal = SysAllocString(args.c_str());
+                                                }
                                                 VariantInit(&vDir);
                                                 if (!work_dir.empty()) {
                                                     vDir.vt = VT_BSTR;
@@ -3118,6 +3207,7 @@ struct AppContext {
                                                 vShow.lVal = SW_SHOWNORMAL;
                                                 HRESULT hr_exec = psd->ShellExecute(bFile, vArgs, vDir, vVerb, vShow);
                                                 if (bFile) SysFreeString(bFile);
+                                                VariantClear(&vArgs);
                                                 VariantClear(&vDir);
                                                 VariantClear(&vVerb);
                                                 psd->Release();
@@ -3214,7 +3304,7 @@ struct AppContext {
         AppendMenuW(menu, MF_STRING | (mode_badge == L"拆" ? MF_CHECKED : 0), 107, L"拆字与五笔画反查 (Shift+U)");
         AppendMenuW(menu, MF_STRING, 108, L"变音欧洲字母 (Ctrl+Shift+')");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 100, L"打开星语设置中心 (XingYu Studio)…");
+        AppendMenuW(menu, MF_STRING, 100, L"打开星语设置…");
 
         HWND prev_fg = GetForegroundWindow();
         in_tray_menu = true;
@@ -3306,6 +3396,9 @@ struct AppContext {
     }
 };
 
+VOID CALLBACK OnForegroundOrMoveWinEvent(
+    HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD);
+
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* app = reinterpret_cast<AppContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -3317,6 +3410,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
     case WM_XINGYU_UPDATE_UI: {
+        // PERF-02: Clear coalescing flag BEFORE reading pending_state so concurrent writers never lose a repaint!
+        app->ui_update_pending.store(false, std::memory_order_release);
         xingyu::ui::RenderState st;
         xingyu::ui::FloatingBarStatus bar;
         xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
@@ -3388,6 +3483,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         app->RefreshFromCoreOnUiThread();
         return 0;
     case WM_XINGYU_UPDATE_BAR: {
+        app->bar_update_pending.store(false, std::memory_order_release);
         xingyu::ui::FloatingBarStatus bar;
         xingyu::ipc::UiPolicy pol = xingyu::ipc::UiPolicy::Unknown;
         bool is_demo = false;
@@ -3460,7 +3556,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kUiRetryTimerId) {
             KillTimer(hwnd, kUiRetryTimerId);
             app->ui_render_retry_armed = false;
-            PostMessageW(hwnd, WM_XINGYU_UPDATE_UI, 0, 0);
+            app->PostUiUpdate();
             return 0;
         }
         if (wp == kVoiceHudPollTimerId) {
@@ -3513,6 +3609,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->last_req_epoch = 0;
                     app->last_req_seq = 0;
                     app->last_req_result = {};
+                    if (app->core && app->ffi.set_host_draw_mode) {
+                        if (char* hjs = app->ffi.set_host_draw_mode(app->core, 0)) {
+                            app->ffi.free_string(hjs);
+                        }
+                    }
                     if (app->core && app->ffi.clear_composition) {
                         app->ffi.clear_composition(app->core);
                     }
@@ -3534,6 +3635,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_XINGYU_RELOAD_SETTINGS:
         app->last_rendered_rev = 0;
         app->ApplyRenderSettingsOnUiThread();
+        app->SyncLocationHookOnUiThread(OnForegroundOrMoveWinEvent);
         app->RefreshFromCoreOnUiThread();
         return 0;
     case WM_XINGYU_SHOW_DEMO:
@@ -3830,6 +3932,7 @@ VOID CALLBACK OnForegroundOrMoveWinEvent(
             && hwnd != g_win_event_app->voice_bound_hwnd) {
             g_win_event_app->CancelActiveVoiceOnUiThread(true);
         }
+        g_win_event_app->SyncLocationHookOnUiThread(OnForegroundOrMoveWinEvent);
     }
     g_win_event_app->RefreshFloatingBarSuppressionOnUiThread(true);
 }
@@ -3851,17 +3954,23 @@ void OnCoreWake(void* userdata, uint64_t) {
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Sogou/MS-Pinyin grade scheduling: keep IME engine responsive under heavy CPU load
-    // and opt out of Windows 11 EcoQoS background throttling (since IME windows are WS_EX_NOACTIVATE).
+    // High-responsiveness scheduling: keep IME engine & UI thread responsive under heavy PC load,
+    // opt out of Windows 11 EcoQoS background throttling, and protect hot working set from OS page-out!
     if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
         SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     {
         PROCESS_POWER_THROTTLING_STATE pts{};
         pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
         pts.StateMask = 0;
         SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pts, sizeof(pts));
+    }
+    {
+        MEMORY_PRIORITY_INFORMATION mpi{};
+        mpi.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+        SetProcessInformation(GetCurrentProcess(), ProcessMemoryPriority, &mpi, sizeof(mpi));
     }
 
     // WIN04: Yield immediately (<1ms) if Setup holds .xingyu_install.lock and has not authorized elevated launch,
@@ -3975,7 +4084,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     app.ApplyRenderSettingsOnUiThread();
     app.RefreshFromCoreOnUiThread();
 
-    // P1-06 + WIN16: Event-driven foreground, move/size-end & foreground location-change hooks replace 250ms polling
+    // P1-06 + WIN16 + PERF-02: Event-driven foreground & move/size-end hooks; EVENT_OBJECT_LOCATIONCHANGE
+    // is bound dynamically ONLY when FloatingBar is enabled and scoped strictly to current foreground PID!
     g_win_event_app = &app;
     HWINEVENTHOOK fg_hook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
@@ -3983,9 +4093,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     HWINEVENTHOOK move_hook = SetWinEventHook(
         EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr,
         OnForegroundOrMoveWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    HWINEVENTHOOK loc_hook = SetWinEventHook(
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-        OnForegroundOrMoveWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    app.SyncLocationHookOnUiThread(OnForegroundOrMoveWinEvent);
 
     if (app.core && app.ffi.set_wake_callback) {
         app.ffi.set_wake_callback(app.core, &OnCoreWake, &app);
@@ -4373,9 +4481,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (!commit.empty() && notify_hwnd && IsWindow(notify_hwnd)) {
             PostMessageW(notify_hwnd, g_wm_drain_commit, owner_sid, owner_epoch);
         }
-        if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-            PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
-        }
+        app.PostUiUpdate();
     };
 
     // ALL helpers below MUST be called while holding app.tx_mu (IPC01/IPC01B/IPC05/IPC06/IPC07)!
@@ -4528,6 +4634,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             {
                 std::lock_guard<std::mutex> lk(app.state_mu);
                 app.ime_active_for_bar = true;
+                app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                app.last_policy_rev = 0;
+            }
+            if (app.core && app.ffi.set_host_draw_mode) {
+                if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                    app.ffi.free_string(hjs);
+                }
             }
             if (client_pid != app.last_focused_pid) {
                 std::string proc_name = AppContext::GetPidProcessBasenameLower(client_pid);
@@ -4548,6 +4661,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (epoch_advanced) {
                 if (app.core && app.ffi.clear_composition) {
                     app.ffi.clear_composition(app.core);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(app.state_mu);
+                    app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                    app.last_policy_rev = 0;
+                }
+                if (app.core && app.ffi.set_host_draw_mode) {
+                    if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                        app.ffi.free_string(hjs);
+                    }
                 }
                 clear_last_req_locked();
                 app.pending_mouse_commits.clear();
@@ -4593,6 +4716,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 if (switching_session) {
                     app.last_policy_rev = 0;
                     app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                }
+            }
+            if (switching_session && app.core && app.ffi.set_host_draw_mode) {
+                if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                    app.ffi.free_string(hjs);
                 }
             }
             if (switching_app || client_pid != app.last_focused_pid) {
@@ -4662,9 +4790,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 // P0-05: Reset HostDraw -> Unknown so idle floating bar restores, but keep ServerDraw sticky across words!
                 if (app.active_ui_policy == xingyu::ipc::UiPolicy::HostDraw) {
                     app.active_ui_policy = xingyu::ipc::UiPolicy::Unknown;
+                    app.in_host_draw_atomic.store(false, std::memory_order_release);
                 }
             } else if (update_policy) {
                 app.active_ui_policy = pol;
+                app.in_host_draw_atomic.store(pol == xingyu::ipc::UiPolicy::HostDraw, std::memory_order_release);
             }
             app.pending_state = std::move(snap);
             app.pending_state_rev = out.state_revision;
@@ -4916,23 +5046,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
 
         if (type == xingyu::ipc::MsgType::ReloadSettings) {
-            bool ok = false;
+            // PERF-02 + UP04: Run potentially slow settings/extra-dict reload OUTSIDE app.tx_mu so keystrokes
+            // are NEVER stalled, then synchronously refresh hotkeys/W06 under tx_mu before replying!
+            XingYuHandle* c = nullptr;
             {
                 std::lock_guard<std::mutex> tx(app.tx_mu);
-                if (app.shutting_down.load(std::memory_order_acquire)) {
-                    out.handled = false;
-                    return out;
-                }
-                if (app.core && app.ffi.reload_settings) {
-                    ok = (app.ffi.reload_settings(app.core) != 0);
-                    if (ok) {
-                        // D2: Synchronously update W06 ai_trigger_packed and SharedHotkeyTable under tx_mu
-                        // so no keystroke can observe stale AI/hotkey state before the UI thread processes WM_XINGYU_RELOAD_SETTINGS.
-                        app.SyncHotkeysFromCoreLocked();
-                    }
+                if (!app.shutting_down.load(std::memory_order_acquire) && app.core && app.ffi.reload_settings) {
+                    c = app.core;
+                    app.active_voice_ffi_calls.fetch_add(1, std::memory_order_acq_rel);
                 }
             }
+            if (!c) {
+                out.handled = false;
+                return out;
+            }
+            struct ActiveReloadGuard {
+                std::atomic<uint32_t>& counter;
+                ~ActiveReloadGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+            } guard{ app.active_voice_ffi_calls };
+            bool ok = (app.ffi.reload_settings(c) != 0);
             if (ok) {
+                std::lock_guard<std::mutex> tx(app.tx_mu);
+                if (!app.shutting_down.load(std::memory_order_acquire) && app.core) {
+                    // D2: Synchronously update W06 ai_trigger_packed and SharedHotkeyTable under tx_mu
+                    app.SyncHotkeysFromCoreLocked();
+                }
                 if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
                     PostMessageW(h, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
                     PostMessageW(h, WM_XINGYU_AI_WAKE, 0, 0);
@@ -5021,9 +5159,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     should_redraw = app.pending_state.is_composing && changed;
                 }
                 if (should_redraw) {
-                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
-                    }
+                    app.PostUiUpdate();
                 }
             }
             out.handled = true;
@@ -5153,6 +5289,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             } else if ((hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) != 0) {
                 app.owner_ai_allowed = false;
             }
+            if (!is_reconnect && app.core && app.ffi.set_host_draw_mode) {
+                if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                    app.ffi.free_string(hjs);
+                }
+            }
             app.active_owner_conn_id = conn_id;
             app.active_owner_pid = client_pid;
             app.active_owner_session_id = hdr.session_id;
@@ -5192,9 +5333,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             }
             out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
             out.handled = true;
-            if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
-            }
+            app.PostUiUpdate();
             return out;
         }
         if (type == xingyu::ipc::MsgType::FocusOut || type == xingyu::ipc::MsgType::CancelComposition) {
@@ -5231,12 +5370,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     app.active_owner_epoch = 0;
                     app.active_owner_notify_hwnd = nullptr;
                     app.owner_ai_allowed = true;
+                    if (app.core && app.ffi.set_host_draw_mode) {
+                        if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                            app.ffi.free_string(hjs);
+                        }
+                    }
                 } else {
                     // W03 / FG07 / R601: Atomically advance active_owner_epoch, update AI policy, and cancel any bound voice/transcribing session!
                     bool blocked = (hdr.flags & (xingyu::ipc::kReqFlagSensitive | xingyu::ipc::kReqFlagUnverifiedAiBlocked)) != 0;
                     if (hdr.context_epoch > prev_epoch) {
                         app.active_owner_epoch = hdr.context_epoch;
                         app.owner_ai_allowed = !blocked;
+                        if (app.core && app.ffi.set_host_draw_mode) {
+                            if (char* hjs = app.ffi.set_host_draw_mode(app.core, 0)) {
+                                app.ffi.free_string(hjs);
+                            }
+                        }
                     } else if (blocked) {
                         app.owner_ai_allowed = false;
                     }
@@ -5258,9 +5407,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 if (type == xingyu::ipc::MsgType::CancelComposition) {
                     out.state_flags |= xingyu::ipc::kRespFlagIsOwner;
                 }
-                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
-                    if (type == xingyu::ipc::MsgType::FocusOut) {
+                app.PostUiUpdate();
+                if (type == xingyu::ipc::MsgType::FocusOut) {
+                    if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
                         PostMessageW(h, WM_XINGYU_BAR_MAYBE_HIDE, 0, 0);
                     }
                 }
@@ -5286,15 +5435,22 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     auto prev = app.active_ui_policy;
                     app.last_policy_rev = target_rev;
                     app.active_ui_policy = pol;
+                    app.in_host_draw_atomic.store(pol == xingyu::ipc::UiPolicy::HostDraw, std::memory_order_release);
                     accepted = true;
                     // W14: Redraw on ANY policy transition (including Unknown -> ServerDraw!)
                     need_redraw = (prev != pol);
                 }
             }
-            if (accepted && need_redraw) {
-                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                    PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
+            if (accepted && app.core && app.ffi.set_host_draw_mode) {
+                if (char* hjs = app.ffi.set_host_draw_mode(app.core, pol == xingyu::ipc::UiPolicy::HostDraw ? 1 : 0)) {
+                    // R2-04 + R3-04: Always pass force_snapshot=true (param #4) so HostDraw->ServerDraw fallback refreshes candidates/revision!
+                    publish_from_ffi_locked(hdr, hjs, out, true, false, true);
+                    app.ffi.free_string(hjs);
+                    need_redraw = true;
                 }
+            }
+            if (accepted && need_redraw) {
+                app.PostUiUpdate();
             }
             out.handled = accepted;
             return out;
@@ -5574,12 +5730,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 publish_from_ffi_locked(hdr, js, out, false, true, false);
                 app.ffi.free_string(js);
                 auto pol = static_cast<xingyu::ipc::UiPolicy>(hdr.ui_policy);
-                if (HWND h = app.host_hwnd.load(std::memory_order_acquire)) {
-                    if (pol != xingyu::ipc::UiPolicy::HostDraw || !out.is_composing) {
-                        PostMessageW(h, WM_XINGYU_UPDATE_UI, 0, 0);
-                    } else {
-                        PostMessageW(h, WM_XINGYU_UPDATE_BAR, 0, 0);
-                    }
+                if (pol != xingyu::ipc::UiPolicy::HostDraw || !out.is_composing) {
+                    app.PostUiUpdate();
+                } else {
+                    app.PostBarUpdate();
                 }
             }
             if (!app.pending_mouse_commits.empty()) {
@@ -5613,7 +5767,32 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     });
 
+    struct AutoUpdateShared {
+        HANDLE stop_event = nullptr;
+        std::atomic<bool> stop_flag{ false };
+        std::atomic<bool> done{ true };
+        std::atomic<HWND> host_hwnd{ nullptr };
+        std::atomic<bool>* in_host_draw_ptr = nullptr;
+        XingYuHandle* core = nullptr;
+        FfiApi ffi{};
+        bool is_elevated = false;
+
+        ~AutoUpdateShared() {
+            if (stop_event) {
+                CloseHandle(stop_event);
+                stop_event = nullptr;
+            }
+        }
+    };
+    auto auto_upd = std::make_shared<AutoUpdateShared>();
+    auto_upd->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto_upd->host_hwnd.store(app.host_hwnd.load(std::memory_order_acquire), std::memory_order_release);
+    auto_upd->core = app.core;
+    auto_upd->ffi = app.ffi;
+    auto_upd->is_elevated = IsCurrentProcessElevated();
+
     std::thread rime_init_thread;
+    std::thread auto_update_thread;
     if (!pipe_ok) {
         exit_code = 1;
     } else {
@@ -5644,6 +5823,168 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             app.ShowInteractiveDemo();
         }
 
+        // B01/WIN01/WIN02/WIN03/WIN04/PERF-02: Refcounted background updater (zero stack `&app` capture!)
+        // running at background CPU/I/O priority, using compiled FFI version (`""`), checking launch return,
+        // and skipping direct model downloads when elevated!
+        auto in_host_draw_shared = std::make_shared<std::atomic<bool>>(false);
+        auto_upd->in_host_draw_ptr = nullptr;
+        auto_upd->done.store(false, std::memory_order_release);
+        auto* host_draw_mirror = &app.in_host_draw_atomic;
+        // Mirror pointer safely ONLY while !stop_flag; we snapshot via a small atomic owned by AutoUpdateShared!
+        (void)host_draw_mirror;
+        (void)in_host_draw_shared;
+        auto_update_thread = std::thread([au = auto_upd]() {
+            struct DoneGuard {
+                std::shared_ptr<AutoUpdateShared> s;
+                ~DoneGuard() { s->done.store(true, std::memory_order_release); }
+            } done_guard{ au };
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+
+            std::string last_prompted_ver;
+            ULONGLONG last_delegated_models_tick = 0;
+            auto wait_interruptible = [&](DWORD ms) -> bool {
+                if (au->stop_flag.load(std::memory_order_acquire)) return false;
+                if (au->stop_event) {
+                    DWORD w = WaitForSingleObject(au->stop_event, ms);
+                    if (w == WAIT_OBJECT_0) return false;
+                } else {
+                    Sleep(ms);
+                }
+                return !au->stop_flag.load(std::memory_order_acquire);
+            };
+            if (!wait_interruptible(45000)) return;
+            while (!au->stop_flag.load(std::memory_order_acquire)) {
+                XingYuHandle* hc = au->core;
+                if (!hc) return;
+                bool app_due = false, dicts_due = false, models_due = false;
+                if (au->ffi.auto_update_status_json && au->ffi.free_string) {
+                    std::string st_json;
+                    if (char* js = au->ffi.auto_update_status_json(hc)) {
+                        st_json.assign(js);
+                        au->ffi.free_string(js);
+                    }
+                    JsonValue root;
+                    if (!st_json.empty() && JsonParser(st_json).Parse(root) && root.IsObject()) {
+                        if (auto* x = root.Get("app_due")) app_due = x->AsBool(false);
+                        if (auto* x = root.Get("dicts_due")) dicts_due = x->AsBool(false);
+                        if (auto* x = root.Get("models_due")) models_due = x->AsBool(false);
+                    }
+                }
+                if (app_due && au->ffi.check_windows_update_if_due_json && au->ffi.free_string &&
+                    !au->stop_flag.load(std::memory_order_acquire)) {
+                    // Never interrupt an active exclusive fullscreen/D3D game!
+                    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                    bool in_fullscreen_game = SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+                        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE);
+                    if (!in_fullscreen_game) {
+                        std::string chk_json;
+                        // WIN01 / B04: Pass empty string so xingyu_ffi.dll's CI-verified CARGO_PKG_VERSION is authoritative!
+                        if (char* js = au->ffi.check_windows_update_if_due_json(hc, "")) {
+                            chk_json.assign(js);
+                            au->ffi.free_string(js);
+                        }
+                        JsonValue cr;
+                        if (!chk_json.empty() && JsonParser(chk_json).Parse(cr) && cr.IsObject()) {
+                            bool has_upd = cr.Get("has_update") && cr.Get("has_update")->AsBool(false);
+                            std::string latest = cr.Get("latest_version") ? cr.Get("latest_version")->AsString("") : "";
+                            if (has_upd && !latest.empty() && latest != last_prompted_ver &&
+                                !au->stop_flag.load(std::memory_order_acquire)) {
+                                wchar_t self_path[MAX_PATH] = {};
+                                if (GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0) {
+                                    std::wstring dir(self_path);
+                                    size_t sl = dir.find_last_of(L"\\/");
+                                    if (sl != std::wstring::npos) {
+                                        std::wstring studio = dir.substr(0, sl + 1) + L"xingyu-studio.exe";
+                                        if (GetFileAttributesW(studio.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                                            bool launched = AppContext::LaunchExecutableDeElevated(studio, L"--auto-update");
+                                            CoUninitialize();
+                                            // WIN04: Record last_prompted_ver ONLY when Studio actually launched!
+                                            if (launched) {
+                                                last_prompted_ver = latest;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (dicts_due && au->ffi.update_installed_extra_dicts_json && au->ffi.free_string &&
+                    !au->stop_flag.load(std::memory_order_acquire)) {
+                    std::string rep_json;
+                    if (char* js = au->ffi.update_installed_extra_dicts_json(hc, "")) {
+                        rep_json.assign(js);
+                        au->ffi.free_string(js);
+                    }
+                    JsonValue rr;
+                    if (!rep_json.empty() && JsonParser(rep_json).Parse(rr) && rr.IsObject()) {
+                        const JsonValue* rep = rr.Get("report");
+                        if (rep && rep->IsObject() && rep->Get("updated") && rep->Get("updated")->AsNumber(0.0) > 0.5) {
+                            if (!au->stop_flag.load(std::memory_order_acquire)) {
+                                if (HWND h = au->host_hwnd.load(std::memory_order_acquire)) {
+                                    PostMessageW(h, WM_XINGYU_RELOAD_SETTINGS, 0, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                // UP06: Re-query live `models_due` AFTER dict updates finish so toggling auto_update_models
+                // off during the dictionary sweep immediately prevents model verification/downloads!
+                models_due = false;
+                if (au->ffi.auto_update_status_json && au->ffi.free_string &&
+                    !au->stop_flag.load(std::memory_order_acquire)) {
+                    std::string st_json2;
+                    if (char* js = au->ffi.auto_update_status_json(hc)) {
+                        st_json2.assign(js);
+                        au->ffi.free_string(js);
+                    }
+                    JsonValue root2;
+                    if (!st_json2.empty() && JsonParser(st_json2).Parse(root2) && root2.IsObject()) {
+                        if (auto* x = root2.Get("models_due")) models_due = x->AsBool(false);
+                    }
+                }
+                // UP05 + WIN03: Run local model file checks directly from non-elevated Server; elevated
+                // instances delegate daily model verification to de-elevated Studio (`--auto-update-models`)
+                // so child tools never inherit elevated tokens while daily auto-update still runs reliably!
+                if (models_due && !au->stop_flag.load(std::memory_order_acquire)) {
+                    if (!au->is_elevated) {
+                        if (au->ffi.update_installed_models_json && au->ffi.free_string) {
+                            if (char* js = au->ffi.update_installed_models_json(hc)) {
+                                au->ffi.free_string(js);
+                            }
+                        }
+                    } else {
+                        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                        bool in_fullscreen_game = SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+                            (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE);
+                        ULONGLONG now_ms = GetTickCount64();
+                        if (!in_fullscreen_game &&
+                            (last_delegated_models_tick == 0 || (now_ms - last_delegated_models_tick) >= 21600000ULL)) {
+                            wchar_t self_path[MAX_PATH] = {};
+                            if (GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0) {
+                                std::wstring dir(self_path);
+                                size_t sl = dir.find_last_of(L"\\/");
+                                if (sl != std::wstring::npos) {
+                                    std::wstring studio = dir.substr(0, sl + 1) + L"xingyu-studio.exe";
+                                    if (GetFileAttributesW(studio.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                                        bool launched = AppContext::LaunchExecutableDeElevated(studio, L"--auto-update-models");
+                                        CoUninitialize();
+                                        if (launched) {
+                                            last_delegated_models_tick = now_ms;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!wait_interruptible(1800000)) return;
+            }
+        });
+
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             // SHIFT05: Immediately record ANY mouse press/drag-start/wheel on FloatingBar or CandidateWindow
@@ -5669,16 +6010,38 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
     }
 
-    // WIN17 + WIN04: Unified cleanup; if shutting down while background librime deploy is still running,
-    // wait briefly, flush & close core safely (off-lock flush takes <1ms), and ExitProcess without stalling 25s!
+    // WIN17 + WIN04 + B01/WIN02: Unified cleanup — wake background auto-updater immediately, unhook dynamic
+    // location hook, flush & close core safely, join finished threads, and TerminateProcess if a background
+    // thread is still blocked in OS/network I/O so destructors/DllMain never UAF or deadlock!
     if (fg_hook) UnhookWinEvent(fg_hook);
     if (move_hook) UnhookWinEvent(move_hook);
-    if (loc_hook) UnhookWinEvent(loc_hook);
+    if (app.loc_hook) {
+        UnhookWinEvent(app.loc_hook);
+        app.loc_hook = nullptr;
+        app.loc_hook_pid = 0;
+    }
     g_win_event_app = nullptr;
     app.shutting_down.store(true, std::memory_order_release);
+    auto_upd->stop_flag.store(true, std::memory_order_release);
+    auto_upd->host_hwnd.store(nullptr, std::memory_order_release);
+    if (auto_upd->stop_event) {
+        SetEvent(auto_upd->stop_event);
+    }
     app.ShutdownCoreSafely();
     if (HWND h = app.host_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
         DestroyWindow(h);
+    }
+    bool bg_still_blocked = false;
+    if (auto_update_thread.joinable()) {
+        for (int i = 0; i < 40 && !auto_upd->done.load(std::memory_order_acquire); ++i) {
+            Sleep(10);
+        }
+        if (auto_upd->done.load(std::memory_order_acquire)) {
+            auto_update_thread.join();
+        } else {
+            auto_update_thread.detach();
+            bg_still_blocked = true;
+        }
     }
     if (rime_init_thread.joinable()) {
         for (int i = 0; i < 40 && !app.rime_init_done.load(std::memory_order_acquire); ++i) {
@@ -5687,12 +6050,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         if (app.rime_init_done.load(std::memory_order_acquire)) {
             rime_init_thread.join();
         } else {
-            // A4: Core has already flushed user_freq & closed cleanly; use TerminateProcess (NOT ExitProcess!)
-            // so DllMain(DLL_PROCESS_DETACH)/C++ static destructors never deadlock on abandoned rime.dll locks!
             rime_init_thread.detach();
-            if (single_mutex) CloseHandle(single_mutex);
-            TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
+            bg_still_blocked = true;
         }
+    }
+    if (bg_still_blocked) {
+        // A4 + B01: Core has already flushed user_freq & closed cleanly; use TerminateProcess (NOT ExitProcess!)
+        // so DllMain(DLL_PROCESS_DETACH)/C++ static destructors never deadlock or UAF on blocked worker threads!
+        if (single_mutex) CloseHandle(single_mutex);
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exit_code));
     }
     } // end else (ffi_ok && app.core)
     } // AppContext & all COM D2D/D3D/DComp resources destroyed BEFORE CoUninitialize!

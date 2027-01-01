@@ -1,6 +1,8 @@
 #include "tsf_service.h"
+#include <imm.h>
 #include <inputscope.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -10,14 +12,18 @@ namespace xingyu::tsf {
 
 namespace {
 
-constexpr DWORD kPipeTimeoutMs = 1200;
-constexpr DWORD kPipePollTimeoutMs = 400;
-constexpr ULONGLONG kPipeBackoffMs = 50;
+constexpr DWORD kPipeTimeoutMs = 2500;
+constexpr DWORD kPipePollTimeoutMs = 800;
+constexpr ULONGLONG kPipeBackoffMs = 40;
 constexpr ULONGLONG kPipeLaunchBackoffMs = 350;
 constexpr uint32_t kMaxIpcStringBytes = xingyu::ipc::kMaxIpcPayloadBytes;
 constexpr UINT_PTR kAiPollTimerId = 301;
 constexpr UINT_PTR kOpenSettingsRetryTimerId = 302;
 constexpr UINT_PTR kCommitRetryTimerId = 303;
+constexpr UINT_PTR kHostDrawVerifyTimerId = 304;
+constexpr UINT kWmHostDrawCompRefresh = WM_APP + 11;
+constexpr UINT kWmPromoteHostDraw = WM_APP + 12;
+constexpr UINT kHostDrawVerifyDelayMs = 65;
 constexpr ULONGLONG kMaxShiftTapMs = 450;
 constexpr int64_t kSensHandoffWindowUs = 250000; // 250ms intra-keystroke QPC window prevents double TF_ES_SYNC under frame lag
 
@@ -902,6 +908,7 @@ public:
         if (svc_) svc_->AddRef();
         if (ctx_) ctx_->AddRef();
     }
+    void MarkAsync() { is_async_ = true; }
     ~UpdateCompositionEditSession() {
         if (ctx_) ctx_->Release();
         if (svc_) svc_->Release();
@@ -927,18 +934,30 @@ public:
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
         if (!svc_ || !ctx_ || !svc_->IsPreeditSeqCurrent(expected_epoch_, expected_gen_, expected_seq_)) return S_OK;
+        if (svc_->ShouldSuppressInlinePreedit()) return S_OK;
         ITfComposition* comp = svc_->GetCompositionForContext(ctx_);
+        bool started_new = false;
         if (!comp) {
             ITfInsertAtSelection* insert = nullptr;
             ITfContextComposition* ctx_comp = nullptr;
-            if (SUCCEEDED(ctx_->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert))) && insert &&
-                SUCCEEDED(ctx_->QueryInterface(IID_ITfContextComposition, reinterpret_cast<void**>(&ctx_comp))) && ctx_comp) {
+            if (SUCCEEDED(ctx_->QueryInterface(IID_ITfContextComposition, reinterpret_cast<void**>(&ctx_comp))) && ctx_comp) {
                 ITfRange* range = nullptr;
-                if (SUCCEEDED(insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, L"", 0, &range)) && range) {
+                if (SUCCEEDED(ctx_->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert))) && insert) {
+                    insert->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, L"", 0, &range);
+                }
+                if (!range) {
+                    TF_SELECTION sel{};
+                    ULONG fetched = 0;
+                    if (SUCCEEDED(ctx_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0 && sel.range) {
+                        range = sel.range;
+                    }
+                }
+                if (range) {
                     ITfComposition* created = nullptr;
                     if (SUCCEEDED(ctx_comp->StartComposition(ec, range, static_cast<ITfCompositionSink*>(svc_), &created)) && created) {
                         svc_->SetActiveComposition(created, ctx_);
                         comp = created;
+                        started_new = true;
                         created->Release();
                     }
                     range->Release();
@@ -962,12 +981,16 @@ public:
                 range->Release();
             }
             comp->Release();
+            if (is_async_ && started_new) {
+                svc_->OnAsyncHostDrawCompositionStarted(expected_epoch_);
+            }
         }
         return S_OK;
     }
 
 private:
     std::atomic<ULONG> ref_{ 1 };
+    bool is_async_ = false;
     XingYuTextService* svc_ = nullptr;
     ITfContext* ctx_ = nullptr;
     uint32_t expected_epoch_ = 0;
@@ -1107,6 +1130,11 @@ bool XingYuTextService::IsIdleForHotSwap() const {
            !pending_mouse_drain_ &&
            !draining_mouse_commits_ &&
            !in_host_show_ &&
+           !in_host_verify_ &&
+           !in_host_comp_refresh_ &&
+           poll_wnd_depth_ == 0 &&
+           !host_verify_timer_armed_ &&
+           !in_compartment_sync_ &&
            cand_elem_id_ == TF_INVALID_UIELEMENTID &&
            reading_elem_id_ == TF_INVALID_UIELEMENTID &&
            !ai_poll_running_ &&
@@ -1684,6 +1712,11 @@ STDMETHODIMP XingYuTextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
 
 STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) {
     if (!ptim) return E_INVALIDARG;
+    struct SelfRefPin {
+        XingYuTextService* s;
+        explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+        ~SelfRefPin() { s->Release(); }
+    } self_pin(this);
     if (thread_mgr_) Deactivate();
 
     thread_mgr_ = ptim;
@@ -1717,41 +1750,155 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
     if (cand_elem_) {
         cand_elem_->on_finalize = [this](UINT idx, uint32_t rev) { SelectCandidateFromHost(idx, rev); };
         cand_elem_->on_abort = [this]() { AbortCompositionFromHost(); };
+        cand_elem_->on_host_read_candidates = [this]() {
+            // D8: Pin `this` before EnsurePollWindow() (CreateWindowExW can fire hooks -> Deactivate+Release).
+            struct SelfRefPin {
+                XingYuTextService* s;
+                explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+                ~SelfRefPin() { s->Release(); }
+            } self_pin(this);
+            host_reads_candidates_ = true;
+            CancelHostDrawVerifyTimer();
+            if (host_silent_hostdraw_fallback_ && thread_mgr_ && cached_composing_) {
+                EnsurePollWindow();
+                if (thread_mgr_ && cached_composing_ && host_silent_hostdraw_fallback_ && poll_hwnd_) {
+                    PostMessageW(poll_hwnd_, kWmPromoteHostDraw, static_cast<WPARAM>(doc_epoch_), 0);
+                }
+            }
+        };
         cand_elem_->on_host_show = [this](BOOL bShow) {
-            // R3-12: Prevent infinite recursion if host re-invokes Show(FALSE) inside UpdateUIElement!
+            // R3-12 + B1: Pin `this` in an outer RAII guard BEFORE ShowGuard so ~ShowGuard runs before Release()!
             if (in_host_show_) return;
-            auto prev_policy = ui_policy_;
-            auto next_policy = bShow ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
+            struct SelfRefPin {
+                XingYuTextService* s;
+                explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+                ~SelfRefPin() { s->Release(); }
+            } self_pin(this);
             in_host_show_ = true;
             struct ShowGuard { bool& f; ~ShowGuard() { f = false; } } sg{ in_host_show_ };
-            AddRef();
-            ui_policy_ = next_policy;
-            if (next_policy != prev_policy) {
-                SendUiPolicy(ui_policy_, last_revision_);
+
+            // If a host previously proved silent on pbShow=FALSE without reading candidates, keep ServerDraw
+            // active until the host actually reads candidate strings via GetString()!
+            if (!bShow && host_silent_hostdraw_fallback_ &&
+                (!cand_elem_ || cand_elem_->GetStringCalls() == 0)) {
+                return;
             }
-            // R2-10 + R3-11: Pin original context & doc_epoch across external COM calls; only pull snapshot on transition to HostDraw!
-            if (!bShow && next_policy != prev_policy && cached_composing_ && active_ctx_) {
+            if (!bShow && cand_elem_ && cand_elem_->GetStringCalls() > 0) {
+                host_reads_candidates_ = true;
+                host_silent_hostdraw_fallback_ = false;
+            }
+            if (bShow) {
+                CancelHostDrawVerifyTimer();
+                host_silent_hostdraw_fallback_ = false;
+            }
+
+            auto prev_policy = ui_policy_;
+            auto next_policy = bShow ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
+            uint32_t show_ep_before = doc_epoch_;
+            IpcReply pol_rep{};
+            if (next_policy != prev_policy) {
+                uint32_t req_rev = std::max(last_revision_, last_ui_revision_);
+                pol_rep = SendUiPolicy(next_policy, req_rev);
+                if (pol_rep.ok && pol_rep.handled && thread_mgr_ && doc_epoch_ == show_ep_before) {
+                    last_revision_ = std::max(last_revision_, std::max(req_rev, pol_rep.state_revision));
+                }
+            }
+            // B5: Symmetrically clean up HostDraw-only reading element & non-inline composition on HostDraw -> ServerDraw!
+            if (bShow && prev_policy == xingyu::ipc::UiPolicy::HostDraw) {
+                ++ui_sync_gen_;
+                if (ui_elem_mgr_ && reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+                    ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                    DWORD rid = reading_elem_id_;
+                    reading_elem_id_ = TF_INVALID_UIELEMENTID;
+                    local_mgr->AddRef();
+                    local_mgr->EndUIElement(rid);
+                    local_mgr->Release();
+                }
+                if (thread_mgr_ && ShouldSuppressInlinePreedit()) {
+                    EndActiveComposition();
+                }
+                if (thread_mgr_) UpdateAiPollTimer();
+                return;
+            }
+            // T1: If host synchronously called Show(FALSE) inside BeginUIElement (before cand_elem_id_ is committed),
+            // apply any emoji-free snapshot returned by SetUiPolicy immediately so synchronous GetString() sees it too;
+            // SyncUiElements will then complete the canonical HostDraw sequence once BeginUIElement returns.
+            if (!bShow && next_policy != prev_policy && cached_composing_ &&
+                cand_elem_id_ == TF_INVALID_UIELEMENTID && thread_mgr_ &&
+                doc_epoch_ == show_ep_before && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                pol_rep.ok && pol_rep.handled && !pol_rep.snapshot_json.empty()) {
+                UiLessSnapshot updated{};
+                if (ParseUiLessSnapshotJson(pol_rep.snapshot_json, updated)) {
+                    uint32_t rev = std::max(last_revision_, pol_rep.state_revision);
+                    if (cand_elem_) cand_elem_->UpdateSnapshot(updated, rev);
+                    std::wstring pre = !updated.preedit.empty() ? updated.preedit : Utf8ToWide(pol_rep.preedit_utf8);
+                    if (reading_elem_ && !pre.empty()) reading_elem_->UpdatePreedit(pre);
+                }
+            }
+            // R2-10 + R3-11 + B5: Skip host-show refresh if BeginUIElement(cand) hasn't committed cand_elem_id_ yet
+            // (let the in-progress SyncUiElements run the canonical HostDraw sequence!).
+            if (!bShow && next_policy != prev_policy && cached_composing_ && active_ctx_ &&
+                cand_elem_id_ != TF_INVALID_UIELEMENTID && thread_mgr_ &&
+                doc_epoch_ == show_ep_before && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+                const uint64_t my_ui_gen = ++ui_sync_gen_;
                 ITfContext* orig_ctx = active_ctx_;
                 orig_ctx->AddRef();
                 uint32_t orig_epoch = doc_epoch_;
-                auto sr = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
+                IpcReply sr = (pol_rep.ok && pol_rep.handled && !pol_rep.snapshot_json.empty())
+                    ? std::move(pol_rep)
+                    : RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
                 UiLessSnapshot fetched{};
-                if (sr.ok && sr.handled && doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx &&
+                if (sr.ok && sr.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen &&
+                    doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx &&
+                    ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
                     ParseUiLessSnapshotJson(sr.snapshot_json, fetched)) {
-                    uint32_t rev = (sr.state_revision > 0) ? sr.state_revision : last_revision_;
+                    uint32_t rev = std::max(last_revision_, sr.state_revision);
+                    last_revision_ = rev;
                     ApplyStateFlags(sr.state_flags, sr.is_composing, rev);
-                    if (sr.is_composing && doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx) {
+                    if (thread_mgr_ && sr.is_composing && ui_sync_gen_ == my_ui_gen &&
+                        doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx &&
+                        ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
                         if (cand_elem_) cand_elem_->UpdateSnapshot(fetched, rev);
                         std::wstring pre = !fetched.preedit.empty() ? fetched.preedit : Utf8ToWide(sr.preedit_utf8);
                         if (reading_elem_) reading_elem_->UpdatePreedit(pre);
-                        if (ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID) {
+                        // Update inline composition BEFORE notifying host UIElements so CUAS/UI-Less games
+                        // (e.g. League of Legends / DXUT) receive WM_IME_STARTCOMPOSITION + GCS_COMPSTR first!
+                        if (ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                            active_ctx_ == orig_ctx && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+                            std::wstring inline_pre = ExtractInlinePreeditForEditor(pre);
+                            if (!inline_pre.empty()) {
+                                UpdateCompositionText(orig_ctx, inline_pre);
+                            } else {
+                                EndActiveComposition();
+                            }
+                        }
+                        bool has_cands = (cand_elem_ && cand_elem_->HasCandidates());
+                        if (has_cands && thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                            ui_elem_mgr_ && reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+                            ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                            DWORD rid = reading_elem_id_;
+                            reading_elem_id_ = TF_INVALID_UIELEMENTID;
+                            local_mgr->AddRef();
+                            local_mgr->EndUIElement(rid);
+                            local_mgr->Release();
+                        }
+                        if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                            active_ctx_ == orig_ctx && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID) {
                             ITfUIElementMgr* local_mgr = ui_elem_mgr_;
                             DWORD cid = cand_elem_id_;
                             local_mgr->AddRef();
                             local_mgr->UpdateUIElement(cid);
                             local_mgr->Release();
                         }
-                        if (doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx && ui_elem_mgr_ && reading_elem_) {
+                        // Only open ITfReadingInformationUIElement when there are NO candidates so it never
+                        // clobbers a game's ITfCandidateListUIElement HUD!
+                        if (!has_cands && !pre.empty() && thread_mgr_ && ui_sync_gen_ == my_ui_gen &&
+                            doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            ui_elem_mgr_ && reading_elem_) {
                             if (reading_elem_id_ == TF_INVALID_UIELEMENTID) {
                                 ITfUIElementMgr* local_mgr = ui_elem_mgr_;
                                 XingYuReadingUIElement* local_reading = reading_elem_;
@@ -1759,11 +1906,18 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
                                 local_reading->AddRef();
                                 BOOL rshow = FALSE;
                                 DWORD new_rid = TF_INVALID_UIELEMENTID;
-                                if (SUCCEEDED(local_mgr->BeginUIElement(local_reading, &rshow, &new_rid))) {
-                                    if (thread_mgr_ && doc_epoch_ == orig_epoch &&
+                                HRESULT hr_rb = local_mgr->BeginUIElement(local_reading, &rshow, &new_rid);
+                                if (SUCCEEDED(hr_rb) && new_rid != TF_INVALID_UIELEMENTID) {
+                                    if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                                        active_ctx_ == orig_ctx && cached_composing_ &&
+                                        ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                                        reading_elem_id_ == TF_INVALID_UIELEMENTID &&
                                         ui_elem_mgr_ == local_mgr && reading_elem_ == local_reading) {
                                         reading_elem_id_ = new_rid;
                                         local_reading->SetShown(rshow);
+                                        if (!rshow) {
+                                            local_mgr->UpdateUIElement(new_rid);
+                                        }
                                     } else {
                                         local_mgr->EndUIElement(new_rid);
                                     }
@@ -1778,21 +1932,28 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
                                 local_mgr->Release();
                             }
                         }
-                        if (doc_epoch_ == orig_epoch && active_ctx_ == orig_ctx) {
-                            std::wstring inline_pre = ExtractInlinePreeditForEditor(pre);
-                            if (!inline_pre.empty()) {
-                                UpdateCompositionText(orig_ctx, inline_pre);
-                            } else {
-                                EndActiveComposition();
+                        if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                            active_ctx_ == orig_ctx && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            cand_elem_ && cand_elem_->HasCandidates()) {
+                            if (cand_elem_->GetStringCalls() > 0) {
+                                host_reads_candidates_ = true;
+                                CancelHostDrawVerifyTimer();
+                            } else if (!host_reads_candidates_) {
+                                ArmHostDrawVerifyTimer(rev);
                             }
-                            if (rev > 0) last_ui_revision_ = rev;
+                        }
+                        if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == orig_epoch &&
+                            active_ctx_ == orig_ctx && cached_composing_ && rev > 0) {
+                            last_ui_revision_ = rev;
                         }
                     }
                 }
                 orig_ctx->Release();
             }
-            UpdateAiPollTimer();
-            Release();
+            if (thread_mgr_) {
+                UpdateAiPollTimer();
+            }
         };
     }
     reading_elem_ = new (std::nothrow) XingYuReadingUIElement();
@@ -1816,15 +1977,22 @@ STDMETHODIMP XingYuTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, D
         }
     }
 
+    ++comp_sync_gen_;
+    compartment_synced_ = false;
+    last_open_close_ = -1;
+    last_conv_mode_ = -1;
     EnsureSharedState();
     SyncSharedState();
+    if (!thread_mgr_) return S_OK;
+    SyncInputModeCompartments();
+    if (!thread_mgr_) return S_OK;
     InitKeyTraceSink();
 
     // FG03: Always bind local focus DocumentMgr/Context in ActivateEx so cand_elem_->GetDocumentMgr()
     // never returns E_FAIL when foreground ownership is later acquired via KeyDown auto-takeover!
     // Only announce FocusIn to server when this thread is actually foreground.
     ITfDocumentMgr* focus_dim = nullptr;
-    if (SUCCEEDED(thread_mgr_->GetFocus(&focus_dim)) && focus_dim) {
+    if (thread_mgr_ && SUCCEEDED(thread_mgr_->GetFocus(&focus_dim)) && focus_dim) {
         BindLocalFocusDoc(focus_dim);
         if (IsCurrentThreadForeground(false)) {
             SendFocusIn(focus_dim);
@@ -1842,6 +2010,7 @@ STDMETHODIMP XingYuTextService::Deactivate() {
 
     DestroyPollWindow();
     EndUiElements();
+    ResetHostDrawProbes();
     ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     EndActiveComposition();
     ClearPendingEndComposition(nullptr);
@@ -1864,6 +2033,10 @@ STDMETHODIMP XingYuTextService::Deactivate() {
     commit_async_epoch_ = 0;
     commit_async_id_ = 0;
     pending_mouse_drain_ = false;
+    ++comp_sync_gen_;
+    compartment_synced_ = false;
+    last_open_close_ = -1;
+    last_conv_mode_ = -1;
     SendFocusOut();
     InvalidateSensCache();
     last_eaten_test_keydown_us_ = 0;
@@ -2099,23 +2272,25 @@ void XingYuTextService::SyncSharedState() {
             }
             // FG02: Require focus_synced_ so stale-epoch SHM never resurrects cached_composing_ after IPC recovery!
             bool comp = raw_comp && is_owner && focus_synced_;
+            uint32_t ep_before = doc_epoch_;
             ApplyStateFlags(flags, comp, rev);
-            // F05 + R12: If server/SHM cleared composition externally or ownership moved away while this TIP
-            // still holds an active inline composition, end UI elements first and verify document/composition
-            // identity did not change re-entrantly before ending the active composition!
-            if (!comp && (composition_ != nullptr ||
-                          cand_elem_id_ != TF_INVALID_UIELEMENTID ||
-                          reading_elem_id_ != TF_INVALID_UIELEMENTID)) {
+            if (!thread_mgr_) return;
+            // F05 + R12 + B4: Re-check live !cached_composing_ & doc_epoch_ after ApplyStateFlags/SetValue re-entrancy!
+            if (doc_epoch_ == ep_before && !cached_composing_ &&
+                (composition_ != nullptr ||
+                 cand_elem_id_ != TF_INVALID_UIELEMENTID ||
+                 reading_elem_id_ != TF_INVALID_UIELEMENTID)) {
                 uint32_t orig_doc_epoch = doc_epoch_;
                 ITfComposition* orig_comp = composition_;
                 ITfContext* orig_comp_ctx = composition_ctx_;
                 EndUiElements();
-                if (doc_epoch_ == orig_doc_epoch &&
+                if (thread_mgr_ &&
+                    doc_epoch_ == orig_doc_epoch &&
                     composition_ == orig_comp &&
                     composition_ctx_ == orig_comp_ctx) {
                     EndActiveComposition();
                 }
-                UpdateAiPollTimer();
+                if (thread_mgr_) UpdateAiPollTimer();
             }
             return;
         }
@@ -2167,12 +2342,15 @@ void XingYuTextService::TryLaunchServerThrottled() {
 bool XingYuTextService::EnsurePipe() {
     if (pipe_ != INVALID_HANDLE_VALUE) return true;
     if (!io_event_) return false;
-    ULONGLONG now = GetTickCount64();
-    if (pipe_backoff_until_ != 0 && now < pipe_backoff_until_) {
+    ULONGLONG start_tick = GetTickCount64();
+    if (pipe_backoff_until_ != 0 && start_tick < pipe_backoff_until_) {
         return false;
     }
     std::wstring pipe_name = xingyu::ipc::GetSessionPipeName();
-    for (int tries = 0; tries < 2; ++tries) {
+    // PERF-01 + TSF01: Tolerate transient high-CPU scheduling jitter within a bounded 240ms total budget,
+    // and compute the backoff deadline AFTER retries finish so backoff is never pre-expired!
+    constexpr ULONGLONG kEnsurePipeBudgetMs = 240;
+    for (int tries = 0; tries < 4; ++tries) {
         pipe_ = CreateFileW(
             pipe_name.c_str(),
             FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
@@ -2181,15 +2359,20 @@ bool XingYuTextService::EnsurePipe() {
             nullptr);
         if (pipe_ != INVALID_HANDLE_VALUE) break;
         DWORD err = GetLastError();
-        if (err == ERROR_PIPE_BUSY && tries == 0) {
-            WaitNamedPipeW(pipe_name.c_str(), 20);
-            continue;
+        if (err == ERROR_PIPE_BUSY && tries < 3) {
+            ULONGLONG elapsed = GetTickCount64() - start_tick;
+            if (elapsed < kEnsurePipeBudgetMs) {
+                DWORD rem = static_cast<DWORD>(kEnsurePipeBudgetMs - elapsed);
+                WaitNamedPipeW(pipe_name.c_str(), rem < 80 ? rem : 80);
+                continue;
+            }
         }
+        ULONGLONG fail_now = GetTickCount64();
         if (err == ERROR_FILE_NOT_FOUND) {
             TryLaunchServerThrottled();
-            pipe_backoff_until_ = now + kPipeLaunchBackoffMs;
+            pipe_backoff_until_ = fail_now + kPipeLaunchBackoffMs;
         } else {
-            pipe_backoff_until_ = now + kPipeBackoffMs;
+            pipe_backoff_until_ = fail_now + kPipeBackoffMs;
         }
         return false;
     }
@@ -2505,16 +2688,25 @@ bool XingYuTextService::IsContextInFocusedDoc(ITfContext* pic) const {
 bool XingYuTextService::ShouldEatKeyDown(
     ITfContext* pic, WPARAM wParam, LPARAM lParam, const BYTE ks[256], bool is_test_phase, ContextSensitivity* out_sens) {
     SyncSharedState();
+    if (!thread_mgr_) return false;
+    // PERF-01: When idle and the IPC pipe is temporarily backed off (server restarting or saturated),
+    // do NOT eat keys in OnTestKeyDown — let them pass straight through as native host input so typing never goes dead!
+    if (!cached_composing_ && !HasInflightReplay() &&
+        pipe_ == INVALID_HANDLE_VALUE && pipe_backoff_until_ != 0 &&
+        GetTickCount64() < pipe_backoff_until_) {
+        InvalidateSensCache();
+        return false;
+    }
     ContextSensitivity sens = ContextSensitivity::Unverified;
     if (!is_test_phase) {
-        // SEC01 / P0-05: Single-use intra-keystroke handoff using high-res QPC (15ms window) for exact tuple!
+        // SEC01 / P0-05 / PERF-01: Single-use intra-keystroke handoff using high-res QPC (250ms window) for exact tuple!
+        // Include ContextSensitivity::Unverified too (still blocks AI via W06!) so apps without InputScope avoid double TF_ES_SYNC!
         int64_t now_us = NowMicros();
         bool hit = sens_handoff_valid_ &&
             sens_handoff_ctx_ == pic &&
             sens_handoff_doc_epoch_ == doc_epoch_ &&
             sens_handoff_wp_ == wParam &&
             sens_handoff_lp_ == lParam &&
-            sens_handoff_val_ != ContextSensitivity::Unverified &&
             (now_us - sens_handoff_us_) >= 0 &&
             (now_us - sens_handoff_us_) <= kSensHandoffWindowUs;
         ContextSensitivity handed = sens_handoff_val_;
@@ -2553,7 +2745,7 @@ bool XingYuTextService::ShouldEatKeyDown(
     bool caps_on = (ks[VK_CAPITAL] & 0x01) != 0;
 
     auto finish = [&](bool eat) -> bool {
-        if (is_test_phase && eat && sens != ContextSensitivity::Unverified) {
+        if (is_test_phase && eat) {
             sens_handoff_valid_ = true;
             sens_handoff_ctx_ = pic;
             sens_handoff_doc_epoch_ = doc_epoch_;
@@ -2663,6 +2855,92 @@ void XingYuTextService::ApplyStateFlags(uint32_t flags, bool composing, uint32_t
             langbar_btn_->SetModeBadge(L'中', L"星语输入法（中文 · 左键切换 / 右键菜单）");
         }
     }
+    SyncInputModeCompartments();
+}
+
+void XingYuTextService::SyncInputModeCompartments() {
+    // Publish GUID_COMPARTMENT_KEYBOARD_OPENCLOSE & GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION
+    // (advertised via GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT) so DirectX/DXUT UI-Less games recognize
+    // the active IME state (IMEUI_STATE_ON vs English) while keeping OPENCLOSE=1 for CUAS hotkey routing.
+    if (!thread_mgr_ || client_id_ == TF_CLIENTID_NULL) return;
+    if (in_compartment_sync_) {
+        // B2 + R2-2: Mark dirty so outer pass re-writes OPENCLOSE & CONVERSION instead of latching stale state!
+        comp_sync_dirty_ = true;
+        compartment_synced_ = false;
+        return;
+    }
+    auto desired_conv = [this]() -> LONG {
+        return cached_ascii_mode_
+            ? TF_CONVERSIONMODE_ALPHANUMERIC
+            : (TF_CONVERSIONMODE_NATIVE |
+               (cached_full_shape_ ? TF_CONVERSIONMODE_FULLSHAPE : 0) |
+               (!cached_ascii_punct_ ? TF_CONVERSIONMODE_SYMBOL : 0));
+    };
+    const LONG open_close = 1;
+    if (compartment_synced_ && open_close == last_open_close_ && desired_conv() == last_conv_mode_) {
+        return;
+    }
+    // B1: Pin `this` in an outer RAII guard BEFORE CompGuard so ~CompGuard runs BEFORE Release()!
+    struct SelfRefPin {
+        XingYuTextService* s;
+        explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+        ~SelfRefPin() { s->Release(); }
+    } self_pin(this);
+    in_compartment_sync_ = true;
+    struct CompGuard { bool& f; ~CompGuard() { f = false; } } cg{ in_compartment_sync_ };
+
+    compartment_synced_ = false;
+    comp_sync_dirty_ = false;
+    const uint64_t my_gen = comp_sync_gen_;
+    ITfThreadMgr* local_tm = thread_mgr_;
+    TfClientId local_cid = client_id_;
+    local_tm->AddRef();
+    ITfCompartmentMgr* cm = nullptr;
+    if (SUCCEEDED(local_tm->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&cm))) && cm) {
+        auto write_i4 = [&](REFGUID guid, LONG val) -> bool {
+            ITfCompartment* comp = nullptr;
+            if (FAILED(cm->GetCompartment(guid, &comp)) || !comp) return false;
+            VARIANT v{};
+            VariantInit(&v);
+            v.vt = VT_I4;
+            v.lVal = val;
+            HRESULT hr = comp->SetValue(local_cid, &v);
+            VariantClear(&v);
+            comp->Release();
+            return SUCCEEDED(hr);
+        };
+        // B2 + R2-2: Bounded retry loop handles re-entrant mode flips & focus/HIMC switches during SetValue!
+        bool open_written = false;
+        for (int pass = 0; pass < 3; ++pass) {
+            if (comp_sync_gen_ != my_gen || thread_mgr_ != local_tm || client_id_ != local_cid) break;
+            comp_sync_dirty_ = false;
+            const uint32_t pass_epoch = doc_epoch_;
+            if (!open_written) {
+                if (!write_i4(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open_close)) break;
+                open_written = true;
+                if (comp_sync_gen_ != my_gen || thread_mgr_ != local_tm || client_id_ != local_cid) break;
+                if (comp_sync_dirty_ || doc_epoch_ != pass_epoch) {
+                    open_written = false;
+                    continue;
+                }
+            }
+            const LONG conv_mode = desired_conv();
+            if (!write_i4(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, conv_mode)) break;
+            if (comp_sync_gen_ != my_gen || thread_mgr_ != local_tm || client_id_ != local_cid) break;
+            if (comp_sync_dirty_ || doc_epoch_ != pass_epoch) {
+                open_written = false;
+                continue;
+            }
+            if (desired_conv() == conv_mode) {
+                last_open_close_ = open_close;
+                last_conv_mode_ = conv_mode;
+                compartment_synced_ = true;
+                break;
+            }
+        }
+        cm->Release();
+    }
+    local_tm->Release();
 }
 
 void XingYuTextService::BindLocalFocusDoc(ITfDocumentMgr* pdim) {
@@ -2690,6 +2968,7 @@ void XingYuTextService::BindLocalContext(ITfContext* pic) {
         // atomically and preserves synced ownership for the new context!
         if (active_ctx_ != nullptr) {
             EndUiElements();
+            ResetHostDrawProbes();
             ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
             EndActiveComposition();
             ++context_epoch_;
@@ -2711,11 +2990,14 @@ void XingYuTextService::BindLocalContext(ITfContext* pic) {
                 } else if (next_sens == ContextSensitivity::Unverified) {
                     cancel_flags |= xingyu::ipc::kReqFlagUnverifiedAiBlocked;
                 }
+                uint32_t ep_after_inc = doc_epoch_;
                 auto reply = RoundTrip(xingyu::ipc::MsgType::CancelComposition, nullptr, 0, cancel_flags);
                 if (reply.ok && (reply.state_flags & xingyu::ipc::kRespFlagIsOwner) != 0) {
                     focus_synced_ = true;
                     ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
                 }
+                // B4: Bail cleanly if re-entrant Deactivate or focus/epoch change occurred during ApplyStateFlags!
+                if (!thread_mgr_ || doc_epoch_ != ep_after_inc) return;
             }
         } else if (composition_ctx_ && composition_ctx_ != pic) {
             EndActiveComposition();
@@ -2744,10 +3026,13 @@ void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
     ++comp_gen_;
     last_acked_commit_seq_ = 0;
     pending_mouse_drain_ = false;
+    ResetHostDrawProbes();
     ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     last_ui_revision_ = 0;
     has_sent_caret_ = false;
     notify_hwnd_registered_ = false;
+    // B6: Always refresh OPENCLOSE/CONVERSION on focus regain (games/CUAS apps may alter HIMC between chat boxes!)
+    compartment_synced_ = false;
     CancelPendingModifierTaps();
     poll_fail_streak_ = 0;
     focus_synced_ = false;
@@ -2777,8 +3062,10 @@ void XingYuTextService::SendFocusIn(ITfDocumentMgr* pdim) {
     // FG02: Only adopt server state flags when FocusIn actually acquired ownership (handled == true);
     // never overwrite local cached_ascii_mode_ with another app's state when rejected!
     if (reply.ok && reply.handled) {
+        uint32_t ep_focus = doc_epoch_;
         focus_synced_ = true;
         ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+        if (!thread_mgr_ || doc_epoch_ != ep_focus) return;
         UpdateAiPollTimer();
         // W12: Register STA message window with server for instant native-TSF mouse-click commits
         EnsurePollWindow();
@@ -2795,6 +3082,7 @@ void XingYuTextService::SendFocusOut() {
     last_eaten_test_keydown_us_ = 0;
     bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
     EndUiElements();
+    ResetHostDrawProbes();
     ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
     EndActiveComposition();
     ++context_epoch_;
@@ -2818,9 +3106,10 @@ void XingYuTextService::SendFocusOut() {
     ClosePipe();
 }
 
-bool XingYuTextService::QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force_query) {
+bool XingYuTextService::QueryCaretRect(
+    ITfContext* pic, RECT& out_rc, bool force_query, bool ignore_host_draw, bool allow_chat_fallback) {
     out_rc = {};
-    if (!pic || ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) return false;
+    if (!pic || (!ignore_host_draw && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw)) return false;
     ULONGLONG now = GetTickCount64();
     if (!force_query && cached_composing_ && has_sent_caret_ &&
         last_caret_query_tick_ != 0 && (now - last_caret_query_tick_) < 120) {
@@ -2834,9 +3123,10 @@ bool XingYuTextService::QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force
     pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READ, &hr_ses);
     rc = ses->Rect();
     ses->Release();
+    GUITHREADINFO gti{ sizeof(gti) };
+    bool have_gti = (GetGUIThreadInfo(GetCurrentThreadId(), &gti) != FALSE);
     if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) {
-        GUITHREADINFO gti{ sizeof(gti) };
-        if (GetGUIThreadInfo(GetCurrentThreadId(), &gti) && gti.hwndCaret &&
+        if (have_gti && gti.hwndCaret &&
             (gti.rcCaret.left != 0 || gti.rcCaret.top != 0 || gti.rcCaret.right != 0 || gti.rcCaret.bottom != 0)) {
             POINT tl{ gti.rcCaret.left, gti.rcCaret.top };
             POINT br{ gti.rcCaret.right, gti.rcCaret.bottom };
@@ -2845,14 +3135,91 @@ bool XingYuTextService::QueryCaretRect(ITfContext* pic, RECT& out_rc, bool force
             rc = { tl.x, tl.y, br.x, br.y };
         }
     }
+    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) {
+        const DWORD self_pid = GetCurrentProcessId();
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (!(fg && GetWindowThreadProcessId(fg, &fg_pid) != 0 && fg_pid == self_pid)) {
+            fg = nullptr;
+        }
+        HWND focus_hw = nullptr;
+        if (have_gti && gti.hwndFocus) {
+            DWORD foc_pid = 0;
+            if (GetWindowThreadProcessId(gti.hwndFocus, &foc_pid) != 0 && foc_pid == self_pid) {
+                focus_hw = gti.hwndFocus;
+            }
+        }
+        // D7: Probe IMM32 candidate/composition anchor on same-process hwndFocus first, then fg!
+        if (HMODULE imm = GetModuleHandleW(L"imm32.dll")) {
+            using PfnImmGetContext = HIMC(WINAPI*)(HWND);
+            using PfnImmReleaseContext = BOOL(WINAPI*)(HWND, HIMC);
+            using PfnImmGetCandidateWindow = BOOL(WINAPI*)(HIMC, DWORD, LPCANDIDATEFORM);
+            using PfnImmGetCompositionWindow = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+            auto pGetCtx = reinterpret_cast<PfnImmGetContext>(GetProcAddress(imm, "ImmGetContext"));
+            auto pRelCtx = reinterpret_cast<PfnImmReleaseContext>(GetProcAddress(imm, "ImmReleaseContext"));
+            auto pGetCand = reinterpret_cast<PfnImmGetCandidateWindow>(GetProcAddress(imm, "ImmGetCandidateWindow"));
+            auto pGetComp = reinterpret_cast<PfnImmGetCompositionWindow>(GetProcAddress(imm, "ImmGetCompositionWindow"));
+            auto try_imm_hwnd = [&](HWND target) -> bool {
+                if (!target || !pGetCtx || !pRelCtx) return false;
+                HIMC himc = pGetCtx(target);
+                if (!himc) return false;
+                POINT pt{ 0, 0 };
+                bool got_pt = false;
+                if (pGetCand) {
+                    CANDIDATEFORM cf{};
+                    if (pGetCand(himc, 0, &cf) && cf.dwStyle != CFS_DEFAULT &&
+                        (cf.ptCurrentPos.x != 0 || cf.ptCurrentPos.y != 0)) {
+                        pt = cf.ptCurrentPos;
+                        got_pt = true;
+                    }
+                }
+                if (!got_pt && pGetComp) {
+                    COMPOSITIONFORM cmf{};
+                    if (pGetComp(himc, &cmf) && cmf.dwStyle != CFS_DEFAULT &&
+                        (cmf.ptCurrentPos.x != 0 || cmf.ptCurrentPos.y != 0)) {
+                        pt = cmf.ptCurrentPos;
+                        got_pt = true;
+                    }
+                }
+                pRelCtx(target, himc);
+                if (!got_pt || !ClientToScreen(target, &pt)) return false;
+                RECT wrc{};
+                if (GetWindowRect(target, &wrc)) {
+                    if (pt.x < wrc.left || pt.x > wrc.right || pt.y < wrc.top || pt.y > wrc.bottom) {
+                        return false;
+                    }
+                }
+                rc = { pt.x, pt.y, pt.x + 2, pt.y + 24 };
+                return true;
+            };
+            if (!try_imm_hwnd(focus_hw) && fg != focus_hw) {
+                try_imm_hwnd(fg);
+            }
+        }
+        // Only for silent-HostDraw game fallback when no OS/IMM32 caret exists: anchor cleanly in
+        // lower-left chat zone of the game window so CandidateWindow never inherits a stale desktop rect!
+        if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0 &&
+            (allow_chat_fallback || host_silent_hostdraw_fallback_) && fg) {
+            RECT wrc{};
+            if (GetWindowRect(fg, &wrc)) {
+                LONG ww = wrc.right - wrc.left;
+                LONG wh = wrc.bottom - wrc.top;
+                if (ww >= 400 && wh >= 300) {
+                    LONG ax = wrc.left + ww / 12;
+                    LONG ay = wrc.top + (wh * 70) / 100;
+                    rc = { ax, ay, ax + 2, ay + 24 };
+                }
+            }
+        }
+    }
     if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) return false;
     out_rc = rc;
     return true;
 }
 
-void XingYuTextService::SendCaretRect(ITfContext* pic) {
+void XingYuTextService::SendCaretRect(ITfContext* pic, bool ignore_host_draw, bool allow_chat_fallback) {
     RECT rc{};
-    if (!QueryCaretRect(pic, rc, true)) return;
+    if (!QueryCaretRect(pic, rc, true, ignore_host_draw, allow_chat_fallback)) return;
     if (cached_composing_ && has_sent_caret_ &&
         rc.left == last_sent_caret_.left && rc.top == last_sent_caret_.top &&
         rc.right == last_sent_caret_.right && rc.bottom == last_sent_caret_.bottom) {
@@ -2867,10 +3234,284 @@ void XingYuTextService::SendCaretRect(ITfContext* pic) {
     }
 }
 
-void XingYuTextService::SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision) {
+XingYuTextService::IpcReply XingYuTextService::SendUiPolicy(xingyu::ipc::UiPolicy policy, uint32_t revision) {
+    auto prev = ui_policy_;
     ui_policy_ = policy;
     uint32_t rev_payload = revision;
-    RoundTrip(xingyu::ipc::MsgType::SetUiPolicy, &rev_payload, sizeof(rev_payload));
+    auto rep = RoundTrip(xingyu::ipc::MsgType::SetUiPolicy, &rev_payload, sizeof(rev_payload));
+    if (!(rep.ok && rep.handled) && ui_policy_ == policy) {
+        ui_policy_ = prev;
+    }
+    return rep;
+}
+
+void XingYuTextService::ArmHostDrawVerifyTimer(uint32_t revision) {
+    if (host_reads_candidates_ || host_silent_hostdraw_fallback_ || !thread_mgr_ || !cached_composing_) return;
+    host_verify_doc_epoch_ = doc_epoch_;
+    host_verify_revision_ = (revision > 0) ? revision : last_revision_;
+    if (host_verify_timer_armed_) return;
+    EnsurePollWindow();
+    if (poll_hwnd_ && SetTimer(poll_hwnd_, kHostDrawVerifyTimerId, kHostDrawVerifyDelayMs, nullptr) != 0) {
+        host_verify_timer_armed_ = true;
+    }
+}
+
+void XingYuTextService::CancelHostDrawVerifyTimer() {
+    if (host_verify_timer_armed_ && poll_hwnd_) {
+        KillTimer(poll_hwnd_, kHostDrawVerifyTimerId);
+    }
+    host_verify_timer_armed_ = false;
+    host_verify_doc_epoch_ = 0;
+    host_verify_revision_ = 0;
+}
+
+void XingYuTextService::ResetHostDrawProbes() {
+    CancelHostDrawVerifyTimer();
+    host_reads_candidates_ = false;
+    host_silent_hostdraw_fallback_ = false;
+    host_comp_reannounced_ = false;
+    host_verify_retries_ = 0;
+}
+
+void XingYuTextService::WriteHostDrawDiag(
+    const char* event_tag, HRESULT begin_hr, BOOL begin_show, DWORD cid, const RECT* caret_rc) const {
+    // D1 + D2: Strictly opt-in via admin-owned marker beside the DLL (<app_dir>\.xingyu_hostdraw_diag),
+    // bounded per-instance, non-PII, safe std::snprintf, and reparse/hardlink-verified in-place file I/O!
+    if (host_diag_lines_ >= 24) return;
+    if (host_diag_opt_in_ < 0) {
+        host_diag_opt_in_ = 0;
+        wchar_t dll_path[1024]{};
+        DWORD dn = GetModuleFileNameW(g_hinst, dll_path, static_cast<DWORD>(std::size(dll_path)));
+        if (dn > 0 && dn < std::size(dll_path)) {
+            std::wstring dir(dll_path, dn);
+            auto slash = dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                dir.resize(slash);
+                auto check_marker = [](const std::wstring& d) -> bool {
+                    std::wstring m = d + L"\\.xingyu_hostdraw_diag";
+                    DWORD a = GetFileAttributesW(m.c_str());
+                    return a != INVALID_FILE_ATTRIBUTES &&
+                           (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+                };
+                bool enabled = check_marker(dir);
+                if (!enabled) {
+                    auto pslash = dir.find_last_of(L"\\/");
+                    if (pslash != std::wstring::npos) {
+                        enabled = check_marker(dir.substr(0, pslash));
+                    }
+                }
+                host_diag_opt_in_ = enabled ? 1 : 0;
+            }
+        }
+    }
+    if (host_diag_opt_in_ != 1) return;
+
+    wchar_t lad[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 48) return;
+    std::wstring base(lad, n);
+    std::wstring app_dir = base + L"\\XingYuIME";
+    std::wstring log_dir = app_dir + L"\\logs";
+    auto is_safe_dir = [](const std::wstring& p) -> bool {
+        DWORD a = GetFileAttributesW(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES &&
+               (a & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+               (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    };
+    if (!is_safe_dir(base)) return;
+    CreateDirectoryW(app_dir.c_str(), nullptr);
+    if (!is_safe_dir(app_dir)) return;
+    CreateDirectoryW(log_dir.c_str(), nullptr);
+    if (!is_safe_dir(log_dir)) return;
+    std::wstring path = log_dir + L"\\tsf_hostdraw_diag.log";
+
+    HANDLE hf = CreateFileW(
+        path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(hf, &fi) ||
+        (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        fi.nNumberOfLinks > 1) {
+        CloseHandle(hf);
+        return;
+    }
+
+    char unknown_iid[48] = "none";
+    if (cand_elem_ && cand_elem_->HasUnknownQi()) {
+        const GUID& g = cand_elem_->LastUnknownQi();
+        std::snprintf(unknown_iid, sizeof(unknown_iid), "%08lX-%04X-%04X-%02X%02X",
+            static_cast<unsigned long>(g.Data1), g.Data2, g.Data3, g.Data4[0], g.Data4[1]);
+    }
+    RECT rc{};
+    if (caret_rc) rc = *caret_rc;
+    char line[512]{};
+    int len = std::snprintf(line, sizeof(line),
+        "tick=%lu pid=%lu proc=%.64s ev=%.32s hr=0x%08lX show=%d cid=%lu pol=%u comp=%d cands=%u "
+        "qi=0x%X uqi=%s cnt=%u sel=%u str=%u pg=%u doc=%u flg=%u rd=%d fb=%d caret=%ld,%ld,%ld,%ld\r\n",
+        static_cast<unsigned long>(GetTickCount()),
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        proc_basename_utf8_.empty() ? "?" : proc_basename_utf8_.c_str(),
+        event_tag ? event_tag : "?",
+        static_cast<unsigned long>(begin_hr),
+        begin_show ? 1 : 0,
+        static_cast<unsigned long>(cid),
+        static_cast<unsigned>(ui_policy_),
+        composition_ != nullptr ? 1 : 0,
+        cand_elem_ ? cand_elem_->CandidateCount() : 0u,
+        cand_elem_ ? cand_elem_->QiMask() : 0u,
+        unknown_iid,
+        cand_elem_ ? cand_elem_->GetCountCalls() : 0u,
+        cand_elem_ ? cand_elem_->GetSelectionCalls() : 0u,
+        cand_elem_ ? cand_elem_->GetStringCalls() : 0u,
+        cand_elem_ ? cand_elem_->GetPageIndexCalls() : 0u,
+        cand_elem_ ? cand_elem_->GetDocMgrCalls() : 0u,
+        cand_elem_ ? cand_elem_->GetFlagsCalls() : 0u,
+        host_reads_candidates_ ? 1 : 0,
+        host_silent_hostdraw_fallback_ ? 1 : 0,
+        rc.left, rc.top, rc.right, rc.bottom);
+    if (len > 0) {
+        size_t to_write = std::min<size_t>(static_cast<size_t>(len), sizeof(line) - 1);
+        OVERLAPPED ov{};
+        if (LockFileEx(hf, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+            LARGE_INTEGER fsize{};
+            LARGE_INTEGER zero{};
+            if (GetFileSizeEx(hf, &fsize) && fsize.QuadPart > 32768) {
+                SetFilePointerEx(hf, zero, nullptr, FILE_BEGIN);
+                SetEndOfFile(hf);
+            } else {
+                SetFilePointerEx(hf, zero, nullptr, FILE_END);
+            }
+            DWORD written = 0;
+            WriteFile(hf, line, static_cast<DWORD>(to_write), &written, nullptr);
+            UnlockFileEx(hf, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov);
+            ++host_diag_lines_;
+        }
+    }
+    CloseHandle(hf);
+}
+
+void XingYuTextService::OnHostDrawVerifyTimer() {
+    if (in_host_verify_) return;
+    struct SelfRefPin {
+        XingYuTextService* s;
+        explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+        ~SelfRefPin() { s->Release(); }
+    } self_pin(this);
+    in_host_verify_ = true;
+    struct VerifyGuard { bool& f; ~VerifyGuard() { f = false; } } vg{ in_host_verify_ };
+
+    const uint32_t expected_ep = host_verify_doc_epoch_;
+    const uint32_t target_rev = (host_verify_revision_ > 0) ? host_verify_revision_ : last_revision_;
+    CancelHostDrawVerifyTimer();
+
+    if (!thread_mgr_ || !cached_composing_ || doc_epoch_ != expected_ep ||
+        ui_policy_ != xingyu::ipc::UiPolicy::HostDraw || !cand_elem_ || !cand_elem_->HasCandidates()) {
+        return;
+    }
+    if (cand_elem_->GetStringCalls() > 0 || host_reads_candidates_) {
+        host_reads_candidates_ = true;
+        host_silent_hostdraw_fallback_ = false;
+        WriteHostDrawDiag("verify_host_read_ok", S_OK, FALSE, cand_elem_id_);
+        return;
+    }
+    // D3(a): Compute caret with explicit allow_chat_fallback=true BEFORE latching host_silent_hostdraw_fallback_=true
+    // so an early bail after re-entrant QueryCaretRect/UpdateCaretRect never leaves fallback latched!
+    RECT fallback_rc{};
+    if (active_ctx_ && QueryCaretRect(active_ctx_, fallback_rc, true, /*ignore_host_draw=*/true, /*allow_chat_fallback=*/true)) {
+        xingyu::ipc::RectPayload rp{ fallback_rc.left, fallback_rc.top, fallback_rc.right, fallback_rc.bottom };
+        auto cr = RoundTrip(xingyu::ipc::MsgType::UpdateCaretRect, &rp, sizeof(rp));
+        if (cr.ok && cr.handled) {
+            last_sent_caret_ = fallback_rc;
+            has_sent_caret_ = true;
+        }
+    }
+    if (!thread_mgr_ || !cached_composing_ || doc_epoch_ != expected_ep ||
+        ui_policy_ != xingyu::ipc::UiPolicy::HostDraw || host_reads_candidates_ ||
+        !cand_elem_ || cand_elem_->GetStringCalls() > 0) {
+        return;
+    }
+    // HD05 + HD06: Confirm SetUiPolicy(ServerDraw) succeeded BEFORE latching host_silent_hostdraw_fallback_,
+    // sync the refreshed snapshot/revision into cand_elem_ (so late host GetString/Finalize matches revision),
+    // and retry boundedly (up to 3x) if IPC transiently failed instead of wedging candidate visibility!
+    uint32_t req_rev = std::max(target_rev, std::max(last_revision_, last_ui_revision_));
+    auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, req_rev);
+    if (!thread_mgr_ || doc_epoch_ != expected_ep) {
+        return;
+    }
+    if (rep.ok && rep.handled && ui_policy_ == xingyu::ipc::UiPolicy::ServerDraw) {
+        host_silent_hostdraw_fallback_ = true;
+        host_verify_retries_ = 0;
+        uint32_t rev = std::max(last_revision_, std::max(req_rev, rep.state_revision));
+        last_revision_ = rev;
+        UiLessSnapshot updated{};
+        if (!rep.snapshot_json.empty() && ParseUiLessSnapshotJson(rep.snapshot_json, updated)) {
+            if (cand_elem_) cand_elem_->UpdateSnapshot(updated, rev);
+            if (reading_elem_ && !updated.preedit.empty()) {
+                reading_elem_->UpdatePreedit(updated.preedit);
+            }
+            last_ui_revision_ = std::max(last_ui_revision_, rev);
+        }
+        WriteHostDrawDiag("fallback_server_draw", S_OK, FALSE, cand_elem_id_, &fallback_rc);
+        UpdateAiPollTimer();
+    } else if (cached_composing_ && !host_reads_candidates_ && host_verify_retries_ < 3) {
+        ++host_verify_retries_;
+        ArmHostDrawVerifyTimer(req_rev);
+    }
+}
+
+void XingYuTextService::PromoteToHostDrawOnHostRead(uint32_t expected_doc_epoch) {
+    // D3(b): Always clear host_silent_hostdraw_fallback_ when host_reads_candidates_ is confirmed for this epoch,
+    // even if Word #1 already ended before the posted kWmPromoteHostDraw arrived!
+    if (!thread_mgr_ || doc_epoch_ != expected_doc_epoch || !host_reads_candidates_) {
+        return;
+    }
+    if (!host_silent_hostdraw_fallback_) {
+        return;
+    }
+    struct SelfRefPin {
+        XingYuTextService* s;
+        explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+        ~SelfRefPin() { s->Release(); }
+    } self_pin(this);
+    host_silent_hostdraw_fallback_ = false;
+    CancelHostDrawVerifyTimer();
+    if (cached_composing_) {
+        const uint64_t my_ui_gen = ++ui_sync_gen_;
+        if (ui_policy_ != xingyu::ipc::UiPolicy::HostDraw) {
+            uint32_t req_rev = std::max(last_revision_, last_ui_revision_);
+            auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::HostDraw, req_rev);
+            if (rep.ok && rep.handled && thread_mgr_ && doc_epoch_ == expected_doc_epoch &&
+                ui_sync_gen_ == my_ui_gen && cached_composing_ &&
+                ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+                uint32_t rev = std::max(last_revision_, std::max(req_rev, rep.state_revision));
+                last_revision_ = rev;
+                UiLessSnapshot updated{};
+                if (!rep.snapshot_json.empty() && ParseUiLessSnapshotJson(rep.snapshot_json, updated)) {
+                    if (cand_elem_) cand_elem_->UpdateSnapshot(updated, rev);
+                    if (reading_elem_ && !updated.preedit.empty()) {
+                        reading_elem_->UpdatePreedit(updated.preedit);
+                    }
+                    last_ui_revision_ = std::max(last_ui_revision_, rev);
+                    if (ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID) {
+                        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                        DWORD cid = cand_elem_id_;
+                        local_mgr->AddRef();
+                        local_mgr->UpdateUIElement(cid);
+                        local_mgr->Release();
+                    }
+                }
+            }
+        }
+        if (thread_mgr_ && doc_epoch_ == expected_doc_epoch) {
+            WriteHostDrawDiag("promote_host_draw", S_OK, FALSE, cand_elem_id_);
+            UpdateAiPollTimer();
+        }
+    } else if (ui_policy_ == xingyu::ipc::UiPolicy::ServerDraw) {
+        ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
+    }
 }
 
 bool XingYuTextService::CommitText(ITfContext* pic, const std::string& utf8, bool allow_overflow_reserve) {
@@ -2898,8 +3539,10 @@ bool XingYuTextService::CommitText(ITfContext* pic, const std::string& utf8, boo
 
 void XingYuTextService::UpdateCompositionText(ITfContext* pic, const std::wstring& text) {
     if (!pic) return;
-    // WIN01: Strictly honor app_compat.non_inline_apps across ALL inline preedit entry points!
-    if (cached_no_inline_preedit_) {
+    // WIN01: Honor app_compat.non_inline_apps in normal ServerDraw mode (where our external CandidateWindow is visible).
+    // In HostDraw (TSF UI-Less games like League of Legends) or silent-HostDraw fallback, we MUST maintain ITfComposition
+    // so Windows CUAS delivers WM_IME_STARTCOMPOSITION + GCS_COMPSTR to the game's chat box & IME HUD!
+    if (ShouldSuppressInlinePreedit()) {
         EndActiveComposition();
         return;
     }
@@ -2910,9 +3553,135 @@ void XingYuTextService::UpdateCompositionText(ITfContext* pic, const std::wstrin
     HRESULT hr_ses = S_OK;
     HRESULT hr = pic->RequestEditSession(client_id_, ses, TF_ES_SYNC | TF_ES_READWRITE, &hr_ses);
     if (hr == TS_E_SYNCHRONOUS || hr_ses == TS_E_SYNCHRONOUS) {
-        pic->RequestEditSession(client_id_, ses, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr_ses);
+        ses->MarkAsync();
+        // R2-1: Use strict TF_ES_ASYNC when MarkAsync() is set so DoEditSession never runs synchronously
+        // mid-SyncUiElements and double-fires UpdateUIElement!
+        pic->RequestEditSession(client_id_, ses, TF_ES_ASYNC | TF_ES_READWRITE, &hr_ses);
     }
     ses->Release();
+}
+
+void XingYuTextService::OnAsyncHostDrawCompositionStarted(uint32_t expected_doc_epoch) {
+    // B7 + R2-1: Defer UpdateUIElement via STA PostMessage so DoEditSession + ITfTextEditSink::OnEndEdit
+    // (which emits CUAS WM_IME_STARTCOMPOSITION/GCS_COMPSTR) finish and release the TSF RW lock FIRST!
+    if (!thread_mgr_ || !cached_composing_ || doc_epoch_ != expected_doc_epoch ||
+        ui_policy_ != xingyu::ipc::UiPolicy::HostDraw) {
+        return;
+    }
+    EnsurePollWindow();
+    if (poll_hwnd_) {
+        PostMessageW(poll_hwnd_, kWmHostDrawCompRefresh, static_cast<WPARAM>(expected_doc_epoch), 0);
+    }
+}
+
+void XingYuTextService::DispatchHostDrawUiRefresh(uint32_t expected_doc_epoch) {
+    // D4: Guard against re-entry and hot-swap unloading while EndUIElement/BeginUIElement/UpdateUIElement run.
+    if (in_host_comp_refresh_ || !thread_mgr_ || !cached_composing_ || doc_epoch_ != expected_doc_epoch ||
+        ui_policy_ != xingyu::ipc::UiPolicy::HostDraw) {
+        return;
+    }
+    struct SelfRefPin {
+        XingYuTextService* s;
+        explicit SelfRefPin(XingYuTextService* p) : s(p) { s->AddRef(); }
+        ~SelfRefPin() { s->Release(); }
+    } self_pin(this);
+    in_host_comp_refresh_ = true;
+    struct RefreshGuard { bool& f; ~RefreshGuard() { f = false; } } rg{ in_host_comp_refresh_ };
+    const uint64_t my_ui_gen = ui_sync_gen_;
+    // If host didn't read candidates when BeginUIElement ran before async StartComposition,
+    // re-announce cand_elem_ once AFTER WM_IME_STARTCOMPOSITION + GCS_COMPSTR have landed!
+    if (ui_elem_mgr_ && cand_elem_ && cand_elem_id_ != TF_INVALID_UIELEMENTID &&
+        !host_comp_reannounced_ && cand_elem_->HasCandidates() && cand_elem_->GetStringCalls() == 0) {
+        host_comp_reannounced_ = true;
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        XingYuCandidateUIElement* local_cand = cand_elem_;
+        DWORD old_cid = cand_elem_id_;
+        cand_elem_id_ = TF_INVALID_UIELEMENTID;
+        local_mgr->AddRef();
+        local_cand->AddRef();
+        local_mgr->EndUIElement(old_cid);
+        bool still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                            doc_epoch_ == expected_doc_epoch && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            cand_elem_id_ == TF_INVALID_UIELEMENTID &&
+                            ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
+        if (still_valid) {
+            BOOL show2 = TRUE;
+            DWORD new_cid2 = TF_INVALID_UIELEMENTID;
+            HRESULT hr2 = local_mgr->BeginUIElement(local_cand, &show2, &new_cid2);
+            still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                           doc_epoch_ == expected_doc_epoch && cached_composing_ &&
+                           ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                           cand_elem_id_ == TF_INVALID_UIELEMENTID &&
+                           ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
+            if (SUCCEEDED(hr2) && new_cid2 != TF_INVALID_UIELEMENTID) {
+                if (!still_valid) {
+                    local_mgr->EndUIElement(new_cid2);
+                } else {
+                    cand_elem_id_ = new_cid2;
+                    local_cand->SetShown(show2);
+                    if (show2) {
+                        // D6: Symmetric HostDraw -> ServerDraw cleanup (caret, reading elem, non-inline comp, AI poll).
+                        host_silent_hostdraw_fallback_ = false;
+                        CancelHostDrawVerifyTimer();
+                        if (reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+                            DWORD rid = reading_elem_id_;
+                            reading_elem_id_ = TF_INVALID_UIELEMENTID;
+                            local_mgr->EndUIElement(rid);
+                        }
+                        if (thread_mgr_ && doc_epoch_ == expected_doc_epoch && ui_sync_gen_ == my_ui_gen) {
+                            if (active_ctx_ && !has_sent_caret_) {
+                                SendCaretRect(active_ctx_, /*ignore_host_draw=*/true);
+                            }
+                            if (thread_mgr_ && doc_epoch_ == expected_doc_epoch && ui_sync_gen_ == my_ui_gen) {
+                                uint32_t req_rev = std::max(last_revision_, last_ui_revision_);
+                                auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, req_rev);
+                                if (rep.ok && rep.handled && thread_mgr_ && doc_epoch_ == expected_doc_epoch) {
+                                    last_revision_ = std::max(last_revision_, std::max(req_rev, rep.state_revision));
+                                }
+                                if (thread_mgr_ && ShouldSuppressInlinePreedit()) {
+                                    EndActiveComposition();
+                                }
+                                if (thread_mgr_) UpdateAiPollTimer();
+                            }
+                        }
+                    } else {
+                        local_mgr->UpdateUIElement(new_cid2);
+                        // D4: Re-verify lifetime/state after re-entrant UpdateUIElement!
+                        if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == expected_doc_epoch &&
+                            cand_elem_ == local_cand && local_cand->GetStringCalls() > 0) {
+                            host_reads_candidates_ = true;
+                            host_silent_hostdraw_fallback_ = false;
+                            CancelHostDrawVerifyTimer();
+                        }
+                    }
+                    if (thread_mgr_ && doc_epoch_ == expected_doc_epoch && cand_elem_ == local_cand) {
+                        WriteHostDrawDiag("rebegin_async_comp", hr2, show2, new_cid2);
+                    }
+                }
+            }
+        }
+        local_cand->Release();
+        local_mgr->Release();
+        return;
+    }
+    if (ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID) {
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        DWORD cid = cand_elem_id_;
+        local_mgr->AddRef();
+        local_mgr->UpdateUIElement(cid);
+        local_mgr->Release();
+    }
+    bool has_cands = (cand_elem_ && cand_elem_->HasCandidates());
+    if (!has_cands && thread_mgr_ && cached_composing_ && doc_epoch_ == expected_doc_epoch &&
+        ui_sync_gen_ == my_ui_gen && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+        ui_elem_mgr_ && reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        DWORD rid = reading_elem_id_;
+        local_mgr->AddRef();
+        local_mgr->UpdateUIElement(rid);
+        local_mgr->Release();
+    }
 }
 
 void XingYuTextService::EndActiveComposition() {
@@ -2964,20 +3733,25 @@ void XingYuTextService::SyncUiElements(
         reading_elem_->UpdatePreedit(has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
     }
 
+    const uint64_t my_ui_gen = ++ui_sync_gen_;
     uint32_t ui_ep_before = doc_epoch_;
+    bool cand_just_began = false;
     if (ui_elem_mgr_ && cand_elem_) {
         if (cand_elem_id_ == TF_INVALID_UIELEMENTID) {
-            // R2-08: Pin AddRef'd COM refs across re-entrant BeginUIElement and validate post-call ownership/epoch!
+            // R2-08 + B3: Pin AddRef'd COM refs across re-entrant BeginUIElement and validate post-call ownership/epoch/gen!
             ITfUIElementMgr* local_mgr = ui_elem_mgr_;
             XingYuCandidateUIElement* local_cand = cand_elem_;
             local_mgr->AddRef();
             local_cand->AddRef();
+            auto policy_before_begin = ui_policy_;
             BOOL show = TRUE;
             DWORD new_cid = TF_INVALID_UIELEMENTID;
             HRESULT hr_begin = local_mgr->BeginUIElement(local_cand, &show, &new_cid);
-            bool still_valid = (thread_mgr_ != nullptr && doc_epoch_ == ui_ep_before &&
+            bool still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                                doc_epoch_ == ui_ep_before && cached_composing_ &&
+                                cand_elem_id_ == TF_INVALID_UIELEMENTID &&
                                 ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
-            if (SUCCEEDED(hr_begin)) {
+            if (SUCCEEDED(hr_begin) && new_cid != TF_INVALID_UIELEMENTID) {
                 if (!still_valid) {
                     local_mgr->EndUIElement(new_cid);
                     local_cand->Release();
@@ -2985,77 +3759,107 @@ void XingYuTextService::SyncUiElements(
                     return;
                 }
                 cand_elem_id_ = new_cid;
+                cand_just_began = true;
                 local_cand->SetShown(show);
-                auto next_policy = show ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw;
-                if (ui_policy_ != next_policy) {
-                    SendUiPolicy(next_policy, revision);
+                if (show) {
+                    // D3(c): Host explicitly chose ServerDraw -> clear any prior silent-HostDraw fallback latch!
+                    host_silent_hostdraw_fallback_ = false;
+                    CancelHostDrawVerifyTimer();
+                } else if (local_cand->GetStringCalls() > 0) {
+                    host_reads_candidates_ = true;
+                    host_silent_hostdraw_fallback_ = false;
                 }
-                // WIN08: If host dynamically chose HostDraw on a new word when sticky ServerDraw skipped snapshot,
-                // pull the initial candidate snapshot immediately so frame 1 is never blank!
-                if (next_policy == xingyu::ipc::UiPolicy::HostDraw && !has_snap) {
-                    auto sr = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
-                    UiLessSnapshot fetched{};
-                    if (sr.ok && sr.handled && ParseUiLessSnapshotJson(sr.snapshot_json, fetched)) {
-                        snap = std::move(fetched);
-                        has_snap = true;
-                        if (sr.state_revision > 0) revision = sr.state_revision;
-                        if (cand_elem_ == local_cand && ui_elem_mgr_ == local_mgr && cand_elem_id_ == new_cid) {
-                            local_cand->UpdateSnapshot(snap, revision);
-                            if (reading_elem_ && !snap.preedit.empty()) {
-                                reading_elem_->UpdatePreedit(snap.preedit);
+                auto next_policy = show
+                    ? xingyu::ipc::UiPolicy::ServerDraw
+                    : (host_silent_hostdraw_fallback_ ? xingyu::ipc::UiPolicy::ServerDraw : xingyu::ipc::UiPolicy::HostDraw);
+                bool flipped_into_hostdraw = (next_policy == xingyu::ipc::UiPolicy::HostDraw &&
+                                              policy_before_begin != xingyu::ipc::UiPolicy::HostDraw);
+                bool got_hostdraw_snap = false;
+                IpcReply pol_rep{};
+                uint32_t pol_req_rev = std::max(revision, std::max(last_revision_, last_ui_revision_));
+                if (ui_policy_ != next_policy) {
+                    pol_rep = SendUiPolicy(next_policy, pol_req_rev);
+                    if (pol_rep.ok && pol_rep.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen &&
+                        doc_epoch_ == ui_ep_before && cand_elem_ == local_cand &&
+                        ui_elem_mgr_ == local_mgr && cand_elem_id_ == new_cid) {
+                        last_revision_ = std::max(last_revision_, std::max(pol_req_rev, pol_rep.state_revision));
+                        if (pol_rep.state_revision > 0) {
+                            revision = std::max(revision, pol_rep.state_revision);
+                        }
+                        if (next_policy == xingyu::ipc::UiPolicy::HostDraw &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            !pol_rep.snapshot_json.empty()) {
+                            UiLessSnapshot updated{};
+                            if (ParseUiLessSnapshotJson(pol_rep.snapshot_json, updated)) {
+                                snap = std::move(updated);
+                                has_snap = true;
+                                got_hostdraw_snap = true;
+                                local_cand->UpdateSnapshot(snap, revision);
+                                if (reading_elem_ && !snap.preedit.empty()) {
+                                    reading_elem_->UpdatePreedit(snap.preedit);
+                                }
                             }
-                            local_mgr->UpdateUIElement(new_cid);
                         }
                     }
                 }
+                // WIN08 + T1: Pull fresh snapshot when (a) sticky ServerDraw skipped initial snapshot, OR
+                // (b) policy flipped into HostDraw (including synchronously inside BeginUIElement::Show(FALSE)
+                // or if SetUiPolicy did not return a refreshed emoji-free snapshot).
+                if (next_policy == xingyu::ipc::UiPolicy::HostDraw &&
+                    (!has_snap || (flipped_into_hostdraw && !got_hostdraw_snap)) &&
+                    thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before &&
+                    cand_elem_ == local_cand && ui_elem_mgr_ == local_mgr &&
+                    cand_elem_id_ == new_cid && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+                    auto sr = RoundTrip(xingyu::ipc::MsgType::GetSnapshot, nullptr, 0, xingyu::ipc::kReqFlagWantSnapshot);
+                    UiLessSnapshot fetched{};
+                    if (sr.ok && sr.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen &&
+                        doc_epoch_ == ui_ep_before && cand_elem_ == local_cand &&
+                        ui_elem_mgr_ == local_mgr && cand_elem_id_ == new_cid &&
+                        ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                        ParseUiLessSnapshotJson(sr.snapshot_json, fetched)) {
+                        snap = std::move(fetched);
+                        has_snap = true;
+                        if (sr.state_revision > 0) {
+                            revision = std::max(revision, sr.state_revision);
+                            last_revision_ = std::max(last_revision_, sr.state_revision);
+                        }
+                        local_cand->UpdateSnapshot(snap, revision);
+                        if (reading_elem_ && !snap.preedit.empty()) {
+                            reading_elem_->UpdatePreedit(snap.preedit);
+                        }
+                    }
+                }
+                if (!show && thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+                    WriteHostDrawDiag("begin_cand", hr_begin, show, new_cid);
+                }
             } else if (still_valid && ui_policy_ == xingyu::ipc::UiPolicy::Unknown) {
-                SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, revision);
+                uint32_t req_rev = std::max(revision, std::max(last_revision_, last_ui_revision_));
+                auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, req_rev);
+                if (rep.ok && rep.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+                    last_revision_ = std::max(last_revision_, std::max(req_rev, rep.state_revision));
+                }
             }
             local_cand->Release();
             local_mgr->Release();
             if (!still_valid) return;
-        } else {
-            ui_elem_mgr_->UpdateUIElement(cand_elem_id_);
         }
     } else if (ui_policy_ == xingyu::ipc::UiPolicy::Unknown) {
-        SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, revision);
-    }
-
-    if (doc_epoch_ != ui_ep_before || !thread_mgr_) return;
-    if (ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
-        if (ui_elem_mgr_ && reading_elem_) {
-            if (reading_elem_id_ == TF_INVALID_UIELEMENTID) {
-                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
-                XingYuReadingUIElement* local_reading = reading_elem_;
-                local_mgr->AddRef();
-                local_reading->AddRef();
-                BOOL rshow = FALSE;
-                DWORD new_rid = TF_INVALID_UIELEMENTID;
-                HRESULT hr_rb = local_mgr->BeginUIElement(local_reading, &rshow, &new_rid);
-                bool still_valid = (thread_mgr_ != nullptr && doc_epoch_ == ui_ep_before &&
-                                    ui_elem_mgr_ == local_mgr && reading_elem_ == local_reading);
-                if (SUCCEEDED(hr_rb)) {
-                    if (!still_valid) {
-                        local_mgr->EndUIElement(new_rid);
-                        local_reading->Release();
-                        local_mgr->Release();
-                        return;
-                    }
-                    reading_elem_id_ = new_rid;
-                    local_reading->SetShown(rshow);
-                }
-                local_reading->Release();
-                local_mgr->Release();
-                if (!still_valid) return;
-            } else {
-                ui_elem_mgr_->UpdateUIElement(reading_elem_id_);
-            }
+        uint32_t req_rev = std::max(revision, std::max(last_revision_, last_ui_revision_));
+        auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, req_rev);
+        if (rep.ok && rep.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+            last_revision_ = std::max(last_revision_, std::max(req_rev, rep.state_revision));
         }
     }
+
+    if (ui_sync_gen_ != my_ui_gen || doc_epoch_ != ui_ep_before || !thread_mgr_ || !cached_composing_) return;
+
     // Cross-platform parity: show inline composing letters simultaneously in the host App input box
-    // AND in the IME candidate box (both ServerDraw and HostDraw), while honoring non_inline_apps (WIN01) & skipping /ac!
-    if (doc_epoch_ == ui_ep_before && active_ctx_ == pic) {
-        std::wstring inline_pre = cached_no_inline_preedit_
+    // AND in the IME candidate box. In ServerDraw, honor non_inline_apps (WIN01); in HostDraw (UI-Less
+    // games) and silent-HostDraw fallback, run UpdateCompositionText BEFORE UpdateUIElement so
+    // WM_IME_STARTCOMPOSITION + GCS_COMPSTR arrive before the game refreshes its candidate HUD!
+    bool had_comp_before = (pic && GetCompositionForContext(pic) != nullptr);
+    if (active_ctx_ == pic) {
+        std::wstring inline_pre = ShouldSuppressInlinePreedit()
             ? std::wstring{}
             : ExtractInlinePreeditForEditor(has_snap && !snap.preedit.empty() ? snap.preedit : preedit);
         if (!inline_pre.empty()) {
@@ -3064,11 +3868,169 @@ void XingYuTextService::SyncUiElements(
             EndActiveComposition();
         }
     }
-    // IPC06: Advance last_ui_revision_ ONLY after UI elements actually consumed this snapshot!
-    if (revision > 0) last_ui_revision_ = revision;
+
+    if (ui_sync_gen_ != my_ui_gen || doc_epoch_ != ui_ep_before || !thread_mgr_ || !cached_composing_) return;
+    // If StartComposition just ran synchronously AFTER frame-1 BeginUIElement(cand) and the host did NOT
+    // read candidates during the pre-composition BeginUIElement, cycle EndUIElement -> BeginUIElement once
+    // strictly AFTER WM_IME_STARTCOMPOSITION + GCS_COMPSTR so Scaleform/DXUT sinks open their candidate HUD!
+    bool comp_started_sync = (!had_comp_before && pic && GetCompositionForContext(pic) != nullptr);
+    if (ui_policy_ == xingyu::ipc::UiPolicy::HostDraw && cand_just_began && comp_started_sync &&
+        !host_comp_reannounced_ && ui_elem_mgr_ && cand_elem_ && cand_elem_id_ != TF_INVALID_UIELEMENTID &&
+        cand_elem_->HasCandidates() && cand_elem_->GetStringCalls() == 0) {
+        host_comp_reannounced_ = true;
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        XingYuCandidateUIElement* local_cand = cand_elem_;
+        DWORD old_cid = cand_elem_id_;
+        cand_elem_id_ = TF_INVALID_UIELEMENTID;
+        local_mgr->AddRef();
+        local_cand->AddRef();
+        local_mgr->EndUIElement(old_cid);
+        bool still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                            doc_epoch_ == ui_ep_before && cached_composing_ &&
+                            ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                            cand_elem_id_ == TF_INVALID_UIELEMENTID &&
+                            ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
+        if (still_valid) {
+            BOOL show2 = TRUE;
+            DWORD new_cid2 = TF_INVALID_UIELEMENTID;
+            HRESULT hr2 = local_mgr->BeginUIElement(local_cand, &show2, &new_cid2);
+            still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                           doc_epoch_ == ui_ep_before && cached_composing_ &&
+                           ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                           cand_elem_id_ == TF_INVALID_UIELEMENTID &&
+                           ui_elem_mgr_ == local_mgr && cand_elem_ == local_cand);
+            if (SUCCEEDED(hr2) && new_cid2 != TF_INVALID_UIELEMENTID) {
+                if (!still_valid) {
+                    local_mgr->EndUIElement(new_cid2);
+                } else {
+                    cand_elem_id_ = new_cid2;
+                    local_cand->SetShown(show2);
+                    if (show2) {
+                        // D6: Symmetric HostDraw -> ServerDraw cleanup when host flips to ServerDraw on rebegin!
+                        host_silent_hostdraw_fallback_ = false;
+                        CancelHostDrawVerifyTimer();
+                        if (reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+                            DWORD rid = reading_elem_id_;
+                            reading_elem_id_ = TF_INVALID_UIELEMENTID;
+                            local_mgr->EndUIElement(rid);
+                        }
+                        if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+                            if (active_ctx_ && !has_sent_caret_) {
+                                SendCaretRect(active_ctx_, /*ignore_host_draw=*/true);
+                            }
+                            if (thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+                                uint32_t req_rev = std::max(revision, std::max(last_revision_, last_ui_revision_));
+                                auto rep = SendUiPolicy(xingyu::ipc::UiPolicy::ServerDraw, req_rev);
+                                if (rep.ok && rep.handled && thread_mgr_ && ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before) {
+                                    last_revision_ = std::max(last_revision_, std::max(req_rev, rep.state_revision));
+                                }
+                                if (thread_mgr_ && ShouldSuppressInlinePreedit()) {
+                                    EndActiveComposition();
+                                }
+                                if (thread_mgr_) UpdateAiPollTimer();
+                            }
+                        }
+                    } else if (local_cand->GetStringCalls() > 0) {
+                        host_reads_candidates_ = true;
+                        host_silent_hostdraw_fallback_ = false;
+                        CancelHostDrawVerifyTimer();
+                    }
+                    if (thread_mgr_ && doc_epoch_ == ui_ep_before && cand_elem_ == local_cand) {
+                        WriteHostDrawDiag("rebegin_after_comp", hr2, show2, new_cid2);
+                    }
+                }
+            }
+        }
+        local_cand->Release();
+        local_mgr->Release();
+        if (!still_valid) return;
+    }
+
+    if (ui_sync_gen_ != my_ui_gen || doc_epoch_ != ui_ep_before || !thread_mgr_ || !cached_composing_) return;
+    bool has_cands = (cand_elem_ && cand_elem_->HasCandidates());
+    // End any open ITfReadingInformationUIElement BEFORE updating candidates so reading HUD never
+    // clobbers or hides the game's ITfCandidateListUIElement HUD!
+    if (has_cands && ui_elem_mgr_ && reading_elem_id_ != TF_INVALID_UIELEMENTID) {
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        DWORD rid = reading_elem_id_;
+        reading_elem_id_ = TF_INVALID_UIELEMENTID;
+        local_mgr->AddRef();
+        local_mgr->EndUIElement(rid);
+        local_mgr->Release();
+    }
+
+    if (ui_sync_gen_ != my_ui_gen || doc_epoch_ != ui_ep_before || !thread_mgr_ || !cached_composing_) return;
+    // Notify candidate UIElement: on subsequent keystrokes (always) AND on frame 1 in HostDraw or
+    // silent-HostDraw fallback (D5) so UpdateUIElement-only sinks can still read GetString and promote!
+    if (ui_elem_mgr_ && cand_elem_id_ != TF_INVALID_UIELEMENTID &&
+        (!cand_just_began || ui_policy_ == xingyu::ipc::UiPolicy::HostDraw || host_silent_hostdraw_fallback_)) {
+        ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+        DWORD cid = cand_elem_id_;
+        local_mgr->AddRef();
+        local_mgr->UpdateUIElement(cid);
+        local_mgr->Release();
+    }
+
+    if (ui_sync_gen_ != my_ui_gen || doc_epoch_ != ui_ep_before || !thread_mgr_ || !cached_composing_) return;
+    if (ui_policy_ == xingyu::ipc::UiPolicy::HostDraw) {
+        if (cand_elem_ && cand_elem_->HasCandidates()) {
+            if (cand_elem_->GetStringCalls() > 0) {
+                host_reads_candidates_ = true;
+                CancelHostDrawVerifyTimer();
+            } else if (!host_reads_candidates_) {
+                ArmHostDrawVerifyTimer(revision);
+            }
+        } else if (ui_elem_mgr_ && reading_elem_) {
+            // Only open ITfReadingInformationUIElement when there are NO candidates (avoids clobbering candidate HUD)
+            if (reading_elem_id_ == TF_INVALID_UIELEMENTID) {
+                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                XingYuReadingUIElement* local_reading = reading_elem_;
+                local_mgr->AddRef();
+                local_reading->AddRef();
+                BOOL rshow = FALSE;
+                DWORD new_rid = TF_INVALID_UIELEMENTID;
+                HRESULT hr_rb = local_mgr->BeginUIElement(local_reading, &rshow, &new_rid);
+                bool still_valid = (thread_mgr_ != nullptr && ui_sync_gen_ == my_ui_gen &&
+                                    doc_epoch_ == ui_ep_before && cached_composing_ &&
+                                    ui_policy_ == xingyu::ipc::UiPolicy::HostDraw &&
+                                    reading_elem_id_ == TF_INVALID_UIELEMENTID &&
+                                    ui_elem_mgr_ == local_mgr && reading_elem_ == local_reading);
+                if (SUCCEEDED(hr_rb) && new_rid != TF_INVALID_UIELEMENTID) {
+                    if (!still_valid) {
+                        local_mgr->EndUIElement(new_rid);
+                        local_reading->Release();
+                        local_mgr->Release();
+                        return;
+                    }
+                    reading_elem_id_ = new_rid;
+                    local_reading->SetShown(rshow);
+                    if (!rshow) {
+                        local_mgr->UpdateUIElement(new_rid);
+                    }
+                }
+                local_reading->Release();
+                local_mgr->Release();
+                if (!still_valid) return;
+            } else {
+                ITfUIElementMgr* local_mgr = ui_elem_mgr_;
+                DWORD rid = reading_elem_id_;
+                local_mgr->AddRef();
+                local_mgr->UpdateUIElement(rid);
+                local_mgr->Release();
+            }
+        }
+    }
+    // IPC06 + B3: Advance last_ui_revision_ ONLY if no nested SyncUiElements/EndUiElements superseded us!
+    if (ui_sync_gen_ == my_ui_gen && doc_epoch_ == ui_ep_before && thread_mgr_ && cached_composing_ && revision > 0) {
+        last_ui_revision_ = revision;
+    }
 }
 
 void XingYuTextService::EndUiElements() {
+    ++ui_sync_gen_;
+    CancelHostDrawVerifyTimer();
+    host_reads_candidates_ = false;
+    host_comp_reannounced_ = false;
     // R3-13: Detach IDs & AddRef local_mgr BEFORE calling EndUIElement so synchronous re-entrancy cannot double-end!
     if (ui_elem_mgr_) {
         ITfUIElementMgr* local_mgr = ui_elem_mgr_;
@@ -3139,7 +4101,7 @@ bool XingYuTextService::HandleServerReply(
     }
     ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
     bool commit_accepted = true;
-    if (doc_epoch_ == epoch_before && !reply.commit_utf8.empty()) {
+    if (thread_mgr_ && doc_epoch_ == epoch_before && !reply.commit_utf8.empty()) {
         if (must_defer_commit) {
             if (pic && TotalPendingCommitCount() < 32) {
                 // R3-08: Preserve original composition binding at defer time so flushing never hijacks a later preedit!
@@ -3157,7 +4119,7 @@ bool XingYuTextService::HandleServerReply(
             commit_accepted = CommitText(pic, reply.commit_utf8, allow_commit_reserve);
         }
     }
-    if (doc_epoch_ == epoch_before) {
+    if (thread_mgr_ && doc_epoch_ == epoch_before) {
         SyncUiElements(pic, reply.is_composing, Utf8ToWide(reply.preedit_utf8), reply.snapshot_json, reply.state_revision);
     }
     // IPC06: Re-evaluate AI poll timer AFTER UI policy negotiation has settled
@@ -3352,6 +4314,7 @@ void XingYuTextService::DestroyPollWindow() {
         KillTimer(poll_hwnd_, kAiPollTimerId);
         KillTimer(poll_hwnd_, kOpenSettingsRetryTimerId);
         KillTimer(poll_hwnd_, kCommitRetryTimerId);
+        KillTimer(poll_hwnd_, kHostDrawVerifyTimerId);
         DestroyWindow(poll_hwnd_);
         poll_hwnd_ = nullptr;
         // WIN12: Synchronously unregister window class outside DllMain once the last poll window is destroyed!
@@ -3367,6 +4330,9 @@ void XingYuTextService::DestroyPollWindow() {
     open_settings_retries_ = 0;
     commit_retry_armed_ = false;
     commit_retry_count_ = 0;
+    host_verify_timer_armed_ = false;
+    host_verify_doc_epoch_ = 0;
+    host_verify_revision_ = 0;
 }
 
 void XingYuTextService::UpdateAiPollTimer() {
@@ -3393,7 +4359,9 @@ void XingYuTextService::PollUiLessSnapshot() {
     }
     // P1-07 + WIN10: Skip redundant GetSnapshot pipe RTT while SHM revision is unchanged,
     // but periodically probe server liveness (every 12 ticks ~540ms) so a dead server never pins polling forever!
+    uint32_t ep_poll = doc_epoch_;
     SyncSharedState();
+    if (!thread_mgr_ || doc_epoch_ != ep_poll) return;
     if (shm_view_ && last_revision_ == last_ui_revision_ && cached_ai_loading_ && ++shm_skip_streak_ < 12) {
         return;
     }
@@ -3411,10 +4379,11 @@ void XingYuTextService::PollUiLessSnapshot() {
     // IPC06: Compare against last_ui_revision_ (NOT shm-synced last_revision_) so HostDraw never misses AI updates!
     bool rev_changed = (reply.state_revision != last_ui_revision_);
     ApplyStateFlags(reply.state_flags, reply.is_composing, reply.state_revision);
+    if (!thread_mgr_ || doc_epoch_ != ep_poll) return;
     if (rev_changed) {
         SyncUiElements(active_ctx_, reply.is_composing, Utf8ToWide(reply.preedit_utf8), reply.snapshot_json, reply.state_revision);
     }
-    UpdateAiPollTimer();
+    if (thread_mgr_) UpdateAiPollTimer();
 }
 
 LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3425,14 +4394,25 @@ LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, 
         return TRUE;
     }
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    // D4: Track PollWndProc stack depth in IsIdleForHotSwap() and pin COM lifetime across all handlers!
+    struct PollWndGuard {
+        XingYuTextService* s;
+        explicit PollWndGuard(XingYuTextService* p) : s(p) {
+            s->AddRef();
+            ++s->poll_wnd_depth_;
+        }
+        ~PollWndGuard() {
+            --s->poll_wnd_depth_;
+            s->Release();
+        }
+    };
     if (msg == WM_TIMER && wp == kAiPollTimerId) {
-        self->AddRef();
+        PollWndGuard g(self);
         self->PollUiLessSnapshot();
-        self->Release();
         return 0;
     }
     if (msg == WM_TIMER && wp == kOpenSettingsRetryTimerId) {
-        self->AddRef();
+        PollWndGuard g(self);
         if (self->open_settings_retries_ <= 0 || self->TrySendOpenSettings() || --self->open_settings_retries_ <= 0) {
             KillTimer(hwnd, kOpenSettingsRetryTimerId);
             self->open_settings_retries_ = 0;
@@ -3444,13 +4424,12 @@ LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, 
             }
             SetTimer(hwnd, kOpenSettingsRetryTimerId, next_ms, nullptr);
         }
-        self->Release();
         return 0;
     }
     if (msg == WM_TIMER && wp == kCommitRetryTimerId) {
         KillTimer(hwnd, kCommitRetryTimerId);
         self->commit_retry_armed_ = false;
-        self->AddRef();
+        PollWndGuard g(self);
         bool had_pending_end = (self->pending_end_comp_ != nullptr);
         size_t before_total = self->TotalPendingCommitCount() + self->pending_replay_keys_.size();
         // X05: Independently retry pending_end_comp_ clear+end even when pending_commits_ is empty!
@@ -3472,16 +4451,29 @@ LRESULT CALLBACK XingYuTextService::PollWndProc(HWND hwnd, UINT msg, WPARAM wp, 
         if (after_total > 0 || self->pending_mouse_drain_ || self->HasInflightReplay() || self->pending_end_comp_ != nullptr) {
             self->ScheduleCommitRetry();
         }
-        self->Release();
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kHostDrawVerifyTimerId) {
+        PollWndGuard g(self);
+        self->OnHostDrawVerifyTimer();
+        return 0;
+    }
+    if (msg == kWmHostDrawCompRefresh) {
+        PollWndGuard g(self);
+        self->DispatchHostDrawUiRefresh(static_cast<uint32_t>(wp));
+        return 0;
+    }
+    if (msg == kWmPromoteHostDraw) {
+        PollWndGuard g(self);
+        self->PromoteToHostDrawOnHostRead(static_cast<uint32_t>(wp));
         return 0;
     }
     if (g_wm_drain_commit != 0 && msg == g_wm_drain_commit) {
-        self->AddRef();
+        PollWndGuard g(self);
         if (static_cast<uint32_t>(wp) == self->session_id_ &&
             static_cast<uint32_t>(lp) == self->context_epoch_) {
             self->DrainServerMouseCommit();
         }
-        self->Release();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -3528,6 +4520,7 @@ STDMETHODIMP XingYuTextService::OnPushContext(ITfContext* pic) {
         InvalidateSensCache();
         bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
         EndUiElements();
+        ResetHostDrawProbes();
         ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
         EndActiveComposition();
         ++context_epoch_;
@@ -3575,6 +4568,7 @@ STDMETHODIMP XingYuTextService::OnPopContext(ITfContext* pic) {
         InvalidateSensCache();
         bool need_ipc = focus_synced_ || cached_composing_ || pipe_ != INVALID_HANDLE_VALUE;
         EndUiElements();
+        ResetHostDrawProbes();
         ui_policy_ = xingyu::ipc::UiPolicy::Unknown;
         EndActiveComposition();
         ++context_epoch_;
@@ -3896,6 +4890,9 @@ bool XingYuTextService::ProcessSingleKeyIpc(
     // server latches owner_ai_allowed=false (blocking FloatingBar AI too) and returns handled=false for Tab!
     uint32_t flags = xingyu::ipc::kReqFlagFgAware |
         (is_fg ? xingyu::ipc::kReqFlagForegroundThread : 0u);
+    if (host_silent_hostdraw_fallback_) {
+        flags |= xingyu::ipc::kReqFlagWantSnapshot;
+    }
     if (use_piggyback) {
         flags |= xingyu::ipc::kReqFlagHasCaretRect;
     }
@@ -4153,8 +5150,39 @@ STDMETHODIMP XingYuTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM
         }
     }
 
+    bool was_composing_before = cached_composing_;
     bool handled = false;
-    ProcessSingleKeyIpc(pic, kc, mask, sens, IsCurrentThreadForeground(true), &handled);
+    bool write_sent = false;
+    bool ipc_ok = ProcessSingleKeyIpc(pic, kc, mask, sens, IsCurrentThreadForeground(true), &handled, &write_sent);
+    // PERF-01: If OnTestKeyDown already ate an idle plain printable/numpad key and IPC failed BEFORE writing
+    // (transient pipe/backoff under heavy PC load), commit the literal character instead of dropping the key!
+    if (!ipc_ok && !was_composing_before && !write_sent && pic) {
+        constexpr int32_t kCtrlAltMask = (1 << 2) | (1 << 3);
+        char fallback_ch = 0;
+        if ((mask & kCtrlAltMask) == 0) {
+            if (kc >= 0x20 && kc <= 0x7E) {
+                fallback_ch = static_cast<char>(kc);
+            } else if (kc >= 0xFFB0 && kc <= 0xFFB9) {
+                fallback_ch = static_cast<char>('0' + (kc - 0xFFB0));
+            } else if (kc == 0xFFAE) {
+                fallback_ch = '.';
+            } else if (kc == 0xFFAA) {
+                fallback_ch = '*';
+            } else if (kc == 0xFFAB) {
+                fallback_ch = '+';
+            } else if (kc == 0xFFAD) {
+                fallback_ch = '-';
+            } else if (kc == 0xFFAF) {
+                fallback_ch = '/';
+            }
+        }
+        if (fallback_ch != 0) {
+            std::string literal(1, fallback_ch);
+            if (CommitText(pic, literal, true)) {
+                handled = true;
+            }
+        }
+    }
     *pfEaten = handled ? TRUE : FALSE;
     return S_OK;
 }

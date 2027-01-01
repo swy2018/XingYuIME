@@ -11,7 +11,7 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/swy2018/XingYuIME/releases/latest";
 const ALLOWED_RELEASE_PATH_PREFIX: &str = "/swy2018/XingYuIME/releases/download/";
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
-const MAX_INSTALLER_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateProgress {

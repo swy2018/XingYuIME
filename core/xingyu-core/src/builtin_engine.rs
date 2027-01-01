@@ -2693,6 +2693,7 @@ pub struct BuiltinEngine {
     double_quote_open: bool,
     single_quote_open: bool,
     ephemeral_no_learn: bool,
+    emoji_suppressed_for_game: bool,
     user_freq: HashMap<String, u32>,
     user_freq_path: PathBuf,
     user_freq_updated_at_ms: i64,
@@ -2995,6 +2996,7 @@ impl BuiltinEngine {
             double_quote_open: false,
             single_quote_open: false,
             ephemeral_no_learn: false,
+            emoji_suppressed_for_game: false,
             user_freq,
             user_freq_path,
             user_freq_updated_at_ms,
@@ -3060,6 +3062,36 @@ impl BuiltinEngine {
         self.prev_commit_origin_ms = 0;
         self.last_commit_trace = None;
         self.pending_retype = None;
+    }
+
+    pub fn sync_emoji_state(&mut self, suppressed_for_game: bool, effective_emoji: bool, page_size: usize) {
+        self.emoji_suppressed_for_game = suppressed_for_game;
+        if !self.ja_clauses.is_empty() {
+            let ps = page_size.clamp(5, 9);
+            for clause in &mut self.ja_clauses {
+                let prev_text = clause.candidates.get(clause.selected).cloned();
+                let mut rebuilt = crate::ja_engine::candidates_for_clause_reading_ex(
+                    &clause.reading,
+                    &self.user_freq,
+                    36,
+                    effective_emoji,
+                );
+                if rebuilt.is_empty() {
+                    rebuilt.push(clause.reading.clone());
+                }
+                clause.selected = prev_text
+                    .and_then(|t| rebuilt.iter().position(|c| c == &t))
+                    .unwrap_or(0)
+                    .min(rebuilt.len() - 1);
+                clause.candidates = rebuilt;
+            }
+            if let Some(active) = self.ja_active_clause {
+                let idx = active.min(self.ja_clauses.len().saturating_sub(1));
+                let sel = self.ja_clauses[idx].selected;
+                self.page_no = sel / ps;
+                self.highlighted_index = sel % ps;
+            }
+        }
     }
 
     pub fn set_active_app(&mut self, app_id: &str) {
@@ -6465,6 +6497,31 @@ impl BuiltinEngine {
         Some(std::mem::take(&mut self.extra_dicts))
     }
 
+    /// PERF-MEM: Releases heavy in-memory extra-dict HashMaps when librime is attached and serving Chinese
+    /// (preventing ~180 MB of duplicate RAM and page-fault thrashing under high system load), while preserving
+    /// `loaded_extra_stats` metadata for UI display and clearing `loaded_extra_sig` so fallback to Builtin reloads cleanly.
+    pub fn clear_extra_dicts_maps_keep_stats(&mut self) -> Option<ExtraDictStore> {
+        if self.extra_dicts.is_empty() {
+            return None;
+        }
+        self.loaded_extra_sig.clear();
+        Some(std::mem::take(&mut self.extra_dicts))
+    }
+
+    /// R2-03: Updates extra-dict UI stats while keeping heavy in-memory Builtin HashMaps empty when librime is active.
+    pub fn set_extra_dict_stats_only(
+        &mut self,
+        stats: HashMap<String, (usize, bool)>,
+    ) -> Option<ExtraDictStore> {
+        self.loaded_extra_stats = stats;
+        self.loaded_extra_sig.clear();
+        if self.extra_dicts.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.extra_dicts))
+        }
+    }
+
     /// EXTRA05 / DICT03 / DICT04: Loads user-enabled downloaded Wanxiang optional specialty dictionaries into
     /// BuiltinEngine overlay, skipping O(N) re-parse when `(use_extended_dicts, enabled_ids, file mtime/len)` is unchanged,
     /// and preserving previous store on I/O error!
@@ -6888,7 +6945,7 @@ impl BuiltinEngine {
         Some(self.ja_clauses[idx].reading.clone())
     }
 
-    pub fn enter_ja_clause_mode(&mut self) -> bool {
+    pub fn enter_ja_clause_mode(&mut self, settings: &XingYuSettings) -> bool {
         if !self.is_ja_mode || self.is_ascii_mode || self.raw_buffer.is_empty() {
             return false;
         }
@@ -6896,7 +6953,13 @@ impl BuiltinEngine {
         if hira.is_empty() {
             return false;
         }
-        let clauses = crate::ja_engine::segment_into_bunsetsu_with_raw(&self.raw_buffer, &hira, &self.user_freq);
+        let emoji_allowed = settings.input.emoji_enabled && !self.emoji_suppressed_for_game;
+        let clauses = crate::ja_engine::segment_into_bunsetsu_with_raw(
+            &self.raw_buffer,
+            &hira,
+            &self.user_freq,
+            emoji_allowed,
+        );
         if clauses.is_empty() {
             return false;
         }
@@ -9455,7 +9518,8 @@ impl BuiltinEngine {
             } else {
                 raw_text.to_string()
             };
-            if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
+            let emoji_allowed = inp.emoji_enabled && !self.emoji_suppressed_for_game;
+            if !emoji_allowed && crate::contains_emoji(&text) {
                 return;
             }
             let user_boost = self.user_freq.get(&text).copied().unwrap_or(0) as u64 * 50_000;
@@ -10259,8 +10323,9 @@ impl BuiltinEngine {
                 return (preedit, items, Vec::new(), None);
             }
             // PERF01: Delegate to independent lazy Japanese IME module (655k Mozc Viterbi + predictive + frequency ranking)
+            let emoji_allowed = inp.emoji_enabled && !self.emoji_suppressed_for_game;
             let (hira_preedit, out) =
-                crate::ja_dict::build_ja_candidates(&self.raw_buffer, inp.emoji_enabled, &self.user_freq);
+                crate::ja_dict::build_ja_candidates(&self.raw_buffer, emoji_allowed, &self.user_freq);
             let items = out
                 .into_iter()
                 .map(|text| {
@@ -10427,7 +10492,8 @@ impl BuiltinEngine {
             } else {
                 raw_text.to_string()
             };
-            if !inp.emoji_enabled && text.chars().any(|c| (c as u32) >= 0x1F000) {
+            let emoji_allowed = inp.emoji_enabled && !self.emoji_suppressed_for_game;
+            if !emoji_allowed && crate::contains_emoji(&text) {
                 return;
             }
             // SYM01: Non-CJK symbols/math/emojis (`©`, `∑`, `Δ`, `🇹🇼`) stay easily reachable (#2..#5)
@@ -10864,7 +10930,8 @@ impl BuiltinEngine {
         // QP01/QP02/QP04: Sort strictly by (tier desc, score desc), inject clean emoji hint at #2 when enabled,
         // apply Xiaohe aux shape filtering (AUX01B), keep up to 160/96, and preserve raw ASCII fallback!
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-        if inp.emoji_enabled && xiaohe_aux_suffix.is_none() && !scored.is_empty() {
+        let emoji_allowed = inp.emoji_enabled && !self.emoji_suppressed_for_game;
+        if emoji_allowed && xiaohe_aux_suffix.is_none() && !scored.is_empty() {
             if let Some(store) = lm {
                 let top_text = scored[0].0.clone();
                 let top_key = if self.is_traditional {
@@ -11246,12 +11313,14 @@ impl BuiltinEngine {
                 0xFF51 => {
                     // Left or Shift+Left
                     if shift {
+                        let emoji_allowed = settings.input.emoji_enabled && !self.emoji_suppressed_for_game;
                         if crate::ja_engine::resize_bunsetsu_clause_with_raw(
                             &self.raw_buffer,
                             &mut self.ja_clauses,
                             active,
                             -1,
                             &self.user_freq,
+                            emoji_allowed,
                         ) {
                             self.page_no = 0;
                             self.highlighted_index = 0;
@@ -11268,12 +11337,14 @@ impl BuiltinEngine {
                 0xFF53 => {
                     // Right or Shift+Right
                     if shift {
+                        let emoji_allowed = settings.input.emoji_enabled && !self.emoji_suppressed_for_game;
                         if crate::ja_engine::resize_bunsetsu_clause_with_raw(
                             &self.raw_buffer,
                             &mut self.ja_clauses,
                             active,
                             1,
                             &self.user_freq,
+                            emoji_allowed,
                         ) {
                             self.page_no = 0;
                             self.highlighted_index = 0;
@@ -12192,8 +12263,12 @@ impl BuiltinEngine {
             non_ai_items.push(item);
             non_ai_sources.push(CandidateSource::Rime(abs_native_idx));
         }
+        let eff_emoji = settings.input.emoji_enabled && !self.emoji_suppressed_for_game;
         for (rank, phrase_item) in custom_phrases.iter().take(8) {
             if phrase_item.text.len() > MAX_CANDIDATE_TEXT_BYTES {
+                continue;
+            }
+            if !eff_emoji && crate::contains_emoji(&phrase_item.text) {
                 continue;
             }
             if !non_ai_seen.insert(phrase_item.text.clone()) {
@@ -12215,6 +12290,9 @@ impl BuiltinEngine {
         let mut merged_seen: HashSet<String> = HashSet::with_capacity(ordered_non_ai.len().min(max_merged) + 8);
         for ai in ai_candidates.iter().take(5) {
             if ai.text.len() > MAX_CANDIDATE_TEXT_BYTES {
+                continue;
+            }
+            if !eff_emoji && crate::contains_emoji(&ai.text) {
                 continue;
             }
             if merged_seen.insert(ai.text.clone()) {
@@ -12310,6 +12388,7 @@ impl BuiltinEngine {
                     next_word_predictions: Vec::new(),
                     is_raw_passthrough: false,
                     digit_appends: false,
+                    rime_active: false,
                 },
                 sources,
                 "123456789".to_string(),
@@ -12352,6 +12431,7 @@ impl BuiltinEngine {
                     next_word_predictions,
                     is_raw_passthrough: false,
                     digit_appends: false,
+                    rime_active: false,
                 },
                 Vec::new(),
                 "123456789".to_string(),
@@ -12505,6 +12585,7 @@ impl BuiltinEngine {
                             &settings.input.input_mode,
                             &settings.input.shuangpin_scheme,
                         )),
+                rime_active: false,
             },
             sources,
             "123456789".to_string(),

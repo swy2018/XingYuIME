@@ -392,9 +392,9 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">外观与悬浮状态栏</h1>
+          <h1 className="page-title">外观与状态栏</h1>
           <p className="page-desc">
-            内置 13 套多风格主题皮肤，支持深度自定义配色、渐变、高亮形态、透明度与阴影，并与 Windows Direct2D 候选窗 1:1 实时同步。
+            选择或自定义候选窗主题、排版字体与桌面悬浮状态栏。
           </p>
         </div>
         <div className="page-actions">
@@ -406,27 +406,27 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
                 onClick={onLaunchDemo}
               >
                 <MonitorPlay size={16} />
-                体验实机 Direct2D 悬浮窗
+                预览悬浮候选窗
               </button>
               <button type="button" className="btn" onClick={onHotReload}>
                 <RefreshCw size={15} />
-                热应用
+                立即应用
               </button>
             </>
           )}
         </div>
       </div>
 
-      {/* 1. Live Interactive Candidate Stage & Categorized 13-Skin Library */}
+      {/* 1. Live Interactive Candidate Stage & Categorized Skin Library */}
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">实时候选窗预览与内置皮肤库</h2>
+            <h2 className="card-title">候选窗预览与主题库</h2>
             <p className="card-subtitle">
-              覆盖浅色、暗夜、宣纸、樱花、极光、赛博、高对比等多样视觉结构；点击即可预览并热应用。
+              内置浅色、深色与创意配色方案，点击即可切换并实时生效。
             </p>
           </div>
-          <span className="badge badge-accent">所见即所得 · 1:1 渲染</span>
+          <span className="badge badge-accent">实时预览</span>
         </div>
 
         <CandidateStage
@@ -448,10 +448,10 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
               style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
             >
               <Palette size={17} />
-              皮肤深度自定义工坊
+              主题自定义
             </h2>
             <p className="card-subtitle">
-              在任意内置皮肤基础上微调色彩、背景渐变、高亮风格、边框阴影与留白，满意后可另存为专属皮肤并保存在本机。
+              在任意内置主题的基础上调整色彩、渐变、高亮样式与圆角留白，可另存为个人皮肤或导出分享。
             </p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -518,7 +518,7 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
 
           <div
             className={`contrast-pill ${contrastHealthy ? "ok" : "warn"}`}
-            title="WCAG 可读性对比度检测（建议 ≥ 4.5:1）"
+            title="文字与背景可读性对比度（建议 ≥ 4.5:1）"
           >
             {contrastHealthy ? (
               <CheckCircle2 size={14} aria-hidden="true" />
@@ -1020,9 +1020,9 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">桌面悬浮状态栏（悬浮按钮）</h2>
+            <h2 className="card-title">桌面悬浮状态栏</h2>
             <p className="card-subtitle">
-              自由勾选悬浮状态栏上显示的快捷按钮，清爽极简、零广告图标。
+              按需勾选悬浮状态栏上显示的快捷切换按钮。
             </p>
           </div>
           <button
@@ -1155,21 +1155,21 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
             onChange={(v) => onPatchFloatingBar({ auto_hide_edge: v })}
           />
           <SwitchRow
-            title="任务栏显示极简「中 / 英 / 繁 / あ」状态字标"
-            description="极简高辨识度单字状态图标，切换中/英/繁/日模式一眼分辨"
+            title="任务栏显示输入模式图标"
+            description="在系统托盘以单字图标直观显示中 / 英 / 繁 / 日状态"
             checked={fb.show_taskbar_mode_icon}
             onChange={(v) => onPatchFloatingBar({ show_taskbar_mode_icon: v })}
           />
         </div>
       </section>
 
-      {/* 5. 字体与 DirectWrite 笔画对比度 */}
+      {/* 5. 字体与笔画清晰度 */}
       <section className="card">
         <div className="card-head">
           <div>
             <h2 className="card-title">字体与笔画清晰度</h2>
             <p className="card-subtitle">
-              独立设置中/英文字体并增强 DirectWrite 对比度，让等线在浅色皮肤下同样清晰饱满。
+              独立设置中英文字体、字号与渲染对比度，优化不同背景下的文字清晰度。
             </p>
           </div>
         </div>
@@ -1246,7 +1246,7 @@ export const AppearancePage: React.FC<AppearancePageProps> = ({
 
           <div className="slider-row">
             <div className="slider-meta">
-              <span>笔画对比度增强 (DirectWrite)</span>
+              <span>笔画对比度增强</span>
               <span className="slider-val">{ap.font_contrast.toFixed(2)}×</span>
             </div>
             <input

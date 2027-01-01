@@ -75,6 +75,7 @@ struct MacVoiceSettingsView: View {
     @State private var initialLoaded: Bool = false
     @State private var applyingProgrammaticLoad: Bool = false
     @State private var deployingId: String? = nil
+    @State private var updatingModels: Bool = false
     @State private var noticeText: String = ""
     @State private var noticeIsError: Bool = false
     @State private var pollTimer: Timer? = nil
@@ -154,18 +155,20 @@ struct MacVoiceSettingsView: View {
 
     var body: some View {
         Form {
-            Section("双轨离线语音听写 · 总览与试音") {
+            Section("语音听写概览与试音") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("安装包零膨胀 · 按需一键下载 · SHA-256 强校验")
+                        Text("离线语音听写")
                             .font(.headline)
-                        Text("当前语音模型与引擎总占用：\(fmtBytes(totalDiskBytes))（随时可一键删除回收空间）")
+                        Text("语音模型已占空间：\(fmtBytes(totalDiskBytes))")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     Spacer()
-                    Button("释放内存/显存") { stopVoiceServers() }
-                        .disabled(isTaskBusy)
+                    Button(updatingModels ? "检查中…" : "检查模型更新") { updateInstalledVoiceModels() }
+                        .disabled(isTaskBusy || updatingModels)
+                    Button("释放内存") { stopVoiceServers() }
+                        .disabled(isTaskBusy || updatingModels)
                     Button("刷新") { refreshAll() }
                 }
 
@@ -193,15 +196,15 @@ struct MacVoiceSettingsView: View {
 
                 HStack(spacing: 8) {
                     Picker("试音模式", selection: $testMode) {
-                        Text("基础·中文 (95MB)").tag("base_zh")
-                        Text("基础·英语 (29MB)").tag("base_en")
-                        Text("基础·日语 (46MB)").tag("base_ja")
-                        Text("AI 多语混合/方言").tag("ai")
+                        Text("中文").tag("base_zh")
+                        Text("英语").tag("base_en")
+                        Text("日语").tag("base_ja")
+                        Text("AI 多语与方言").tag("ai")
                     }
-                    .frame(maxWidth: 220)
+                    .frame(maxWidth: 200)
                     .disabled(recording || transcribing)
 
-                    Button(transcribing ? (lifecycle.activeIsRemote ? "正在上传转写…" : "正在离线识别…") : (recording ? "停止并识别" : "开始麦克风试音")) {
+                    Button(transcribing ? (lifecycle.activeIsRemote ? "正在远程识别…" : "正在识别…") : (recording ? "停止并识别" : "麦克风试音")) {
                         toggleMicTest()
                     }
                     .buttonStyle(.borderedProminent)
@@ -224,8 +227,8 @@ struct MacVoiceSettingsView: View {
                 }
             }
 
-            Section("全局语音快捷键与触发方式（输入框内联听写 · 零悬浮胶囊）") {
-                Text("平时打字可直接点击候选框右上角麦克风启动（右键切轨道）；空输入框时按全局快捷键在光标处原地展开内联语音框（按 Esc 取消）。")
+            Section("快捷键与触发方式") {
+                Text("打字时可点击候选栏麦克风图标（右键切换模式），或在任意输入框按下快捷键原地启动听写。")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -237,29 +240,29 @@ struct MacVoiceSettingsView: View {
 
                 voiceHotkeyRecorderRow(
                     field: "base_hotkey",
-                    title: "基础单语听写 · 全局快捷键",
-                    desc: "按当前输入法中/英/日模式自动选极小单语模型",
+                    title: "基础离线听写快捷键",
+                    desc: "自动跟随当前中、英、日输入状态",
                     current: baseHotkey,
                     defaultValue: "Ctrl+Alt+S"
                 )
                 voiceHotkeyRecorderRow(
                     field: "ai_hotkey",
-                    title: "AI 多语混输听写 · 全局快捷键",
-                    desc: "中英日同句混输 + 22 种中文方言 + 两岸自适应",
+                    title: "AI 语音听写快捷键",
+                    desc: "支持中英日混输、方言识别与两岸用词自适应",
                     current: aiHotkey,
                     defaultValue: "Ctrl+Alt+V"
                 )
 
-                Picker("全局按键触发方式", selection: $triggerMode) {
-                    Text("点按开/关（长段口述推荐）").tag("toggle")
-                    Text("按住说话（松手自动上屏）").tag("hold")
+                Picker("触发方式", selection: $triggerMode) {
+                    Text("点按开始 / 停止").tag("toggle")
+                    Text("按住说话，松开上屏").tag("hold")
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: triggerMode) { _ in saveVoiceSettings() }
             }
 
-            Section("轨道 A · 基础单语极速听写（按输入法语种自动切换）") {
-                Toggle("启用基础单语极速听写（全三语合计仅 137 MB）", isOn: $baseEnabled)
+            Section("基础离线听写") {
+                Toggle("启用基础离线听写（中 / 英 / 日）", isOn: $baseEnabled)
                     .onChange(of: baseEnabled) { _ in saveVoiceSettings() }
 
                 ForEach(Array(baseModels.enumerated()), id: \.offset) { _, m in
@@ -267,14 +270,14 @@ struct MacVoiceSettingsView: View {
                 }
             }
 
-            Section("轨道 B · AI 多语言混合与 22 种中文方言听写（独立启用）") {
-                Toggle("启用 AI 多语言混合 + 22 方言 + 两岸自适应听写", isOn: $aiMixedEnabled)
+            Section("AI 多语与方言听写") {
+                Toggle("启用 AI 语音听写", isOn: $aiMixedEnabled)
                     .onChange(of: aiMixedEnabled) { _ in saveVoiceSettings() }
 
-                Picker("大陆普通话 / 台湾国语自适应", selection: $mandarinVariant) {
-                    Text("自动自适应（综合模式+词汇+口音）").tag("auto")
-                    Text("锁定大陆简体与大陆用词").tag("zh_cn")
-                    Text("锁定台湾正体与台湾用词").tag("zh_tw")
+                Picker("简繁与两岸用词", selection: $mandarinVariant) {
+                    Text("自动识别").tag("auto")
+                    Text("大陆简体").tag("zh_cn")
+                    Text("台湾正体").tag("zh_tw")
                 }
                 .onChange(of: mandarinVariant) { _ in
                     // R306: Persisted save commits variant override inside Rust core; never mutate override before save!
@@ -283,25 +286,25 @@ struct MacVoiceSettingsView: View {
 
                 HStack {
                     Picker("下载源", selection: $downloadSource) {
-                        Text("国内镜像优先").tag("auto")
+                        Text("自动选择镜像").tag("auto")
                         Text("官方源直连").tag("official")
                     }
                     .onChange(of: downloadSource) { _ in saveVoiceSettings() }
 
-                    Picker("计算后端", selection: $gpuMode) {
-                        Text("自动 Metal GPU").tag("auto")
+                    Picker("推理加速", selection: $gpuMode) {
+                        Text("自动（Metal 加速）").tag("auto")
                         Text("仅 CPU").tag("cpu")
                     }
                     .onChange(of: gpuMode) { _ in saveVoiceSettings() }
                 }
 
-                Toggle("听写后可选经本机离线 AI（127.0.0.1）去除口头禅润色", isOn: $llmPolish)
+                Toggle("使用本机 AI 润色听写文本", isOn: $llmPolish)
                     .onChange(of: llmPolish) { _ in saveVoiceSettings() }
 
-                Picker("空闲自动卸载显存", selection: $idleUnloadMins) {
-                    Text("常驻不卸载").tag(0)
+                Picker("空闲自动释放内存", selection: $idleUnloadMins) {
+                    Text("保持常驻").tag(0)
                     Text("3 分钟").tag(3)
-                    Text("5 分钟（默认）").tag(5)
+                    Text("5 分钟").tag(5)
                     Text("15 分钟").tag(15)
                 }
                 .onChange(of: idleUnloadMins) { _ in saveVoiceSettings() }
@@ -312,9 +315,9 @@ struct MacVoiceSettingsView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("0 MB · 自定义私有 / 云端 ASR API").font(.subheadline.bold())
+                        Text("远程语音接口").font(.subheadline.bold())
                         Spacer()
-                        Button(aiModelId == "ai_custom_api" ? "已选用" : "选用 0 MB API") {
+                        Button(aiModelId == "ai_custom_api" ? "当前使用" : "使用远程接口") {
                             aiModelId = "ai_custom_api"
                             aiMixedEnabled = true
                             saveVoiceSettings()
@@ -322,7 +325,7 @@ struct MacVoiceSettingsView: View {
                         .controlSize(.small)
                     }
                     if aiModelId == "ai_custom_api" {
-                        TextField("API 地址 (OpenAI /v1/audio/transcriptions)", text: $customApiUrl)
+                        TextField("接口地址（OpenAI 兼容 /v1/audio/transcriptions）", text: $customApiUrl)
                             .onChange(of: customApiUrl) { newVal in
                                 // A15: Advance shared editSeq on EVERY edit & clear Bearer token whenever API origin changes or clears!
                                 _ = VoiceSettingsSharedState.nextEditSeq()
@@ -330,39 +333,39 @@ struct MacVoiceSettingsView: View {
                                 let prevOrigin = lifecycle.lastCustomApiOrigin
                                 if (nextOrigin.isEmpty || prevOrigin != nextOrigin) && !customApiToken.isEmpty {
                                     customApiToken = ""
-                                    noticeText = "⚠️ 语音 API 来源已变更，已自动清空旧 Bearer Token"
+                                    noticeText = "接口地址已变更，已自动清除旧密钥。"
                                     noticeIsError = false
                                 }
                                 lifecycle.lastCustomApiOrigin = nextOrigin
                             }
                             .onSubmit { saveVoiceSettings() }
-                        SecureField("Bearer API Token（可选）", text: $customApiToken)
+                        SecureField("API 密钥（可选）", text: $customApiToken)
                             .onChange(of: customApiToken) { _ in
                                 _ = VoiceSettingsSharedState.nextEditSeq()
                             }
                             .onSubmit { saveVoiceSettings() }
-                        TextField("模型名 (如 qwen3-asr)", text: $customApiModel)
+                        TextField("模型名称（如 qwen3-asr）", text: $customApiModel)
                             .onChange(of: customApiModel) { _ in
                                 _ = VoiceSettingsSharedState.nextEditSeq()
                             }
                             .onSubmit { saveVoiceSettings() }
-                        Button("保存自定义 API 配置") { saveVoiceSettings() }
+                        Button("保存接口配置") { saveVoiceSettings() }
                             .controlSize(.small)
                     }
                 }
             }
 
-            Section("局域网语音中继（供同局域网手机直连 Mac 旗舰引擎）") {
+            Section("局域网语音中继") {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(lanRelayRunning ? "中继运行中（端口 :\(lanRelayPort)）" : "未启动局域网语音中继")
+                        Text(lanRelayRunning ? "中继运行中（端口 :\(lanRelayPort)）" : "未启动")
                             .font(.subheadline.bold())
                         if lanRelayRunning, let firstUrl = lanRelayUrls.first {
-                            Text("手机端地址：\(firstUrl)\n鉴权令牌：\(lanRelayToken)")
+                            Text("连接地址：\(firstUrl)\n访问令牌：\(lanRelayToken)")
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
                         } else {
-                            Text("开启后手机端星语输入法可直连本机 Mac 的 Qwen3-ASR 1.7B，零手机算力占用。")
+                            Text("开启后，同一局域网内的移动设备可调用本机 AI 语音引擎进行听写。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -606,20 +609,28 @@ struct MacVoiceSettingsView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
-            if installed {
-                if isAiTrack {
-                    Button(selected ? "已启用" : "切换使用") {
-                        aiModelId = mid
-                        aiMixedEnabled = true
-                        saveVoiceSettings()
-                    }
-                    .controlSize(.small)
+            if !isAiTrack {
+                if installed {
+                    Text("已内置")
+                        .font(.caption)
+                        .foregroundColor(.green)
+                } else {
+                    Button("修复资源") { deployModel(mid, name: name, isAiTrack: false) }
+                        .controlSize(.small)
+                        .disabled(isTaskBusy)
                 }
+            } else if installed {
+                Button(selected ? "使用中" : "选用") {
+                    aiModelId = mid
+                    aiMixedEnabled = true
+                    saveVoiceSettings()
+                }
+                .controlSize(.small)
                 Button("删除") { deleteModel(mid, name: name) }
                     .controlSize(.small)
                     .disabled(isTaskBusy)
             } else {
-                Button("一键部署") { deployModel(mid, name: name, isAiTrack: isAiTrack) }
+                Button("下载并部署") { deployModel(mid, name: name, isAiTrack: isAiTrack) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(isTaskBusy)
@@ -639,7 +650,7 @@ struct MacVoiceSettingsView: View {
                 if VoiceSettingsSharedState.currentEditSeq() == loadSeq {
                     applyingProgrammaticLoad = true
                     if let v = s["voice"] as? [String: Any] {
-                        baseEnabled = (v["base_enabled"] as? Bool) ?? false
+                        baseEnabled = (v["base_enabled"] as? Bool) ?? true
                         aiMixedEnabled = (v["ai_mixed_enabled"] as? Bool) ?? false
                         aiModelId = (v["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
                         mandarinVariant = (v["mandarin_variant"] as? String) ?? "auto"
@@ -719,12 +730,12 @@ struct MacVoiceSettingsView: View {
             DispatchQueue.main.async {
                 statusDict = st
                 if !savedOk {
-                    noticeText = "❌ 保存语音配置失败，已恢复为磁盘上的权威配置"
+                    noticeText = "保存配置失败，已还原为上次保存的设置。"
                     noticeIsError = true
                     // R309: Only roll back if no newer edit superseded this save, and restore ALL voice settings fields!
                     if VoiceSettingsSharedState.currentEditSeq() == myEditSeq,
                        let uv = updatedSettings["voice"] as? [String: Any] {
-                        baseEnabled = (uv["base_enabled"] as? Bool) ?? false
+                        baseEnabled = (uv["base_enabled"] as? Bool) ?? true
                         aiMixedEnabled = (uv["ai_mixed_enabled"] as? Bool) ?? false
                         aiModelId = (uv["ai_model_id"] as? String) ?? "ai_qwen3_1_7b_gguf"
                         mandarinVariant = (uv["mandarin_variant"] as? String) ?? "auto"
@@ -776,7 +787,7 @@ struct MacVoiceSettingsView: View {
                 deployingId = nil
                 statusDict = st
                 if (res["ok"] as? Bool) == true {
-                    noticeText = "✅ 「\(name)」已通过 SHA-256 校验并部署完成！"
+                    noticeText = "「\(name)」已部署完成。"
                     noticeIsError = false
                     if box.isVisible && VoiceSettingsSharedState.currentEditSeq() == preEditSeq {
                         if isAiTrack && !aiMixedEnabled {
@@ -789,7 +800,7 @@ struct MacVoiceSettingsView: View {
                         }
                     }
                 } else {
-                    noticeText = "❌ 部署失败：\((res["error"] as? String) ?? "网络或校验异常")"
+                    noticeText = "部署失败：\((res["error"] as? String) ?? "网络或校验异常")"
                     noticeIsError = true
                 }
             }
@@ -807,10 +818,10 @@ struct MacVoiceSettingsView: View {
                 statusDict = st
                 // B19: Check actual ok result before claiming success!
                 if ok {
-                    noticeText = "已删除「\(name)」，释放空间 \(fmtBytes(freed))。"
+                    noticeText = "已删除「\(name)」，释放 \(fmtBytes(freed))。"
                     noticeIsError = false
                 } else {
-                    noticeText = "❌ 删除「\(name)」失败：\(err)"
+                    noticeText = "删除「\(name)」失败：\(err)"
                     noticeIsError = true
                 }
             }
@@ -827,11 +838,41 @@ struct MacVoiceSettingsView: View {
                 statusDict = st
                 // B19: Surface actual failure instead of unconditionally reporting success!
                 if ok {
-                    noticeText = "已停止语音推理服务并释放内存与显存。"
+                    noticeText = "已停止语音服务并释放内存。"
                     noticeIsError = false
                 } else {
-                    noticeText = "❌ 停止语音服务失败：\(err)"
+                    noticeText = "停止语音服务失败：\(err)"
                     noticeIsError = true
+                }
+            }
+        }
+    }
+
+    private func updateInstalledVoiceModels() {
+        guard !updatingModels && !isTaskBusy else { return }
+        updatingModels = true
+        noticeText = "正在检查已安装模型…"
+        noticeIsError = false
+        let eng = engine
+        deployQueue.async {
+            let res = eng.updateInstalledModels()
+            let st = eng.voiceStatus()
+            let ok = (res["ok"] as? Bool) == true
+            let report = (res["report"] as? [String: Any]) ?? [:]
+            let failed = (report["failed"] as? Int) ?? 0
+            let summary = (report["summary"] as? String) ?? (res["error"] as? String) ?? "检查完成"
+            DispatchQueue.main.async {
+                updatingModels = false
+                statusDict = st
+                if !ok {
+                    noticeText = "检查模型更新失败：\(summary)"
+                    noticeIsError = true
+                } else if failed > 0 {
+                    noticeText = "部分模型检查异常：\(summary)"
+                    noticeIsError = true
+                } else {
+                    noticeText = summary
+                    noticeIsError = false
                 }
             }
         }
@@ -886,7 +927,7 @@ struct MacVoiceSettingsView: View {
                                 DispatchQueue.main.async {
                                     if VoiceSettingsSharedState.currentMicTestSeq() == mySeq {
                                         box.isStartingMic = false
-                                        noticeText = "⚠️ 磁盘上的 AI 模型配置与当前界面不一致，请重新保存后再试音"
+                                        noticeText = "当前语音模型配置尚未保存，请稍候再试。"
                                         noticeIsError = true
                                     }
                                 }
@@ -896,7 +937,7 @@ struct MacVoiceSettingsView: View {
                                 DispatchQueue.main.async {
                                     if VoiceSettingsSharedState.currentMicTestSeq() == mySeq {
                                         box.isStartingMic = false
-                                        noticeText = "⚠️ 自定义语音 API 完整地址尚未保存或已变更，请先点击「保存自定义 API 配置」后再试音"
+                                        noticeText = "远程语音接口地址尚未保存，请先点击「保存接口配置」。"
                                         noticeIsError = true
                                     }
                                 }
@@ -971,7 +1012,7 @@ struct MacVoiceSettingsView: View {
             recording = false
             transcribing = true
             // N19: Reflect actual transcription target (remote Custom API vs local offline)!
-            noticeText = isRem ? "正在上传至自定义语音 API 转写…" : "正在离线识别转写…"
+            noticeText = isRem ? "正在通过远程接口识别…" : "正在本地识别…"
             voiceControlQueue.async {
                 let res = engine.voiceStopAndTranscribe(captureId: cid)
                 DispatchQueue.main.async {
@@ -985,7 +1026,7 @@ struct MacVoiceSettingsView: View {
                         testMetaText = "模型：\(mid) · 语种：\(dl) · 简繁：\(dv) · 耗时：\(ms) ms"
                         noticeText = ""
                     } else {
-                        noticeText = "❌ \((res["error"] as? String) ?? "转写失败")"
+                        noticeText = "识别失败：\((res["error"] as? String) ?? "转写失败")"
                         noticeIsError = true
                     }
                 }
@@ -1014,7 +1055,7 @@ struct MacVoiceSettingsView: View {
                     lanRelayEnabled = false
                     statusDict = st
                     if !saved {
-                        noticeText = "⚠️ 中继已停止，但持久化开关状态失败"
+                        noticeText = "中继已停止，但保存状态失败。"
                         noticeIsError = true
                     }
                 }
@@ -1028,7 +1069,7 @@ struct MacVoiceSettingsView: View {
                 s["voice"] = v
                 guard engine.updateSettingsDict(s) else {
                     DispatchQueue.main.async {
-                        noticeText = "❌ 保存中继配置失败，已取消启动"
+                        noticeText = "保存中继配置失败，已取消启动。"
                         noticeIsError = true
                     }
                     return
@@ -1053,15 +1094,15 @@ struct MacVoiceSettingsView: View {
                     statusDict = st
                     if !ok {
                         lanRelayEnabled = false
-                        noticeText = "❌ 启动中继失败：\((res["error"] as? String) ?? "端口占用")"
+                        noticeText = "启动中继失败：\((res["error"] as? String) ?? "端口被占用")"
                         noticeIsError = true
                     } else if !commitOk {
                         lanRelayEnabled = false
-                        noticeText = "❌ 持久化中继启用状态失败，已自动停止局域网语音中继"
+                        noticeText = "保存中继状态失败，已停止中继服务。"
                         noticeIsError = true
                     } else {
                         lanRelayEnabled = true
-                        noticeText = "✅ 局域网语音中继已启动（端口 :\(portToUse)）"
+                        noticeText = "局域网语音中继已启动（端口 :\(portToUse)）。"
                         noticeIsError = false
                     }
                 }

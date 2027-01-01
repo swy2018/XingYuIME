@@ -36,6 +36,8 @@ user_data/
 *.log
 
 # Platform artifacts
+assets/voice_builtin/
+platforms/android/app/src/main/assets/voice_builtin/
 platforms/android/.gradle/
 platforms/android/local.properties
 platforms/android/app/build/

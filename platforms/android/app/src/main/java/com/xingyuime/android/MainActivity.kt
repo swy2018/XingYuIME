@@ -24,6 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -37,6 +38,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -47,7 +49,9 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
 /**
@@ -76,7 +80,33 @@ class MainActivity : AppCompatActivity() {
     private var extraDictsLoading: Boolean = false
     private var extraDictsContainer: LinearLayout? = null
     private var extraDictStatusTv: TextView? = null
+    private var lastRenderedDictBatchBusy: Boolean = false
+    private val dictBatchStateListener: (JSONArray?) -> Unit = { refreshed ->
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (refreshed != null) {
+                extraDictsCache = refreshed
+            }
+            if (activeTab == 0) {
+                extraDictsContainer?.let { populateExtraDictsCard(it) }
+            }
+        }
+    }
     private val busyExtraDictIds: MutableSet<String> = mutableSetOf()
+    private val selectedExtraDictIds: MutableSet<String> = mutableSetOf()
+    private var lastExtraDictStatusText: String = ""
+    private var activeAutoUpdateDialog: AlertDialog? = null
+    private var activeAutoUpdateCancelFlag: AtomicBoolean? = null
+    private var dismissedAutoUpdateVersion: String? = null
+    private var notifPermRequestedOnce: Boolean = false
+    private var lastObservedNotifPermGranted: Boolean = true
+    private var legacyMobileAiDirCount: Int = 0
+    private var legacyMobileAiBytes: Long = 0L
+    private var legacyMobileAiCleaning: Boolean = false
+    private var legacyMobileAiScanned: Boolean = false
+    private var legacyMobileAiStatusText: String = ""
+    private var voiceStatusCardContainer: LinearLayout? = null
+    private var legacyMobileAiCacheContainer: LinearLayout? = null
     private var activePrefsCache: JSONArray? = null
     private var activePrefsLoading: Boolean = false
     private var activePrefsContainer: LinearLayout? = null
@@ -112,9 +142,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var activeTab: Int = 0
-    // AND05: Use process-wide XingYuCoreHolder.coreIo for all settings/dict ops so Activity destroy never drops writes!
-    private val updateExecutor = Executors.newSingleThreadExecutor()
-    private var cachedAppVersion: String = "1.4.0"
+    // AND01: Use process-wide XingYuCoreHolder.coreIo / scheduledUpdateExecutor / appUpdateExecutor
+    // so Activity destruction/recreation NEVER orphans flags or throws RejectedExecutionException!
+    private var cachedAppVersion: String = "1.4.5"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -126,16 +156,6 @@ class MainActivity : AppCompatActivity() {
     private var myLegacyMigrateListener: ((LegacyMigrateOutcome) -> Unit)? = null
     private var inFlightMigrateReloadSeq: Long = 0L
     private var aiOpInFlight: Boolean = false
-
-    private data class AndroidUpdateInfo(
-        val currentVersion: String,
-        val latestVersion: String,
-        val hasUpdate: Boolean,
-        val apkName: String,
-        val apkUrl: String,
-        val apkSize: Long,
-        val expectedSha256: String,
-    )
 
     private data class LegacyMigrateOutcome(
         val seq: Long,
@@ -161,6 +181,24 @@ class MainActivity : AppCompatActivity() {
     companion object {
         // AND03: Process-wide lock prevents concurrent APK downloads across Activity recreation
         private val updateDownloadLock = Any()
+        // AND05: Process-wide deferred manual APK install surviving pause/background & Activity recreation
+        @Volatile private var pendingManualApkInstall: Pair<AndroidUpdateInfo, File>? = null
+        @Volatile private var activeResumedActivityRef: java.lang.ref.WeakReference<MainActivity>? = null
+        // AND06: Allowlist matching Rust `cleanup_legacy_mobile_ai_models` (`voice_asr/models/<id>` + `voice_asr/downloads/*`)
+        private val legacyMobileAiModelIds = listOf(
+            "ai_sensevoice",
+            "ai_qwen3_0_6b_onnx",
+            "ai_qwen3_0_6b_gguf",
+            "ai_qwen3_1_7b_gguf",
+        )
+        private val legacyMobileAiDownloadBaseNames = listOf(
+            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+            "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+            "Qwen3-ASR-0.6B-Q8_0.gguf",
+            "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+            "Qwen3-ASR-1.7B-Q8_0.gguf",
+            "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+        )
         // AND02A/B/C/D: Process-wide SAF I/O executor, FIFO request queue with UUIDs,
         // and SharedPreferences-persisted completion set prevent lost picks & cross-process-death replays!
         private val safIoExecutor = Executors.newSingleThreadExecutor()
@@ -216,7 +254,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Volatile private var cachedUpdate: AndroidUpdateInfo? = null
-    @Volatile private var updateBusy: Boolean = false
+    private val updateBusy: Boolean get() = XingYuCoreHolder.appUpdateBusy.get()
     @Volatile private var updateProgressPct: Int = -1
     @Volatile private var updateProgressDetail: String = ""
     private var activeE2eeModeButtons: List<Button> = emptyList()
@@ -231,15 +269,17 @@ class MainActivity : AppCompatActivity() {
     private var myVoiceUiListener: ((XingYuCoreHolder.VoiceDeployUiEvent) -> Unit)? = null
     private val micPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            toast(if (granted) "✅ 已授予麦克风权限，可立即在键盘点击 🎙 听写" else "未授予麦克风权限，语音听写不可用")
-            if (activeTab == 2) renderActiveTab()
+            toast(if (granted) "已授予麦克风权限，可在键盘中点击麦克风开始听写" else "未授予麦克风权限，语音听写不可用")
+            if (activeTab == 2) {
+                voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+            }
         }
-
-    private val allowedDownloadHosts = setOf(
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    )
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            lastObservedNotifPermGranted = hasPostNotificationsPermission()
+            toast(if (granted) "已开启软件更新提醒通知" else "未开启通知权限，发现新版本时仍可在应用内查看")
+            if (activeTab == 3) renderActiveTab()
+        }
 
     private lateinit var contentContainer: LinearLayout
     private lateinit var tabRow: LinearLayout
@@ -323,13 +363,13 @@ class MainActivity : AppCompatActivity() {
             insets
         }
         header.addView(TextView(this).apply {
-            text = "星语输入法 · XingYu IME"
+            text = "星语输入法"
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(Color.WHITE)
         })
         header.addView(TextView(this).apply {
-            text = "中·英·日三语专业键盘 · 开源免费 · 零广告零遥测"
+            text = "中 · 英 · 日三语输入法"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(3), 0, 0)
@@ -369,6 +409,24 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
         renderTabs()
         renderActiveTab()
+
+        // Stage bundled Track A voice models (base_zh / base_en / base_ja) off UI thread on startup.
+        val voiceStageCtx = applicationContext
+        XingYuCoreHolder.voiceModelExecutor.execute {
+            val copied = AndroidVoiceEngine.ensureBuiltinVoiceModelsStaged(
+                voiceStageCtx,
+                XingYuCoreHolder.dataDir(voiceStageCtx),
+            )
+            if (copied) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && activeTab == 2) {
+                        // AND04: Refresh ONLY the dedicated voice controls sub-container so unsaved AI/Relay drafts are never wiped!
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }
+            }
+        }
+        refreshLegacyMobileAiCacheAsync()
 
         // AND07 + AND44: Load JNI + open core off UI thread; if the shared core handle is already open,
         // read initial settings/skins on an independent thread so Settings never stalls behind a queued dict download!
@@ -424,6 +482,7 @@ class MainActivity : AppCompatActivity() {
                     bindCustomImportListenerAndReplay()
                     if (handle != 0L) {
                         startPendingCustomDictImportIfAny()
+                        window?.decorView?.post { consumePendingInstallOrRunScheduledUpdates() }
                     }
                     if (activeTab != 0 && pendingMigrate != null &&
                         (pendingMigrate.ok || pendingMigrate.errStr == "no_legacy_session" || pendingMigrate.errStr == "account_changed")
@@ -497,14 +556,77 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // AND03: Subscribe to process-level dict batch completion events (covers IME-triggered & rotated batches).
+        XingYuCoreHolder.addDictBatchListener(dictBatchStateListener)
+        val busyNow = XingYuCoreHolder.dictBatchBusy.get()
+        if (lastRenderedDictBatchBusy && !busyNow) {
+            refreshExtraDictsAsync()
+        }
+        if (activeTab == 0 && extraDictsContainer != null && lastRenderedDictBatchBusy != busyNow) {
+            extraDictsContainer?.let { populateExtraDictsCard(it) }
+        }
+    }
+
+    override fun onStop() {
+        XingYuCoreHolder.removeDictBatchListener(dictBatchStateListener)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
+        activeResumedActivityRef = java.lang.ref.WeakReference(this)
         // AND-P1-06: Only refresh IME enabled status banner on resume so user EditText inputs are never wiped!
         updateImeStatusBanner()
+        val notifNow = hasPostNotificationsPermission()
+        if (notifNow != lastObservedNotifPermGranted) {
+            lastObservedNotifPermGranted = notifNow
+            if (activeTab == 3) renderActiveTab()
+        }
+        // AND05: Inside onResume(), lifecycle.currentState may still be STARTED until ReportFragment/onPostResume finishes.
+        // Post consumption to decorView so RESUMED state is verified cleanly and pendingManualApkInstall ALWAYS resumes
+        // even when auto_update_app is turned OFF!
+        window?.decorView?.post {
+            consumePendingInstallOrRunScheduledUpdates()
+        }
+    }
+
+    private fun consumePendingInstallOrRunScheduledUpdates() {
+        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val deferredManual = pendingManualApkInstall
+        if (deferredManual != null) {
+            pendingManualApkInstall = null
+            val (info, apkFile) = deferredManual
+            if (apkFile.isFile) {
+                dismissedAutoUpdateVersion = info.latestVersion
+                XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                updateStatusMessage = "安装包校验通过，正在打开系统安装程序…"
+                if (activeTab == 3) renderActiveTab()
+                launchVerifiedApkInstall(apkFile)
+                return
+            }
+        }
+        if (nativeHandle != 0L) {
+            runScheduledAutoUpdatesIfDue()
+        }
+    }
+
+    override fun onPause() {
+        if (activeResumedActivityRef?.get() === this) {
+            activeResumedActivityRef = null
+        }
+        super.onPause()
     }
 
     override fun onDestroy() {
+        activeAutoUpdateCancelFlag?.set(true)
+        activeAutoUpdateCancelFlag = null
+        runCatching { activeAutoUpdateDialog?.dismiss() }
+        activeAutoUpdateDialog = null
         extraDictsContainer = null
+        voiceStatusCardContainer = null
+        legacyMobileAiCacheContainer = null
         migrateCardView = null
         migrateMergeBtn = null
         migrateDetachBtn = null
@@ -531,7 +653,6 @@ class MainActivity : AppCompatActivity() {
         activeVoiceStatusTv = null
         activeVoiceProgressBar = null
         activeVoiceCancelBtn = null
-        updateExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -667,7 +788,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@execute
             }
-            val patchOk = runCatching { patch(latest) }.isSuccess
+            val patchOk = runCatching {
+                patch(latest)
+                // Keep fixed core engine capabilities silently enabled in saved settings JSON without clearing.
+                val inp = latest.optJSONObject("input") ?: JSONObject().also { latest.put("input", it) }
+                inp.put("super_jianpin", true)
+                inp.put("last_initial_enabled", true)
+                inp.put("learn_freq", true)
+                inp.put("learn_new_word", true)
+                inp.put("brand_case_autocorrect", true)
+            }.isSuccess
             val ok = patchOk && runCatching { XingYuNative.updateSettingsJson(h, latest.toString()) == 1 }.getOrDefault(false)
             val authoritativeAfter = if (ok) {
                 if (consentField != null) XingYuCoreHolder.failedConsentFields.remove(consentField)
@@ -751,9 +881,9 @@ class MainActivity : AppCompatActivity() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
         val enabled = runCatching { imm.enabledInputMethodList.any { it.packageName == packageName } }.getOrDefault(false)
         imeStatusSubtitle?.text = if (enabled) {
-            "✅ 已在系统设置中启用星语输入法，点击下方即可切换为默认键盘。"
+            "已在系统设置中启用星语输入法，点击下方即可切换为默认键盘。"
         } else {
-            "只需两步即可开始使用中·英·日三语输入（全程离线零遥测）。"
+            "在系统设置中启用并切换至星语输入法即可开始使用。"
         }
         enableImeBtn?.let { styleActionButton(it, primary = !enabled, danger = false) }
         switchImeBtn?.let { styleActionButton(it, primary = enabled, danger = false) }
@@ -801,7 +931,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderTabs() {
         tabRow.removeAllViews()
-        val titles = listOf("输入方案", "13套皮肤", "AI 混输", "更新关于")
+        val titles = listOf("输入方案", "主题皮肤", "AI 与语音", "更新与关于")
         titles.forEachIndexed { idx, title ->
             val selected = idx == activeTab
             val tv = TextView(this).apply {
@@ -838,6 +968,8 @@ class MainActivity : AppCompatActivity() {
         enableImeBtn = null
         switchImeBtn = null
         extraDictsContainer = null
+        voiceStatusCardContainer = null
+        legacyMobileAiCacheContainer = null
         activePrefsContainer = null
         evoStatsTv = null
         backupStatusTv = null
@@ -855,10 +987,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (nativeHandle == 0L && activeTab != 3) {
-            val errCard = makeCard("⚠️ 核心引擎初始化异常")
+            val errCard = makeCard("核心引擎未就绪")
             errCard.addView(makeSubtitle(
-                "未能加载原生拼音引擎 (libxingyu_ffi.so)：${XingYuCoreHolder.nativeLoadError ?: "架构不兼容或安装不完整"}。\n" +
-                    "请从官方 Releases 重新下载安装 arm64-v8a 正式安装包；键盘仍可降级提供基础英文直输。"
+                "输入引擎初始化失败，请重新安装官方版本。当前键盘仍可提供基础英文输入。"
             ))
             contentContainer.addView(errCard)
             return
@@ -882,17 +1013,17 @@ class MainActivity : AppCompatActivity() {
         val url = rawUrl.trim()
         val token = rawToken.trim()
         if (url.isEmpty()) {
-            return if (token.isNotEmpty()) "❌ 请先填写 AI 推理接口地址再保存 API Token" else null
+            return if (token.isNotEmpty()) "请先填写接口地址，再保存 API 密钥" else null
         }
-        val uri = runCatching { URI(url) }.getOrNull() ?: return "❌ AI 接口地址格式无效"
+        val uri = runCatching { URI(url) }.getOrNull() ?: return "接口地址格式无效"
         val scheme = uri.scheme?.lowercase() ?: ""
-        if (scheme != "http" && scheme != "https") return "❌ AI 接口仅支持 http:// 或 https:// 协议"
+        if (scheme != "http" && scheme != "https") return "接口地址仅支持 http:// 或 https:// 协议"
         val hostRaw = uri.host?.trim()?.trimStart('[')?.trimEnd(']') ?: ""
-        if (hostRaw.isEmpty()) return "❌ AI 接口地址缺少主机名"
+        if (hostRaw.isEmpty()) return "接口地址缺少主机名"
         if (scheme == "http" && token.isNotEmpty()) {
             val isLocalOrPrivate = isStrictPrivateOrLoopbackHost(hostRaw)
             if (!isLocalOrPrivate) {
-                return "❌ 安全策略：公网地址禁止通过明文 HTTP 发送 API Token，请改用 HTTPS 或清空密钥"
+                return "公网地址不支持通过明文 HTTP 发送 API 密钥，请改用 HTTPS 或清空密钥"
             }
         }
         return null
@@ -1046,9 +1177,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val username = (sess.optJSONObject("user")?.opt("username") as? String)?.ifBlank { "旧账号" } ?: "旧账号"
-        val card = makeCard("检测到旧版云账号会话（$username）")
+        val card = makeCard("旧版账号数据迁移（$username）")
         card.addView(makeSubtitle(
-            "v1.1.0 Android 版已切换为纯本地离线存储。您可将旧账号专属词库无损合并至本机，或仅解除绑定并切回原本地词库（原账号目录仍保留在设备中）。"
+            "检测到旧版账号本地词库。您可将旧词库合并至本机，或仅解除绑定并切回本地词库。"
         ))
         val statusTv = makeSubtitle("")
         val row = LinearLayout(this).apply {
@@ -1160,10 +1291,10 @@ class MainActivity : AppCompatActivity() {
         // 1. Setup Wizard Card
         val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
         val enabled = runCatching { imm.enabledInputMethodList.any { it.packageName == packageName } }.getOrDefault(false)
-        val setupCard = makeCard("快速上手 · 启用星语输入法")
+        val setupCard = makeCard("启用星语输入法")
         val statusTv = makeSubtitle(
-            if (enabled) "✅ 已在系统设置中启用星语输入法，点击下方即可切换为默认键盘。"
-            else "只需两步即可开始使用中·英·日三语输入（全程离线零遥测）。"
+            if (enabled) "已在系统设置中启用星语输入法，点击下方即可切换为默认键盘。"
+            else "在系统设置中启用并切换至星语输入法即可开始使用。"
         )
         imeStatusSubtitle = statusTv
         setupCard.addView(statusTv)
@@ -1187,7 +1318,7 @@ class MainActivity : AppCompatActivity() {
 
         // Quick live test input field right inside settings (DayNight adaptive + draft preserved across re-renders!)
         val tryEdit = EditText(this).apply {
-            hint = "点此直接试打体验（全拼/双拼/日语/人名/Shift+U拆字）…"
+            hint = "点此试打体验…"
             if (sandboxDraftText.isNotEmpty()) setText(sandboxDraftText)
             setTextColor(colorTextPrimary())
             setHintTextColor(colorTextSecondary())
@@ -1216,8 +1347,8 @@ class MainActivity : AppCompatActivity() {
         val kbHeight = inputObj.optString("keyboard_height", "normal")
         val oneHanded = inputObj.optString("one_handed_mode", "off")
 
-        val layoutCard = makeCard("键盘布局与系统级触控手感")
-        layoutCard.addView(makeSubtitle("中文输入布局（英语、日语与密码框自动保持 26 键，键盘工具栏亦可一键切换）："))
+        val layoutCard = makeCard("键盘布局与手感")
+        layoutCard.addView(makeSubtitle("中文输入布局（英语、日语及密码栏自动保持 26 键）："))
         val layoutRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, dp(8))
@@ -1291,46 +1422,46 @@ class MainActivity : AppCompatActivity() {
                     .put("double_space_period", v)
             }
         })
-        layoutCard.addView(makeSwitchRow("按键震动触感反馈", inputObj.optBoolean("haptic_feedback", true)) { v ->
+        layoutCard.addView(makeSwitchRow("按键震动反馈", inputObj.optBoolean("haptic_feedback", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("haptic_feedback", v)
             }
         })
-        layoutCard.addView(makeSwitchRow("动态触控热区自适应（隐形防误触）", inputObj.optBoolean("adaptive_touch_hitbox", true)) { v ->
+        layoutCard.addView(makeSwitchRow("智能防误触", inputObj.optBoolean("adaptive_touch_hitbox", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("adaptive_touch_hitbox", v)
             }
         })
-        layoutCard.addView(makeSwitchRow("按键弹出放大预览", inputObj.optBoolean("key_popup_preview", true)) { v ->
+        layoutCard.addView(makeSwitchRow("按键放大预览", inputObj.optBoolean("key_popup_preview", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("key_popup_preview", v)
             }
         })
-        layoutCard.addView(makeSubtitle("提示：候选栏右端「⌄」可展开无限滚动候选页；空闲时左右滑动空格键可精细移动光标；长按顶行字母 Q–P 可直接输入数字 1–0。"))
+        layoutCard.addView(makeSubtitle("左右滑动空格键可移动光标；长按顶行字母 Q–P 可快速输入数字 1–0。"))
         contentContainer.addView(layoutCard)
 
         // 2. Quanpin vs Shuangpin Card
         val mode = inputObj.optString("input_mode", "quanpin")
         val scheme = inputObj.optString("shuangpin_scheme", "xiaohe")
 
-        val modeCard = makeCard("拼音方案（支持全拼与全部 8 套主流双拼）")
+        val modeCard = makeCard("拼音方案与输入习惯")
         val segRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(8))
         }
-        segRow.addView(makeActionButton("全拼模式（默认）", primary = mode == "quanpin") {
-            saveSettingsPatch("已切换为全拼模式") { root ->
+        segRow.addView(makeActionButton("全拼", primary = mode == "quanpin") {
+            saveSettingsPatch("已切换为全拼") { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("input_mode", "quanpin")
             }
             renderActiveTab()
         })
         segRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-        segRow.addView(makeActionButton("双拼模式", primary = mode == "shuangpin") {
-            saveSettingsPatch("已切换为双拼模式") { root ->
+        segRow.addView(makeActionButton("双拼", primary = mode == "shuangpin") {
+            saveSettingsPatch("已切换为双拼") { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("input_mode", "shuangpin")
             }
@@ -1339,7 +1470,7 @@ class MainActivity : AppCompatActivity() {
         modeCard.addView(segRow)
 
         if (mode == "shuangpin") {
-            modeCard.addView(makeSubtitle("选择双拼方案（键盘工具条支持全拼展开提示）："))
+            modeCard.addView(makeSubtitle("选择双拼方案："))
             shuangpinSchemes.chunked(2).forEach { pair ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1357,31 +1488,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 modeCard.addView(row)
             }
-            modeCard.addView(makeSwitchRow("双拼展开全拼提示 [wo'shi]", inputObj.optBoolean("full_pinyin_preedit", false)) { v ->
+            modeCard.addView(makeSwitchRow("双拼展开全拼提示", inputObj.optBoolean("full_pinyin_preedit", false)) { v ->
                 saveSettingsPatch { root ->
                     (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                         .put("full_pinyin_preedit", v)
                 }
             })
             if (scheme == "xiaohe") {
-                modeCard.addView(makeSwitchRow("小鹤形码辅助筛选（输入 / + 双形码）", inputObj.optBoolean("xiaohe_aux_enabled", true)) { v ->
+                modeCard.addView(makeSwitchRow("小鹤双拼辅码筛选（/ 触发）", inputObj.optBoolean("xiaohe_aux_enabled", true)) { v ->
                     saveSettingsPatch { root ->
                         (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                             .put("xiaohe_aux_enabled", v)
                     }
                 })
             }
-        } else {
-            modeCard.addView(makeSwitchRow("全拼超级简拼（如 rwkk → 让我看看）", inputObj.optBoolean("super_jianpin", true)) { v ->
-                saveSettingsPatch { root ->
-                    (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
-                        .put("super_jianpin", v)
-                }
-            })
         }
 
         val pageSize = inputObj.optInt("page_size", 9)
-        modeCard.addView(makeSubtitle("每页候选词个数（展开面板 & 翻页）："))
+        modeCard.addView(makeSubtitle("每页候选词数量："))
         val pageRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4), 0, dp(6))
@@ -1399,62 +1523,37 @@ class MainActivity : AppCompatActivity() {
         modeCard.addView(pageRow)
 
         val apObjInInput = settingsJson.optJSONObject("appearance") ?: JSONObject().also { settingsJson.put("appearance", it) }
-        modeCard.addView(makeSwitchRow("默认展开小鹤拆字注释", inputObj.optBoolean("chaifen_default_on", false)) { v ->
+        modeCard.addView(makeSwitchRow("默认展开拆字提示", inputObj.optBoolean("chaifen_default_on", false)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("chaifen_default_on", v)
             }
         })
-        modeCard.addView(makeSwitchRow("候选栏显示辅助码/注释徽章", apObjInInput.optBoolean("show_comment_badges", false)) { v ->
+        modeCard.addView(makeSwitchRow("候选栏显示注释徽章", apObjInInput.optBoolean("show_comment_badges", false)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) })
                     .put("show_comment_badges", v)
             }
         })
-
-        modeCard.addView(makeSwitchRow("末字首字母匹配（如 bir → 比如）", inputObj.optBoolean("last_initial_enabled", true)) { v ->
-            saveSettingsPatch { root ->
-                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
-                    .put("last_initial_enabled", v)
-            }
-        })
-        modeCard.addView(makeSwitchRow("Emoji 与国旗候选（含 🇹🇼🇯🇵🇺🇸🇨🇳）", inputObj.optBoolean("emoji_enabled", true)) { v ->
+        modeCard.addView(makeSwitchRow("显示 Emoji 候选", inputObj.optBoolean("emoji_enabled", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("emoji_enabled", v)
             }
         })
-        modeCard.addView(makeSwitchRow("数字后智能半角标点（如 3.14 / 12:30）", inputObj.optBoolean("smart_punct_after_number", true)) { v ->
+        modeCard.addView(makeSwitchRow("数字后使用英文标点（如 3.14、12:30）", inputObj.optBoolean("smart_punct_after_number", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("smart_punct_after_number", v)
             }
         })
-        modeCard.addView(makeSwitchRow("中文成对括号/引号自动补全", inputObj.optBoolean("symbol_pair_completion", false)) { v ->
+        modeCard.addView(makeSwitchRow("中文括号与引号成对补全", inputObj.optBoolean("symbol_pair_completion", false)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("symbol_pair_completion", v)
             }
         })
-        modeCard.addView(makeSwitchRow("本地动态词频学习（上限 4000 词，离线存储）", inputObj.optBoolean("learn_freq", true)) { v ->
-            saveSettingsPatch { root ->
-                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
-                    .put("learn_freq", v)
-            }
-        })
-        modeCard.addView(makeSwitchRow("本地自造词与二元联想自进化（离线存储）", inputObj.optBoolean("learn_new_word", true)) { v ->
-            saveSettingsPatch { root ->
-                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
-                    .put("learn_new_word", v)
-            }
-        })
-        modeCard.addView(makeSwitchRow("品牌与专业词大小写规范（iPhone / GitHub）", inputObj.optBoolean("brand_case_autocorrect", true)) { v ->
-            saveSettingsPatch { root ->
-                (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
-                    .put("brand_case_autocorrect", v)
-            }
-        })
-        modeCard.addView(makeSwitchRow("网址与邮箱续打识别（www. / @ / https://）", inputObj.optBoolean("url_email_completion", true)) { v ->
+        modeCard.addView(makeSwitchRow("网址与邮箱自动识别", inputObj.optBoolean("url_email_completion", true)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("url_email_completion", v)
@@ -1470,8 +1569,8 @@ class MainActivity : AppCompatActivity() {
             "an_ang" to "an = ang", "en_eng" to "en = eng", "in_ing" to "in = ing",
             "ian_iang" to "ian = iang", "uan_uang" to "uan = uang",
         )
-        val fuzzyCard = makeCard("模糊音（11 组全拼容错）")
-        fuzzyCard.addView(makeSwitchRow("启用模糊音总开关", fuzzyObj.optBoolean("enabled", false)) { v ->
+        val fuzzyCard = makeCard("模糊音")
+        fuzzyCard.addView(makeSwitchRow("启用模糊音", fuzzyObj.optBoolean("enabled", false)) { v ->
             saveSettingsPatch { root ->
                 val inp = root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) }
                 val fz = inp.optJSONObject("fuzzy") ?: JSONObject().also { inp.put("fuzzy", it) }
@@ -1495,12 +1594,12 @@ class MainActivity : AppCompatActivity() {
         }
         contentContainer.addView(fuzzyCard)
 
-        // 4. Curated Open-Source Specialty Dictionaries (23 packs: general / encyclopedia / entity / domain) + Local Custom Import
+        // 4. Curated Open-Source Specialty Dictionaries + Local Custom Import
         val dictObj = settingsJson.optJSONObject("dict") ?: JSONObject().also { settingsJson.put("dict", it) }
-        val extraCard = makeCard("专业扩展词库与本地导入（23 套开源 + 自定义）")
-        extraCard.addView(makeSubtitle("个人词库 100% 本地离线存储。提供 23 套合规开源词库（含百科、人名/地名/实体热词与学科专业词库），并支持导入本地 Rime .dict.yaml 或纯中文词表 .txt："))
-        extraCard.addView(makeSwitchRow("启用扩展专业词库总开关", dictObj.optBoolean("use_extended_dicts", true)) { v ->
-            saveSettingsPatch(if (v) "已开启专业扩展词库" else "已停用专业扩展词库", onDone = { ok ->
+        val extraCard = makeCard("扩展词库")
+        extraCard.addView(makeSubtitle("按需下载专业领域与百科词库，或导入本地词库文件（.dict.yaml / .txt / .tsv）。"))
+        extraCard.addView(makeSwitchRow("启用扩展词库", dictObj.optBoolean("use_extended_dicts", true)) { v ->
+            saveSettingsPatch(if (v) "已启用扩展词库" else "已停用扩展词库", onDone = { ok ->
                 if (ok) {
                     extraDictsCache = null
                     refreshExtraDictsAsync()
@@ -1538,8 +1637,8 @@ class MainActivity : AppCompatActivity() {
         // 4b. Zero-Account Cross-Platform E2EE Manual Sync (Folder / WebDAV / LAN)
         val syncObj = settingsJson.optJSONObject("sync") ?: JSONObject()
         val curE2eeMode = syncObj.optString("e2ee_mode", "off")
-        val e2eeCard = makeCard("跨端零账号端到端加密同步（E2EE · 手动双向同步）")
-        e2eeCard.addView(makeSubtitle("默认关闭；首次开启时三类默认勾选且均可独立开关。点击按钮手动触发 Argon2id + AES-256-GCM 本地加密双向同步，免账号零遥测。"))
+        val e2eeCard = makeCard("端到端加密同步")
+        e2eeCard.addView(makeSubtitle("本地加密、无需账号，按需手动双向同步。API 密钥与同步凭据仅存于本机。"))
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(6))
@@ -1551,11 +1650,11 @@ class MainActivity : AppCompatActivity() {
             val isBusyNow = XingYuCoreHolder.e2eeBusy.get()
             val mb = makeActionButton(mlabel, primary = curE2eeMode == mid) {
                 if (XingYuCoreHolder.e2eeBusy.get()) {
-                    toast("正在执行 E2EE 同步，请等待完成后再切换模式")
+                    toast("正在同步中，请稍候再切换方式")
                     return@makeActionButton
                 }
                 runCatching { XingYuNative.bumpE2eeAuthRev() }
-                saveSettingsPatch("已切换 E2EE 同步方式：$mlabel", onDone = { ok -> if (ok) renderActiveTab() }) { root ->
+                saveSettingsPatch("已切换同步方式：$mlabel", onDone = { ok -> if (ok) renderActiveTab() }) { root ->
                     (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_mode", mid)
                 }
             }.apply {
@@ -1570,7 +1669,7 @@ class MainActivity : AppCompatActivity() {
         activeE2eeModeButtons = modeButtons
         e2eeCard.addView(modeRow)
         if (curE2eeMode != "off") {
-            val passIn = makeFieldInput("端到端加密口令（各端填写相同口令，至少 4 位）", syncObj.optString("e2ee_passphrase", ""), password = true)
+            val passIn = makeFieldInput("加密口令（各设备填写相同口令，至少 4 位）", syncObj.optString("e2ee_passphrase", ""), password = true)
             e2eeCard.addView(passIn)
             var folderIn: EditText? = null
             var davUrlIn: EditText? = null
@@ -1589,15 +1688,15 @@ class MainActivity : AppCompatActivity() {
                     val defPath = syncObj.optString("e2ee_folder_path", "").ifBlank {
                         File(getExternalFilesDir(null) ?: filesDir, "XingYuSync").absolutePath
                     }
-                    folderIn = makeFieldInput("本地同步文件夹路径（可配合 Syncthing/网盘同步）", defPath)
+                    folderIn = makeFieldInput("本地同步文件夹路径", defPath)
                     e2eeCard.addView(folderIn)
                 }
                 "webdav" -> {
                     val initDavUrl = syncObj.optString("e2ee_webdav_url", "")
                     var lastDavOrigin = webdavUrlOrigin(initDavUrl)
-                    davUrlIn = makeFieldInput("WebDAV 地址（如 https://dav.jianguoyun.com/dav/XingYu）", initDavUrl)
-                    davUserIn = makeFieldInput("WebDAV 用户名", syncObj.optString("e2ee_webdav_username", ""))
-                    davPassIn = makeFieldInput("应用专用密码（含凭据时强制 HTTPS，仅存本机）", syncObj.optString("e2ee_webdav_password", ""), password = true)
+                    davUrlIn = makeFieldInput("WebDAV 地址（如 https://dav.example.com/dav/XingYu）", initDavUrl)
+                    davUserIn = makeFieldInput("用户名", syncObj.optString("e2ee_webdav_username", ""))
+                    davPassIn = makeFieldInput("密码（含凭据时需使用 HTTPS）", syncObj.optString("e2ee_webdav_password", ""), password = true)
                     davUrlIn.addTextChangedListener(object : TextWatcher {
                         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -1610,9 +1709,9 @@ class MainActivity : AppCompatActivity() {
                                 davPassIn.setText("")
                                 davUserIn.setText("")
                                 val warnMsg = if (nextOrigin.isEmpty()) {
-                                    "⚠️ WebDAV 地址已清空，已自动清除旧账号密码以防误绑定新站点"
+                                    "WebDAV 地址已清空，已清除旧凭据。"
                                 } else {
-                                    "⚠️ WebDAV 站点已变更，已自动清空旧凭据，请重新填写新站点账号密码"
+                                    "WebDAV 站点已变更，已清除旧凭据，请重新填写。"
                                 }
                                 XingYuCoreHolder.e2eeLiveStatusText = warnMsg
                                 activeE2eeStatusTv?.text = warnMsg
@@ -1623,7 +1722,7 @@ class MainActivity : AppCompatActivity() {
                     e2eeCard.addView(davUrlIn)
                     e2eeCard.addView(davUserIn)
                     e2eeCard.addView(davPassIn)
-                    e2eeCard.addView(makeSwitchRow("允许私网匿名 HTTP WebDAV（带账号密码时仍强制 HTTPS）", allowWebdavLanHttpVal) { v ->
+                    e2eeCard.addView(makeSwitchRow("允许局域网匿名 HTTP（填写凭据时仍要求 HTTPS）", allowWebdavLanHttpVal) { v ->
                         allowWebdavLanHttpVal = v
                         runCatching { XingYuNative.bumpE2eeAuthRev() }
                         saveSettingsPatch { root ->
@@ -1632,9 +1731,9 @@ class MainActivity : AppCompatActivity() {
                     })
                 }
                 "lan" -> {
-                    lanUrlIn = makeFieldInput("局域网对端地址（如 http://192.168.1.10:37890）", syncObj.optString("e2ee_lan_peer_url", ""))
+                    lanUrlIn = makeFieldInput("局域网节点地址（如 http://192.168.1.10:37890）", syncObj.optString("e2ee_lan_peer_url", ""))
                     e2eeCard.addView(lanUrlIn)
-                    e2eeCard.addView(makeSwitchRow("允许局域网 HTTP 密文传输", allowLanHttpVal) { v ->
+                    e2eeCard.addView(makeSwitchRow("允许局域网 HTTP 传输", allowLanHttpVal) { v ->
                         allowLanHttpVal = v
                         runCatching { XingYuNative.bumpE2eeAuthRev() }
                         saveSettingsPatch { root ->
@@ -1643,21 +1742,21 @@ class MainActivity : AppCompatActivity() {
                     })
                 }
             }
-            e2eeCard.addView(makeSwitchRow("同步输入方案、布局与外观设置（剔除 AI 密钥）", syncSettingsVal) { v ->
+            e2eeCard.addView(makeSwitchRow("同步输入方案与外观设置", syncSettingsVal) { v ->
                 syncSettingsVal = v
                 runCatching { XingYuNative.bumpE2eeAuthRev() }
                 saveSettingsPatch { root ->
                     (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_sync_settings", v)
                 }
             })
-            e2eeCard.addView(makeSwitchRow("同步置顶 / 删词偏好与自定义短语", syncPrefsVal) { v ->
+            e2eeCard.addView(makeSwitchRow("同步置顶、删词偏好与自定义短语", syncPrefsVal) { v ->
                 syncPrefsVal = v
                 runCatching { XingYuNative.bumpE2eeAuthRev() }
                 saveSettingsPatch { root ->
                     (root.optJSONObject("sync") ?: JSONObject().also { root.put("sync", it) }).put("e2ee_sync_prefs", v)
                 }
             })
-            e2eeCard.addView(makeSwitchRow("同步个人词频、二元记忆与自进化词库", syncUserdbVal) { v ->
+            e2eeCard.addView(makeSwitchRow("同步个人词频与学习记录", syncUserdbVal) { v ->
                 syncUserdbVal = v
                 runCatching { XingYuNative.bumpE2eeAuthRev() }
                 saveSettingsPatch { root ->
@@ -1671,7 +1770,7 @@ class MainActivity : AppCompatActivity() {
             fun setE2eeControlsLocked(locked: Boolean, statusMsg: String? = null) {
                 XingYuCoreHolder.updateE2eeProgress(locked, statusMsg)
             }
-            btnRow.addView(makeActionButton("保存并立即 E2EE 手动同步", primary = true) {
+            btnRow.addView(makeActionButton("保存并立即同步", primary = true) {
                 val h = nativeHandle
                 if (h == 0L) {
                     toast("引擎尚未就绪")
@@ -1683,10 +1782,10 @@ class MainActivity : AppCompatActivity() {
                     return@makeActionButton
                 }
                 if (!XingYuCoreHolder.e2eeBusy.compareAndSet(false, true)) {
-                    toast("正在执行 E2EE 同步，请稍候")
+                    toast("正在同步中，请稍候")
                     return@makeActionButton
                 }
-                setE2eeControlsLocked(true, "正在保存配置并执行端到端加密双向同步...")
+                setE2eeControlsLocked(true, "正在保存配置并执行同步…")
                 // R2-40 (UI04): Capture immutable form snapshot + expected mode & account on main thread,
                 // then execute save + mode/account verification + e2eeSyncNow inside ONE serialized coreIo task!
                 val expectedMode = curE2eeMode
@@ -1756,8 +1855,8 @@ class MainActivity : AppCompatActivity() {
                     val prepOk = prepObj?.optBoolean("ok", false) == true
                     val stageToken = prepObj?.optLong("token", 0L) ?: 0L
                     if (!prepOk || stageToken == 0L) {
-                        val prepErr = prepObj?.optString("error", "准备 E2EE 同步失败").orEmpty().ifBlank { "准备 E2EE 同步失败" }
-                        XingYuCoreHolder.updateE2eeProgress(false, "❌ $prepErr")
+                        val prepErr = prepObj?.optString("error", "准备同步失败").orEmpty().ifBlank { "准备同步失败" }
+                        XingYuCoreHolder.updateE2eeProgress(false, "同步失败：$prepErr")
                         return@execute
                     }
                     e2eeNetExecutor.execute {
@@ -1804,12 +1903,12 @@ class MainActivity : AppCompatActivity() {
             })
             if (curE2eeMode == "webdav") {
                 btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-                btnRow.addView(makeActionButton("检测连通性", primary = false) {
+                btnRow.addView(makeActionButton("测试连接", primary = false) {
                     val h = nativeHandle
                     val expectedAcct = settingsAccountKey
                     if (h == 0L || expectedAcct == null) return@makeActionButton
                     if (!XingYuCoreHolder.e2eeBusy.compareAndSet(false, true)) return@makeActionButton
-                    setE2eeControlsLocked(true, "正在保存并检测 WebDAV 连通性...")
+                    setE2eeControlsLocked(true, "正在测试 WebDAV 连接…")
                     val expectedMode = curE2eeMode
                     val snapDavUrl = davUrlIn?.text?.toString()?.trim()
                     val snapDavUser = davUserIn?.text?.toString()?.trim()
@@ -1873,8 +1972,8 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(e2eeCard)
 
         // 5. Cross-Device Personal Data Manual Export / Import (.json)
-        val backupCard = makeCard("跨设备手动同步（个人数据导出 / 导入 .json）")
-        backupCard.addView(makeSubtitle("一键导出本机全部输入设置、自定义短语、置顶/删词偏好与个人词频（自动剔除 AI 密钥），可直接导入 Windows / macOS / iOS / Android 任意设备，免账号零云端依赖。"))
+        val backupCard = makeCard("数据备份与恢复")
+        backupCard.addView(makeSubtitle("导出本机输入设置、自定义短语、候选偏好与个人词频（自动排除 API 密钥），可在其他设备导入恢复。"))
         val backupRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(4))
@@ -1903,8 +2002,8 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(backupCard)
 
         // 6. Custom Phrases CRUD Card
-        val phrasesCard = makeCard("自定义短语（免联网离线短语库）")
-        phrasesCard.addView(makeSubtitle("例如输入编码 email 快速输出邮箱地址，支持与 PC / macOS 备份互通："))
+        val phrasesCard = makeCard("自定义短语")
+        phrasesCard.addView(makeSubtitle("输入自定义编码快速输出常用文本，支持 \$year、\$month、\$day 等时间变量。"))
         val abbrIn = makeFieldInput("编码（如 mymail）", "")
         val textIn = makeFieldInput("输出短语文本", "")
         phrasesCard.addView(abbrIn)
@@ -1979,12 +2078,12 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(phrasesCard)
 
         // 7.5 Local Self-Evolution Management Card (100% offline, privacy-safe)
-        val evoCard = makeCard("本地自进化词库（100% 离线学习 · 隐私安全）")
-        val evoTv = makeSubtitle("正在读取自进化统计…")
+        val evoCard = makeCard("个人学习记录")
+        val evoTv = makeSubtitle("正在读取学习统计…")
         evoStatsTv = evoTv
         evoCard.addView(evoTv)
-        evoCard.addView(makeSubtitle("自动从多段组词、人名、撤回重打纠错与分应用词频中离线进化（严格过滤密码/数字/网址/英文凭据；默认仅存本机，仅在您主动开启并勾选 E2EE 同步类别后以本地加密密文同步至您指定的存储位置）。"))
-        val forgetInput = makeFieldInput("输入要遗忘的词条（如误打词）", "")
+        evoCard.addView(makeSubtitle("输入法自动在本地记忆常用词频与搭配，自动过滤密码、数字及敏感字段。"))
+        val forgetInput = makeFieldInput("输入要遗忘的词条", "")
         evoCard.addView(forgetInput)
         val evoBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2017,8 +2116,8 @@ class MainActivity : AppCompatActivity() {
             val h = nativeHandle
             if (h == 0L) return@makeActionButton
             AlertDialog.Builder(this)
-                .setTitle("确认清空本地学习与自进化记录？")
-                .setMessage("将清空本机动态词频、二元联想、自造词组与纠错降权记录（不影响自定义短语与扩展词库）。")
+                .setTitle("清空本地学习记录？")
+                .setMessage("将清空本机词频记忆、联想搭配与纠错记录，不影响自定义短语与扩展词库。")
                 .setPositiveButton("清空") { _, _ ->
                     val appCtx = applicationContext
                     XingYuCoreHolder.coreIo.execute {
@@ -2042,8 +2141,8 @@ class MainActivity : AppCompatActivity() {
         refreshEvolutionStatsAsync()
 
         // 7. Active Candidate Prefs Manager Card (pinned / reordered / deleted entries)
-        val prefsCard = makeCard("候选词置顶 / 调序 / 删词记录")
-        prefsCard.addView(makeSubtitle("长按候选词进行固定首位、前移/后移或删词隐藏后，可在此随时查看或恢复默认顺序："))
+        val prefsCard = makeCard("候选词偏好管理")
+        prefsCard.addView(makeSubtitle("长按候选词进行置顶、调序或隐藏后，可在此查看或恢复默认顺序。"))
         val prefsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         activePrefsContainer = prefsBox
         prefsCard.addView(prefsBox)
@@ -2306,14 +2405,115 @@ class MainActivity : AppCompatActivity() {
 
     private fun populateExtraDictsCard(container: LinearLayout) {
         container.removeAllViews()
-        val extraStatusTv = makeSubtitle("")
+        val extraStatusTv = makeSubtitle(lastExtraDictStatusText)
         extraDictStatusTv = extraStatusTv
         val dictArr = extraDictsCache
         if (dictArr == null) {
-            container.addView(makeSubtitle("正在读取专业词库状态..."))
+            container.addView(makeSubtitle("正在读取扩展词库…"))
             refreshExtraDictsAsync()
         } else {
             val appCtx = applicationContext
+            val batchBusyNow = XingYuCoreHolder.dictBatchBusy.get()
+            lastRenderedDictBatchBusy = batchBusyNow
+            val anyBusy = batchBusyNow || busyExtraDictIds.isNotEmpty()
+            var clearSelBtnRef: Button? = null
+            var batchDlBtnRef: Button? = null
+            var batchUpdBtnRef: Button? = null
+            var batchDelBtnRef: Button? = null
+            fun syncBatchButtonStates() {
+                val hasSel = selectedExtraDictIds.isNotEmpty()
+                val busyNow = XingYuCoreHolder.dictBatchBusy.get() || busyExtraDictIds.isNotEmpty()
+                val enabledState = !busyNow && hasSel
+                for (b in listOf(clearSelBtnRef, batchDlBtnRef, batchUpdBtnRef, batchDelBtnRef)) {
+                    b?.isEnabled = enabledState
+                    b?.alpha = if (enabledState) 1f else 0.55f
+                }
+            }
+
+            val toolbarRow1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6), 0, dp(4))
+            }
+            toolbarRow1.addView(makeActionButton("全选", primary = false) {
+                selectedExtraDictIds.clear()
+                for (i in 0 until dictArr.length()) {
+                    val id = dictArr.optJSONObject(i)?.optString("id").orEmpty()
+                    if (id.isNotEmpty()) selectedExtraDictIds.add(id)
+                }
+                extraDictsContainer?.let { populateExtraDictsCard(it) }
+            }.apply {
+                isEnabled = !anyBusy && dictArr.length() > 0
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 0.7f)
+            })
+            toolbarRow1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            val clearSelBtn = makeActionButton("取消全选", primary = false) {
+                selectedExtraDictIds.clear()
+                extraDictsContainer?.let { populateExtraDictsCard(it) }
+            }.apply {
+                isEnabled = !anyBusy && selectedExtraDictIds.isNotEmpty()
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 0.85f)
+            }
+            clearSelBtnRef = clearSelBtn
+            toolbarRow1.addView(clearSelBtn)
+            toolbarRow1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            toolbarRow1.addView(makeActionButton(if (batchBusyNow) "更新中…" else "更新已装词库", primary = true) {
+                runManualUpdateInstalledDicts(emptyList())
+            }.apply {
+                isEnabled = !anyBusy
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1.45f)
+            })
+            container.addView(toolbarRow1)
+
+            val toolbarRow2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(2), 0, dp(6))
+            }
+            val batchDlBtn = makeActionButton("批量下载", primary = false) {
+                runBatchDownloadExtraDicts()
+            }.apply {
+                isEnabled = !anyBusy && selectedExtraDictIds.isNotEmpty()
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+            }
+            batchDlBtnRef = batchDlBtn
+            toolbarRow2.addView(batchDlBtn)
+            toolbarRow2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            val batchUpdBtn = makeActionButton("批量更新", primary = false) {
+                val targets = ArrayList<String>()
+                for (i in 0 until dictArr.length()) {
+                    val d = dictArr.optJSONObject(i) ?: continue
+                    val id = d.optString("id")
+                    if (selectedExtraDictIds.contains(id) && d.optBoolean("installed", false) && !d.optBoolean("is_custom", false)) {
+                        targets.add(id)
+                    }
+                }
+                if (targets.isEmpty()) {
+                    toast("请先勾选已安装的官方扩展词库")
+                } else {
+                    runManualUpdateInstalledDicts(targets)
+                }
+            }.apply {
+                isEnabled = !anyBusy && selectedExtraDictIds.isNotEmpty()
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+            }
+            batchUpdBtnRef = batchUpdBtn
+            toolbarRow2.addView(batchUpdBtn)
+            toolbarRow2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            val batchDelBtn = makeActionButton("批量卸载", primary = false, danger = true) {
+                runBatchRemoveExtraDicts()
+            }.apply {
+                isEnabled = !anyBusy && selectedExtraDictIds.isNotEmpty()
+                alpha = if (isEnabled) 1f else 0.55f
+                layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+            }
+            batchDelBtnRef = batchDelBtn
+            toolbarRow2.addView(batchDelBtn)
+            container.addView(toolbarRow2)
+
             for (i in 0 until dictArr.length()) {
                 val d = dictArr.optJSONObject(i) ?: continue
                 val id = d.optString("id")
@@ -2333,6 +2533,16 @@ class MainActivity : AppCompatActivity() {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, dp(8), 0, dp(8))
                 }
+                val isBusy = busyExtraDictIds.contains(id) || XingYuCoreHolder.dictBatchBusy.get()
+                val cb = CheckBox(this).apply {
+                    isChecked = selectedExtraDictIds.contains(id)
+                    isEnabled = !isBusy
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) selectedExtraDictIds.add(id) else selectedExtraDictIds.remove(id)
+                        syncBatchButtonStates()
+                    }
+                }
+                row.addView(cb)
                 val meta = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -2359,11 +2569,11 @@ class MainActivity : AppCompatActivity() {
                 })
                 row.addView(meta)
                 row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-                val isBusy = busyExtraDictIds.contains(id)
                 if (!installed) {
-                    row.addView(makeActionButton(if (isBusy) "下载中" else "下载", primary = true) {
-                        if (!busyExtraDictIds.add(id)) return@makeActionButton
-                        extraDictStatusTv?.text = "正在下载「$name」($sizeLabel)..."
+                    row.addView(makeActionButton(if (busyExtraDictIds.contains(id)) "下载中" else "下载", primary = true) {
+                        if (XingYuCoreHolder.dictBatchBusy.get() || !busyExtraDictIds.add(id)) return@makeActionButton
+                        lastExtraDictStatusText = "正在下载「$name」($sizeLabel)…"
+                        extraDictStatusTv?.text = lastExtraDictStatusText
                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                         val h = nativeHandle
                         XingYuCoreHolder.coreIo.execute {
@@ -2385,12 +2595,14 @@ class MainActivity : AppCompatActivity() {
                                                 item?.optString("id") == id && item.optBoolean("enabled", false)
                                             }
                                         } ?: false
-                                        toast(if (isNowEnabled) "已安装并启用「$name」" else "已安装「$name」（总开关未开启）")
+                                        lastExtraDictStatusText = if (isNowEnabled) "已安装并启用「$name」" else "已安装「$name」（总开关未开启）"
+                                        toast(lastExtraDictStatusText)
                                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                                     }
                                 } else {
+                                    lastExtraDictStatusText = "下载失败：${res?.optString("error")}"
                                     extraDictsContainer?.let { populateExtraDictsCard(it) }
-                                    extraDictStatusTv?.text = "❌ 下载失败：${res?.optString("error")}"
+                                    extraDictStatusTv?.text = lastExtraDictStatusText
                                 }
                             }
                         }
@@ -2402,7 +2614,7 @@ class MainActivity : AppCompatActivity() {
                     })
                 } else {
                     row.addView(makeActionButton(if (enabled) "停用" else "启用", primary = !enabled) {
-                        if (busyExtraDictIds.contains(id)) return@makeActionButton
+                        if (isBusy) return@makeActionButton
                         val wasMasterOff = !(settingsJson.optJSONObject("dict")?.optBoolean("use_extended_dicts", true) ?: true)
                         saveSettingsPatch(if (enabled) "已停用「$name」" else "已启用「$name」", onDone = { ok ->
                             if (ok) {
@@ -2435,11 +2647,11 @@ class MainActivity : AppCompatActivity() {
                     })
                     row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
                     row.addView(makeActionButton(
-                        if (isBusy) "处理中" else if (isCustom) "删除" else "卸载",
+                        if (busyExtraDictIds.contains(id)) "处理中" else if (isCustom) "删除" else "卸载",
                         primary = false,
                         danger = true
                     ) {
-                        if (!busyExtraDictIds.add(id)) return@makeActionButton
+                        if (XingYuCoreHolder.dictBatchBusy.get() || !busyExtraDictIds.add(id)) return@makeActionButton
                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                         val h = nativeHandle
                         XingYuCoreHolder.coreIo.execute {
@@ -2453,14 +2665,17 @@ class MainActivity : AppCompatActivity() {
                                 busyExtraDictIds.remove(id)
                                 if (isFinishing || isDestroyed) return@runOnUiThread
                                 if (ok) {
+                                    selectedExtraDictIds.remove(id)
                                     reloadDataAsync {
                                         if (refreshed != null) extraDictsCache = refreshed
-                                        toast(if (isCustom) "已删除「$name」" else "已卸载「$name」")
+                                        lastExtraDictStatusText = if (isCustom) "已删除「$name」" else "已卸载「$name」"
+                                        toast(lastExtraDictStatusText)
                                         extraDictsContainer?.let { populateExtraDictsCard(it) }
                                     }
                                 } else {
+                                    lastExtraDictStatusText = "卸载失败：${res?.optString("error")}"
                                     extraDictsContainer?.let { populateExtraDictsCard(it) }
-                                    extraDictStatusTv?.text = "❌ 卸载失败：${res?.optString("error")}"
+                                    extraDictStatusTv?.text = lastExtraDictStatusText
                                 }
                             }
                         }
@@ -2477,6 +2692,251 @@ class MainActivity : AppCompatActivity() {
         container.addView(extraStatusTv)
     }
 
+    private fun runManualUpdateInstalledDicts(onlyIds: List<String>) {
+        val h = nativeHandle
+        if (h == 0L || busyExtraDictIds.isNotEmpty()) return
+        if (!XingYuCoreHolder.dictBatchBusy.compareAndSet(false, true)) return
+        lastExtraDictStatusText = if (onlyIds.isEmpty()) {
+            "正在检查并更新已安装官方词库…"
+        } else {
+            "正在检查并更新所选 ${onlyIds.size} 套官方词库…"
+        }
+        extraDictsContainer?.let { populateExtraDictsCard(it) }
+        val csv = onlyIds.joinToString(",")
+        val appCtx = applicationContext
+        try {
+            XingYuCoreHolder.scheduledUpdateExecutor.execute {
+                var refreshed: JSONArray? = null
+                try {
+                    val res = runCatching { JSONObject(XingYuNative.updateInstalledExtraDictsJson(h, csv)) }.getOrNull()
+                    // AND06: Parse ok, checked, updated, up_to_date, failed, summary accurately (never claim green success on failure!)
+                    val ok = res?.optBoolean("ok", false) == true
+                    val report = res?.optJSONObject("report")
+                    val checked = report?.optInt("checked", 0) ?: 0
+                    val updated = report?.optInt("updated", 0) ?: 0
+                    val upToDate = report?.optInt("up_to_date", 0) ?: 0
+                    val failed = report?.optInt("failed", 0) ?: 0
+                    val rawSummary = report?.optString("summary")?.takeIf { it.isNotBlank() }
+                        ?: res?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: ""
+                    val summary = when {
+                        rawSummary.isNotEmpty() -> rawSummary
+                        checked == 0 -> "当前未安装可更新的官方扩展词库"
+                        failed > 0 && updated == 0 && upToDate == 0 -> "检查 $checked 套词库均失败，请检查网络连接"
+                        failed > 0 -> "已更新 $updated 套，最新 $upToDate 套，失败 $failed 套"
+                        updated > 0 -> "已更新 $updated 套词库，$upToDate 套已是最新"
+                        else -> "全部 $upToDate 套已安装词库均为最新"
+                    }
+                    val allFailed = !ok || (checked > 0 && failed == checked && updated == 0)
+                    val statusLine = when {
+                        allFailed -> "更新失败：$summary"
+                        failed > 0 -> "部分更新失败：$summary"
+                        else -> summary
+                    }
+                    if (updated > 0) {
+                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                    }
+                    refreshed = runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
+                    val capturedRefreshed = refreshed
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (capturedRefreshed != null) extraDictsCache = capturedRefreshed
+                        lastExtraDictStatusText = statusLine
+                        toast(statusLine)
+                        extraDictsContainer?.let { populateExtraDictsCard(it) }
+                    }
+                } finally {
+                    XingYuCoreHolder.dictBatchBusy.set(false)
+                    XingYuCoreHolder.notifyDictBatchStateChanged(refreshed)
+                }
+            }
+        } catch (_: Throwable) {
+            XingYuCoreHolder.dictBatchBusy.set(false)
+            XingYuCoreHolder.notifyDictBatchStateChanged(null)
+            lastExtraDictStatusText = "更新失败：任务调度异常"
+            extraDictsContainer?.let { populateExtraDictsCard(it) }
+        }
+    }
+
+    private fun runBatchDownloadExtraDicts() {
+        val h = nativeHandle
+        val dictArr = extraDictsCache ?: return
+        if (h == 0L || busyExtraDictIds.isNotEmpty()) return
+        val targets = ArrayList<Pair<String, String>>()
+        for (i in 0 until dictArr.length()) {
+            val d = dictArr.optJSONObject(i) ?: continue
+            val id = d.optString("id")
+            if (selectedExtraDictIds.contains(id) && !d.optBoolean("installed", false) && !d.optBoolean("is_custom", false)) {
+                targets.add(id to d.optString("name", id))
+            }
+        }
+        if (targets.isEmpty()) {
+            toast("请先勾选尚未安装的官方扩展词库")
+            return
+        }
+        if (!XingYuCoreHolder.dictBatchBusy.compareAndSet(false, true)) return
+        lastExtraDictStatusText = "正在批量下载 ${targets.size} 套词库…"
+        extraDictsContainer?.let { populateExtraDictsCard(it) }
+        val appCtx = applicationContext
+        try {
+            XingYuCoreHolder.coreIo.execute {
+                var refreshed: JSONArray? = null
+                try {
+                    var okCnt = 0
+                    var failCnt = 0
+                    targets.forEachIndexed { idx, (id, name) ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                lastExtraDictStatusText = "正在下载「$name」(${idx + 1}/${targets.size})…"
+                                extraDictStatusTv?.text = lastExtraDictStatusText
+                            }
+                        }
+                        val res = runCatching { JSONObject(XingYuNative.installExtraDict(h, id)) }.getOrNull()
+                        if (res?.optBoolean("ok", false) == true) okCnt += 1 else failCnt += 1
+                    }
+                    if (okCnt > 0) {
+                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                    }
+                    refreshed = runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
+                    val capturedRefreshed = refreshed
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        reloadDataAsync {
+                            if (capturedRefreshed != null) extraDictsCache = capturedRefreshed
+                            lastExtraDictStatusText = if (failCnt == 0) {
+                                "已批量安装 $okCnt 套词库"
+                            } else {
+                                "批量下载完成：成功 $okCnt 套，失败 $failCnt 套"
+                            }
+                            toast(lastExtraDictStatusText)
+                            extraDictsContainer?.let { populateExtraDictsCard(it) }
+                        }
+                    }
+                } finally {
+                    XingYuCoreHolder.dictBatchBusy.set(false)
+                    XingYuCoreHolder.notifyDictBatchStateChanged(refreshed)
+                }
+            }
+        } catch (_: Throwable) {
+            XingYuCoreHolder.dictBatchBusy.set(false)
+            XingYuCoreHolder.notifyDictBatchStateChanged(null)
+            extraDictsContainer?.let { populateExtraDictsCard(it) }
+        }
+    }
+
+    private fun runBatchRemoveExtraDicts() {
+        val h = nativeHandle
+        val dictArr = extraDictsCache ?: return
+        if (h == 0L || XingYuCoreHolder.dictBatchBusy.get() || busyExtraDictIds.isNotEmpty()) return
+        val officialTargets = ArrayList<Pair<String, String>>()
+        val customTargets = ArrayList<Pair<String, String>>()
+        for (i in 0 until dictArr.length()) {
+            val d = dictArr.optJSONObject(i) ?: continue
+            val id = d.optString("id")
+            if (selectedExtraDictIds.contains(id) && d.optBoolean("installed", false)) {
+                val pair = id to d.optString("name", id)
+                val isCustom = d.optBoolean("is_custom", false) || d.optString("source") == "custom"
+                if (isCustom) customTargets.add(pair) else officialTargets.add(pair)
+            }
+        }
+        if (officialTargets.isEmpty() && customTargets.isEmpty()) {
+            toast("请先勾选已安装的词库")
+            return
+        }
+        // AND05: Never silently delete custom user-imported dicts on bulk uninstall / "全选"!
+        if (customTargets.isNotEmpty()) {
+            val preview = customTargets.take(8).joinToString("\n") { "• ${it.second}" }
+            val listText = if (customTargets.size > 8) "$preview\n…等共 ${customTargets.size} 套" else preview
+            if (officialTargets.isNotEmpty()) {
+                AlertDialog.Builder(this)
+                    .setTitle("批量卸载确认")
+                    .setMessage(
+                        "所选词库包含 ${customTargets.size} 套本地导入的自定义词库：\n$listText\n\n" +
+                            "自定义词库删除后无法重新下载。建议保留自定义词库仅卸载官方词库。"
+                    )
+                    .setPositiveButton("仅卸载官方词库（${officialTargets.size} 套）") { _, _ ->
+                        executeBatchRemoveExtraDicts(officialTargets)
+                    }
+                    .setNeutralButton("全部删除（含自定义）") { _, _ ->
+                        executeBatchRemoveExtraDicts(officialTargets + customTargets)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("永久删除自定义词库？")
+                    .setMessage("将永久删除以下 ${customTargets.size} 套本地导入的自定义词库，删除后无法恢复：\n$listText")
+                    .setPositiveButton("永久删除") { _, _ ->
+                        executeBatchRemoveExtraDicts(customTargets)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            return
+        }
+        executeBatchRemoveExtraDicts(officialTargets)
+    }
+
+    private fun executeBatchRemoveExtraDicts(targets: List<Pair<String, String>>) {
+        val h = nativeHandle
+        if (h == 0L || targets.isEmpty() || busyExtraDictIds.isNotEmpty()) return
+        if (!XingYuCoreHolder.dictBatchBusy.compareAndSet(false, true)) return
+        lastExtraDictStatusText = "正在批量卸载 ${targets.size} 套词库…"
+        extraDictsContainer?.let { populateExtraDictsCard(it) }
+        val appCtx = applicationContext
+        try {
+            XingYuCoreHolder.coreIo.execute {
+                var refreshed: JSONArray? = null
+                try {
+                    var okCnt = 0
+                    var failCnt = 0
+                    val removedIds = HashSet<String>()
+                    targets.forEachIndexed { idx, (id, name) ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                lastExtraDictStatusText = "正在卸载「$name」(${idx + 1}/${targets.size})…"
+                                extraDictStatusTv?.text = lastExtraDictStatusText
+                            }
+                        }
+                        val res = runCatching { JSONObject(XingYuNative.removeExtraDict(h, id)) }.getOrNull()
+                        if (res?.optBoolean("ok", false) == true) {
+                            okCnt += 1
+                            removedIds.add(id)
+                        } else {
+                            failCnt += 1
+                        }
+                    }
+                    if (okCnt > 0) {
+                        XingYuCoreHolder.notifySettingsUpdated(appCtx, inProcess = true)
+                    }
+                    refreshed = runCatching { JSONArray(XingYuNative.listExtraDictsJson(h)) }.getOrNull()
+                    val capturedRefreshed = refreshed
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        selectedExtraDictIds.removeAll(removedIds)
+                        reloadDataAsync {
+                            if (capturedRefreshed != null) extraDictsCache = capturedRefreshed
+                            lastExtraDictStatusText = if (failCnt == 0) {
+                                "已卸载 $okCnt 套词库"
+                            } else {
+                                "批量卸载完成：成功 $okCnt 套，失败 $failCnt 套"
+                            }
+                            toast(lastExtraDictStatusText)
+                            extraDictsContainer?.let { populateExtraDictsCard(it) }
+                        }
+                    }
+                } finally {
+                    XingYuCoreHolder.dictBatchBusy.set(false)
+                    XingYuCoreHolder.notifyDictBatchStateChanged(refreshed)
+                }
+            }
+        } catch (_: Throwable) {
+            XingYuCoreHolder.dictBatchBusy.set(false)
+            XingYuCoreHolder.notifyDictBatchStateChanged(null)
+            extraDictsContainer?.let { populateExtraDictsCard(it) }
+        }
+    }
+
     private fun renderSkinsTab() {
         val apObj = settingsJson.optJSONObject("appearance") ?: JSONObject().also { settingsJson.put("appearance", it) }
         val currentTheme = apObj.optString("theme", "porcelain_slate_light")
@@ -2485,17 +2945,17 @@ class MainActivity : AppCompatActivity() {
         val nightNow = isNightMode()
         val effectiveTheme = if (followSystem && nightNow) darkTheme else currentTheme
 
-        val card = makeCard("13 套内置主题皮肤（与 Windows / macOS / iOS 同步）")
-        card.addView(makeSubtitle("默认采用 Android 系统字体，点击任意皮肤立即实时生效。"))
-        card.addView(makeSwitchRow("跟随系统深色模式自动切换暗色皮肤", followSystem) { v ->
-            saveSettingsPatch(if (v) "已开启跟随系统深色模式" else "已固定使用所选皮肤") { root ->
+        val card = makeCard("主题皮肤")
+        card.addView(makeSubtitle("点击任意皮肤即可实时生效。"))
+        card.addView(makeSwitchRow("跟随系统深浅色外观", followSystem) { v ->
+            saveSettingsPatch(if (v) "已开启跟随系统外观" else "已切换为固定皮肤") { root ->
                 val ap = root.optJSONObject("appearance") ?: JSONObject().also { root.put("appearance", it) }
                 ap.put("follow_system_theme", v)
             }
             renderActiveTab()
         })
         if (followSystem && nightNow) {
-            card.addView(makeSubtitle("当前系统处于深色模式：点选浅色皮肤将自动关闭深色覆盖以立即生效；点选暗色皮肤将更新深色模式默认主题。"))
+            card.addView(makeSubtitle("当前处于深色外观：选择浅色皮肤将切换为固定主题；选择深色皮肤将更新深色模式主题。"))
         }
 
         builtinSkins.forEach { preset ->
@@ -2571,8 +3031,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderAiTab() {
         val aiObj = settingsJson.optJSONObject("ai") ?: JSONObject().also { settingsJson.put("ai", it) }
-        val card = makeCard("中·英·日 AI 混输（按需显式触发）")
-        card.addView(makeSubtitle("平时打字绝不自动联网；仅在主动点击底行「AI」功能键时，才将当前拼音串发送到您配置的星语网关（/v1/convert）、OpenAI 兼容接口（/v1/chat/completions）或 Ollama 本地接口（自动过滤密钥与敏感信息）。"))
+        val card = makeCard("AI 混输接口")
+        card.addView(makeSubtitle("按需触发。仅在主动点击键盘 AI 按钮时发送当前编码，兼容 OpenAI、Ollama 及星语网关接口。"))
 
         // AND13b-1: Gate BOTH the ai.enabled consent toggle AND the endpoint/token form behind a valid
         // non-null settingsAccountKey AND idle migration state so toggling during migration or unknown state
@@ -2581,10 +3041,10 @@ class MainActivity : AppCompatActivity() {
         val migrationBusy = synchronized(legacyMigrationLock) { legacyMigrationInFlight }
         if (formAccountKey == null || migrationBusy) {
             card.addView(makeSubtitle(
-                if (migrationBusy) "⏳ 旧账号会话正在迁移中，完成后将自动刷新配置。"
-                else "⏳ 正在校验当前配置归属，请稍候或点击下方刷新后再配置 AI 开关、节点与密钥。"
+                if (migrationBusy) "旧账号数据正在迁移中，完成后将自动刷新。"
+                else "正在加载配置状态，请稍候或点击刷新。"
             ))
-            card.addView(makeActionButton("刷新配置状态", primary = false) {
+            card.addView(makeActionButton("刷新", primary = false) {
                 reloadDataAsync { applied -> if (applied) renderActiveTab() }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
@@ -2595,7 +3055,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        card.addView(makeSwitchRow("启用 AI 混输按钮", aiObj.optBoolean("enabled", false)) { v ->
+        card.addView(makeSwitchRow("启用键盘 AI 混输按钮", aiObj.optBoolean("enabled", false)) { v ->
             val revokeGen = if (!v) {
                 XingYuCoreHolder.markAiRevoked()
             } else {
@@ -2611,10 +3071,10 @@ class MainActivity : AppCompatActivity() {
         // AND13C + AND13C-1: Bind unsaved draft token strictly to a valid http(s) origin when normalized token changes!
         var draftTokenBoundOrigin = extractBindableOrigin(aiObj.optString("endpoint_url"))
         var lastNormalizedDraftToken = savedToken.trim()
-        val urlInput = makeFieldInput("AI 推理接口地址（星语 /v1/convert · OpenAI · Ollama）", aiObj.optString("endpoint_url"))
-        val modelInput = makeFieldInput("模型名称（OpenAI / Ollama 必填，星语网关可留空）", aiObj.optString("model_name"))
-        val tokenInput = makeFieldInput("API Token（可选，仅本地保存绝不同步）", savedToken, password = true)
-        val timeoutInput = makeFieldInput("请求超时上限（毫秒，默认 2500，范围 500–15000）", aiObj.optInt("timeout_ms", 2500).toString()).apply {
+        val urlInput = makeFieldInput("接口地址（兼容 OpenAI / Ollama / 星语网关）", aiObj.optString("endpoint_url"))
+        val modelInput = makeFieldInput("模型名称（如 qwen2.5:7b）", aiObj.optString("model_name"))
+        val tokenInput = makeFieldInput("API 密钥（可选，仅存于本机）", savedToken, password = true)
+        val timeoutInput = makeFieldInput("超时上限（毫秒，默认 2500，范围 500–15000）", aiObj.optInt("timeout_ms", 2500).toString()).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
         tokenInput.addTextChangedListener(object : TextWatcher {
@@ -2632,7 +3092,7 @@ class MainActivity : AppCompatActivity() {
         })
         val statusTv = makeSubtitle("")
 
-        card.addView(makeSwitchRow("触发 AI 时附带本机最近 32 字前文（默认关，本地脱敏）", aiObj.optBoolean("send_context", false)) { v ->
+        card.addView(makeSwitchRow("附带最近上文以提升语义准确度", aiObj.optBoolean("send_context", false)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("ai") ?: JSONObject().also { root.put("ai", it) }).put("send_context", v)
             }
@@ -2712,10 +3172,10 @@ class MainActivity : AppCompatActivity() {
             setAiButtonsEnabled(false)
             val scheme = runCatching { URI(newUrl).scheme?.lowercase() }.getOrNull() ?: ""
             statusTv.text = when {
-                localMustClear -> "正在清空跨来源旧 Token…"
-                runTest && scheme == "http" -> "正在保存并检测局域网明文 HTTP 接口连通性..."
-                runTest -> "正在保存并检测接口连通性..."
-                else -> "正在保存 AI 配置..."
+                localMustClear -> "正在清除旧 API 密钥…"
+                runTest && scheme == "http" -> "正在保存并测试局域网接口连接…"
+                runTest -> "正在保存并测试接口连接…"
+                else -> "正在保存配置…"
             }
             val appCtx = applicationContext
             XingYuCoreHolder.coreIo.execute {
@@ -2780,7 +3240,7 @@ class MainActivity : AppCompatActivity() {
                         lastNormalizedDraftToken = ""
                         tokenInput.setText("")
                         setAiButtonsEnabled(true)
-                        statusTv.text = "⚠️ 检测到 AI 节点来源已变更或存在无来源旧凭证，为防凭证泄露已清空旧 Token；如需鉴权请填写新节点 Token 后再操作"
+                        statusTv.text = "接口地址已变更，已清除旧 API 密钥。如需鉴权请重新填写。"
                     }
                     return@execute
                 }
@@ -2794,8 +3254,8 @@ class MainActivity : AppCompatActivity() {
                         draftTokenBoundOrigin = newOrigin
                         lastNormalizedDraftToken = effectiveToken
                         setAiButtonsEnabled(true)
-                        statusTv.text = "✅ 配置已保存"
-                        toast("AI 混输配置已保存")
+                        statusTv.text = "配置已保存"
+                        toast("AI 配置已保存")
                     }
                     return@execute
                 }
@@ -2816,7 +3276,7 @@ class MainActivity : AppCompatActivity() {
                         draftTokenBoundOrigin = newOrigin
                         lastNormalizedDraftToken = effectiveToken
                         setAiButtonsEnabled(true)
-                        statusTv.text = "⚠️ AI 配置已变更或开关已关闭，已取消本次检测"
+                        statusTv.text = "AI 配置已变更或开关已关闭，已取消测试"
                     }
                     return@execute
                 }
@@ -2832,7 +3292,7 @@ class MainActivity : AppCompatActivity() {
                     val ok = res?.optBoolean("reachable", false) == true
                     val ms = res?.optLong("latency_ms", 0) ?: 0
                     val detail = res?.optString("detail", "") ?: ""
-                    statusTv.text = if (ok) "✅ 接口在线 · 延迟 ${ms}ms" else "❌ 未连通：$detail"
+                    statusTv.text = if (ok) "连接正常 · ${ms}ms" else "连接失败：$detail"
                 }
             }
         }
@@ -2842,7 +3302,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(4))
         }
         val saveBtn = makeActionButton("保存配置", primary = true) { runSerializedAiSaveAndOptionalTest(runTest = false) }
-        val testBtn = makeActionButton("检测连通性", primary = false) { runSerializedAiSaveAndOptionalTest(runTest = true) }
+        val testBtn = makeActionButton("测试连接", primary = false) { runSerializedAiSaveAndOptionalTest(runTest = true) }
         saveBtnRef = saveBtn
         testBtnRef = testBtn
         btnRow.addView(saveBtn)
@@ -2855,7 +3315,62 @@ class MainActivity : AppCompatActivity() {
         renderVoiceSettingsCard()
     }
 
-    private fun renderVoiceSettingsCard() {
+    private fun refreshLegacyMobileAiCacheAsync() {
+        val appCtx = applicationContext
+        XingYuCoreHolder.voiceModelExecutor.execute {
+            val voiceRoot = File(XingYuCoreHolder.dataDir(appCtx), "voice_asr")
+            val modelsDir = File(voiceRoot, "models")
+            val downloadsDir = File(voiceRoot, "downloads")
+            var cnt = 0
+            var bytes = 0L
+            // AND06: Match Rust `cleanup_legacy_mobile_ai_models` allowlist across BOTH `voice_asr/models/<ai_*>`
+            // AND residual Track B archives / GGUFs / `.part` files in `voice_asr/downloads/`.
+            for (modelId in legacyMobileAiModelIds) {
+                val child = File(modelsDir, modelId)
+                if (child.exists()) {
+                    cnt += 1
+                    child.walkTopDown().forEach { f ->
+                        if (f.isFile) bytes += f.length()
+                    }
+                }
+            }
+            val downloadCandidates = LinkedHashSet<String>()
+            for (baseName in legacyMobileAiDownloadBaseNames) {
+                downloadCandidates.add(baseName)
+                val dot = baseName.lastIndexOf('.')
+                val extPart = if (dot > 0) baseName.substring(0, dot) + ".part" else "$baseName.part"
+                downloadCandidates.add(extPart)
+                downloadCandidates.add("$baseName.part")
+            }
+            for (name in downloadCandidates) {
+                val cand = File(downloadsDir, name)
+                if (cand.exists()) {
+                    cnt += 1
+                    if (cand.isFile) {
+                        bytes += cand.length()
+                    } else if (cand.isDirectory) {
+                        cand.walkTopDown().forEach { f ->
+                            if (f.isFile) bytes += f.length()
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val changed = (!legacyMobileAiScanned || legacyMobileAiDirCount != cnt || legacyMobileAiBytes != bytes)
+                legacyMobileAiScanned = true
+                legacyMobileAiDirCount = cnt
+                legacyMobileAiBytes = bytes
+                if (changed && activeTab == 2) {
+                    // AND04: Update ONLY the dedicated legacy-cache sub-container so unsaved AI/Voice inputs are never wiped!
+                    legacyMobileAiCacheContainer?.let { populateLegacyMobileAiCacheSection(it) }
+                }
+            }
+        }
+    }
+
+    private fun populateVoiceControlsSection(container: LinearLayout) {
+        container.removeAllViews()
         val h = nativeHandle
         val voiceObj = settingsJson.optJSONObject("voice") ?: JSONObject().also { settingsJson.put("voice", it) }
         val statusObj = if (h != 0L) {
@@ -2865,24 +3380,174 @@ class MainActivity : AppCompatActivity() {
         val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-        val vCard = makeCard("双轨离线语音听写（基础单语 × AI 多语方言）")
-        vCard.addView(makeSubtitle("键盘工具栏一键点击 🎙 即可离线听写，安装包零内置不膨胀。支持基础单语极小模型、AI 多语方言端侧模型，以及局域网直连自家 PC/Mac 旗舰 1.7B 引擎。"))
-
         val permRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, dp(6))
         }
         permRow.addView(makeActionButton(
-            if (hasMicPerm) "✅ 麦克风已授权" else "授权麦克风权限",
+            if (hasMicPerm) "麦克风已授权" else "授权麦克风权限",
             primary = !hasMicPerm,
         ) {
             if (!hasMicPerm) {
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             } else {
-                toast("麦克风权限已就绪，打开任意输入框点击键盘 🎙 即可开始听写")
+                toast("麦克风权限已就绪，可在键盘中点击麦克风开始听写")
             }
         })
-        vCard.addView(permRow)
+        container.addView(permRow)
+
+        // Track A: Built-in Monolingual Base Dictation (no selection, no uninstall)
+        container.addView(makeSwitchRow("启用基础离线听写（中 / 英 / 日）", voiceObj.optBoolean("base_enabled", true)) { v ->
+            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+            saveSettingsPatch { root ->
+                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("base_enabled", v)
+            }
+        })
+
+        // Mobile Voice Policy: ONLY built-in Track A monolingual models (`base_zh` / `base_en` / `base_ja`)
+        // are rendered locally on Android; local Track B models (`ai_sensevoice` / `ai_qwen3_*`) are desktop-only!
+        val allowedBuiltinIds = setOf("base_zh", "base_en", "base_ja")
+        fun addBuiltinTrackARow(m: JSONObject) {
+            val mid = m.optString("id")
+            if (mid !in allowedBuiltinIds) return
+            val name = m.optString("name", mid)
+            val installed = m.optBoolean("installed", false)
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(4))
+            }
+            val infoTv = TextView(this).apply {
+                text = "$name · " + if (installed) "已内置" else "资源待修复"
+                setTextColor(colorTextPrimary())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(infoTv)
+
+            if (!installed) {
+                val repairBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "准备中…" else "修复资源", primary = false) {
+                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
+                    val preEditGen = XingYuCoreHolder.voiceSettingsEditGen.get()
+                    if (XingYuCoreHolder.startVoiceModelDeploy(h, mid, name, false, preEditGen)) {
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }.apply { layoutParams = LinearLayout.LayoutParams(dp(84), dp(34)) }
+                row.addView(repairBtn)
+            }
+            container.addView(row)
+        }
+
+        for (i in 0 until modelsArr.length()) {
+            val m = modelsArr.optJSONObject(i) ?: continue
+            if (m.optString("track") == "base") addBuiltinTrackARow(m)
+        }
+
+        // Track B: Remote / LAN Relay ONLY on Android (never render desktop local AI voice models!)
+        container.addView(makeSwitchRow("启用 AI 语音听写（局域网中继 / 远程接口）", voiceObj.optBoolean("ai_mixed_enabled", false)) { v ->
+            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+            // R304: Immediately block remote voice uploads when disabling Track B until disk commit + IME reload confirm!
+            val vRevokeGen = if (!v) XingYuCoreHolder.markVoiceRemoteRevoked() else XingYuCoreHolder.currentVoiceRemoteRevokeGen()
+            saveSettingsPatch(voiceRemoteRevokeGenAtEnqueue = vRevokeGen) { root ->
+                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("ai_mixed_enabled", v)
+            }
+        })
+
+        val curVar = voiceObj.optString("mandarin_variant", "auto")
+        val varRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        listOf("auto" to "自动简繁", "zh_cn" to "大陆简体", "zh_tw" to "台湾正体").forEachIndexed { idx, (code, label) ->
+            if (idx > 0) varRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+            varRow.addView(makeActionButton(label, primary = curVar == code) {
+                XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
+                // R306: Never mutate process-level variant override before disk save succeeds!
+                saveSettingsPatch(onDone = { ok ->
+                    if (ok && activeTab == 2) {
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
+                }) { root ->
+                    (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("mandarin_variant", code)
+                }
+            })
+        }
+        container.addView(varRow)
+    }
+
+    private fun populateLegacyMobileAiCacheSection(container: LinearLayout) {
+        container.removeAllViews()
+        val h = nativeHandle
+        if (legacyMobileAiDirCount <= 0 && legacyMobileAiStatusText.isEmpty()) return
+        if (legacyMobileAiStatusText.isNotEmpty()) {
+            container.addView(makeSubtitle(legacyMobileAiStatusText))
+        }
+        if (legacyMobileAiDirCount <= 0) return
+        val sizeLabel = if (legacyMobileAiBytes > 0L) "（约 ${formatUpdateMb(legacyMobileAiBytes)}）" else ""
+        container.addView(makeSubtitle("检测到旧版本残留的本地语音模型缓存$sizeLabel，可一键清理以释放存储空间。"))
+        container.addView(makeActionButton(
+            if (legacyMobileAiCleaning) "正在清理…" else "清理旧版模型缓存$sizeLabel",
+            primary = false,
+            danger = true,
+        ) {
+            if (legacyMobileAiCleaning || h == 0L) return@makeActionButton
+            legacyMobileAiCleaning = true
+            legacyMobileAiCacheContainer?.let { populateLegacyMobileAiCacheSection(it) }
+            XingYuCoreHolder.voiceModelExecutor.execute {
+                val res = runCatching { JSONObject(XingYuNative.cleanupLegacyMobileAiModelsJson(h)) }.getOrNull()
+                val ok = res?.optBoolean("ok", false) == true
+                val freed = res?.optLong("freed_bytes", 0L) ?: 0L
+                val errsArr = res?.optJSONArray("errors")
+                val errList = ArrayList<String>()
+                if (errsArr != null) {
+                    for (i in 0 until errsArr.length()) {
+                        val s = errsArr.optString(i).trim()
+                        if (s.isNotEmpty()) errList.add(s)
+                    }
+                }
+                runOnUiThread {
+                    legacyMobileAiCleaning = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (ok && errList.isEmpty()) {
+                        legacyMobileAiDirCount = 0
+                        legacyMobileAiBytes = 0L
+                        legacyMobileAiStatusText = ""
+                        toast("已清理旧版模型缓存，释放 ${formatUpdateMb(freed)}")
+                    } else {
+                        val errDetail = if (errList.isNotEmpty()) {
+                            val more = if (errList.size > 1) " 等 ${errList.size} 项" else ""
+                            "（${errList.first()}$more）"
+                        } else {
+                            ""
+                        }
+                        val msg = if (freed > 0L) {
+                            "已释放 ${formatUpdateMb(freed)}，但部分旧版模型缓存清理失败$errDetail，请重试"
+                        } else {
+                            "清理旧版模型缓存失败$errDetail，请重试"
+                        }
+                        legacyMobileAiStatusText = msg
+                        toast(msg)
+                    }
+                    legacyMobileAiCacheContainer?.let { populateLegacyMobileAiCacheSection(it) }
+                    refreshLegacyMobileAiCacheAsync()
+                }
+            }
+        }.apply {
+            isEnabled = !legacyMobileAiCleaning
+            alpha = if (legacyMobileAiCleaning) 0.55f else 1f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(38),
+            ).apply { topMargin = dp(6) }
+        })
+    }
+
+    private fun renderVoiceSettingsCard() {
+        val voiceObj = settingsJson.optJSONObject("voice") ?: JSONObject().also { settingsJson.put("voice", it) }
+
+        val vCard = makeCard("语音听写")
+        vCard.addView(makeSubtitle("已内置中、英、日离线语音。如需多语混输或方言识别，请配置局域网中继或远程语音接口。"))
 
         val vStatusTv = makeSubtitle(XingYuCoreHolder.voiceOpMessage)
         vStatusTv.visibility = if (XingYuCoreHolder.voiceOpMessage.isNotEmpty() || XingYuCoreHolder.voiceModelBusy) View.VISIBLE else View.GONE
@@ -2902,7 +3567,8 @@ class MainActivity : AppCompatActivity() {
         activeVoiceProgressBar = vProgBar
         vCard.addView(vProgBar)
 
-        // B03: Register process-wide voice deploy listener so progress & completion survive rotation/navigation!
+        // B03 + AND04: Register process-wide voice deploy listener updating ONLY the voice controls sub-container
+        // so unsaved edits in the AI card or LAN Relay fields above/below are never wiped!
         val vListener: (XingYuCoreHolder.VoiceDeployUiEvent) -> Unit = { ev ->
             if (!isFinishing && !isDestroyed) {
                 activeVoiceStatusTv?.let { tv ->
@@ -2920,7 +3586,9 @@ class MainActivity : AppCompatActivity() {
                     // N15: Compare against process-wide XingYuCoreHolder.voiceSettingsEditGen (survives Activity recreation!)
                     if (ev.finishedOk && mid != null && XingYuCoreHolder.voiceSettingsEditGen.get() == ev.preEditGen) {
                         saveSettingsPatch(onDone = { savedOk ->
-                            if (savedOk && activeTab == 2) renderActiveTab()
+                            if (savedOk && activeTab == 2) {
+                                voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                            }
                         }) { root ->
                             val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
                             if (ev.finishedIsAiTrack) {
@@ -2933,7 +3601,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     } else if (activeTab == 2) {
-                        renderActiveTab()
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
                     }
                 }
             }
@@ -2955,136 +3623,24 @@ class MainActivity : AppCompatActivity() {
         activeVoiceCancelBtn = vCancelBtn
         vCard.addView(vCancelBtn)
 
-        // Track A: Base Ultra-Small Monolingual
-        vCard.addView(makeSwitchRow("轨道 A · 基础单语极速听写（中 95MB / 英 29MB / 日 46MB）", voiceObj.optBoolean("base_enabled", false)) { v ->
-            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
-            saveSettingsPatch { root ->
-                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("base_enabled", v)
-            }
-        })
+        val voiceControlsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        voiceStatusCardContainer = voiceControlsBox
+        populateVoiceControlsSection(voiceControlsBox)
+        vCard.addView(voiceControlsBox)
 
-        fun addModelActionRow(m: JSONObject, isAiTrack: Boolean) {
-            val mid = m.optString("id")
-            if (m.optBoolean("desktop_only", false)) return
-            val name = m.optString("name", mid)
-            val badge = m.optString("badge", "")
-            val installed = m.optBoolean("installed", false)
-            val selected = isAiTrack && voiceObj.optString("ai_model_id", "ai_sensevoice") == mid
-
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(6), 0, dp(4))
-            }
-            val infoTv = TextView(this).apply {
-                text = "$name ($badge)" + if (selected) " · 当前选中" else ""
-                setTextColor(colorTextPrimary())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            row.addView(infoTv)
-
-            if (installed) {
-                if (isAiTrack && !selected) {
-                    val useBtn = makeActionButton("启用", primary = true) {
-                        XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
-                        // R304: Immediately pause remote API uploads while switching from custom API to local model!
-                        val vRevokeGen = XingYuCoreHolder.markVoiceRemoteRevoked()
-                        saveSettingsPatch(
-                            voiceRemoteRevokeGenAtEnqueue = vRevokeGen,
-                            onDone = { ok ->
-                                if (ok && activeTab == 2) renderActiveTab()
-                            },
-                        ) { root ->
-                            val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
-                            vo.put("ai_model_id", mid)
-                            vo.put("ai_mixed_enabled", true)
-                        }
-                    }.apply { layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)).apply { marginEnd = dp(6) } }
-                    row.addView(useBtn)
-                }
-                val delBtn = makeActionButton("删除", primary = false, danger = true) {
-                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
-                    if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
-                        renderActiveTab()
-                    }
-                }.apply { layoutParams = LinearLayout.LayoutParams(dp(64), dp(34)) }
-                row.addView(delBtn)
-            } else {
-                val diskBytes = m.optLong("disk_bytes", 0L)
-                if (diskBytes > 0L) {
-                    val cleanBtn = makeActionButton("清缓存", primary = false, danger = true) {
-                        if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
-                        if (XingYuCoreHolder.startVoiceModelDelete(h, mid, name)) {
-                            renderActiveTab()
-                        }
-                    }.apply { layoutParams = LinearLayout.LayoutParams(dp(72), dp(34)).apply { marginEnd = dp(6) } }
-                    row.addView(cleanBtn)
-                }
-                val dlBtn = makeActionButton(if (XingYuCoreHolder.voiceModelBusy) "下载中…" else "下载", primary = true) {
-                    if (XingYuCoreHolder.voiceModelBusy || h == 0L) return@makeActionButton
-                    val preEditGen = XingYuCoreHolder.voiceSettingsEditGen.get()
-                    if (XingYuCoreHolder.startVoiceModelDeploy(h, mid, name, isAiTrack, preEditGen)) {
-                        renderActiveTab()
-                    }
-                }.apply { layoutParams = LinearLayout.LayoutParams(dp(80), dp(34)) }
-                row.addView(dlBtn)
-            }
-            vCard.addView(row)
-        }
-
-        for (i in 0 until modelsArr.length()) {
-            val m = modelsArr.optJSONObject(i) ?: continue
-            if (m.optString("track") == "base") addModelActionRow(m, isAiTrack = false)
-        }
-
-        // Track B: AI Mixed + 22 Dialects + Mainland/Taiwan Adaptive + LAN Relay
-        vCard.addView(makeSwitchRow("轨道 B · AI 多语混输 + 22 种方言 + 两岸自适应（独立启用）", voiceObj.optBoolean("ai_mixed_enabled", false)) { v ->
-            XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
-            // R304: Immediately block remote voice uploads when disabling Track B until disk commit + IME reload confirm!
-            val vRevokeGen = if (!v) XingYuCoreHolder.markVoiceRemoteRevoked() else XingYuCoreHolder.currentVoiceRemoteRevokeGen()
-            saveSettingsPatch(voiceRemoteRevokeGenAtEnqueue = vRevokeGen) { root ->
-                (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("ai_mixed_enabled", v)
-            }
-        })
-
-        val curVar = voiceObj.optString("mandarin_variant", "auto")
-        val varRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(6))
-        }
-        listOf("auto" to "两岸自动", "zh_cn" to "大陆简体", "zh_tw" to "台湾正体").forEachIndexed { idx, (code, label) ->
-            if (idx > 0) varRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
-            varRow.addView(makeActionButton(label, primary = curVar == code) {
-                XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
-                // R306: Never mutate process-level variant override before disk save succeeds!
-                saveSettingsPatch(onDone = { ok ->
-                    if (ok && activeTab == 2) renderActiveTab()
-                }) { root ->
-                    (root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }).put("mandarin_variant", code)
-                }
-            })
-        }
-        vCard.addView(varRow)
-
-        for (i in 0 until modelsArr.length()) {
-            val m = modelsArr.optJSONObject(i) ?: continue
-            if (m.optString("track") == "ai") addModelActionRow(m, isAiTrack = true)
-        }
-
-        // 0 MB LAN Relay / Custom API (connect directly to PC/Mac Qwen3-ASR 1.7B!)
-        val isCustom = voiceObj.optString("ai_model_id", "ai_sensevoice") == "ai_custom_api"
-        vCard.addView(makeSubtitle("0 MB · 局域网直连自家电脑 1.7B 旗舰引擎或自定义私有 ASR API："))
+        // LAN Relay / Custom API (exclusive Track B backend on mobile)
+        val isCustom = voiceObj.optString("ai_model_id", "ai_custom_api") == "ai_custom_api"
+        vCard.addView(makeSubtitle("局域网电脑中继或远程语音接口："))
         var savedVoiceOrigin = extractEndpointOrigin(voiceObj.optString("custom_api_url", ""))
         var savedVoiceToken = voiceObj.optString("custom_api_token", "")
         var draftVoiceTokenBoundOrigin = extractBindableOrigin(voiceObj.optString("custom_api_url", ""))
         var lastNormVoiceToken = savedVoiceToken.trim()
         val lanUrlInput = makeFieldInput(
-            "电脑中继地址（如 http://192.168.1.50:18793/v1/audio/transcriptions）",
+            "接口地址（如 http://192.168.1.50:18793/v1/audio/transcriptions）",
             voiceObj.optString("custom_api_url", ""),
         )
         val lanTokInput = makeFieldInput(
-            "中继鉴权令牌（Bearer Token）",
+            "访问令牌 / API 密钥",
             savedVoiceToken,
             password = true,
         )
@@ -3107,11 +3663,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(2))
         }
-        lanBtnRow.addView(makeActionButton(if (isCustom) "✅ 保存并保持局域网/API 模式" else "启用局域网直连 / 自定义 API", primary = true) {
+        lateinit var lanSaveBtn: Button
+        lanSaveBtn = makeActionButton(if (isCustom) "保存语音接口配置" else "启用远程语音接口", primary = true) {
             val u = lanUrlInput.text.toString().trim()
             val rawTok = lanTokInput.text.toString().trim()
             if (u.isEmpty()) {
-                toast("请先填写局域网电脑语音中继或自定义 API 地址")
+                toast("请先填写局域网中继或远程语音接口地址")
                 return@makeActionButton
             }
             val normalizeTok: (String) -> String = { raw ->
@@ -3142,16 +3699,19 @@ class MainActivity : AppCompatActivity() {
             XingYuCoreHolder.voiceSettingsEditGen.incrementAndGet()
             // R304 + N04: Pause remote uploads while ANY custom API URL change (origin or path!) is committing!
             val vRevokeGen = XingYuCoreHolder.markVoiceRemoteRevoked()
-            // N05: Re-render Voice card from authoritative saved settings so selected badge & Track B switch stay 100% accurate!
+            // N05 + AND04: Refresh ONLY voice controls sub-container from saved settings (preserving AI card unsaved edits!)
             saveSettingsPatch(
                 toastMsg = if (mustClear) {
-                    "⚠️ 检测到语音 API 来源已变更，已自动清空旧 Token；请填写新节点 Token 后再保存"
+                    "接口地址已变更，已清除旧密钥，请重新填写并保存"
                 } else {
-                    "✅ 已切换为局域网直连 / 自定义语音 API 模式"
+                    "语音接口配置已保存"
                 },
                 voiceRemoteRevokeGenAtEnqueue = vRevokeGen,
                 onDone = { ok ->
-                    if (ok && activeTab == 2) renderActiveTab()
+                    if (ok && activeTab == 2) {
+                        lanSaveBtn.text = "保存语音接口配置"
+                        voiceStatusCardContainer?.let { populateVoiceControlsSection(it) }
+                    }
                 },
             ) { root ->
                 val vo = root.optJSONObject("voice") ?: JSONObject().also { root.put("voice", it) }
@@ -3160,18 +3720,22 @@ class MainActivity : AppCompatActivity() {
                 vo.put("custom_api_url", u)
                 vo.put("custom_api_token", effectiveTok)
             }
-        })
+        }
+        lanBtnRow.addView(lanSaveBtn)
         vCard.addView(lanBtnRow)
+
+        // AND07 / B10 / AND04: Dedicated sub-container for stranded legacy local AI voice model cache cleanup
+        val legacyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        legacyMobileAiCacheContainer = legacyBox
+        populateLegacyMobileAiCacheSection(legacyBox)
+        vCard.addView(legacyBox)
+
         contentContainer.addView(vCard)
     }
 
     private fun currentAppVersion(): String = cachedAppVersion
 
-    private fun computeAppVersion(): String {
-        return runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.4.0"
-    }
+    private fun computeAppVersion(): String = XingYuCoreHolder.computeAppVersion(this)
 
     private fun isOfficialReleaseSigned(): Boolean = cachedOfficialSigned
 
@@ -3200,144 +3764,6 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
     }
 
-    private data class SemVer(val major: Int, val minor: Int, val patch: Int, val pre: String?) : Comparable<SemVer> {
-        override fun compareTo(other: SemVer): Int {
-            if (major != other.major) return major.compareTo(other.major)
-            if (minor != other.minor) return minor.compareTo(other.minor)
-            if (patch != other.patch) return patch.compareTo(other.patch)
-            if (pre == null && other.pre == null) return 0
-            if (pre == null) return 1
-            if (other.pre == null) return -1
-            val a = pre.split('.')
-            val b = other.pre.split('.')
-            val len = maxOf(a.size, b.size)
-            for (i in 0 until len) {
-                if (i >= a.size) return -1
-                if (i >= b.size) return 1
-                val aNum = a[i].isNotEmpty() && a[i].all { it.isDigit() }
-                val bNum = b[i].isNotEmpty() && b[i].all { it.isDigit() }
-                val cmp = when {
-                    aNum && bNum -> if (a[i].length != b[i].length) a[i].length.compareTo(b[i].length) else a[i].compareTo(b[i])
-                    aNum -> -1
-                    bNum -> 1
-                    else -> a[i].compareTo(b[i])
-                }
-                if (cmp != 0) return cmp
-            }
-            return 0
-        }
-    }
-
-    private fun parseSemVer(raw: String): SemVer? {
-        val trimmed = raw.trim().trimStart('v', 'V')
-        val dash = trimmed.indexOf('-')
-        val core: String
-        val pre: String?
-        if (dash >= 0) {
-            core = trimmed.substring(0, dash)
-            pre = trimmed.substring(dash + 1)
-            val segs = pre.split('.')
-            if (pre.isEmpty() || segs.any { s ->
-                    s.isEmpty() || !s.all { it.isLetterOrDigit() || it == '-' } ||
-                        (s.length > 1 && s[0] == '0' && s.all { it.isDigit() })
-                }
-            ) return null
-        } else {
-            core = trimmed
-            pre = null
-        }
-        val parts = core.split('.')
-        if (parts.size != 3) return null
-        val major = parts[0].toIntOrNull() ?: return null
-        val minor = parts[1].toIntOrNull() ?: return null
-        val patch = parts[2].toIntOrNull() ?: return null
-        return SemVer(major, minor, patch, pre)
-    }
-
-    private fun isNewerSemVer(current: String, latest: String): Boolean {
-        val c = parseSemVer(current) ?: return false
-        val l = parseSemVer(latest) ?: return false
-        return l > c
-    }
-
-    private fun validateReleaseDownloadUrl(raw: String) {
-        val u = URI(raw)
-        require(u.scheme == "https") { "仅允许 HTTPS 下载地址" }
-        require(u.host == "github.com" && (u.port == -1 || u.port == 443)) { "下载地址域名不在官方白名单内" }
-        require(u.userInfo == null) { "下载地址不允许包含凭据" }
-        val p = u.path ?: ""
-        require(p.startsWith("/swy2018/XingYuIME/releases/download/") && !p.contains("..")) {
-            "下载地址不在官方发布目录内"
-        }
-    }
-
-    private fun openVerifiedHttps(rawUrl: String, allowReleaseRedirects: Boolean, readTimeoutMs: Int): HttpsURLConnection {
-        var cur = URI(rawUrl)
-        for (hop in 0..5) {
-            require(cur.scheme == "https") { "拒绝非 HTTPS 连接" }
-            require(cur.port == -1 || cur.port == 443) { "拒绝非标准端口" }
-            require(cur.userInfo == null) { "拒绝携带凭据的跳转" }
-            val host = cur.host ?: throw IllegalArgumentException("无效主机名")
-            if (hop == 0 && !allowReleaseRedirects) {
-                require(host == "api.github.com") { "API 主机不在白名单内" }
-            } else {
-                require(host in allowedDownloadHosts) { "拒绝跳转至未授权域名: $host" }
-            }
-            val conn = (URL(cur.toString()).openConnection() as HttpsURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 12_000
-                readTimeout = readTimeoutMs
-                setRequestProperty("User-Agent", "XingYuIME-Android/${currentAppVersion()}")
-                if (!allowReleaseRedirects) {
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                }
-            }
-            val code = conn.responseCode
-            if (code in 301..303 || code == 307 || code == 308) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                require(allowReleaseRedirects && !loc.isNullOrBlank()) { "拒绝未授权重定向" }
-                cur = cur.resolve(loc)
-                continue
-            }
-            return conn
-        }
-        throw IllegalStateException("下载重定向次数过多")
-    }
-
-    private fun readBoundedUtf8(conn: HttpsURLConnection, maxBytes: Int): String {
-        val code = conn.responseCode
-        require(code in 200..299) { "服务器返回 HTTP $code" }
-        conn.inputStream.use { ins ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            var total = 0
-            while (true) {
-                val n = ins.read(buf)
-                if (n <= 0) break
-                total += n
-                require(total <= maxBytes) { "响应内容超出安全上限" }
-                out.write(buf, 0, n)
-            }
-            return out.toString(Charsets.UTF_8.name())
-        }
-    }
-
-    private fun parseSha256ForAsset(text: String, filename: String): String? {
-        for (line in text.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith('#')) continue
-            val wsIdx = trimmed.indexOfFirst { it.isWhitespace() }
-            if (wsIdx <= 0) continue
-            val hash = trimmed.substring(0, wsIdx).trim().lowercase()
-            val file = trimmed.substring(wsIdx).trim().removePrefix("*")
-            if (file == filename && hash.length == 64 && hash.all { it in '0'..'9' || it in 'a'..'f' }) {
-                return hash
-            }
-        }
-        return null
-    }
-
     private fun sha256File(file: File, maxBytes: Long): String {
         require(file.isFile && file.length() <= maxBytes) { "安装包体积异常" }
         val md = MessageDigest.getInstance("SHA-256")
@@ -3348,71 +3774,14 @@ class MainActivity : AppCompatActivity() {
                 val n = ins.read(buf)
                 if (n <= 0) break
                 total += n
-                require(total <= maxBytes) { "安装包体积超出安全上限" }
+                require(total <= maxBytes) { "安装包体积超出安全限制" }
                 md.update(buf, 0, n)
             }
         }
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun fetchAndroidUpdate(): AndroidUpdateInfo {
-        val currentVer = currentAppVersion()
-        val apiConn = openVerifiedHttps(
-            "https://api.github.com/repos/swy2018/XingYuIME/releases/latest",
-            allowReleaseRedirects = false,
-            readTimeoutMs = 12_000,
-        )
-        val body = try {
-            readBoundedUtf8(apiConn, 256 * 1024)
-        } finally {
-            apiConn.disconnect()
-        }
-        val rel = JSONObject(body)
-        val latestVer = rel.optString("tag_name").trim().trimStart('v', 'V')
-        require(parseSemVer(latestVer) != null) { "无效的发布版本号: $latestVer" }
-        val hasNewer = isNewerSemVer(currentVer, latestVer)
-        val expectedApk = "XingYuIME-$latestVer-Android-arm64.apk"
-        val assets = rel.optJSONArray("assets") ?: JSONArray()
-
-        var apkUrl = ""
-        var apkSize = 0L
-        var sidecarUrl = ""
-        var sumsUrl = ""
-        for (i in 0 until assets.length()) {
-            val a = assets.optJSONObject(i) ?: continue
-            when (a.optString("name")) {
-                expectedApk -> {
-                    apkUrl = a.optString("browser_download_url")
-                    apkSize = a.optLong("size", 0L)
-                }
-                "$expectedApk.sha256" -> sidecarUrl = a.optString("browser_download_url")
-                "SHA256SUMS.txt" -> sumsUrl = a.optString("browser_download_url")
-            }
-        }
-
-        if (!hasNewer) {
-            return AndroidUpdateInfo(currentVer, latestVer, false, expectedApk, "", 0L, "")
-        }
-        // AND01: Never silently claim up-to-date when a newer release exists without an official signed APK!
-        require(apkUrl.isNotEmpty()) {
-            "发现新版本 v$latestVer，但该版本尚未包含官方签名 Android 安装包 ($expectedApk)，请稍后重试或前往 Releases 查看"
-        }
-
-        validateReleaseDownloadUrl(apkUrl)
-        var expectedSha = ""
-        for (sumUrl in listOf(sidecarUrl, sumsUrl)) {
-            if (sumUrl.isEmpty() || expectedSha.isNotEmpty()) continue
-            runCatching {
-                validateReleaseDownloadUrl(sumUrl)
-                val c = openVerifiedHttps(sumUrl, allowReleaseRedirects = true, readTimeoutMs = 15_000)
-                val txt = try { readBoundedUtf8(c, 64 * 1024) } finally { c.disconnect() }
-                parseSha256ForAsset(txt, expectedApk)?.let { expectedSha = it }
-            }
-        }
-        require(expectedSha.length == 64) { "新版本缺少可验证的 SHA-256 校验值，已拒绝自动更新" }
-
-        return AndroidUpdateInfo(currentVer, latestVer, true, expectedApk, apkUrl, apkSize, expectedSha)
-    }
+    private fun fetchAndroidUpdate(): AndroidUpdateInfo = XingYuCoreHolder.fetchAndroidUpdate(this)
 
     private fun formatUpdateMb(bytes: Long): String =
         String.format("%.1f MB", bytes / (1024.0 * 1024.0))
@@ -3425,12 +3794,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun downloadVerifiedApk(
         info: AndroidUpdateInfo,
+        isCancelled: () -> Boolean = { false },
         onProgress: (downloadedBytes: Long, totalBytes: Long, speedBps: Long, stage: String) -> Unit = { _, _, _, _ -> },
     ): File = synchronized(updateDownloadLock) {
-        val maxApkBytes = 160L * 1024L * 1024L
-        validateReleaseDownloadUrl(info.apkUrl)
-        require(info.apkName == "XingYuIME-${info.latestVersion}-Android-arm64.apk") { "APK 文件名校验失败" }
-        require(info.expectedSha256.length == 64) { "缺少有效的 SHA-256 校验值" }
+        if (isCancelled()) throw CancellationException("已取消更新")
+        val maxApkBytes = 512L * 1024L * 1024L
+        XingYuCoreHolder.validateReleaseDownloadUrl(info.apkUrl)
+        require(info.apkName == "XingYuIME-${info.latestVersion}-Android-arm64.apk") { "安装包校验失败" }
+        require(info.expectedSha256.length == 64) { "安装包完整性校验信息无效" }
 
         val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
         val finalFile = File(updatesDir, info.apkName)
@@ -3445,12 +3816,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val partFile = File(updatesDir, "${info.apkName}.${UUID.randomUUID()}.part")
-        val conn = openVerifiedHttps(info.apkUrl, allowReleaseRedirects = true, readTimeoutMs = 120_000)
+        val conn = XingYuCoreHolder.openVerifiedHttps(this, info.apkUrl, allowReleaseRedirects = true, readTimeoutMs = 120_000)
         try {
+            if (isCancelled()) throw CancellationException("已取消更新")
             val code = conn.responseCode
-            require(code in 200..299) { "下载 APK 返回 HTTP $code" }
+            require(code in 200..299) { "下载安装包返回 HTTP $code" }
             val cl = conn.contentLengthLong
-            if (cl > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (160 MB)")
+            if (cl > maxApkBytes) throw IllegalStateException("安装包体积超出安全限制")
             val totalBytes = when {
                 cl > 0L -> cl
                 info.apkSize > 0L -> info.apkSize
@@ -3468,10 +3840,11 @@ class MainActivity : AppCompatActivity() {
                 FileOutputStream(partFile).use { fos ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        if (isCancelled()) throw CancellationException("已取消更新")
                         val n = ins.read(buf)
                         if (n <= 0) break
                         written += n
-                        if (written > maxApkBytes) throw IllegalStateException("APK 体积超出安全上限 (160 MB)")
+                        if (written > maxApkBytes) throw IllegalStateException("安装包体积超出安全限制")
                         md.update(buf, 0, n)
                         fos.write(buf, 0, n)
 
@@ -3497,17 +3870,19 @@ class MainActivity : AppCompatActivity() {
                     fos.fd.sync()
                 }
             }
+            if (isCancelled()) throw CancellationException("已取消更新")
             val finalTotal = if (totalBytes > 0L) totalBytes else written
             onProgress(written, finalTotal, 0L, "verifying")
             val actual = md.digest().joinToString("") { "%02x".format(it) }
             if (actual != info.expectedSha256) {
                 partFile.delete()
-                throw SecurityException("SHA-256 校验不匹配，已删除异常文件")
+                throw SecurityException("安装包完整性校验未通过，已删除异常文件")
             }
+            if (isCancelled()) throw CancellationException("已取消更新")
             if (finalFile.exists()) finalFile.delete()
             if (!partFile.renameTo(finalFile)) {
                 partFile.delete()
-                throw IllegalStateException("保存已校验安装包失败")
+                throw IllegalStateException("保存安装包失败")
             }
             // Under process-wide updateDownloadLock, safe to remove obsolete cached APKs & orphaned temp parts
             updatesDir.listFiles()?.forEach { f ->
@@ -3524,11 +3899,259 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isAutoUpdateAppEnabled(): Boolean {
+        return settingsJson.optJSONObject("advanced")?.optBoolean("auto_update_app", true) ?: true
+    }
+
+    private fun hasPostNotificationsPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestPostNotificationsPermission(allowOpenSettingsFallback: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasPostNotificationsPermission()) return
+        val canAskInApp = !notifPermRequestedOnce ||
+            shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        if (canAskInApp) {
+            notifPermRequestedOnce = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (allowOpenSettingsFallback) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+                startActivity(intent)
+            }.onFailure {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                    )
+                }
+            }
+        }
+    }
+
+    private fun runScheduledAutoUpdatesIfDue() {
+        val h = nativeHandle
+        if (h == 0L || !XingYuCoreHolder.nativeAvailable) return
+        // R2-05 + B05: Honor live `auto_update_app` BEFORE acting on any persisted pending update!
+        if (isAutoUpdateAppEnabled()) {
+            val pending = XingYuCoreHolder.loadValidPendingAppUpdate(applicationContext)
+            if (pending != null && !updateBusy && dismissedAutoUpdateVersion != pending.latestVersion) {
+                cachedUpdate = pending
+                showAutoUpdateProgressDialog(pending)
+            }
+        }
+        // AND01/AND02: Delegate to process-wide coordinator (runs daily extra-dict check independently of APK update!)
+        XingYuCoreHolder.runScheduledAutoUpdates(
+            context = applicationContext,
+            handle = h,
+            postSystemNotification = false,
+            onAppUpdateFound = { fetched ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        cachedUpdate = fetched
+                        if (isAutoUpdateAppEnabled() && !updateBusy && dismissedAutoUpdateVersion != fetched.latestVersion) {
+                            showAutoUpdateProgressDialog(fetched)
+                        }
+                    }
+                }
+            },
+            onDictsUpdated = { refreshed ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (refreshed != null) {
+                        extraDictsCache = refreshed
+                    }
+                    // AND03: Process-level dictBatchStateListener refreshes active UI; only fallback-refresh if needed.
+                    if (activeTab == 0 && lastRenderedDictBatchBusy != XingYuCoreHolder.dictBatchBusy.get()) {
+                        extraDictsContainer?.let { populateExtraDictsCard(it) }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun showAutoUpdateProgressDialog(info: AndroidUpdateInfo) {
+        if (isFinishing || isDestroyed || updateBusy) return
+        runCatching { activeAutoUpdateDialog?.dismiss() }
+        activeAutoUpdateDialog = null
+        activeAutoUpdateCancelFlag?.set(true)
+        activeAutoUpdateCancelFlag = null
+
+        val officialSigned = isOfficialReleaseSigned()
+        val mbText = if (info.apkSize > 0L) "（${formatUpdateMb(info.apkSize)}）" else ""
+        if (!officialSigned) {
+            val dlg = AlertDialog.Builder(this)
+                .setTitle("发现新版本 v${info.latestVersion}")
+                .setMessage("发现正式版 v${info.latestVersion}$mbText。\n当前为非官方签名版本，建议先备份个人数据再前往发布页手动安装。")
+                .setPositiveButton("前往发布页") { _, _ ->
+                    dismissedAutoUpdateVersion = info.latestVersion
+                    XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/swy2018/XingYuIME/releases/latest")))
+                    }
+                }
+                .setNegativeButton("稍后") { _, _ ->
+                    dismissedAutoUpdateVersion = info.latestVersion
+                    XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                }
+                .create()
+            activeAutoUpdateDialog = dlg
+            dlg.show()
+            return
+        }
+
+        val updateToken = XingYuCoreHolder.tryBeginAppUpdate() ?: return
+        val cancelFlag = AtomicBoolean(false)
+        activeAutoUpdateCancelFlag = cancelFlag
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        val statusTv = TextView(this).apply {
+            text = "正在下载 v${info.latestVersion}$mbText…"
+            setTextColor(colorTextPrimary())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        }
+        val progBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = (info.apkSize <= 0L)
+            progress = 0
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(8),
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(6)
+            }
+        }
+        val detailTv = TextView(this).apply {
+            text = "正在连接更新服务器…"
+            setTextColor(colorTextSecondary())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        box.addView(statusTv)
+        box.addView(progBar)
+        box.addView(detailTv)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("软件更新 · v${info.latestVersion}")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("取消") { dialog, _ ->
+                cancelFlag.set(true)
+                dismissedAutoUpdateVersion = info.latestVersion
+                XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                dialog.dismiss()
+            }
+            .create()
+        try {
+            activeAutoUpdateDialog = dlg
+            dlg.show()
+            XingYuCoreHolder.appUpdateExecutor.execute {
+                val result = try {
+                    runCatching {
+                        downloadVerifiedApk(info, isCancelled = { cancelFlag.get() }) { downloaded, total, speedBps, stage ->
+                            val pct: Int
+                            val detail: String
+                            val status: String
+                            when (stage) {
+                                "cached" -> {
+                                    pct = 100
+                                    detail = "100% · 已使用本地缓存"
+                                    status = "安装包已就绪，准备安装…"
+                                }
+                                "verifying" -> {
+                                    pct = 100
+                                    detail = "100% · 正在校验安装包完整性…"
+                                    status = "下载完成，正在校验完整性…"
+                                }
+                                else -> {
+                                    val speedPart = if (speedBps > 0L) " · ${formatUpdateSpeed(speedBps)}" else ""
+                                    if (total > 0L) {
+                                        pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                                        detail = "$pct% · ${formatUpdateMb(downloaded)} / ${formatUpdateMb(total)}$speedPart"
+                                        status = "正在下载 v${info.latestVersion}… $pct%"
+                                    } else {
+                                        pct = -2
+                                        detail = "${formatUpdateMb(downloaded)}$speedPart"
+                                        status = "正在下载 v${info.latestVersion}…"
+                                    }
+                                }
+                            }
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || cancelFlag.get()) return@runOnUiThread
+                                statusTv.text = status
+                                detailTv.text = detail
+                                if (pct == -2) {
+                                    progBar.isIndeterminate = true
+                                } else {
+                                    progBar.isIndeterminate = false
+                                    progBar.progress = pct.coerceIn(0, 100)
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    // R3-05: Always release process-wide lock in worker finally even if Activity is destroyed!
+                    XingYuCoreHolder.endAppUpdate(updateToken)
+                }
+                runOnUiThread {
+                    if (activeAutoUpdateCancelFlag === cancelFlag) {
+                        activeAutoUpdateCancelFlag = null
+                    }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (cancelFlag.get()) {
+                        runCatching { dlg.dismiss() }
+                        if (activeAutoUpdateDialog === dlg) activeAutoUpdateDialog = null
+                        toast("已取消本次更新")
+                        return@runOnUiThread
+                    }
+                    result.onSuccess { apkFile ->
+                        runCatching { dlg.dismiss() }
+                        if (activeAutoUpdateDialog === dlg) activeAutoUpdateDialog = null
+                        // AND05: Only consume pendingAppUpdate and launch installer when Activity is foreground RESUMED;
+                        // if backgrounded/paused, keep pendingAppUpdate persisted so onResume/next open installs the verified cached APK!
+                        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            updateStatusMessage = "安装包已下载并校验完成，返回应用后将继续安装。"
+                            if (activeTab == 3) renderActiveTab()
+                            return@onSuccess
+                        }
+                        dismissedAutoUpdateVersion = info.latestVersion
+                        XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                        updateStatusMessage = "安装包校验通过，正在打开系统安装程序…"
+                        if (activeTab == 3) renderActiveTab()
+                        launchVerifiedApkInstall(apkFile)
+                    }.onFailure { err ->
+                        if (err is CancellationException) {
+                            runCatching { dlg.dismiss() }
+                            if (activeAutoUpdateDialog === dlg) activeAutoUpdateDialog = null
+                            return@onFailure
+                        }
+                        statusTv.text = "更新失败：${err.message ?: "网络或校验异常"}"
+                        detailTv.text = "可关闭后在「更新与关于」页面重试"
+                        progBar.isIndeterminate = false
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { dlg.dismiss() }
+            if (activeAutoUpdateDialog === dlg) activeAutoUpdateDialog = null
+            if (activeAutoUpdateCancelFlag === cancelFlag) activeAutoUpdateCancelFlag = null
+            XingYuCoreHolder.endAppUpdate(updateToken)
+        }
+    }
+
     private fun launchVerifiedApkInstall(apkFile: File) {
         // AND02: Guard installer & settings intent launches so ActivityNotFoundException/SecurityException never crashes UI
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-                updateStatusMessage = "⚠️ SHA-256 已校验通过。请在系统设置中开启「允许安装星语更新」，返回后再次点击即可直接安装。"
+                updateStatusMessage = "安装包已验证就绪。请在系统设置中允许星语输入法安装应用，返回后再次点击即可安装。"
                 if (activeTab == 3) renderActiveTab()
                 startActivity(
                     Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
@@ -3542,7 +4165,7 @@ class MainActivity : AppCompatActivity() {
             }
             startActivity(installIntent)
         }.onFailure { err ->
-            updateStatusMessage = "❌ 无法调起系统安装器：${err.message ?: "设备不支持应用内安装"}"
+            updateStatusMessage = "无法打开系统安装程序：${err.message ?: "设备不支持应用内安装"}"
             if (activeTab == 3) renderActiveTab()
         }
     }
@@ -3570,22 +4193,22 @@ class MainActivity : AppCompatActivity() {
         val officialSigned = isOfficialReleaseSigned()
         val credit = studioCreditLabel()
 
-        // 1. Built-in SHA-256 Verified Self-Updater Card (AND04: accurately reflect actual APK signing identity)
-        val signTag = if (officialSigned) "官方持久签名" else "调试/社区签名"
-        val updateCard = makeCard("版本更新 · 当前 v$ver（$signTag）")
+        // 1. Built-in Verified Self-Updater Card
+        val signTag = if (officialSigned) "官方签名" else "非官方签名"
+        val updateCard = makeCard("软件更新 · v$ver（$signTag）")
         updateCard.addView(makeSubtitle("星语输入法 · $credit"))
         val summary = when {
             info?.hasUpdate == true -> {
                 val mb = if (info.apkSize > 0) String.format("%.1f MB", info.apkSize / (1024.0 * 1024.0)) else ""
                 if (officialSigned) {
-                    "发现新版本 v${info.latestVersion} $mb\n安装前自动校验官方 SHA-256 哈希，更新后保留全部个人词库与设置。"
+                    "发现新版本 v${info.latestVersion} $mb，更新后将完整保留个人词库与设置。"
                 } else {
-                    "发现官方正式版 v${info.latestVersion} $mb\n注意：当前安装的是非官方/社区签名构建，升级到官方正式签名版前请先备份词库并卸载当前版本。"
+                    "发现正式版 v${info.latestVersion} $mb。当前为非官方签名版本，建议先备份个人数据，卸载后再安装官方正式版。"
                 }
             }
-            info != null -> "✅ 当前已是最新版本 v${info.currentVersion}。"
-            officialSigned -> "点击下方从 GitHub Releases 检查官方正式签名更新（强制 HTTPS + 流式 SHA-256 校验，无缝覆盖升级并保留词库）。"
-            else -> "当前构建为调试或社区临时签名，无法直接覆盖升级至官方正式签名版；正式发布包支持应用内无缝覆盖更新。"
+            info != null -> "当前已是最新版本 v${info.currentVersion}。"
+            officialSigned -> "检查并下载官方正式版本更新，更新时保留全部个人词库与设置。"
+            else -> "当前为非官方签名版本，无法直接覆盖升级官方正式版。"
         }
         updateCard.addView(makeSubtitle(summary))
         if (updateStatusMessage.isNotEmpty()) {
@@ -3628,113 +4251,162 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        btnRow.addView(makeActionButton(if (updateBusy) "处理中..." else "检查更新", primary = info?.hasUpdate != true) {
-            if (updateBusy) return@makeActionButton
-            updateBusy = true
-            updateStatusMessage = "正在连接 GitHub Releases 检查最新版本..."
+        btnRow.addView(makeActionButton(if (updateBusy) "检查中…" else "检查更新", primary = info?.hasUpdate != true) {
+            val updateToken = XingYuCoreHolder.tryBeginAppUpdate() ?: return@makeActionButton
+            updateStatusMessage = "正在检查最新版本…"
             renderActiveTab()
-            updateExecutor.execute {
-                val result = runCatching { fetchAndroidUpdate() }
-                runOnUiThread {
-                    updateBusy = false
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    result.onSuccess { fetched ->
-                        cachedUpdate = fetched
-                        updateStatusMessage = if (fetched.hasUpdate) {
-                            "✨ 发现新版本 v${fetched.latestVersion}（SHA-256: ${fetched.expectedSha256.take(12)}…）"
-                        } else {
-                            "✅ 当前已是最新版本 v${fetched.currentVersion}"
+            try {
+                XingYuCoreHolder.appUpdateExecutor.execute {
+                    val result = try {
+                        val r = runCatching { fetchAndroidUpdate() }
+                        if (r.isSuccess && nativeHandle != 0L) {
+                            runCatching { XingYuNative.recordAppUpdateChecked(nativeHandle) }
                         }
-                    }.onFailure { err ->
-                        updateStatusMessage = "❌ 检查更新失败：${err.message ?: "网络异常"}"
+                        r
+                    } finally {
+                        XingYuCoreHolder.endAppUpdate(updateToken)
                     }
-                    // AND29: Rebuild ONLY if the user is still viewing the Updates/About tab!
-                    if (activeTab == 3) renderActiveTab()
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        result.onSuccess { fetched ->
+                            cachedUpdate = fetched
+                            if (fetched.hasUpdate) {
+                                if (isAutoUpdateAppEnabled()) {
+                                    XingYuCoreHolder.persistPendingAppUpdate(applicationContext, fetched)
+                                }
+                                updateStatusMessage = "发现新版本 v${fetched.latestVersion}"
+                            } else {
+                                XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                                updateStatusMessage = "当前已是最新版本 v${fetched.currentVersion}"
+                            }
+                        }.onFailure { err ->
+                            updateStatusMessage = "检查更新失败：${err.message ?: "网络异常"}"
+                        }
+                        // AND29: Rebuild ONLY if the user is still viewing the Updates/About tab!
+                        if (activeTab == 3) renderActiveTab()
+                    }
                 }
+            } catch (_: Throwable) {
+                XingYuCoreHolder.endAppUpdate(updateToken)
+                updateStatusMessage = "检查更新任务启动失败，请重试"
+                if (activeTab == 3) renderActiveTab()
             }
         })
         if (info?.hasUpdate == true && officialSigned) {
             btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            btnRow.addView(makeActionButton(if (updateBusy) "校验下载中..." else "校验并更新 v${info.latestVersion}", primary = true) {
-                if (updateBusy) return@makeActionButton
-                updateBusy = true
+            btnRow.addView(makeActionButton(if (updateBusy) "下载中…" else "下载并更新 v${info.latestVersion}", primary = true) {
+                val updateToken = XingYuCoreHolder.tryBeginAppUpdate() ?: return@makeActionButton
                 updateProgressPct = if (info.apkSize > 0L) 0 else -2
-                updateProgressDetail = "0% · 正在连接 GitHub Releases…"
-                updateStatusMessage = "正在下载 v${info.latestVersion} 并执行流式 SHA-256 校验..."
+                updateProgressDetail = "正在连接更新服务器…"
+                updateStatusMessage = "正在下载 v${info.latestVersion}…"
                 if (activeTab == 3) renderActiveTab()
-                updateExecutor.execute {
-                    val result = runCatching {
-                        downloadVerifiedApk(info) { downloaded, total, speedBps, stage ->
-                            val pct: Int
-                            val detail: String
-                            val status: String
-                            when (stage) {
-                                "cached" -> {
-                                    pct = 100
-                                    detail = "100% · 命中已校验本地缓存"
-                                    status = "命中本地已校验缓存，准备调起安装器…"
-                                }
-                                "verifying" -> {
-                                    pct = 100
-                                    detail = "100% · 正在核验 SHA-256 哈希…"
-                                    status = "下载完成，正在核验 SHA-256 哈希…"
-                                }
-                                else -> {
-                                    val speedPart = if (speedBps > 0L) " · ${formatUpdateSpeed(speedBps)}" else ""
-                                    if (total > 0L) {
-                                        pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
-                                        detail = "$pct% · ${formatUpdateMb(downloaded)} / ${formatUpdateMb(total)}$speedPart"
-                                        status = "正在下载 v${info.latestVersion}… $pct%"
-                                    } else {
-                                        pct = -2
-                                        detail = "${formatUpdateMb(downloaded)}$speedPart"
-                                        status = "正在下载 v${info.latestVersion}…"
+                try {
+                    XingYuCoreHolder.appUpdateExecutor.execute {
+                        val result = try {
+                            runCatching {
+                                downloadVerifiedApk(info) { downloaded, total, speedBps, stage ->
+                                    val pct: Int
+                                    val detail: String
+                                    val status: String
+                                    when (stage) {
+                                        "cached" -> {
+                                            pct = 100
+                                            detail = "100% · 已使用本地缓存"
+                                            status = "安装包已就绪，准备安装…"
+                                        }
+                                        "verifying" -> {
+                                            pct = 100
+                                            detail = "100% · 正在校验完整性…"
+                                            status = "下载完成，正在校验完整性…"
+                                        }
+                                        else -> {
+                                            val speedPart = if (speedBps > 0L) " · ${formatUpdateSpeed(speedBps)}" else ""
+                                            if (total > 0L) {
+                                                pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                                                detail = "$pct% · ${formatUpdateMb(downloaded)} / ${formatUpdateMb(total)}$speedPart"
+                                                status = "正在下载 v${info.latestVersion}… $pct%"
+                                            } else {
+                                                pct = -2
+                                                detail = "${formatUpdateMb(downloaded)}$speedPart"
+                                                status = "正在下载 v${info.latestVersion}…"
+                                            }
+                                        }
+                                    }
+                                    updateProgressPct = pct
+                                    updateProgressDetail = detail
+                                    updateStatusMessage = status
+                                    runOnUiThread {
+                                        if (isFinishing || isDestroyed) return@runOnUiThread
+                                        activeUpdateStatusTv?.text = status
+                                        activeUpdateProgressTv?.text = detail
+                                        activeUpdateProgressBar?.let { bar ->
+                                            if (pct == -2) {
+                                                bar.isIndeterminate = true
+                                            } else {
+                                                bar.isIndeterminate = false
+                                                bar.progress = pct.coerceIn(0, 100)
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            updateProgressPct = pct
-                            updateProgressDetail = detail
-                            updateStatusMessage = status
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                activeUpdateStatusTv?.text = status
-                                activeUpdateProgressTv?.text = detail
-                                activeUpdateProgressBar?.let { bar ->
-                                    if (pct == -2) {
-                                        bar.isIndeterminate = true
-                                    } else {
-                                        bar.isIndeterminate = false
-                                        bar.progress = pct.coerceIn(0, 100)
+                        } finally {
+                            XingYuCoreHolder.endAppUpdate(updateToken)
+                        }
+                        runOnUiThread {
+                            updateProgressPct = -1
+                            updateProgressDetail = ""
+                            result.onSuccess { apkFile ->
+                                // AND05: Do not clear pendingAppUpdate or fire background startActivity while paused/backgrounded
+                                // or recreating; retain pendingManualApkInstall so onResume ALWAYS launches it even with auto_update_app OFF!
+                                if (isFinishing) return@onSuccess
+                                if (isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                    pendingManualApkInstall = info to apkFile
+                                    // AND05: If a rotated/recreated MainActivity is already RESUMED, notify it immediately!
+                                    activeResumedActivityRef?.get()?.let { liveAct ->
+                                        if (!liveAct.isFinishing && !liveAct.isDestroyed) {
+                                            liveAct.runOnUiThread {
+                                                liveAct.window?.decorView?.post {
+                                                    liveAct.consumePendingInstallOrRunScheduledUpdates()
+                                                }
+                                            }
+                                        }
                                     }
+                                    if (!isDestroyed) {
+                                        updateStatusMessage = "安装包已下载并校验完成，返回应用后将继续安装。"
+                                        if (activeTab == 3) renderActiveTab()
+                                    }
+                                    return@onSuccess
                                 }
+                                dismissedAutoUpdateVersion = info.latestVersion
+                                XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                                updateStatusMessage = "安装包校验通过，正在打开系统安装程序…"
+                                if (activeTab == 3) renderActiveTab()
+                                launchVerifiedApkInstall(apkFile)
+                            }.onFailure { err ->
+                                if (isFinishing || isDestroyed) return@onFailure
+                                updateStatusMessage = "更新失败：${err.message ?: "下载或校验异常"}"
+                                if (activeTab == 3) renderActiveTab()
                             }
                         }
                     }
-                    runOnUiThread {
-                        updateBusy = false
-                        updateProgressPct = -1
-                        updateProgressDetail = ""
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        result.onSuccess { apkFile ->
-                            updateStatusMessage = "✅ SHA-256 校验通过，正在调起系统安装器..."
-                            if (activeTab == 3) renderActiveTab()
-                            launchVerifiedApkInstall(apkFile)
-                        }.onFailure { err ->
-                            updateStatusMessage = "❌ 更新失败：${err.message ?: "下载或校验异常"}"
-                            if (activeTab == 3) renderActiveTab()
-                        }
-                    }
+                } catch (_: Throwable) {
+                    XingYuCoreHolder.endAppUpdate(updateToken)
+                    updateProgressPct = -1
+                    updateProgressDetail = ""
+                    updateStatusMessage = "下载任务启动失败，请重试"
+                    if (activeTab == 3) renderActiveTab()
                 }
             })
         } else if (info?.hasUpdate == true) {
             btnRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            btnRow.addView(makeActionButton("前往官方 Releases 迁移", primary = true) {
+            btnRow.addView(makeActionButton("前往发布页", primary = true) {
                 runCatching {
                     startActivity(
                         Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/swy2018/XingYuIME/releases/latest"))
                     )
                 }.onFailure {
-                    updateStatusMessage = "❌ 无法打开浏览器，请手动访问 https://github.com/swy2018/XingYuIME/releases"
+                    updateStatusMessage = "无法打开浏览器，请手动访问 https://github.com/swy2018/XingYuIME/releases"
                     if (activeTab == 3) renderActiveTab()
                 }
             })
@@ -3742,13 +4414,60 @@ class MainActivity : AppCompatActivity() {
         updateCard.addView(btnRow)
         contentContainer.addView(updateCard)
 
+        // 1.5 Scheduled Auto-Update Preferences Card (AND07: hide desktop-only model auto-update switch on Android!)
+        val advObj = settingsJson.optJSONObject("advanced") ?: JSONObject().also { settingsJson.put("advanced", it) }
+        val autoAppEnabled = advObj.optBoolean("auto_update_app", true)
+        lastObservedNotifPermGranted = hasPostNotificationsPermission()
+        val autoCard = makeCard("自动更新")
+        autoCard.addView(makeSwitchRow("自动检查软件更新（每 8 小时）", autoAppEnabled) { v ->
+            if (!v) {
+                XingYuCoreHolder.clearPendingAppUpdate(applicationContext)
+                activeAutoUpdateCancelFlag?.set(true)
+                runCatching { activeAutoUpdateDialog?.dismiss() }
+                activeAutoUpdateDialog = null
+            } else {
+                // AND02: Politely request POST_NOTIFICATIONS on Android 13+ when enabling auto-update reminders
+                requestPostNotificationsPermission(allowOpenSettingsFallback = false)
+            }
+            saveSettingsPatch(onDone = { ok ->
+                if (ok && activeTab == 3) renderActiveTab()
+            }) { root ->
+                val adv = root.optJSONObject("advanced") ?: JSONObject().also { root.put("advanced", it) }
+                adv.put("auto_update_app", v)
+                if (!adv.has("app_update_interval_hours")) {
+                    adv.put("app_update_interval_hours", 8)
+                }
+            }
+        })
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && autoAppEnabled && !hasPostNotificationsPermission()) {
+            autoCard.addView(makeSubtitle("未开启系统通知权限，键盘后台检测到新版本时将无法弹出更新提醒。"))
+            autoCard.addView(makeActionButton("允许更新提醒通知", primary = false) {
+                requestPostNotificationsPermission(allowOpenSettingsFallback = true)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(36),
+                ).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(6)
+                }
+            })
+        }
+        autoCard.addView(makeSwitchRow("每天自动更新已安装词库", advObj.optBoolean("auto_update_dicts", true)) { v ->
+            saveSettingsPatch { root ->
+                val adv = root.optJSONObject("advanced") ?: JSONObject().also { root.put("advanced", it) }
+                adv.put("auto_update_dicts", v)
+            }
+        })
+        contentContainer.addView(autoCard)
+
         // 2. Reset Defaults Card
         val resetCard = makeCard("恢复默认设置")
-        resetCard.addView(makeSubtitle("重置输入方案、模糊音、手势与外观主题为出厂默认配置（不会删除您的个人词频、置顶/删词记录、自定义短语与已下载扩展词库）。"))
+        resetCard.addView(makeSubtitle("将输入方案、键盘布局、模糊音与主题恢复为默认配置，保留个人词频、候选偏好、自定义短语与扩展词库。"))
         resetCard.addView(makeActionButton("恢复默认设置", primary = false, danger = true) {
             AlertDialog.Builder(this)
-                .setTitle("确认恢复默认设置？")
-                .setMessage("输入方案、键盘高度、模糊音与皮肤将恢复出厂默认，已下载词库与个人词频将完整保留。")
+                .setTitle("恢复默认设置？")
+                .setMessage("输入方案、键盘高度、模糊音与主题将恢复默认，已下载词库与个人词频将完整保留。")
                 .setPositiveButton("恢复默认") { _, _ ->
                     saveSettingsPatch("已恢复默认设置", onDone = { ok ->
                         if (ok) renderActiveTab()
@@ -3786,6 +4505,11 @@ class MainActivity : AppCompatActivity() {
                         ap.put("dark_theme", "porcelain_slate_dark")
                         ap.put("follow_system_theme", true)
                         ap.put("show_comment_badges", false)
+                        val adv = root.optJSONObject("advanced") ?: JSONObject().also { root.put("advanced", it) }
+                        adv.put("auto_update_app", true)
+                        adv.put("app_update_interval_hours", 8)
+                        adv.put("auto_update_dicts", true)
+                        adv.put("auto_update_models", true)
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -3799,13 +4523,12 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(resetCard)
 
         // 3. Privacy & Open-Source Statement Card
-        val card = makeCard("隐私保护与开源声明")
+        val card = makeCard("隐私与许可")
         card.addView(makeSubtitle(
-            "• 零遥测 / 零广告 / 纯本地离线：星语输入法所有打字、全拼/双拼/九宫格 T9 解码、离线整句、智能上下文联想、专业日语转换、台湾繁体及个人词频记忆 100% 在本机离线完成，无需注册或登录任何账号。\n\n" +
-                "• 本地上下文预测边界：仅在普通文本输入框且您开启「智能联想预测」时，键盘会在本机内存中临时读取光标前最多 32 个字符用于生成下一字/词预测，绝不落盘、绝不上传；密码、邮箱、网址与数字输入框自动屏蔽。\n\n" +
-                "• 密码框强制保护：系统密码输入栏自动禁用组词、禁用本地学习、禁用 AI 混输，且自动切回 26 键安全直输。\n\n" +
-                "• 按需联网：仅当您主动配置并开启「AI 混输」（含手动点击「检测连通性」）、主动触发「跨端 E2EE 手动同步」（含 WebDAV 连通性检测，按您勾选的同步类别在本地完成 Argon2id + AES-256-GCM 加密后仅发往您指定的存储/节点，带凭据的 WebDAV 强制 HTTPS）、下载专业扩展词库或手动「检查更新」时，才会发起网络请求。AI 密钥与同步凭据仅存于本机不参与同步，公网接口强制要求 HTTPS 才发送密钥，局域网自定义 HTTP 接口请仅在可信内网中使用。\n\n" +
-                "• 许可与分发：$credit · Copyright © 2026 Wanyan Su。Android / Windows / macOS 版以 Apache-2.0 协议免费开源；iPhone / iPad 版请前往 Apple App Store 下载（$0.99 买断，支持 Apple 原生 iCloud 同步）。内置基础词库源自 CC-BY-4.0 万象开源词库，完整致谢见仓库 THIRD_PARTY_NOTICES.md。"
+            "• 本地优先、零遥测：日常打字、词库联想、个人词频记忆与内置语音识别均在设备本地离线完成，无需注册账号。\n\n" +
+                "• 密码与隐私隔离：在密码及敏感输入栏自动停用组词、学习、联想与 AI 功能，并切换为安全 26 键直输。\n\n" +
+                "• 按需联网：仅在您主动使用在线 AI、触发端到端加密同步、下载扩展词库或检查更新时发起网络请求；API 密钥与同步凭据仅存于本机。\n\n" +
+                "• 版权与许可：$credit · Copyright © 2026 Wanyan Su。本软件采用 Apache-2.0 开源协议发布，第三方组件与词库致谢见随附的 THIRD_PARTY_NOTICES.md。"
         ))
         contentContainer.addView(card)
     }
@@ -3838,10 +4561,10 @@ class MainActivity : AppCompatActivity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (writeErr == null) {
                     val kb = String.format("%.1f KB", raw.toByteArray(Charsets.UTF_8).size / 1024.0)
-                    backupStatusTv?.text = "✅ 已导出个人备份（$kb），可发送到电脑或其他手机导入"
+                    backupStatusTv?.text = "已导出个人备份（$kb）"
                     toast("个人备份导出成功")
                 } else {
-                    backupStatusTv?.text = "❌ 写入备份失败：${writeErr.message}"
+                    backupStatusTv?.text = "写入备份失败：${writeErr.message}"
                     toast("写入备份失败")
                 }
             }
@@ -3899,8 +4622,8 @@ class MainActivity : AppCompatActivity() {
                         val f = repObj.optInt("freq_entries", 0)
                         val ph = repObj.optInt("phrases_total", 0)
                         val missing = repObj.optJSONArray("missing_extra_dicts")?.length() ?: 0
-                        val note = if (missing > 0) "（另有 $missing 套专业词库可按需点击下载）" else ""
-                        val summary = "✅ 导入成功：合并 $p 条偏好、$f 条词频、$ph 条短语$note"
+                        val note = if (missing > 0) "，另有 $missing 套扩展词库可按需下载" else ""
+                        val summary = "导入完成：已合并 $p 条偏好、$f 条词频、$ph 条短语$note"
                         activePrefsCache = null
                         extraDictsCache = null
                         reloadDataAsync {
@@ -3910,7 +4633,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } else {
                         val err = rep?.optString("error").takeUnless { it.isNullOrBlank() } ?: "备份格式无效"
-                        backupStatusTv?.text = "❌ 导入失败：$err"
+                        backupStatusTv?.text = "导入失败：$err"
                         toast("导入失败：$err")
                     }
                 }
@@ -3932,7 +4655,7 @@ class MainActivity : AppCompatActivity() {
                     val sp = obj.optInt("synthesized_phrases", 0)
                     val cr = obj.optInt("correction_rules", 0)
                     val aa = obj.optInt("adapted_apps", 0)
-                    tv.text = "已学习词频 $lw · 二元联想 $lb · 自造词组 $sp · 纠错降权 $cr · 适配应用 $aa"
+                    tv.text = "常用词 $lw · 词组联想 $lb · 新词 $sp · 纠错 $cr · 应用适配 $aa"
                 } else {
                     tv.text = "暂无本地学习记录"
                 }

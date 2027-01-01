@@ -1,87 +1,93 @@
 # 星语输入法 · XingYu IME
 
-**纯 Rust 从零自研的新一代离线隐私 AI 输入法 — 不依附第三方输入法框架换壳，一套零拷贝纯 Rust 核心贯通 Windows、macOS、Android 与 iPhone / iPad 四端，全面集成 AI 三语混输、候选框内嵌双轨离线语音听写、一键部署 7 款本机 AI、72.8 万词全功能日语、12 万词移动英语与零账号 E2EE 同步。**
+**纯 Rust 从零自研的新一代跨平台离线 AI 输入法 — 一套零拷贝内核贯通 Windows、macOS、Android 与 iPhone / iPad 四端，集成 AI 三语混输、开箱即用的内置离线三语语音、72.8 万词全功能日语、12 万词移动英语与零账号端到端加密同步。**
 
-*Next-Generation Offline-First AI IME built 100% from scratch in pure Rust — powering Windows, macOS, Android, and iPhone & iPad from one zero-copy core. Zero ads, zero telemetry, zero mandatory account: uniting AI trilingual mixed input, inline dual-track offline voice dictation, 1-click 7-model local AI, 728k morphological Japanese, and 120k Mobile English. Created by Wanyan Su (Su Wanyan Software Studio).*
+*Next-Generation Cross-Platform Offline AI IME engineered from scratch in pure Rust — powering Windows, macOS, Android, and iPhone & iPad from a single zero-copy core. Zero ads, zero telemetry, zero mandatory account. Created by Wanyan Su (Su Wanyan Software Studio).*
 
 [![Website](https://img.shields.io/badge/Website-swy2018.github.io%2FXingYuIME-1A56DB.svg)](https://swy2018.github.io/XingYuIME/)
 [![Releases](https://img.shields.io/github/v/release/swy2018/XingYuIME?color=1A56DB)](https://github.com/swy2018/XingYuIME/releases)
 [![App Store](https://img.shields.io/badge/iOS%20%2F%20iPadOS-App%20Store%20(%240.99)-0D7A64.svg)](https://apps.apple.com/app/id6853008420)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-0B1629.svg)](LICENSE)
 
-![星语输入法 XingYu IME v1.4.0 — 纯 Rust 从零自研 · 离线隐私 · 下一代 AI 多语与语音输入法](docs/assets/banner-v140-hero.webp)
+![星语输入法 XingYu IME — 纯 Rust 从零自研的新一代离线多语 AI 输入法](docs/assets/banner-v145-hero.webp)
 
-> **纯 Rust 独立自研路线声明**：星语输入法（XingYu IME，作者 **Wanyan Su / 苏晚颜软件工作室出品**）不基于任何第三方输入法框架做皮肤或配置换壳——零拷贝语言包格式（`XYLM` / `XYJA` / `XYEN`）、形态学 Viterbi/N-Best 解码器、`11.17 MB` 纯 Rust INT8 双向 SwiGLU 神经重排器（`XYNR v1`）、本地自我进化、双轨离线语音路由与 `Argon2id + AES-256-GCM` E2EE 同步引擎全部由纯 Rust 独立研发实现。  
-> **官方网站**：[https://swy2018.github.io/XingYuIME/](https://swy2018.github.io/XingYuIME/)（中 / EN / 日本語三语官网，支持在线体验 AI 三语混输、候选框内嵌语音、方案 B 移动语音、日语 12 键フリック、移动英语三栏与 13 套内置主题）  
-> **四端分发说明**：Windows / macOS / Android 客户端与纯 Rust 核心引擎以 **Apache-2.0 永久免费开源**（内置实时进度条与 SHA-256 验签自更新）；**iPhone & iPad 版请前往 [Apple App Store](https://apps.apple.com/app/id6853008420) 获取**（\$0.99 一次性买断，无广告、无订阅、无遥测；iOS 客户端源码不随本公开仓库托管）。
-
----
-
-## 一、100% 离线隐私主权：你敲下的每一个字，只属于你
-
-- **默认完全离线，零广告、零遥测、零强制账号**：中/日/英全部核心词库、端侧 INT8 神经重排、本机 AI 推理与双轨语音听写均默认在你的设备内部闭环完成，不向任何外部服务器上报按键或统计行为。
-- **密码框、验证码与敏感凭据硬件级隔离**：四端遇到密码框、OTP、API Key、凭据赋值、手机号、银行卡、邮箱或网址时，自动静默阻断语音采集、本地词频学习与 AI 触发；只读编辑器上下文永不污染本地学习库，个人新词可随时**单条遗忘或一键清空**。
-- **本机 AI 环回隔离与按需 SHA-256 验签**：桌面端部署的本机 AI 服务强制绑定 `127.0.0.1` 并启用独立随机 Bearer 令牌鉴权；全部按需下载的语音/AI 模型与三端自动更新包均在安装运行前执行严格流式 `SHA-256` 校验。
-- **零账号四端 E2EE 端到端加密同步（默认关闭）**：开启后由你自设口令经 **Argon2id + AES-256-GCM** 在端侧加密，通过你自己掌控的同步文件夹（OneDrive / iCloud Drive / Syncthing）、HTTPS WebDAV 或局域网完成 CRDT 无冲突合并（iPhone & iPad 另支持 Apple 原生 iCloud KVS），服务商与开发者均无法解密。
+> **独立自研架构**：星语输入法（XingYu IME，作者 **Wanyan Su / 苏晚颜软件工作室出品**）采用独立技术路线，不依赖第三方输入法框架。词库格式、形态学解码器、端侧神经网络重排器、本地自学习与端到端加密同步引擎均由纯 Rust 从零编写。  
+> **官方网站**：[https://swy2018.github.io/XingYuIME/](https://swy2018.github.io/XingYuIME/)（支持中 / EN / 日本語，提供在线试打体验与四端官方下载）  
+> **四端分发**：Windows、macOS 与 Android 客户端及纯 Rust 核心以 **Apache-2.0 永久免费开源**；**iPhone & iPad 版请通过 [Apple App Store](https://apps.apple.com/app/id6853008420) 获取**（\$0.99 一次性买断，无广告、无订阅、无追踪；iOS 客户端代码不随本仓库托管）。
 
 ---
 
-## 二、v1.4.0 核心亮点：双轨离线语音 × 一键部署 7 款本机 AI
+> **升级提示**：从 `v1.4.0` 及更早版本升级时，由于 `v1.4.5` 起内置基础三语离线语音（安装包约 164–170 MiB，高于旧版应用内更新器的体积上限），请直接从 [GitHub Releases](https://github.com/swy2018/XingYuIME/releases/latest) 下载最新安装程序 / DMG / APK 覆盖安装，个人词库与设置将完整保留；`v1.4.5` 起内置更新器已同步放宽体积上限以支持后续平滑自更新。
 
-![星语输入法 v1.4.0 双轨离线语音听写与桌面一键部署 7 款离线本机 AI](docs/assets/showcase-v140-voice-ai.webp)
+## 核心特性
 
-### 1. 安装包零膨胀的双轨离线语音听写（Windows / macOS / Android）
+### 1. AI 三语混输与桌面本机模型一键部署
 
-所有语音模型均在设置中按需一键下载、`SHA-256` 强校验、可随时删除回收全部空间，并将**基础单语极速听写**与**AI 多语混合方言听写**彻底拆分为独立开关：
+- **同句中、英、日自由混输**：按需按下 `Tab` 或移动端 AI 键触发，一句话中同时夹杂中文、英文术语与日语词汇也能准确直出，完整保留代码标识、路径与网址。
+- **桌面端一键部署 7 款开源本机 AI（0.8B – 9B）**：无需手动安装 Ollama 或配置环境。Windows 与 macOS 设置中心自动检测本机内存与显卡并推荐合适档位，按需下载运行并支持 Vulkan / Metal 硬件加速，仅监听本机回环地址 `127.0.0.1`，随时可一键停用释放显存或彻底移除。
+- **移动端轻量化接入**：Android 与 iOS 保持轻盈体积，不下载本地大模型，支持接入自托管接口、OpenAI 兼容服务或局域网桌面中继。
 
-- **拒绝碍眼悬浮胶囊，原生原位交互**：
-  - **桌面端（Windows / macOS）**：候选框内嵌入单色极简麦克风入口，并支持在设置中自由录制全局快捷键（同时支持「点按开/关」与「按住说话」模式）；触发后候选框**原位平滑变形**为内嵌听写卡（单语 / AI 开关、简繁切换、实时声纹、计时与确认/取消），风格同步跟随全部 13 套皮肤。
-  - **移动端（Android · 方案 B）**：紧贴系统原生交互习惯，由键盘右下角原生入口点击后在键盘区域**原位展开**内嵌听写面板，横竖屏零高度跳动，并支持 **0 MB 手机占用局域网直连自家电脑 1.7B 旗舰引擎**（独立随机 Bearer 令牌保护）。
-- **三层两岸自适应路由**：自动识别大陆普通话与台湾国语，输出大陆简体或台湾正体（含 `s2twp` 台湾习惯用词），同时在混句中完整保护日语假名与汉字不被误转。
-
-| 轨道与模型档位 | 适用平台与定位 | 所需配置 | 下载空间（按需） | 开源协议 |
-|---|---|---|---|---|
-| **轨道 A · 基础单语（中 / 英 / 日）** (`Moonshine v2`) | Win / macOS / Android · 随当前输入法语言自动极速听写（自带标点） | 任意 CPU / 手机（零独显） | 中 **95 MB** / 英 **29 MB** / 日 **46 MB** | MIT |
-| **轨道 B · AI 轻量五语** (`SenseVoice INT8`) | Win / macOS / Android · 中/英/日/韩/粤极速离线混输 | 4 GB+ 内存 · 纯 CPU / 手机 | **158 MB** | MIT |
-| **轨道 B · AI 全方言轻巧版** (`Qwen3-ASR 0.6B ONNX`) | Win / macOS / Android · 30 语 + 22 种中文方言全端离线 | 6–8 GB+ 内存 · 纯 CPU / 手机 | **838 MB** | Apache-2.0 |
-| **轨道 B · AI 桌面 GPU 版** (`Qwen3-ASR 0.6B GGUF`) | Win / macOS · Vulkan / Metal GPU 加速三语混输 | 2 GB+ 显存 / 8 GB+ Apple Silicon | **0.95 GB** | Apache-2.0 |
-| **轨道 B · AI 桌面旗舰版** (`Qwen3-ASR 1.7B GGUF`) | Win / macOS · 三语混输 + 22 方言最高精度（支持局域网中继宿主） | 4–6 GB+ 显存 / 16 GB+ Apple Silicon | **2.35 GB** | Apache-2.0 |
-| **轨道 B · 局域网中继 / 自定义私有 API** | Android / 桌面 · 0 MB 直连自家电脑 1.7B 引擎或自托管接口 | 同一局域网 + 随机 Bearer 令牌 | **0 MB** | — |
-
-### 2. 桌面一键下载并部署 7 款离线本机 AI（0.8B – 9B）
-
-无需手动安装 Ollama 或 Python：Windows（Studio 设置中心 →「AI 混输引擎」）与 macOS（原生设置 →「AI 混输」）均自动检测本机内存与显卡并推荐最适档位，内置官方 `llama.cpp` 引擎（约 `0.11 GB`，支持国内加速镜像回退、断点续传、`SHA-256` 强校验、Vulkan / Metal GPU 加速与首帧预热），按需 `Tab` 显式触发同句中/英/日三语混输，随时一键停止释放显存或彻底删除：
-
-| 模型名称（Apache-2.0 · Q4_K_M） | 适用语种与定位 | 建议硬件配置 | 占用空间（模型 / 含引擎总计） | 运行内存 / 显存 | 预期延迟 |
+| 本机 AI 模型（Apache-2.0 · Q4_K_M） | 适用场景 | 建议配置 | 磁盘占用（模型 / 含引擎） | 运行占用 | 预期延迟 |
 |---|---|---|---|---|---|
-| **星语专精轻量 0.8B** (`Transliteration-3.0-0.8B`) | 超轻极速 · 中/英/日（12 语） | 8 GB 内存 · 纯 CPU / 轻薄本核显 | 0.50 GB / 约 **0.61 GB** | 0.9–1.2 GB | 80–180 ms |
-| **星语专精平衡 2B** (`Transliteration-3.0-2B`) | 轻巧平衡 · 中/英/日（12 语） | 8–16 GB 内存 · 2 GB+ 显存 / 8 GB Mac | 1.20 GB / 约 **1.31 GB** | 1.8–2.3 GB | 120–240 ms |
-| **多语全能推荐 4B（默认推荐）** (`Transliteration-3.4-4B`) | 12 语全能标杆 · 中/英/日 + 欧亚 9 语 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 180–350 ms |
-| **中英极致专精 4B** (`Transliteration-3.5-zh-4B`) | 中英高速 · 中文 + 代码 / URL | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 150–260 ms |
-| **通用三语混输 Qwen3-4B** (`Qwen3-4B`) | 同句中英日混输直出 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.33 GB / 约 **2.44 GB** | 3.2–3.8 GB | 200–400 ms |
-| **通用三语旗舰 Qwen3-8B** (`Qwen3-8B`) | 复杂专业术语与跨语种敬语 | 8 GB+ 独显 / 16–24 GB+ Mac | 4.68 GB / 约 **4.79 GB** | 6.0–6.8 GB | 250–500 ms |
-| **中英旗舰精度 9B** (`Transliteration-3.5-zh-9B`) | 中英离线精度天花板 | 8–12 GB+ 独显 / 24 GB+ Mac | 5.29 GB / 约 **5.40 GB** | 6.8–7.5 GB | 300–550 ms |
+| **星语专精轻量 0.8B** | 中 / 英 / 日轻量混输 | 8 GB 内存 · 纯 CPU / 核显 | 0.50 GB / 约 **0.61 GB** | 0.9–1.2 GB | 80–180 ms |
+| **星语专精平衡 2B** | 办公本常驻平衡档 | 8–16 GB 内存 · 2 GB+ 显存 / 8 GB Mac | 1.20 GB / 约 **1.31 GB** | 1.8–2.3 GB | 120–240 ms |
+| **多语全能推荐 4B（默认推荐）** | 中 / 英 / 日多语全能 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 180–350 ms |
+| **中英极致专精 4B** | 中文与代码 / 术语 / URL 混输 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.55 GB / 约 **2.66 GB** | 3.4–4.0 GB | 150–260 ms |
+| **通用三语混输 Qwen3-4B** | 同句三语改写与语境补全 | 16 GB 内存 · 4 GB+ 独显 / 16 GB+ Mac | 2.33 GB / 约 **2.44 GB** | 3.2–3.8 GB | 200–400 ms |
+| **通用三语旗舰 Qwen3-8B** | 复杂专业术语与跨语种敬语 | 8 GB+ 独显 / 16–24 GB+ Mac | 4.68 GB / 约 **4.79 GB** | 6.0–6.8 GB | 250–500 ms |
+| **中英旗舰精度 9B** | 高配置桌面旗舰写作与研发 | 8–12 GB+ 独显 / 24 GB+ Mac | 5.29 GB / 约 **5.40 GB** | 6.8–7.5 GB | 300–550 ms |
+
+### 2. 开箱即用的离线三语语音与桌面 AI 多语听写
+
+![星语输入法离线语音听写与桌面本机 AI 架构](docs/assets/showcase-v145-voice-ai.webp)
+
+- **基础中 / 英 / 日三语离线语音直接内置（Windows / macOS / Android）**：无需额外下载配置，随当前语言模式自动启用，自带智能标点，且随简繁体设置自动输出对应中文。
+- **原生内嵌交互，无悬浮遮挡**：桌面端直接内嵌于候选窗并支持自定义全局快捷键（支持点按与按住说话）；Android 端在键盘区域原位展开听写面板，横竖屏零跳动。
+- **桌面端可选高级 AI 多语与方言听写**：按需下载支持中英日同句混说、22 种中文方言以及大陆普通话与台湾国语自适应的本地语音模型；Android 端保持轻量化，仅通过远程或局域网接口接入高级 AI 语音。
+
+| 语音模型档位 | 适用平台与能力 | 硬件要求 | 占用空间 | 协议 |
+|---|---|---|---|---|
+| **基础三语离线语音（中 / 英 / 日）** | Win / macOS / Android 内置 · 开箱即用，自动标点（Powered by Moonshine AI） | 任意 CPU / 手机 | 已内置 | MIT / Moonshine Community License |
+| **AI 轻量五语听写 (SenseVoice)** | 桌面可选 · 中 / 英 / 日 / 韩 / 粤离线识别 | 4 GB+ 内存 · 纯 CPU | 158 MB | MIT |
+| **AI 多语方言轻巧版 (Qwen3-ASR 0.6B ONNX)** | 桌面可选 · 30 语 + 22 方言，纯 CPU 通用 | 8 GB+ 内存 · 纯 CPU | 838 MB | Apache-2.0 |
+| **AI 多语方言 GPU 轻享版 (Qwen3-ASR 0.6B Q8)** | 桌面可选 · Vulkan / Metal GPU 加速 | 2 GB+ 显存 / 8 GB+ Apple Silicon | 0.95 GB | Apache-2.0 |
+| **AI 多语方言旗舰版 (Qwen3-ASR 1.7B Q8)** | 桌面可选 · 高精度多语方言 + 局域网中继 | 4 GB+ 独显 / 16 GB+ Apple Silicon | 2.35 GB | Apache-2.0 |
+| **远程接口 / 局域网中继** | Win / macOS / Android 可选 · 零本地占用直连桌面或私有服务 | 局域网 / HTTPS 接口 | 0 MB | — |
+
+### 3. 全语种输入引擎与高负载稳定体验
+
+- **中文输入**：44 万+ 核心词库叠加 11.17 MB 纯 Rust INT8 双向神经重排器；开箱支持全拼、8 套主流双拼（小鹤、自然码、智能 ABC、紫光、拼音加加、国标等）、11 组模糊音、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`），以及 23 套开源专业扩展词库（支持批量勾选下载、更新与删除，并支持本地导入 `.dict.yaml / .txt / .tsv`）。
+- **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端提供原生 **12 键假名滑行输入（フリック入力）** 与罗马字全键盘一键切换。
+- **全功能移动端英语（12 万词三栏）**：Android 与 iOS 配备系统级三栏建议条、键盘物理邻近加权纠错、缩略词自动补全、空格纠错后退格即时撤回、空闲语境预测，以及 `< 0.05 ms` 动态隐形触控热区（桌面英文保持原生直通，完美适配代码编辑器与终端）。
+- **高负载低延迟与全屏游戏适配**：采用异步词库重编译、零冗余内存驻留与低延迟按键通道，在系统高 CPU / 内存占用下依然稳定响应；Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景屏蔽 Emoji 候选，告别方块乱码。
+- **全自动平滑更新（可随时关闭）**：Windows、macOS 与 Android 默认每 8 小时检查一次软件本体更新（检测到新版本后弹窗确认，并在取消前自动下载安装并实时显示进度条），已安装的扩展词库与桌面端已装模型默认每日自动检查更新；所有自动更新开关均可在设置中随时关闭或手动触发（iPhone & iPad 版遵循 App Store 规范，仅提供扩展词库更新）。
+
+### 4. 离线隐私主权
+
+- **核心输入 100% 本地离线**：零广告、零遥测、零强制账号，所有按键、候选解码、内置语音与本地词频仅保留在您的设备本地，绝不上传。可选的后台版本/词库/已装模型更新检查仅拉取公开版本元数据（不含任何个人数据），在设置中关闭对应开关即可零后台联网。
+- **敏感输入自动隔离**：密码框、验证码、密钥、银行卡、手机号、邮箱与网址自动隔离，不参与本地学习、语音听写或 AI 请求；学习记录支持随时单条遗忘或一键清空。
+- **零账号四端加密同步**：开启后使用自设口令经 `Argon2id + AES-256-GCM` 在本地完成端到端加密，通过您的网盘目录（OneDrive / iCloud Drive / Syncthing）、HTTPS WebDAV 或局域网自动合并（iPhone & iPad 另支持 Apple 原生 iCloud 私有同步）。
 
 ---
 
-## 三、全语种纯离线严格零泄漏实测对比
+## 全语种纯离线实测对比
 
-![星语输入法中英日全语种纯离线实测对比与 100% 离线隐私架构](docs/assets/showcase-v140-benchmarks-privacy.webp)
+![星语输入法全语种纯离线实测对比](docs/assets/showcase-v145-benchmarks-privacy.webp)
 
-全部数据均来自相同输入串的逐条配对实测，星语全程 **100% 纯本地离线运行**（零云端候选作弊）。端侧 `11.17 MB` 纯 Rust INT8 双向 SwiGLU 神经重排器训练前已严格过滤评估集全部 3-gram 重叠（拦截 `5,962,140` 条碰撞与 `5,728` 条增强命中）。
+全部对比均基于相同输入串的逐条配对测试，星语全程纯本地离线运行；端侧神经重排器训练前已严格剔除与评估集重叠的全部 3-gram 片段。
 
-### 1. 中 / 日 / 英三大语种综合战绩总览
+### 综合实测总览
 
-| 语种与对照基线 | 评测样本量 | 星语实测（纯离线） | 对照基线 | 领先幅度 | 核心速度 / 独胜比 |
+| 语种与对照基线 | 样本量 | 星语实测（纯离线） | 对照基线 | 领先幅度 | 速度与核心表现 |
 |---|---:|---:|---:|---:|---|
-| **中文桌面 · VS 某市占率最高输入法** | `9,350` | **78.28%**（Top-9 `83.52%`） | `70.96%` | **`+7.32%`** | 逐字 **90.32%** vs `86.63%` · 独胜 **2.56×**（1,123 : 439） |
-| **中文移动 · VS 系统原生输入法** | `265` | **64.53%**（Top-9 `71.70%`） | `36.98%` | **`+27.55%`** | 逐字 **78.51%** vs `56.43%` · 独胜 **7.08×**（85 : 12） |
-| **日语全句 · VS 系统原生日语输入法**（金标集） | `523` | **75.3%**（Top-3 `87.4%`） | `66.9%` | **`+8.4%`** | p50 **`0.11 ms`** vs `3.03 ms`（**27.5× 提速**） |
-| **日语日常 · VS 系统原生日语输入法**（敬语/片假名/地名） | `88` | **87.5%**（Top-5 `96.6%`） | `75.0%` | **`+12.5%`** | 72.8 万词形态学 + 2672×2672 品词矩阵 |
+| **中文桌面 · VS 某市占率最高输入法** | `9,350` | **78.28%**（Top-9 `83.52%`） | `70.96%` | **`+7.32%`** | 逐字 **90.32%** vs `86.63%` · 独胜 **2.56×** |
+| **中文移动 · VS 系统原生输入法** | `265` | **64.53%**（Top-9 `71.70%`） | `36.98%` | **`+27.55%`** | 逐字 **78.51%** vs `56.43%` · 独胜 **7.08×** |
+| **日语全句 · VS 系统原生日语输入法** | `523` | **75.3%**（Top-3 `87.4%`） | `66.9%` | **`+8.4%`** | p50 **`0.11 ms`** vs `3.03 ms`（**27.5× 提速**） |
+| **日语日常 · VS 系统原生日语输入法** | `88` | **87.5%**（Top-5 `96.6%`） | `75.0%` | **`+12.5%`** | 敬语、片假名与地名完整覆盖 |
 | **移动英语纠错 · VS 系统原生英语键盘** | `128` | **99.2%**（127 / 128） | `96.1%` | **`+3.1%`** | p50 **`0.30 ms`** vs `2.05 ms`（**6.8× 提速**） |
-| **移动英语缩略词与大小写 · VS 系统原生** | `39` | **100.0%**（39 / 39） | `87.2%` | **`+12.8%`** | 122 条有效词/技术词 **100.0% 零误改** · 语境预测 Top-3 **100%** |
+| **移动英语缩略词与大小写 · VS 系统原生** | `39` | **100.0%**（39 / 39） | `87.2%` | **`+12.8%`** | 122 条有效词 **0 误改** · 语境预测 Top-3 **100%** |
 
-### 2. 中文全场景 12 类细分表现（VS 某市占率最高输入法 · `n = 9,350`）
+### 中文全场景 12 类细分表现（VS 某市占率最高输入法 · `n = 9,350`）
 
 | 场景分类 | 样本数 | 星语 Top-1（纯离线） | 基线 Top-1 | 差值 | 逐字准确率（星语 vs 基线） |
 |---|---:|---:|---:|---:|---:|
@@ -93,70 +99,80 @@
 | 中英混排与品牌词 | `602` | **88.54%** | `63.95%` | **`+24.59%`** | `97.72%` vs `89.12%` |
 | 标点与符号混输 | `482` | **78.01%** | `77.18%` | **`+0.83%`** | `95.98%` vs `96.24%` |
 | 技术字面量与术语 | `39` | **76.92%** | `20.51%` | **`+56.41%`** | `90.13%` vs `68.85%` |
-| 日常口语短句（纯离线） | `1,679` | `65.40%` | `66.23%` | `-0.83%` | `79.24%` vs `79.52%` |
-| 日常口语中句（纯离线） | `805` | `51.55%` | `51.80%` | `-0.25%` | `86.87%` vs `87.24%` |
+| 日常口语短句 | `1,679` | `65.40%` | `66.23%` | `-0.83%` | `79.24%` vs `79.52%` |
+| 日常口语中句 | `805` | `51.55%` | `51.80%` | `-0.25%` | `86.87%` vs `87.24%` |
 | 专名实体（基础离线包） | `485` | `45.36%`（Top-9 `61.65%`） | `51.55%` | `-6.19%` | `63.98%` vs `66.93%` |
-| 日常口语长句（纯离线） | `569` | `30.05%` | `31.28%` | `-1.23%` | `86.55%` vs `86.58%` |
+| 日常口语长句 | `569` | `30.05%` | `31.28%` | `-1.23%` | `86.55%` vs `86.58%` |
 
-> **本地自我进化与资源占用实测**：OOV 新词连续习惯记忆 **`70.0% → 100.0%`**（`20/20`）；退格重打自动纠错 **`0.0% → 80.0%`**（`8/10`）；密码 / API Key / OTP / 凭据 **`0 泄露`**；全零拷贝只读语言包（`XYLM` / `XYJA` / `XYEN` / `XYNR`）映射至只读常量段，离线核心基础常驻仅 **`4.91 MB RSS`**。
+> **内存与自学习实测**：离线零拷贝引擎基础常驻内存仅 **`4.91 MB RSS`**；个人新词连续习惯记忆 **`70.0% → 100.0%`**，退格改错学习 **`0.0% → 80.0%`**，敏感凭据 **0 泄露**。
 
 ---
 
-## 四、全能多语输入体验与四端架构矩阵
+## 四端架构与分发渠道
 
-- **中文全能体验**：44 万+ 开源词条 + 107 万+ 统计 N-gram + 11.17 MB 纯 Rust INT8 神经重排；全拼默认开箱即用，内置全部 8 套主流双拼、11 组模糊音、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`）、23 套商业合规开源专业词库 + 四端 `.dict.yaml / .txt / .tsv` 导入、小键盘数字直通网址邮箱补全。
-- **全功能四端日语（72.8 万词形态学）**：728,656 词条 + 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 伸缩、`F6–F10` 转假名/半英），移动端配备原生 **12 キー・フリック入力（五瓣十字滑行 + `゛゜小` 循环）** 与罗马字全键盘一键切换。
-- **全功能移动端英语（12 万词三栏）**：仅 Android / iOS 启用（桌面英文维持纯直通适配终端与 IDE），具备系统级三栏建议条、99.2% QWERTY 物理邻近加权纠错、100% 缩略词自动补全、空格纠错后**退格秒撤**、空闲语境次词预测与 `< 0.05 ms` 动态 26 键隐形热区。
-- **打磨到位的桌面与移动细节**：13 套内置精选主题（跟随系统深浅色与 1:1 实时预览）、候选词悬停一键置顶/隐去、Shift 切中英（已打字母先上屏再切）+ 独立 Caps Lock、Windows 永久 Shim 免重启热更新、三端实时进度条与速率显示自更新。
-
-| 平台 | 代码位置 | 核心技术栈 | 官方分发渠道 |
+| 平台 | 代码目录 | 技术实现 | 官方获取方式 |
 |---|---|---|---|
-| **Windows 10 / 11 (x64 + x86)** | [`platforms/windows/`](platforms/windows/) + [`apps/xingyu-studio/`](apps/xingyu-studio/) | 原生 C++ TSF（永久热更新 Shim + Core）+ Direct2D 候选窗（内嵌语音 + 文节高亮）+ 纯 Rust Core + Tauri 2 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费开源（`.exe` / `.zip` + SHA-256） |
-| **macOS 13+ Universal2** | [`platforms/apple/macOS/`](platforms/apple/macOS/) | Swift 原生 `IMKInputController`（原生文节下划线、内嵌语音与 `Shift` 切中英）+ 异步 `NSPanel` + SwiftUI 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费开源（Apple 公证 `.dmg` / `.zip`） |
-| **Android 9 – 16 (API 26–36)** | [`platforms/android/`](platforms/android/) | 纯 Rust `arm64-v8a` JNI（16KB 页对齐）+ 原生 Kotlin IME（方案 B 内嵌语音 + 12 键フリック + 三栏英语 + 动态热区） | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases) 免费开源（官方持久签名 `.apk` + SHA-256） |
-| **iPhone & iPad (16+)** | App Store 独立买断版（闭源维护） | SwiftUI 宿主 + `UIInputViewController`（12 键日语フリック + 三栏英语 + 动态热区 + Apple 原生 iCloud / E2EE） | [Apple App Store](https://apps.apple.com/app/id6853008420)（\$0.99 一次性买断） |
-| **自托管同步参考实现** | [`server/xingyu-sync-server/`](server/xingyu-sync-server/) | Rust Axum + SQLite WAL + Argon2id + CRDT 无冲突合并（默认不启用） | 免费开源（源码参考） |
+| **Windows 10 / 11 (x64 + x86)** | [`platforms/windows/`](platforms/windows/) + [`apps/xingyu-studio/`](apps/xingyu-studio/) | 原生 C++ TSF + Direct2D 候选窗 + 纯 Rust 内核 + Tauri 2 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases)（免费开源） |
+| **macOS 13+ Universal2** | [`platforms/apple/macOS/`](platforms/apple/macOS/) | Swift 原生 `IMKInputController` + 异步悬浮候选窗 + SwiftUI 设置中心 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases)（Apple 公证，免费开源） |
+| **Android 9 – 16 (API 26–36)** | [`platforms/android/`](platforms/android/) | 纯 Rust `arm64-v8a`（16KB 页对齐）+ 原生 Kotlin 键盘 | [GitHub Releases](https://github.com/swy2018/XingYuIME/releases)（官方签名 APK，免费开源） |
+| **iPhone & iPad (16+)** | App Store 买断版（独立维护） | SwiftUI 宿主 + 原生 `UIInputViewController` 键盘扩展 | [Apple App Store](https://apps.apple.com/app/id6853008420)（\$0.99 一次性买断） |
+| **自托管同步服务参考** | [`server/xingyu-sync-server/`](server/xingyu-sync-server/) | Rust Axum + SQLite WAL + CRDT 加密同步 | 免费开源（可选自建） |
 
 ---
 
-## 五、从源码构建（v1.4.0）
+## 从源码构建
 
-### 1. 纯 Rust 核心引擎与全量单测
+### 1. 纯 Rust 核心引擎与单元测试
 ```bash
 cargo test --workspace --locked
 cargo test -p xingyu-core --no-default-features --locked
 cargo build --workspace --release --locked
 ```
 
-### 2. Android APK（16KB 页对齐）
+### 2. Android APK
 ```bash
 rustup target add aarch64-linux-android
-RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" cargo build -p xingyu-ffi --release --target aarch64-linux-android --locked
+bash scripts/stage_voice_builtin.sh android platforms/android/app/src/main/assets/voice_builtin
+# 将 NDK_BIN 替换为本机 Android NDK LLVM prebuilt bin 目录（Linux: linux-x86_64，macOS: darwin-x86_64）
+NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+cargo build -p xingyu-ffi --release --target aarch64-linux-android --locked
+mkdir -p platforms/android/app/src/main/jniLibs/arm64-v8a
+cp target/aarch64-linux-android/release/libxingyu_ffi.so platforms/android/app/src/main/jniLibs/arm64-v8a/libxingyu_ffi.so
 cd platforms/android && gradle assembleDebug
 ```
 
-### 3. macOS Universal2（在 macOS 上执行）
+### 3. macOS Universal2（需在 macOS 上执行）
 ```bash
-./platforms/apple/scripts/build_xcframework.sh macos
+bash platforms/apple/scripts/build_xcframework.sh macos
 cd platforms/apple && xcodegen generate --spec project.yml
-xcodebuild -project XingYuIME.xcodeproj -scheme XingYuIME_macOS -configuration Release build
+xcodebuild -project XingYuIME.xcodeproj -scheme XingYuIME_macOS -configuration Release -derivedDataPath build build
+cd ../..
+bash scripts/stage_voice_builtin.sh macos \
+  platforms/apple/build/Build/Products/Release/XingYuIME.app/Contents/Resources/voice_builtin \
+  /tmp/xy_voice_cache \
+  platforms/apple/build/Build/Products/Release/XingYuIME.app/Contents/Frameworks
 ```
 
-### 4. Windows TSF (x64 + x86)、Studio 设置中心与 Inno Setup 安装包
+### 4. Windows 安装包与设置中心
 ```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/stage_voice_builtin.ps1 -Platform windows
 cargo build -p xingyu-ffi --release --locked
-cmake -S platforms/windows -B platforms/windows/build_x64 -A x64 && cmake --build platforms/windows/build_x64 --config Release
+cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build platforms/windows/build --config Release
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.5
 ```
 
 ---
 
-## 隐私、安全、署名与开源协议
+## 隐私、安全与开源协议
 
-- **作者署名**：`Copyright © 2026 Wanyan Su`（软件「关于」页按系统语言自适应展示「苏晚颜软件工作室出品 / 蘇晚顏軟體工作室出品 / Su Wanyan Software Studio」）。
-- **隐私政策**：见 [`PRIVACY.md`](PRIVACY.md)（零广告、零遥测、密码框与敏感凭据硬隔离、只读上下文永不写入学习库）。
-- **安全说明**：见 [`SECURITY.md`](SECURITY.md)。
-- **开源协议**：纯 Rust 核心引擎、Windows / macOS / Android 客户端及同步参考实现以 **[Apache License 2.0](LICENSE)** 永久免费开源；iPhone & iPad 版为 Apple App Store 独立买断版。第三方开源依赖与词库归属详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **作者署名**：`Copyright © 2026 Wanyan Su`（应用「关于」页按系统语言展示「苏晚颜软件工作室出品 / 蘇晚顏軟體工作室出品 / Su Wanyan Software Studio」）。
+- **隐私政策**：见 [`PRIVACY.md`](PRIVACY.md)。
+- **安全政策**：见 [`SECURITY.md`](SECURITY.md)。
+- **开源协议与第三方致谢**：纯 Rust 核心引擎、Windows / macOS / Android 客户端及同步参考服务基于 **[Apache License 2.0](LICENSE)** 开源；iPhone & iPad 版为 Apple App Store 一次性买断应用。内置基础离线语音 **Powered by Moonshine AI**（英语模型遵循 MIT，中/日语模型遵循 Moonshine AI Community License，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。

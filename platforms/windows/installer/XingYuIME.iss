@@ -7,11 +7,11 @@
 ;   rolls back automatically if install fails, and never uses broad `*.old.*` wildcards on uninstall.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.5"
 #endif
 
 #ifndef MyAppNumericVersion
-  #define MyAppNumericVersion "1.4.0"
+  #define MyAppNumericVersion "1.4.5"
 #endif
 
 #ifndef StagingDir
@@ -70,7 +70,7 @@ RestartApplications=no
 ChangesEnvironment=no
 VersionInfoVersion={#MyAppNumericVersion}.0
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription=星语输入法 (XingYu IME) Windows x64/x86 商业级三语输入法安装程序
+VersionInfoDescription=星语输入法 (XingYu IME) Windows 安装程序
 VersionInfoProductName=XingYu IME
 VersionInfoCopyright=Copyright (c) 2026 Wanyan Su (Apache-2.0)
 
@@ -122,6 +122,8 @@ Source: "{#StagingDir}\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Optional private Twemoji color flag font (if staged)
 Source: "{#StagingDir}\assets\fonts\Twemoji.Mozilla.ttf"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion skipifsourcedoesntexist
+; Built-in Track A monolingual voice models (ZH/EN/JA) + SHA-256-verified sherpa-onnx runtime (REQUIRED — CI01)
+Source: "{#StagingDir}\voice_builtin\*"; DestDir: "{app}\voice_builtin"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\星语设置中心 (XingYu Studio)"; Filename: "{app}\{#MyAppStudioExe}"; IconFilename: "{app}\xingyu.ico"; Tasks: startmenu
@@ -152,6 +154,8 @@ Type: files; Name: "{app}\LICENSE.xingyu_bak.*"
 Type: files; Name: "{app}\PRIVACY.md.xingyu_bak.*"
 Type: files; Name: "{app}\THIRD_PARTY_NOTICES.md.xingyu_bak.*"
 Type: files; Name: "{app}\assets\fonts\Twemoji.Mozilla.ttf.xingyu_bak.*"
+Type: filesandordirs; Name: "{app}\voice_builtin"
+Type: filesandordirs; Name: "{app}\voice_builtin.xingyu_bak.*"
 Type: files; Name: "{app}\.xingyu_install.lock"
 
 [Code]
@@ -255,6 +259,10 @@ var
   TrackedAppDir: String;
   TrackedHelperTmp: String;
   TaskBackupFile: String;
+  VoiceBuiltinDir: String;
+  VoiceBuiltinBackupDir: String;
+  VoiceBuiltinTracked: Boolean;
+  VoiceBuiltinExisted: Boolean;
   TaskBackedUp: Boolean;
   TaskModified: Boolean;
   PrevServerNeedsRestart: Boolean;
@@ -709,6 +717,37 @@ begin
   TrackedCount := Remaining;
 end;
 
+// WIN01: Unified idempotent rollback for the built-in voice directory backup so every early failure
+// path in PrepareToInstall and RollbackInstallationState restores VoiceBuiltinDir cleanly without
+// clobbering an earlier backup on retry!
+function RollbackVoiceBuiltinBackup(): Boolean;
+begin
+  Result := True;
+  if not VoiceBuiltinTracked then
+    Exit;
+  if DirExists(VoiceBuiltinDir) then
+    DelTree(VoiceBuiltinDir, True, True, True);
+  if VoiceBuiltinExisted and (VoiceBuiltinBackupDir <> '') and DirExists(VoiceBuiltinBackupDir) then
+  begin
+    if RenameFile(VoiceBuiltinBackupDir, VoiceBuiltinDir) then
+    begin
+      VoiceBuiltinTracked := False;
+      VoiceBuiltinExisted := False;
+      VoiceBuiltinBackupDir := '';
+    end
+    else
+      Result := False;
+  end
+  else if not DirExists(VoiceBuiltinDir) then
+  begin
+    VoiceBuiltinTracked := False;
+    VoiceBuiltinExisted := False;
+    VoiceBuiltinBackupDir := '';
+  end
+  else
+    Result := False;
+end;
+
 // WIN02-B / WIN03-D/E/F/G/H: Unified idempotent transactional rollback covering BOTH fresh installs AND upgrades!
 function RollbackInstallationState(const HelperScript, AppDir: String): Boolean;
 var
@@ -782,6 +821,17 @@ begin
   Allow32 := (not AttemptedRegX86) and (not RegisteredNewX86);
   Restored64 := False;
   Restored32 := False;
+  // CI04 + WIN01: Roll back built-in voice directory cleanly (remove partial new dir and restore previous backup if upgrade!)
+  if StopOk and VoiceBuiltinTracked then
+  begin
+    if not RollbackVoiceBuiltinBackup() then
+      Result := False;
+  end
+  else if VoiceBuiltinTracked then
+  begin
+    Result := False;
+  end;
+
   if StopOk and (TrackedCount > 0) then
   begin
     RbOk := RollbackTrackedBackups(Dll64, Dll32, Allow64, Allow32, Restored64, Restored32);
@@ -877,6 +927,15 @@ begin
     end;
   end;
   TrackedCount := 0;
+  // CI04: Remove prior voice_builtin backup directory once upgrade is committed
+  if VoiceBuiltinExisted and (VoiceBuiltinBackupDir <> '') and DirExists(VoiceBuiltinBackupDir) then
+  begin
+    if not DelTree(VoiceBuiltinBackupDir, True, True, True) then
+      MoveFileExW(VoiceBuiltinBackupDir, '', MOVEFILE_DELAY_UNTIL_REBOOT);
+  end;
+  VoiceBuiltinTracked := False;
+  VoiceBuiltinExisted := False;
+  VoiceBuiltinBackupDir := '';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -886,7 +945,7 @@ var
   CopyOnlyBackup: array[0..15] of Boolean;
   IsVersionedCore: array[0..15] of Boolean;
   I, CandCount, RcStop, RcBak: Integer;
-  BackupOk, Dummy64, Dummy32: Boolean;
+  BackupOk, Dummy64, Dummy32, RbFilesOk, RbVoiceOk: Boolean;
 begin
   Result := '';
   InstallCommitted := False;
@@ -923,7 +982,7 @@ begin
   begin
     if (TaskBackupFile = '') or (not FileExists(TaskBackupFile)) then
     begin
-      if TrackedCount = 0 then
+      if (TrackedCount = 0) and (not VoiceBuiltinTracked) then
         ReleaseInstallLock();
       Result := '安装前采集的计划任务与运行状态原始快照已丢失，为防止破坏回滚状态已中止重试。请重新启动安装程序。';
       Exit;
@@ -955,7 +1014,7 @@ begin
   if not EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
   begin
     InitialStopConfirmed := False;
-    if TrackedCount = 0 then
+    if (TrackedCount = 0) and (not VoiceBuiltinTracked) then
       ReleaseInstallLock();
     Result := '未能停止旧版星语服务进程（错误码 ' + IntToStr(RcStop) +
               '），为防止覆盖损坏已中止安装。请先关闭星语设置中心并切换至其他输入法后重试。';
@@ -975,8 +1034,41 @@ begin
   end;
   TrackedCount := 0;
 
+  // WIN01: Restore any unresolved voice_builtin backup from a prior PrepareToInstall failure BEFORE
+  // assigning a new VoiceBuiltinBackupDir, preventing backup pointer clobbering on retry!
+  if VoiceBuiltinTracked then
+  begin
+    if not RollbackVoiceBuiltinBackup() then
+    begin
+      Result := '上一次中断留下的内置语音资源备份仍无法自动还原，已阻止覆盖安装。请重启后重试。';
+      Exit;
+    end;
+  end;
+
   Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
   NewCoreDllName := BuildVersionedCoreDllName(Stamp);
+
+  // CI04: Atomically back up existing voice_builtin directory before installing new built-in models/runtime
+  VoiceBuiltinDir := AddBackslash(AppDir) + 'voice_builtin';
+  VoiceBuiltinBackupDir := VoiceBuiltinDir + '.xingyu_bak.' + Stamp;
+  VoiceBuiltinTracked := False;
+  VoiceBuiltinExisted := False;
+  if DirExists(VoiceBuiltinDir) then
+  begin
+    if not RenameFile(VoiceBuiltinDir, VoiceBuiltinBackupDir) then
+    begin
+      if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
+        RenameFile(VoiceBuiltinDir, VoiceBuiltinBackupDir);
+    end;
+    if not DirExists(VoiceBuiltinBackupDir) then
+    begin
+      Result := '无法备份现有内置语音资源目录，请先关闭占用程序后重试。';
+      ReleaseInstallLock();
+      Exit;
+    end;
+    VoiceBuiltinExisted := True;
+  end;
+  VoiceBuiltinTracked := True;
 
   // WIN03-G / B3: Track ONLY files actually deployed by this installer package!
   // Order NewCoreDllName BEFORE .active so reverse rollback restores .active atomically FIRST!
@@ -1016,14 +1108,17 @@ begin
     TargetPath := Candidates[I];
     if FileExists(TargetPath) then
     begin
-      // WIN03-G: Verify readability & record exact SHA-256 BEFORE and AFTER backup rename/copy!
+      // WIN03-G + WIN01: Verify readability & record exact SHA-256 BEFORE and AFTER backup rename/copy!
+      // Always execute BOTH file rollback AND voice_builtin rollback without boolean short-circuiting!
       if not TryComputeFileSha256(TargetPath, OrigSha) then
       begin
-        if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+        RbFilesOk := RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32);
+        RbVoiceOk := RollbackVoiceBuiltinBackup();
+        if (not RbFilesOk) or (not RbVoiceOk) then
           Result := '安装前读取现有组件校验失败：' + TargetPath + '，且部分备份回滚未完全成功，请重启后重试。'
         else
           Result := '安装前无法读取现有组件：' + TargetPath + '，已安全回滚并中止安装。';
-        if TrackedCount = 0 then
+        if (TrackedCount = 0) and (not VoiceBuiltinTracked) then
           ReleaseInstallLock();
         Exit;
       end;
@@ -1036,7 +1131,9 @@ begin
       begin
         if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
         begin
-          if not RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+          RbFilesOk := RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32);
+          RbVoiceOk := RollbackVoiceBuiltinBackup();
+          if (not RbFilesOk) or (not RbVoiceOk) then
             Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
                       '且部分备份回滚失败，请手动检查安装目录中的 .xingyu_bak.* 文件。'
           else
@@ -1049,7 +1146,7 @@ begin
           Result := '无法替换正在被系统占用的组件：' + TargetPath + #13#10 +
                     '且未能停止星语服务（错误码 ' + IntToStr(RcStop) + '），已保留备份文件，请重启后恢复。';
         end;
-        if TrackedCount = 0 then
+        if (TrackedCount = 0) and (not VoiceBuiltinTracked) then
           ReleaseInstallLock();
         Exit;
       end;
@@ -1069,11 +1166,22 @@ begin
 
       if (not TryComputeFileSha256(BackupPath, BakSha)) or (CompareText(OrigSha, BakSha) <> 0) then
       begin
-        if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) and RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32) then
+        if EnsureProcessesStopped(HelperTmp, AppDir, RcStop) then
+        begin
+          RbFilesOk := RollbackTrackedBackups('', '', True, True, Dummy64, Dummy32);
+          RbVoiceOk := RollbackVoiceBuiltinBackup();
+        end
+        else
+        begin
+          InitialStopConfirmed := False;
+          RbFilesOk := False;
+          RbVoiceOk := False;
+        end;
+        if RbFilesOk and RbVoiceOk then
           Result := '备份组件完整性校验失败：' + TargetPath + '，已完整回滚并中止安装。'
         else
           Result := '备份组件完整性校验失败：' + TargetPath + '，且部分回滚未完全成功，已保留备份以便重试恢复。';
-        if TrackedCount = 0 then
+        if (TrackedCount = 0) and (not VoiceBuiltinTracked) then
           ReleaseInstallLock();
         Exit;
       end;
@@ -1384,7 +1492,7 @@ begin
   // WIN01-B / WIN02-B / WIN03-D/E/F/G/H: Run unified idempotent rollback for ANY uncommitted install
   // (fresh OR upgrade!) before releasing the install lock!
   if (not InstallCommitted) and
-     ((TrackedCount > 0) or AttemptedRegX64 or AttemptedRegX86 or RegisteredNewX64 or RegisteredNewX86 or UnregisteredOldX64 or UnregisteredOldX86 or TaskModified or StartedNewServer or PrevServerNeedsRestart) then
+     ((TrackedCount > 0) or VoiceBuiltinTracked or AttemptedRegX64 or AttemptedRegX86 or RegisteredNewX64 or RegisteredNewX86 or UnregisteredOldX64 or UnregisteredOldX86 or TaskModified or StartedNewServer or PrevServerNeedsRestart) then
   begin
     HelperToUse := TrackedHelperTmp;
     if ((HelperToUse = '') or (not FileExists(HelperToUse))) and (TrackedAppDir <> '') then

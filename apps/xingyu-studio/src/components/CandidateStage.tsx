@@ -190,8 +190,8 @@ export const CandidateStage: React.FC<CandidateStageProps> = ({
           <Sparkles size={14} />
           <span>
             {appearance.hover_toolbar_enabled
-              ? `当前皮肤「${resolved.name}」· 悬停候选词可体验置顶 / 删词 / 调序`
-              : `当前皮肤「${resolved.name}」· 实时预览（已关闭悬停工具条）`}
+              ? `当前主题「${resolved.name}」· 悬停候选词可预览快捷操作`
+              : `当前主题「${resolved.name}」· 实时预览`}
           </span>
         </div>
 
@@ -496,7 +496,7 @@ export const CandidateStage: React.FC<CandidateStageProps> = ({
 
         {filter === "custom" && customSkins.length === 0 && (
           <div className="empty-skin-hint">
-            还没有保存的自定义皮肤。在下方「皮肤深度自定义工坊」调出你喜欢的配色后，点击「另存为我的皮肤」即可保存在本机随时切换。
+            尚未保存自定义皮肤。在下方「主题自定义」调整配色后，点击「另存为我的皮肤」即可保存。
           </div>
         )}
       </div>

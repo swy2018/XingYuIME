@@ -100,6 +100,11 @@ fn reload_extra_dicts_off_lock_ex(
             if core.closed {
                 return ReloadExtraOutcome::Superseded;
             }
+            if core.has_rime_attached() {
+                // PERF-MEM: When librime is attached and serving Chinese, skip loading ~180 MB of
+                // duplicate Builtin Chinese extra-dict HashMaps into memory.
+                return ReloadExtraOutcome::Applied;
+            }
             if let Some(want) = expected_epoch {
                 if core.extra_dict_epoch != want {
                     return ReloadExtraOutcome::Superseded;
@@ -135,6 +140,7 @@ fn reload_extra_dicts_off_lock_ex(
                 return ReloadExtraOutcome::Failed;
             };
             if core.closed
+                || core.has_rime_attached()
                 || core.extra_dict_epoch != epoch
                 || core.settings.dict.use_extended_dicts != use_ext
                 || core.settings.dict.enabled_extra_dicts != enabled
@@ -306,6 +312,204 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
 
 static RIME_ATTACH_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
 
+fn attach_rime_off_lock(
+    arc: &Arc<Mutex<HandleSlot>>,
+    dll: PathBuf,
+    shared: PathBuf,
+    user: PathBuf,
+) -> bool {
+    let _serial = RIME_ATTACH_SERIAL
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    {
+        let Ok(mut core) = arc.lock() else {
+            return false;
+        };
+        if core.closed {
+            return false;
+        }
+        core.begin_rime_attach();
+    }
+    struct AttachResetGuard {
+        arc: Arc<Mutex<HandleSlot>>,
+        dll: PathBuf,
+        shared: PathBuf,
+        user: PathBuf,
+        completed: bool,
+    }
+    impl Drop for AttachResetGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                if let Ok(mut core) = self.arc.lock() {
+                    core.abort_rime_attach(
+                        self.dll.clone(),
+                        self.shared.clone(),
+                        self.user.clone(),
+                    );
+                }
+            }
+        }
+    }
+    let mut guard = AttachResetGuard {
+        arc: Arc::clone(arc),
+        dll: dll.clone(),
+        shared: shared.clone(),
+        user: user.clone(),
+        completed: false,
+    };
+
+    for attempt in 0..4 {
+        // Lock order strictly matches extra_dict mutations: extra_dict_io_lock -> arc.lock() (D07 safe!)
+        let (data_dir, snapshot_settings, snapshot_epoch, prep) = {
+            let _io = extra_dict_io_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (data_dir, snapshot_settings, snapshot_epoch) = {
+                let Ok(core) = arc.lock() else {
+                    return false;
+                };
+                if core.closed {
+                    return false;
+                }
+                core.rime_attach_inputs()
+            };
+            let prep = match xingyu_core::schema_compiler::prepare_rime_user_config_with_extras(
+                &user,
+                &snapshot_settings,
+                Some(&data_dir),
+                Some(&shared),
+            ) {
+                Ok(p) => p,
+                Err(_) => return false,
+            };
+            (data_dir, snapshot_settings, snapshot_epoch, prep)
+        };
+
+        let prepared = match XingYuCore::init_rime_engine_off_lock(
+            &data_dir, &dll, &shared, &user, &prep,
+        ) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+
+        enum InstallDecision {
+            Installed(Option<xingyu_core::builtin_engine::ExtraDictStore>),
+            Closed(xingyu_core::PreparedRimeAttach),
+            Retry(xingyu_core::PreparedRimeAttach),
+            DriftExhausted(xingyu_core::PreparedRimeAttach),
+        }
+        let decision = {
+            let Ok(mut core) = arc.lock() else {
+                drop(prepared);
+                return false;
+            };
+            if core.closed {
+                InstallDecision::Closed(prepared)
+            } else if core.rime_settings_changed_since(snapshot_epoch, &snapshot_settings) {
+                if attempt < 3 {
+                    InstallDecision::Retry(prepared)
+                } else {
+                    // R2-03: Never install a stale prepared Rime engine on final retry mismatch; abort cleanly so
+                    // Builtin continues serving and the next reload re-attaches with settled settings.
+                    InstallDecision::DriftExhausted(prepared)
+                }
+            } else {
+                let old_extra = core.finish_rime_attach(prepared);
+                InstallDecision::Installed(old_extra)
+            }
+        };
+        match decision {
+            InstallDecision::Installed(old_extra) => {
+                // R2-03: Drop ~180 MB old Builtin extra-dict maps strictly OFF-LOCK!
+                drop(old_extra);
+                guard.completed = true;
+                return true;
+            }
+            InstallDecision::Closed(stale) => {
+                drop(stale);
+                return false;
+            }
+            InstallDecision::DriftExhausted(stale) => {
+                drop(stale);
+                return false;
+            }
+            InstallDecision::Retry(stale) => {
+                drop(stale);
+            }
+        }
+    }
+    false
+}
+
+/// UP04 + PERF-RELOAD + R2-01 + R2-02 + R3-01: Atomically evaluates cold Rime redeploy/reattach inside
+/// `reload_from_disk_deferrable` on the exact loaded `new_settings` (zero TOCTOU, zero torn Rime state on error),
+/// then runs any heavy Rime compilation or Builtin extra-dict parsing strictly OFF-LOCK!
+fn reload_settings_off_lock_inner(arc: &Arc<Mutex<HandleSlot>>) -> Result<(), String> {
+    let (reload_epoch, claimed_redeploy_paths) = {
+        let Ok(mut core) = arc.lock() else {
+            return Err("引擎锁异常".into());
+        };
+        if core.closed {
+            return Err("引擎句柄已关闭".into());
+        }
+        let claimed = core.reload_from_disk_deferrable(false, true)?;
+        (core.extra_dict_epoch, claimed)
+    };
+
+    if let Some((dll, shared, user)) = claimed_redeploy_paths {
+        let arc_bg = Arc::clone(arc);
+        let dll_bg = dll.clone();
+        let shared_bg = shared.clone();
+        let user_bg = user.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("xy-rime-redeploy".into())
+            .spawn(move || {
+                // RIME04: If background Rime redeploy fails, log clearly, reload Builtin extra dicts so
+                // Builtin stays 100% functional, and notify host wake callback to refresh engine state!
+                if !attach_rime_off_lock(&arc_bg, dll_bg, shared_bg, user_bg) {
+                    eprintln!(
+                        "[XingYuFFI] background Rime attach/redeploy failed; keeping Builtin engine active with extra dicts"
+                    );
+                    if matches!(
+                        reload_extra_dicts_off_lock_ex(&arc_bg, None),
+                        ReloadExtraOutcome::Failed
+                    ) {
+                        eprintln!(
+                            "[XingYuFFI] warning: Builtin extra-dict recovery after background Rime failure also failed"
+                        );
+                    }
+                    let wake = arc_bg
+                        .lock()
+                        .ok()
+                        .map(|core| (core.wake_registry(), core.bump_revision()));
+                    if let Some((wake_cb, rev)) = wake {
+                        wake_cb.fire(rev);
+                    }
+                }
+            })
+        {
+            // R2-01 + R3-01: Abort attaching state AND reload Builtin extra dicts so typing stays seamless!
+            if let Ok(mut core) = arc.lock() {
+                core.abort_rime_attach(dll, shared, user);
+            }
+            let _ = reload_extra_dicts_off_lock_ex(arc, Some(reload_epoch));
+            return Err(format!("启动后台词库编译线程失败: {e}"));
+        }
+        // RIME04: Load Builtin extra dicts off-lock for seamless typing during background Rime deploy,
+        // propagating any synchronous recovery failure honestly instead of swallowing it!
+        return match reload_extra_dicts_off_lock_ex(arc, Some(reload_epoch)) {
+            ReloadExtraOutcome::Applied | ReloadExtraOutcome::Superseded => Ok(()),
+            ReloadExtraOutcome::Failed => Err("后台重载扩展词库索引失败".into()),
+        };
+    }
+
+    match reload_extra_dicts_off_lock_ex(arc, Some(reload_epoch)) {
+        ReloadExtraOutcome::Applied | ReloadExtraOutcome::Superseded => Ok(()),
+        ReloadExtraOutcome::Failed => Err("后台重载扩展词库索引失败".into()),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_attach_rime(
     handle: *mut XingYuHandle,
@@ -320,119 +524,11 @@ pub extern "C" fn xingyu_attach_rime(
         let dll = PathBuf::from(cstr_arg(dll_path));
         let shared = PathBuf::from(cstr_arg(shared_dir));
         let user = PathBuf::from(cstr_arg(user_dir));
-        // A2/A3: Serialize process-global librime singleton attach, clear prior core.rime & set rime_attaching
-        // under lock BEFORE any off-lock RimeEngine::initialize/deploy, and loop off-lock if settings/hotkeys/dicts changed!
-        let _serial = RIME_ATTACH_SERIAL
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        {
-            let Ok(mut core) = arc.lock() else {
-                return 0;
-            };
-            if core.closed {
-                return 0;
-            }
-            core.begin_rime_attach();
+        if attach_rime_off_lock(&arc, dll, shared, user) {
+            1
+        } else {
+            0
         }
-        struct AttachResetGuard {
-            arc: Arc<Mutex<HandleSlot>>,
-            dll: PathBuf,
-            shared: PathBuf,
-            user: PathBuf,
-            completed: bool,
-        }
-        impl Drop for AttachResetGuard {
-            fn drop(&mut self) {
-                if !self.completed {
-                    if let Ok(mut core) = self.arc.lock() {
-                        core.abort_rime_attach(
-                            self.dll.clone(),
-                            self.shared.clone(),
-                            self.user.clone(),
-                        );
-                    }
-                }
-            }
-        }
-        let mut guard = AttachResetGuard {
-            arc: Arc::clone(&arc),
-            dll: dll.clone(),
-            shared: shared.clone(),
-            user: user.clone(),
-            completed: false,
-        };
-
-        for attempt in 0..3 {
-            // Lock order strictly matches extra_dict mutations: extra_dict_io_lock -> arc.lock() (D07 safe!)
-            let (data_dir, snapshot_settings, snapshot_epoch, prep) = {
-                let _io = extra_dict_io_lock()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let (data_dir, snapshot_settings, snapshot_epoch) = {
-                    let Ok(core) = arc.lock() else {
-                        return 0;
-                    };
-                    if core.closed {
-                        return 0;
-                    }
-                    core.rime_attach_inputs()
-                };
-                let prep = match xingyu_core::schema_compiler::prepare_rime_user_config_with_extras(
-                    &user,
-                    &snapshot_settings,
-                    Some(&data_dir),
-                    Some(&shared),
-                ) {
-                    Ok(p) => p,
-                    Err(_) => return 0,
-                };
-                (data_dir, snapshot_settings, snapshot_epoch, prep)
-            };
-
-            let prepared = match XingYuCore::init_rime_engine_off_lock(
-                &data_dir, &dll, &shared, &user, &prep,
-            ) {
-                Ok(p) => p,
-                Err(_) => return 0,
-            };
-
-            enum InstallDecision {
-                Installed,
-                Closed(xingyu_core::PreparedRimeAttach),
-                Retry(xingyu_core::PreparedRimeAttach),
-            }
-            let decision = {
-                let Ok(mut core) = arc.lock() else {
-                    drop(prepared);
-                    return 0;
-                };
-                if core.closed {
-                    InstallDecision::Closed(prepared)
-                } else if attempt < 2
-                    && core.rime_settings_changed_since(snapshot_epoch, &snapshot_settings)
-                {
-                    InstallDecision::Retry(prepared)
-                } else {
-                    core.finish_rime_attach(prepared);
-                    InstallDecision::Installed
-                }
-            };
-            match decision {
-                InstallDecision::Installed => {
-                    guard.completed = true;
-                    return 1;
-                }
-                InstallDecision::Closed(stale) => {
-                    drop(stale);
-                    return 0;
-                }
-                InstallDecision::Retry(stale) => {
-                    drop(stale);
-                }
-            }
-        }
-        0
     })
 }
 
@@ -442,21 +538,7 @@ pub extern "C" fn xingyu_reload_settings(handle: *mut XingYuHandle) -> c_int {
         let Some(arc) = lookup_handle(handle) else {
             return 0;
         };
-        let reload_epoch = {
-            let Ok(mut core) = arc.lock() else {
-                return 0;
-            };
-            if core.closed {
-                return 0;
-            }
-            if core.reload_from_disk_ex(false).is_err() {
-                return 0;
-            }
-            core.extra_dict_epoch
-        };
-        // AND08 + IC02B-01: Build & swap extra dicts off-lock after disk settings reload so keystrokes never block,
-        // and propagate reload failure so rollback callers detect stale in-memory extra-dict maps!
-        if reload_extra_dicts_off_lock(&arc, Some(reload_epoch)) {
+        if reload_settings_off_lock_inner(&arc).is_ok() {
             1
         } else {
             0
@@ -662,6 +744,36 @@ pub extern "C" fn xingyu_focus_app(
             return ptr::null_mut();
         }
         core.focus_app(cstr_arg(process_name_utf8));
+        let (rev, snap) = core.snapshot_atomic();
+        to_c_json(&KeyReply {
+            handled: true,
+            commit: None,
+            revision: rev,
+            shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
+            cn_en_switch: core.settings.hotkeys.cn_en_switch.as_str(),
+            snapshot: snap,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_set_host_draw_mode(
+    handle: *mut XingYuHandle,
+    host_draw: c_int,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let Ok(mut core) = arc.lock() else {
+            return ptr::null_mut();
+        };
+        if core.closed {
+            return ptr::null_mut();
+        }
+        if !core.set_host_draw_mode(host_draw != 0) {
+            return ptr::null_mut();
+        }
         let (rev, snap) = core.snapshot_atomic();
         to_c_json(&KeyReply {
             handled: true,
@@ -1208,22 +1320,31 @@ pub extern "C" fn xingyu_candidate_action(
                                 let d = core.data_dir.clone();
                                 let u = core.settings.dict.use_extended_dicts;
                                 let en = core.settings.dict.enabled_extra_dicts.clone();
-                                match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(&d, u, &en) {
-                                    Ok((sig, store, stats)) => {
-                                        let _old = core.builtin.swap_extra_dict_maps(sig, store, stats);
-                                        core.clamp_builtin_page();
-                                        core.clear_displayed_history();
-                                        core.bump_revision();
-                                        (true, true, false, None)
+                                if core.rime.is_some() {
+                                    // R3-03: Rime serves Chinese — release Builtin maps and refresh stats only!
+                                    let _old_maps = core.builtin.clear_extra_dicts_maps_keep_stats();
+                                    core.clamp_builtin_page();
+                                    core.clear_displayed_history();
+                                    core.bump_revision();
+                                    (true, true, false, None)
+                                } else {
+                                    match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(&d, u, &en) {
+                                        Ok((sig, store, stats)) => {
+                                            let _old = core.builtin.swap_extra_dict_maps(sig, store, stats);
+                                            core.clamp_builtin_page();
+                                            core.clear_displayed_history();
+                                            core.bump_revision();
+                                            (true, true, false, None)
+                                        }
+                                        Err(e) => (
+                                            false,
+                                            true,
+                                            true,
+                                            Some(format!(
+                                                "E2EE 同步已提交，但扩展词库热重载失败（请前往词库页检查并重试）: {e}"
+                                            )),
+                                        ),
                                     }
-                                    Err(e) => (
-                                        false,
-                                        true,
-                                        true,
-                                        Some(format!(
-                                            "E2EE 同步已提交，但扩展词库热重载失败（请前往词库页检查并重试）: {e}"
-                                        )),
-                                    ),
                                 }
                             } else {
                                 (true, true, false, None)
@@ -2491,6 +2612,266 @@ pub extern "C" fn xingyu_voice_uninstall_runtime_json(handle: *mut XingYuHandle)
                 to_c_json(&serde_json::json!({"ok": true, "freed_bytes": freed, "status": st}))
             }
             Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_auto_update_status_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, settings) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.clone())
+        };
+        let view = xingyu_core::auto_updater::inspect_auto_update_status(&data_dir, &settings);
+        to_c_json(&view)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_record_app_update_checked(handle: *mut XingYuHandle) -> c_int {
+    ffi_int(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return 0;
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return 0;
+            };
+            if core.closed {
+                return 0;
+            }
+            core.data_dir.clone()
+        };
+        if xingyu_core::auto_updater::record_app_update_checked(&data_dir).is_ok() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_update_installed_extra_dicts_json(
+    handle: *mut XingYuHandle,
+    only_ids_csv: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, settings) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.clone())
+        };
+        let ids_vec: Vec<String> = cstr_arg(only_ids_csv)
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let only_slice = if ids_vec.is_empty() {
+            None
+        } else {
+            Some(ids_vec.as_slice())
+        };
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return to_c_json(
+                    &serde_json::json!({"ok": false, "error": format!("创建异步运行时失败: {e}")}),
+                );
+            }
+        };
+        match rt.block_on(
+            xingyu_core::auto_updater::update_installed_extra_dicts_async(
+                &data_dir,
+                &settings,
+                only_slice,
+                |_| {},
+            ),
+        ) {
+            Ok(report) => {
+                // UP04: Reload updated extra dicts OFF-LOCK (never blocking keystrokes inside arc.lock()!)
+                // and propagate any reload error explicitly instead of swallowing it.
+                if report.updated > 0 {
+                    if let Err(reload_err) = reload_settings_off_lock_inner(&arc) {
+                        return to_c_json(&serde_json::json!({
+                            "ok": false,
+                            "error": format!("词库已写入磁盘，但热重载失败: {reload_err}"),
+                            "reload_failed": true,
+                            "report": report
+                        }));
+                    }
+                }
+                let all_failed = report.checked > 0 && report.failed == report.checked && report.updated == 0;
+                to_c_json(&serde_json::json!({
+                    "ok": !all_failed,
+                    "error": if all_failed { report.summary.clone() } else { String::new() },
+                    "report": report
+                }))
+            }
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+/// B10: Cleans up stranded legacy local Track B (`ai_*`) voice directories on mobile upgrades from <=v1.4.0.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_cleanup_legacy_mobile_ai_models_json(
+    handle: *mut XingYuHandle,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let data_dir = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "freed_bytes": 0}));
+            }
+            core.data_dir.clone()
+        };
+        let (freed, errors) = xingyu_core::voice_asr::cleanup_legacy_mobile_ai_models(&data_dir);
+        to_c_json(&serde_json::json!({
+            "ok": errors.is_empty(),
+            "freed_bytes": freed,
+            "errors": errors,
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_update_installed_models_json(handle: *mut XingYuHandle) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, settings) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"ok": false, "error": "引擎句柄已关闭"}));
+            }
+            (core.data_dir.clone(), core.settings.clone())
+        };
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return to_c_json(
+                    &serde_json::json!({"ok": false, "error": format!("创建异步运行时失败: {e}")}),
+                );
+            }
+        };
+        match rt.block_on(xingyu_core::auto_updater::update_installed_models_async(
+            &data_dir,
+            &settings,
+            |_| {},
+        )) {
+            Ok(report) => to_c_json(&serde_json::json!({"ok": true, "report": report})),
+            Err(e) => to_c_json(&serde_json::json!({"ok": false, "error": e})),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_check_windows_update_if_due_json(
+    handle: *mut XingYuHandle,
+    current_version: *const c_char,
+) -> *mut c_char {
+    ffi_ptr(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return ptr::null_mut();
+        };
+        let (data_dir, settings) = {
+            let Ok(core) = arc.lock() else {
+                return ptr::null_mut();
+            };
+            if core.closed {
+                return to_c_json(&serde_json::json!({"checked": false, "due": false, "has_update": false}));
+            }
+            (core.data_dir.clone(), core.settings.clone())
+        };
+        let view = xingyu_core::auto_updater::inspect_auto_update_status(&data_dir, &settings);
+        if !view.app_due {
+            return to_c_json(&serde_json::json!({
+                "checked": false,
+                "due": false,
+                "has_update": false,
+                "latest_version": ""
+            }));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cur = cstr_arg(current_version).trim();
+            let cur_ver = if cur.is_empty() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                cur
+            };
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return to_c_json(&serde_json::json!({
+                        "checked": false,
+                        "due": true,
+                        "has_update": false,
+                        "error": format!("创建异步运行时失败: {e}")
+                    }));
+                }
+            };
+            match rt.block_on(xingyu_core::updater::check_windows_update(cur_ver)) {
+                Ok(info) => {
+                    let _ = xingyu_core::auto_updater::record_app_update_checked(&data_dir);
+                    to_c_json(&serde_json::json!({
+                        "checked": true,
+                        "due": true,
+                        "has_update": info.has_update,
+                        "latest_version": info.latest_version,
+                        "info": info
+                    }))
+                }
+                Err(e) => to_c_json(&serde_json::json!({
+                    "checked": false,
+                    "due": true,
+                    "has_update": false,
+                    "error": e
+                })),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = current_version;
+            to_c_json(&serde_json::json!({
+                "checked": false,
+                "due": false,
+                "has_update": false,
+                "latest_version": ""
+            }))
         }
     })
 }
@@ -4592,13 +4973,18 @@ fn commit_and_load_dict_ffi(
                                                     core.sync_dict_settings_baseline(disk_u, disk_en);
                                                     core.extra_dict_epoch =
                                                         core.extra_dict_epoch.wrapping_add(1);
-                                                    let o = core.builtin.swap_extra_dict_maps(
-                                                        sig, store, stats,
-                                                    );
+                                                    let o = if core.rime.is_some() {
+                                                        // R3-03: Rime recovered — keep Builtin maps empty and drop any old store off-lock!
+                                                        core.builtin.set_extra_dict_stats_only(stats)
+                                                    } else {
+                                                        Some(core.builtin.swap_extra_dict_maps(
+                                                            sig, store, stats,
+                                                        ))
+                                                    };
                                                     core.clamp_builtin_page();
                                                     core.clear_displayed_history();
                                                     core.bump_revision();
-                                                    RbSwap::Done(Some(o))
+                                                    RbSwap::Done(o)
                                                 }
                                             }
                                         }
@@ -4803,14 +5189,13 @@ fn commit_and_load_dict_ffi(
                                                 status.enabled = actually_enabled;
                                                 status.loaded_entries = if actually_enabled { ld } else { 0 };
                                                 status.truncated = if actually_enabled { tr } else { false };
-                                                let old = core.builtin.swap_extra_dict_maps(
-                                                    built_sig, store, stats,
-                                                );
+                                                // R2-03: Rime is attached in this branch — store UI stats only and keep Builtin maps empty!
+                                                let old = core.builtin.set_extra_dict_stats_only(stats);
                                                 core.extra_dict_epoch = core.extra_dict_epoch.wrapping_add(1);
                                                 core.clamp_builtin_page();
                                                 core.clear_displayed_history();
                                                 core.bump_revision();
-                                                SwapOutcome::Done(Some(old), post_tx_live)
+                                                SwapOutcome::Done(old, post_tx_live)
                                             }
                                         }
                                     }
@@ -5348,15 +5733,14 @@ pub extern "C" fn xingyu_remove_extra_dict(
                                                 if post_u != cur_u || post_en != cur_en || post_sig != built_sig {
                                                     RmOutcome::Retry(post_u, post_en)
                                                 } else {
-                                                    let old = core.builtin.swap_extra_dict_maps(
-                                                        built_sig, store, stats,
-                                                    );
+                                                    // R2-03: Rime is attached in this branch — keep Builtin maps empty!
+                                                    let old = core.builtin.set_extra_dict_stats_only(stats);
                                                     core.extra_dict_epoch =
                                                         core.extra_dict_epoch.wrapping_add(1);
                                                     core.clamp_builtin_page();
                                                     core.clear_displayed_history();
                                                     core.bump_revision();
-                                                    RmOutcome::Done(Some(old))
+                                                    RmOutcome::Done(old)
                                                 }
                                             }
                                         }

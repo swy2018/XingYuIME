@@ -2,16 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   BookMarked,
+  Download,
   Globe,
   Keyboard,
   Mic,
   Monitor,
   Moon,
   Palette,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Wrench,
+  X,
 } from "lucide-react";
 import { api } from "./api";
 import { AdvancedPage } from "./pages/AdvancedPage";
@@ -29,8 +32,12 @@ import type {
   AppUpdateInfo,
   AppUpdateProgress,
   AppearanceSettings,
+  AssetUpdateProgress,
+  AssetUpdateReport,
+  AutoUpdateStatusView,
   BootstrapState,
   DictSettings,
+  ExtraDictStatus,
   FloatingBarSettings,
   FuzzyPinyinSettings,
   HotkeySettings,
@@ -41,17 +48,27 @@ import type {
   XingYuSettings,
 } from "./types";
 
+function fmtAppUpdateBytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fmtAppUpdateSpeed(bps: number): string {
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${bps} B/s`;
+}
+
 type ColorMode = "system" | "light" | "dark";
 
 const NAV_ITEMS: { id: NavSection; label: string; short: string; icon: React.ReactNode }[] = [
   { id: "common", label: "常用", short: "常用", icon: <SlidersHorizontal /> },
-  { id: "appearance", label: "外观与悬浮栏", short: "外观", icon: <Palette /> },
+  { id: "appearance", label: "外观与状态栏", short: "外观", icon: <Palette /> },
   { id: "keys", label: "按键与快捷键", short: "按键", icon: <Keyboard /> },
-  { id: "dict", label: "词库与短语", short: "词库", icon: <BookMarked /> },
-  { id: "advanced", label: "高级", short: "高级", icon: <Wrench /> },
+  { id: "dict", label: "词库与同步", short: "词库", icon: <BookMarked /> },
   { id: "ai", label: "AI 混输", short: "AI", icon: <Sparkles /> },
   { id: "voice", label: "语音听写", short: "语音", icon: <Mic /> },
-  { id: "ecosystem", label: "四端与关于", short: "关于", icon: <Globe /> },
+  { id: "advanced", label: "高级", short: "高级", icon: <Wrench /> },
+  { id: "ecosystem", label: "更新与关于", short: "关于", icon: <Globe /> },
 ];
 
 function applyColorScheme(mode: ColorMode) {
@@ -101,6 +118,18 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>("");
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [updateAutoCountdown, setUpdateAutoCountdown] = useState<number | null>(null);
+  const [autoUpdateStatus, setAutoUpdateStatus] = useState<AutoUpdateStatusView | null>(null);
+  const [dictUpdateProgress, setDictUpdateProgress] = useState<AssetUpdateProgress | null>(null);
+  const [modelUpdateProgress, setModelUpdateProgress] = useState<AssetUpdateProgress | null>(null);
+  const [updatingDicts, setUpdatingDicts] = useState<boolean>(false);
+  const [updatingModels, setUpdatingModels] = useState<boolean>(false);
+  const [extraDictsSyncSnapshot, setExtraDictsSyncSnapshot] = useState<{
+    seq: number;
+    dicts: ExtraDictStatus[];
+  } | null>(null);
+  const [modelsUpdatedVersion, setModelsUpdatedVersion] = useState<number>(0);
   const [migratingLegacy, setMigratingLegacy] = useState<boolean>(false);
   const [lastReloadFailed, setLastReloadFailed] = useState<boolean>(false);
   const [unresolvedOpError, setUnresolvedOpError] = useState<string | null>(null);
@@ -116,6 +145,32 @@ export default function App() {
   const localAiOpBusyRef = useRef<boolean>(false);
   const unresolvedOpErrorRef = useRef<string | null>(null);
   const activeSaveErrorCountRef = useRef<number>(0);
+  const bootPlatformRef = useRef<string>("");
+  const installingUpdateRef = useRef<boolean>(false);
+  const updateModalOpenRef = useRef<boolean>(false);
+  const dismissedUpdateVerRef = useRef<string>("");
+  const appCheckRunningRef = useRef<boolean>(false);
+  const updatingDictsRef = useRef<boolean>(false);
+  const updatingModelsRef = useRef<boolean>(false);
+  const updateModalRef = useRef<HTMLDivElement | null>(null);
+  const updateModalPrimaryBtnRef = useRef<HTMLButtonElement | null>(null);
+  const updateModalPrevFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    bootPlatformRef.current = boot?.platform ?? "";
+  }, [boot?.platform]);
+
+  useEffect(() => {
+    installingUpdateRef.current = installingUpdate;
+  }, [installingUpdate]);
+
+  useEffect(() => {
+    updateModalOpenRef.current = updateModalOpen;
+  }, [updateModalOpen]);
+
+  useEffect(() => {
+    dismissedUpdateVerRef.current = dismissedUpdateVer;
+  }, [dismissedUpdateVer]);
 
   const extractUrlOriginKey = (raw: string): string => {
     const trimmed = (raw ?? "").trim();
@@ -420,14 +475,14 @@ export default function App() {
     (baseOkMsg: string | null, reloadStatus: ReloadStatus) => {
       updateLastReloadFailed(reloadStatus === "failed" || reloadStatus === "dict_reload_failed");
       if (reloadStatus === "dict_reload_failed") {
-        const prefix = baseOkMsg ? `${baseOkMsg}（配置已提交保存）` : "配置已提交保存";
-        showToast(`${prefix}，但扩展词库热重载失败（词库文件可能损坏或超限），请前往词库页检查并重试`, true, 6500);
+        const prefix = baseOkMsg ? `${baseOkMsg}（已保存）` : "配置已保存";
+        showToast(`${prefix}，但扩展词库未能重新加载，请前往词库页检查并重试`, true, 6500);
       } else if (reloadStatus === "failed") {
-        const prefix = baseOkMsg ? `${baseOkMsg}（已保存至本地）` : "配置已保存至本地";
-        showToast(`${prefix}，但通知运行中的星语服务热重载失败，请点击热刷新或重启服务后生效`, true, 6000);
+        const prefix = baseOkMsg ? `${baseOkMsg}（已保存）` : "配置已保存";
+        showToast(`${prefix}，但未能通知输入法服务刷新，请点击重试或重启输入法`, true, 6000);
       } else if (reloadStatus === "not_running") {
         if (baseOkMsg) {
-          showToast(`${baseOkMsg}（已保存，星语服务未运行，启动后生效）`, false, 4000);
+          showToast(`${baseOkMsg}（已保存，下次切换至星语输入法时生效）`, false, 4000);
         }
       } else if (baseOkMsg) {
         showToast(baseOkMsg, false, 3200);
@@ -455,7 +510,7 @@ export default function App() {
         setBoot(data);
       } catch (err) {
         if (epoch === accountEpochRef.current) {
-          const msg = `加载星语内核失败: ${err}`;
+          const msg = `加载本地配置失败：${err}`;
           setBootError(msg);
           showToast(msg, true, 6000);
         }
@@ -840,8 +895,8 @@ export default function App() {
       true,
       needsRedeploy
         ? {
-            start: "正在切换拼音方案（首次编译约 8 秒，后续毫秒级秒切）...",
-            done: "拼音方案已切换并实时生效",
+            start: "正在应用拼音方案…",
+            done: "拼音方案已生效",
           }
         : undefined
     );
@@ -853,8 +908,8 @@ export default function App() {
       (s) => ({ ...s, input: { ...s.input, fuzzy: { ...s.input.fuzzy, ...patch } } }),
       true,
       {
-        start: "正在更新模糊音规则并热编译词库...",
-        done: "模糊音配置已生效",
+        start: "正在应用模糊音设置…",
+        done: "模糊音设置已生效",
       }
     );
 
@@ -1245,8 +1300,36 @@ export default function App() {
     commitPatch(wirePatch, (s) => ({ ...s, dict: { ...s.dict, ...patch } }), true);
   };
 
-  const patchAdvanced = (patch: Partial<AdvancedSettings>) =>
+  const patchAdvanced = (patch: Partial<AdvancedSettings>) => {
     commitPatch({ advanced: patch }, (s) => ({ ...s, advanced: { ...s.advanced, ...patch } }), true);
+    // WIN05: Turning off automatic app updates immediately cancels any pending auto-download countdown
+    // and suppresses an unstarted auto-opened update prompt modal.
+    if (patch.auto_update_app === false) {
+      setUpdateAutoCountdown(null);
+      if (updateModalOpenRef.current && !installingUpdateRef.current) {
+        setUpdateModalOpen(false);
+      }
+    }
+    if (
+      "auto_update_app" in patch ||
+      "app_update_interval_hours" in patch ||
+      "auto_update_dicts" in patch ||
+      "auto_update_models" in patch
+    ) {
+      setAutoUpdateStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              auto_update_app: patch.auto_update_app ?? prev.auto_update_app,
+              app_update_interval_hours:
+                patch.app_update_interval_hours ?? prev.app_update_interval_hours,
+              auto_update_dicts: patch.auto_update_dicts ?? prev.auto_update_dicts,
+              auto_update_models: patch.auto_update_models ?? prev.auto_update_models,
+            }
+          : prev
+      );
+    }
+  };
 
   const patchAi = (patch: Partial<AiSettings>) => {
     // AI07: Block custom AI gateway edits while a one-click local AI deploy/stop/delete/uninstall is active,
@@ -1581,7 +1664,7 @@ export default function App() {
         setBoot((prev) => (prev ? { ...prev, server_running: alive } : prev));
       }
       showToast(
-        ok ? "已实时热刷新悬浮候选窗样式" : "热刷新未生效（服务未运行或通讯失败）",
+        ok ? "已刷新悬浮候选窗外观" : "未能刷新外观（输入法服务当前未运行）",
         !ok
       );
     } catch (err) {
@@ -1618,7 +1701,7 @@ export default function App() {
         showToast(msg, true, 6000);
         return;
       }
-      showToast(`正在下载并热部署「${name}」(${approxSize})...`);
+      showToast(`正在下载并安装「${name}」(${approxSize})…`);
       try {
         const res = await api.installExtraDict(id);
         const [list, saved] = res.data;
@@ -1998,58 +2081,327 @@ export default function App() {
     await run;
   };
 
+  const refreshAutoUpdateStatus = useCallback(async (): Promise<AutoUpdateStatusView | null> => {
+    try {
+      const st = await api.getAutoUpdateStatus();
+      setAutoUpdateStatus(st);
+      return st;
+    } catch {
+      // Non-Tauri browser preview or unavailable backend: ignore
+      return null;
+    }
+  }, []);
+
+  const handleUpdateExtraDicts = useCallback(
+    async (
+      dictIds?: string[],
+      silent = false
+    ): Promise<{
+      report: AssetUpdateReport;
+      dicts: ExtraDictStatus[];
+      reload_failed: boolean;
+      reload_error?: string;
+    } | null> => {
+      // UP07: Acquire busy guard atomically BEFORE the very first `await` so rapid double-clicks
+      // during slow settings saves cannot launch duplicate dictionary updates.
+      if (updatingDictsRef.current) {
+        if (!silent) showToast("扩展词库更新正在进行中，请稍候");
+        return null;
+      }
+      if (switchingAccountRef.current || bootstrapStaleRef.current) {
+        if (!silent) showToast("配置正在同步，请先刷新后再试", true);
+        return null;
+      }
+      updatingDictsRef.current = true;
+      setUpdatingDicts(true);
+      try {
+        const epoch = accountEpochRef.current;
+        const flushed = await enqueueFlushUncommitted(epoch, {
+          errorPrefix: "更新词库前保存待提交配置失败",
+          showErrorToast: !silent,
+          updateUi: true,
+          emitReloadToast: false,
+        });
+        if (!flushed.ok || Object.keys(failedPatchRef.current).length > 0) {
+          if (!silent) {
+            showToast("存在未保存的本地配置，已暂停词库更新，请重试后再操作", true, 6000);
+          }
+          return null;
+        }
+        const preSettingsSeq = settingsSeqRef.current;
+        setDictUpdateProgress({
+          kind: "dicts",
+          current_index: 0,
+          total: dictIds?.length ?? 0,
+          current_name: "",
+          percent: 0,
+          stage: "checking",
+          message: "正在检查已安装词库的更新…",
+        });
+        const res = await api.updateInstalledExtraDicts(dictIds);
+        if (epoch === accountEpochRef.current) {
+          const settingsMoved = settingsSeqRef.current !== preSettingsSeq;
+          ++settingsSeqRef.current;
+          const appliedSeq = settingsSeqRef.current;
+          const task = saveChainRef.current.then(async () => {
+            if (epoch !== accountEpochRef.current) return;
+            if (settingsMoved || settingsSeqRef.current !== appliedSeq) {
+              try {
+                const fresh = await api.getBootstrap();
+                if (epoch !== accountEpochRef.current || settingsSeqRef.current !== appliedSeq) return;
+                lastCommittedSettingsRef.current = fresh.settings;
+                lastCommittedAuthRevRef.current = fresh.e2ee_auth_rev;
+                const nextUi = overlayUncommittedEdits(fresh.settings);
+                settingsRef.current = nextUi;
+                setBoot((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        settings: nextUi,
+                        server_running:
+                          res.report.updated > 0
+                            ? serverRunningFromReload(res.reload_status)
+                            : fresh.server_running,
+                      }
+                    : prev
+                );
+              } catch {
+                /* keep live UI state */
+              }
+            } else {
+              lastCommittedSettingsRef.current = res.settings;
+              const nextUi = overlayUncommittedEdits(res.settings);
+              settingsRef.current = nextUi;
+              setBoot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      settings: nextUi,
+                      ...(res.report.updated > 0
+                        ? { server_running: serverRunningFromReload(res.reload_status) }
+                        : {}),
+                    }
+                  : prev
+              );
+            }
+          });
+          saveChainRef.current = task.catch(() => {});
+          await task;
+
+          if (res.report.updated > 0 || res.reload_failed) {
+            updateLastReloadFailed(res.reload_failed);
+          }
+
+          setExtraDictsSyncSnapshot((prev) => ({ seq: (prev?.seq ?? 0) + 1, dicts: res.dicts }));
+          void refreshAutoUpdateStatus();
+          const baseSummary =
+            res.report.summary ||
+            (res.report.updated > 0
+              ? `已更新 ${res.report.updated} 套扩展词库`
+              : `已检查 ${res.report.checked} 套扩展词库，均为最新`);
+          const summaryMsg = res.reload_failed
+            ? res.reload_error
+              ? `${baseSummary}；${res.reload_error}，请点击顶部「重试刷新」或重启输入法`
+              : `${baseSummary}；但未能通知输入法重载新词库，请点击顶部「重试刷新」或重启输入法`
+            : baseSummary;
+          setDictUpdateProgress({
+            kind: "dicts",
+            current_index: res.report.checked,
+            total: res.report.checked,
+            current_name: "",
+            percent: 100,
+            stage: res.reload_failed || (res.report.failed > 0 && res.report.updated === 0) ? "error" : "done",
+            message: summaryMsg,
+          });
+          const hasWarning = res.reload_failed || res.report.failed > 0;
+          if (silent) {
+            if (res.reload_failed) {
+              showToast(summaryMsg, true, 6500);
+            } else if (res.report.updated > 0) {
+              showToast(summaryMsg, false, 4500);
+            }
+          } else {
+            showToast(summaryMsg, hasWarning, hasWarning ? 6500 : 4000);
+          }
+        }
+        return {
+          report: res.report,
+          dicts: res.dicts,
+          reload_failed: res.reload_failed,
+          reload_error: res.reload_error,
+        };
+      } catch (err) {
+        const errMsg = `更新扩展词库失败：${err}`;
+        setDictUpdateProgress({
+          kind: "dicts",
+          current_index: 0,
+          total: 0,
+          current_name: "",
+          percent: 0,
+          stage: "error",
+          message: errMsg,
+        });
+        if (!silent) {
+          showToast(errMsg, true, 6000);
+        }
+        return null;
+      } finally {
+        updatingDictsRef.current = false;
+        setUpdatingDicts(false);
+      }
+    },
+    [enqueueFlushUncommitted, refreshAutoUpdateStatus, showToast, updateLastReloadFailed]
+  );
+
+  const handleUpdateModels = useCallback(
+    async (silent = false): Promise<AssetUpdateReport | null> => {
+      if (updatingModelsRef.current) {
+        if (!silent) showToast("模型更新检查正在进行中，请稍候");
+        return null;
+      }
+      if (localAiOpBusyRef.current) {
+        if (!silent) showToast("本地 AI 正在部署或停止，请完成后再更新模型", true);
+        return null;
+      }
+      updatingModelsRef.current = true;
+      setUpdatingModels(true);
+      setModelUpdateProgress({
+        kind: "models",
+        current_index: 0,
+        total: 0,
+        current_name: "",
+        percent: 0,
+        stage: "checking",
+        message: "正在检查已安装模型的更新…",
+      });
+      try {
+        const report = await api.updateInstalledModels();
+        setModelsUpdatedVersion((v) => v + 1);
+        void refreshAutoUpdateStatus();
+        const summaryMsg =
+          report.summary ||
+          (report.updated > 0
+            ? `已更新 ${report.updated} 项本地模型`
+            : `已检查 ${report.checked} 项模型，均为最新`);
+        setModelUpdateProgress({
+          kind: "models",
+          current_index: report.checked,
+          total: report.checked,
+          current_name: "",
+          percent: 100,
+          stage: report.failed > 0 && report.updated === 0 ? "error" : "done",
+          message: summaryMsg,
+        });
+        if (silent) {
+          if (report.updated > 0) {
+            showToast(summaryMsg, false, 4500);
+          }
+        } else {
+          showToast(summaryMsg, report.failed > 0, report.failed > 0 ? 6000 : 4000);
+        }
+        return report;
+      } catch (err) {
+        const errMsg = `更新模型失败：${err}`;
+        setModelUpdateProgress({
+          kind: "models",
+          current_index: 0,
+          total: 0,
+          current_name: "",
+          percent: 0,
+          stage: "error",
+          message: errMsg,
+        });
+        if (!silent) {
+          showToast(errMsg, true, 6000);
+        }
+        return null;
+      } finally {
+        updatingModelsRef.current = false;
+        setUpdatingModels(false);
+      }
+    },
+    [refreshAutoUpdateStatus, showToast]
+  );
+
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
+      if (bootPlatformRef.current && bootPlatformRef.current !== "windows") return;
       setCheckingUpdate(true);
       setUpdateProgress(null);
       try {
         const info = await api.checkAppUpdate();
         setUpdateInfo(info);
+        const nextState = await api.recordAppUpdateChecked().catch(() => null);
+        if (nextState) {
+          setAutoUpdateStatus((prev) => (prev ? { ...prev, app_due: false, state: nextState } : prev));
+        } else {
+          void refreshAutoUpdateStatus();
+        }
+        if (info.has_update && !silent) {
+          setDismissedUpdateVer("");
+        }
         if (!silent) {
           showToast(
             info.has_update
-              ? `发现新版本 v${info.latest_version}（已获取官方 SHA-256 摘要，安装前自动校验）`
+              ? `发现新版本 v${info.latest_version}`
               : `当前已是最新版本 v${info.current_version}`
           );
         }
       } catch (err) {
         if (!silent) {
-          showToast(`检查更新失败: ${err}`, true);
+          showToast(`检查更新失败：${err}`, true);
         }
       } finally {
         setCheckingUpdate(false);
       }
     },
-    [showToast]
+    [refreshAutoUpdateStatus, showToast]
   );
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: (() => void)[] = [];
     listen<AppUpdateProgress>("app-update-progress", (event) => {
       if (active) {
         setUpdateProgress(event.payload);
       }
     })
       .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
+        if (!active) fn();
+        else unlisteners.push(fn);
       })
       .catch(() => {
         // Non-Tauri browser preview: ignore
       });
+
+    // UP08: Route dict vs model asset progress to independent state slots so concurrent updates never overwrite each other.
+    listen<AssetUpdateProgress>("asset-update-progress", (event) => {
+      if (!active) return;
+      if (event.payload.kind === "dicts") {
+        setDictUpdateProgress(event.payload);
+      } else if (event.payload.kind === "models") {
+        setModelUpdateProgress(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisteners.push(fn);
+      })
+      .catch(() => {
+        // Non-Tauri browser preview: ignore
+      });
+
     return () => {
       active = false;
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   }, []);
 
   const handleInstallUpdate = useCallback(async () => {
-    if (installingUpdate || checkingUpdate || !updateInfo?.has_update) return;
+    if (installingUpdateRef.current || installingUpdate || checkingUpdate || !updateInfo?.has_update) return;
     const targetVer = updateInfo.latest_version;
+    setUpdateAutoCountdown(null);
+    installingUpdateRef.current = true;
     setInstallingUpdate(true);
     setUpdateProgress({
       stage: "downloading",
@@ -2058,19 +2410,230 @@ export default function App() {
       total_bytes: updateInfo.installer_size,
       speed_bps: 0,
       percent: 0,
-      message: `正在连接 GitHub Releases 下载 v${targetVer}…`,
+      message: `正在下载星语输入法 v${targetVer}…`,
     });
     try {
       const msg = await api.downloadAndLaunchUpdate(targetVer);
+      setUpdateProgress((prev) =>
+        prev && (prev.stage === "done" || prev.stage === "launching")
+          ? prev
+          : {
+              stage: "done",
+              version: targetVer,
+              downloaded_bytes: updateInfo.installer_size,
+              total_bytes: updateInfo.installer_size,
+              speed_bps: 0,
+              percent: 100,
+              message: msg || `v${targetVer} 已准备就绪，正在启动安装程序…`,
+            }
+      );
       showToast(msg, false, 6000);
     } catch (err) {
-      showToast(`更新失败: ${err}`, true, 6000);
+      setUpdateProgress((prev) => ({
+        stage: "error",
+        version: targetVer,
+        downloaded_bytes: prev?.downloaded_bytes ?? 0,
+        total_bytes: prev?.total_bytes ?? updateInfo.installer_size,
+        speed_bps: 0,
+        percent: prev?.percent ?? 0,
+        message: `更新失败：${err}`,
+      }));
+      showToast(`更新失败：${err}`, true, 6000);
     } finally {
+      installingUpdateRef.current = false;
       setInstallingUpdate(false);
     }
   }, [checkingUpdate, installingUpdate, showToast, updateInfo]);
 
-  // WEB01: Strictly honor zero unsolicited network calls on startup — update checks run ONLY when user clicks.
+  const handleDismissUpdateModal = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    setUpdateAutoCountdown(null);
+    setUpdateModalOpen(false);
+    if (updateInfo?.latest_version) {
+      setDismissedUpdateVer(updateInfo.latest_version);
+    }
+  }, [updateInfo]);
+
+  // 8-hour Windows automatic software update check (NEVER on iOS / non-Windows when !app_supported)
+  const runScheduledAppCheck = useCallback(async () => {
+    if (bootPlatformRef.current !== "windows") return;
+    if (appCheckRunningRef.current || installingUpdateRef.current || updateModalOpenRef.current) return;
+    appCheckRunningRef.current = true;
+    try {
+      const status = await api.getAutoUpdateStatus();
+      setAutoUpdateStatus(status);
+      if (!status.app_supported) return;
+      const launchFlag = await api.consumeAutoUpdateLaunchFlag().catch(() => false);
+      // WIN05: `--auto-update` launch flag ONLY bypasses the 8h interval wait (`status.app_due`).
+      // It must NEVER bypass the user's live `auto_update_app` setting.
+      const autoAppEnabled =
+        settingsRef.current?.advanced.auto_update_app ?? status.auto_update_app ?? true;
+      if (!autoAppEnabled) {
+        return;
+      }
+      if (!launchFlag && !status.app_due) {
+        return;
+      }
+      setCheckingUpdate(true);
+      setUpdateProgress(null);
+      try {
+        const info = await api.checkAppUpdate();
+        setUpdateInfo(info);
+        const nextState = await api.recordAppUpdateChecked().catch(() => null);
+        if (nextState) {
+          setAutoUpdateStatus((prev) => (prev ? { ...prev, app_due: false, state: nextState } : prev));
+        } else {
+          void refreshAutoUpdateStatus();
+        }
+        // WIN05: Re-check live `settings.advanced.auto_update_app` AFTER the async network check
+        // and BEFORE displaying the update modal or starting the auto-download countdown.
+        const stillAutoAppEnabled =
+          settingsRef.current?.advanced.auto_update_app ?? status.auto_update_app ?? true;
+        if (
+          stillAutoAppEnabled &&
+          info.has_update &&
+          (launchFlag || dismissedUpdateVerRef.current !== info.latest_version)
+        ) {
+          setDismissedUpdateVer("");
+          setUpdateModalOpen(true);
+          setUpdateAutoCountdown(5);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    } catch {
+      // Silent background check: ignore transient network errors
+    } finally {
+      appCheckRunningRef.current = false;
+    }
+  }, [refreshAutoUpdateStatus]);
+
+  // Daily (24h) automatic background update for installed extra dicts & optional models
+  const runScheduledAssetUpdates = useCallback(async () => {
+    if (switchingAccountRef.current || bootstrapStaleRef.current) return;
+    try {
+      const status = await api.getAutoUpdateStatus();
+      setAutoUpdateStatus(status);
+      const autoDicts =
+        settingsRef.current?.advanced.auto_update_dicts ?? status.auto_update_dicts ?? true;
+      if (autoDicts && status.dicts_due && !updatingDictsRef.current) {
+        await handleUpdateExtraDicts(undefined, true);
+      }
+      const autoModels =
+        settingsRef.current?.advanced.auto_update_models ?? status.auto_update_models ?? true;
+      if (
+        autoModels &&
+        status.models_due &&
+        !updatingModelsRef.current &&
+        !localAiOpBusyRef.current
+      ) {
+        await handleUpdateModels(true);
+      }
+    } catch {
+      // Silent background check: ignore transient errors
+    }
+  }, [handleUpdateExtraDicts, handleUpdateModels]);
+
+  // Schedule auto-update checks once after boot (3s app check, 8s dicts/models check, 30-min interval)
+  const hasBooted = boot !== null;
+  useEffect(() => {
+    if (!hasBooted) return;
+    void refreshAutoUpdateStatus();
+    const assetBootTimer = window.setTimeout(() => {
+      void runScheduledAssetUpdates();
+    }, 8000);
+    const appBootTimer = window.setTimeout(() => {
+      void runScheduledAppCheck();
+    }, 3000);
+    const periodicTimer = window.setInterval(() => {
+      void runScheduledAppCheck();
+      void runScheduledAssetUpdates();
+    }, 30 * 60 * 1000);
+    return () => {
+      window.clearTimeout(appBootTimer);
+      window.clearTimeout(assetBootTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [hasBooted, refreshAutoUpdateStatus, runScheduledAppCheck, runScheduledAssetUpdates]);
+
+  // 5-second auto-start countdown inside the Update Prompt Modal (WIN05: always honors live auto_update_app)
+  const liveAutoUpdateApp = boot?.settings.advanced.auto_update_app ?? true;
+  useEffect(() => {
+    if (!updateModalOpen || updateAutoCountdown === null) return;
+    const autoEnabledNow = settingsRef.current?.advanced.auto_update_app ?? liveAutoUpdateApp;
+    if (!autoEnabledNow || installingUpdate || !updateInfo?.has_update) {
+      setUpdateAutoCountdown(null);
+      return;
+    }
+    if (updateAutoCountdown <= 0) {
+      setUpdateAutoCountdown(null);
+      if (settingsRef.current?.advanced.auto_update_app === false || !liveAutoUpdateApp) {
+        return;
+      }
+      void handleInstallUpdate();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (settingsRef.current?.advanced.auto_update_app === false) {
+        setUpdateAutoCountdown(null);
+        return;
+      }
+      setUpdateAutoCountdown((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    updateModalOpen,
+    updateAutoCountdown,
+    liveAutoUpdateApp,
+    installingUpdate,
+    updateInfo,
+    handleInstallUpdate,
+  ]);
+
+  // Focus management & Escape/Tab handling for the accessible Update Prompt Modal
+  useEffect(() => {
+    if (!updateModalOpen) return;
+    updateModalPrevFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      if (updateModalPrimaryBtnRef.current && !updateModalPrimaryBtnRef.current.disabled) {
+        updateModalPrimaryBtnRef.current.focus();
+      } else {
+        updateModalRef.current?.focus();
+      }
+    }, 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (!installingUpdateRef.current) {
+          e.preventDefault();
+          handleDismissUpdateModal();
+        }
+        return;
+      }
+      if (e.key === "Tab" && updateModalRef.current) {
+        const focusables = Array.from(
+          updateModalRef.current.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      updateModalPrevFocusRef.current?.focus?.();
+    };
+  }, [updateModalOpen, handleDismissUpdateModal]);
 
   if (!boot) {
     return (
@@ -2088,12 +2651,12 @@ export default function App() {
             <div style={{ fontWeight: 600, color: "var(--danger, #dc2626)" }}>{bootError}</div>
             <div>
               <button type="button" className="btn btn-primary" onClick={loadInitialBootstrap}>
-                重试连接星语内核
+                重试
               </button>
             </div>
           </div>
         ) : (
-          "正在连接星语 Rust 内核..."
+          "正在启动设置中心…"
         )}
       </div>
     );
@@ -2110,7 +2673,7 @@ export default function App() {
           />
           <div>
             <div className="brand-title">星语输入法</div>
-            <div className="brand-sub">属性设置 · XingYu Studio</div>
+            <div className="brand-sub">设置中心</div>
           </div>
         </div>
 
@@ -2166,7 +2729,7 @@ export default function App() {
           <div className="status-mini">
             <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <span className="dot ok" aria-hidden="true" />
-              <span>纯本地离线存储 · 零遥测</span>
+              <span>本地离线</span>
             </div>
             {boot.platform === "windows" ? (
               <button
@@ -2179,7 +2742,7 @@ export default function App() {
                 {checkingUpdate ? "检查中" : `v${boot.app_version} · 检查更新`}
               </button>
             ) : (
-              <span style={{ fontSize: 11, opacity: 0.7 }}>v{boot.app_version} · {boot.platform}</span>
+              <span style={{ fontSize: 11, opacity: 0.7 }}>v{boot.app_version}</span>
             )}
           </div>
         </div>
@@ -2203,8 +2766,8 @@ export default function App() {
             }}
           >
             <div style={{ fontSize: 13 }}>
-              <strong>检测到旧版云账号会话（{boot.session.user.username}）：</strong>
-              v1.1.0 桌面端已切换为纯本地离线存储。您可将旧账号专属词库无损合并至本机，或仅解除绑定以切回原本地词库（原目录始终保留）。
+              <strong>检测到旧版账号会话（{boot.session.user.username}）：</strong>
+              可将原个人词库合并至本机，或直接解除绑定以使用当前本地词库（原目录将保留）。
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button
@@ -2221,13 +2784,14 @@ export default function App() {
                 disabled={migratingLegacy}
                 onClick={() => handleMigrateLegacySession(false)}
               >
-                仅解绑（切回原本地）
+                仅解绑
               </button>
             </div>
           </div>
         )}
         {updateInfo?.has_update &&
           boot.platform === "windows" &&
+          !updateModalOpen &&
           dismissedUpdateVer !== updateInfo.latest_version && (
             <div
               className="card"
@@ -2255,11 +2819,11 @@ export default function App() {
                 }}
               >
                 <span style={{ fontSize: 13.5 }}>
-                  <strong>发现星语输入法 v{updateInfo.latest_version}</strong>
+                  <strong>发现新版本 v{updateInfo.latest_version}</strong>
                   <span style={{ color: "var(--text-secondary)", marginInlineStart: 8 }}>
                     {installingUpdate && updateProgress?.message
                       ? updateProgress.message
-                      : `当前 v${updateInfo.current_version} · 安装前自动校验官方 SHA-256 哈希`}
+                      : `当前版本 v${updateInfo.current_version}`}
                   </span>
                 </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -2273,11 +2837,11 @@ export default function App() {
                       ? updateProgress && updateProgress.total_bytes > 0 && updateProgress.stage === "downloading"
                         ? `下载中 ${Math.round(updateProgress.percent)}%`
                         : updateProgress?.stage === "verifying"
-                          ? "校验中..."
+                          ? "校验中…"
                           : updateProgress?.stage === "launching"
-                            ? "启动中..."
-                            : "校验下载中..."
-                      : `立即更新 v${updateInfo.latest_version}`}
+                            ? "启动中…"
+                            : "下载中…"
+                      : `立即更新`}
                   </button>
                   <button
                     type="button"
@@ -2291,7 +2855,7 @@ export default function App() {
                     className="btn"
                     onClick={() => setDismissedUpdateVer(updateInfo.latest_version)}
                   >
-                    暂不
+                    稍后
                   </button>
                 </div>
               </div>
@@ -2340,10 +2904,10 @@ export default function App() {
             }}
           >
             <span style={{ fontSize: 13 }}>
-              最新配置已保存至本地，但通知运行中的星语服务热重载未成功；您可点击重试热刷新或重启服务。
+              最新配置已保存，但未能自动通知运行中的输入法服务生效。
             </span>
             <button type="button" className="btn" onClick={handleHotReload}>
-              重试热刷新
+              重试刷新
             </button>
           </div>
         )}
@@ -2362,10 +2926,10 @@ export default function App() {
             }}
           >
             <span style={{ fontSize: 13 }}>
-              存在未解决的写入异常（{unresolvedOpError}），刷新最新本地配置确认后可清除提示。
+              上次配置保存出现异常（{unresolvedOpError}），可刷新本地配置后重试。
             </span>
             <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>
-              刷新本地配置
+              刷新配置
             </button>
           </div>
         )}
@@ -2384,10 +2948,10 @@ export default function App() {
             }}
           >
             <span style={{ fontSize: 13 }}>
-              账号已切换，但最新配置尚未刷新完成；为防止跨账号串写，设置保存已暂时锁定。
+              本地配置状态待同步，为避免覆盖数据，暂已锁定保存。
             </span>
             <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>
-              重试加载配置
+              重新加载
             </button>
           </div>
         )}
@@ -2424,7 +2988,12 @@ export default function App() {
             settings={boot.settings}
             prefs={boot.prefs}
             syncSaveVersion={syncSaveVersion}
+            autoUpdateStatus={autoUpdateStatus}
+            dictUpdateProgress={dictUpdateProgress}
+            updatingDicts={updatingDicts}
+            extraDictsSyncSnapshot={extraDictsSyncSnapshot}
             onPatchDict={patchDict}
+            onPatchAdvanced={patchAdvanced}
             onPatchSync={patchSync}
             onE2eeSyncNow={() => handleE2eeSyncNow(false)}
             onTestE2eeWebdav={handleTestE2eeWebdav}
@@ -2432,6 +3001,7 @@ export default function App() {
             onInstallExtraDict={handleInstallExtraDict}
             onImportCustomDict={handleImportCustomDict}
             onRemoveExtraDict={handleRemoveExtraDict}
+            onUpdateExtraDicts={(dictIds) => handleUpdateExtraDicts(dictIds, false)}
             onPinWord={handlePinWord}
             onDeleteWord={handleDeleteWord}
             onClearPref={handleClearPref}
@@ -2443,27 +3013,38 @@ export default function App() {
         {section === "advanced" && (
           <AdvancedPage
             settings={boot.settings}
-            onPatchInput={patchInput}
-            onPatchAdvanced={patchAdvanced}
+            onPatchCompat={patchCompat}
             onResetDefaults={handleResetDefaults}
           />
         )}
         {section === "ai" && (
           <AiPage
             settings={boot.settings}
+            autoUpdateStatus={autoUpdateStatus}
+            modelUpdateProgress={modelUpdateProgress}
+            updatingModels={updatingModels}
+            modelsUpdatedVersion={modelsUpdatedVersion}
             onPatchAi={patchAi}
+            onPatchAdvanced={patchAdvanced}
             onTestAi={handleTestAiHealth}
             onDeployLocalAi={handleLocalAiDeploy}
             onStopLocalAi={handleLocalAiStop}
             onDeleteLocalAiModel={handleLocalAiDeleteModel}
             onUninstallLocalAiRuntime={handleLocalAiUninstallRuntime}
+            onUpdateModels={() => handleUpdateModels(false)}
           />
         )}
         {section === "voice" && (
           <VoicePage
             settings={boot.settings}
+            autoUpdateStatus={autoUpdateStatus}
+            modelUpdateProgress={modelUpdateProgress}
+            updatingModels={updatingModels}
+            modelsUpdatedVersion={modelsUpdatedVersion}
             onPatchVoice={patchVoice}
+            onPatchAdvanced={patchAdvanced}
             onFlushSettings={() => flushPendingForE2ee(accountEpochRef.current)}
+            onUpdateModels={() => handleUpdateModels(false)}
           />
         )}
         {section === "ecosystem" && (
@@ -2473,15 +3054,205 @@ export default function App() {
             dataDir={boot.data_dir}
             deviceId={boot.device_id}
             serverRunning={boot.server_running}
+            settings={boot.settings}
             updateInfo={updateInfo}
             updateProgress={updateProgress}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
+            autoUpdateStatus={autoUpdateStatus}
+            dictUpdateProgress={dictUpdateProgress}
+            modelUpdateProgress={modelUpdateProgress}
+            updatingDicts={updatingDicts}
+            updatingModels={updatingModels}
             onCheckUpdate={() => handleCheckUpdate(false)}
             onInstallUpdate={handleInstallUpdate}
+            onPatchAdvanced={patchAdvanced}
+            onUpdateExtraDicts={(dictIds) => handleUpdateExtraDicts(dictIds, false)}
+            onUpdateModels={() => handleUpdateModels(false)}
           />
         )}
       </main>
+
+      {updateModalOpen && updateInfo?.has_update && boot.platform === "windows" && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !installingUpdate) {
+              handleDismissUpdateModal();
+            }
+          }}
+        >
+          <div
+            ref={updateModalRef}
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="update-modal-title"
+            aria-describedby="update-modal-desc"
+            tabIndex={-1}
+          >
+            <div className="modal-head">
+              <div>
+                <h2 id="update-modal-title" className="modal-title">
+                  发现新版本 v{updateInfo.latest_version}
+                </h2>
+                <p id="update-modal-desc" className="modal-subtitle">
+                  当前版本 v{updateInfo.current_version}
+                  {updateInfo.installer_size > 0
+                    ? ` · ${fmtAppUpdateBytes(updateInfo.installer_size)}`
+                    : ""}
+                </p>
+              </div>
+              {!installingUpdate && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="稍后提醒并关闭弹窗"
+                  onClick={handleDismissUpdateModal}
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+
+            <div className="modal-info-box">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-primary)", fontWeight: 600 }}>
+                <ShieldCheck size={15} style={{ color: "var(--ok)", flexShrink: 0 }} />
+                保留个人词库与设置
+              </div>
+              <div>
+                更新将保留您的个人词库、自定义短语与偏好设置，并在启动安装前自动校验安装包完整性。
+              </div>
+            </div>
+
+            {updateInfo.release_notes && updateInfo.release_notes.trim().length > 0 && (
+              <pre className="modal-notes">{updateInfo.release_notes.trim()}</pre>
+            )}
+
+            {updateAutoCountdown !== null && !installingUpdate && updateProgress?.stage !== "done" && (
+              <div className="countdown-pill" role="status" aria-live="polite">
+                <span>{updateAutoCountdown} 秒后自动开始下载并安装…</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setUpdateAutoCountdown(null)}
+                >
+                  暂停倒计时
+                </button>
+              </div>
+            )}
+
+            {updateProgress &&
+              (installingUpdate ||
+                updateProgress.stage === "done" ||
+                updateProgress.stage === "error") && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`progress-panel ${updateProgress.stage === "error" ? "is-error" : ""}`}
+                  style={{ marginTop: 0 }}
+                >
+                  <div className="progress-head">
+                    <span style={{ fontWeight: 600 }}>{updateProgress.message}</span>
+                    {updateProgress.stage === "downloading" && (
+                      <span className="progress-meta">
+                        {updateProgress.total_bytes > 0
+                          ? `${Math.round(updateProgress.percent)}% · ${fmtAppUpdateBytes(updateProgress.downloaded_bytes)} / ${fmtAppUpdateBytes(updateProgress.total_bytes)}`
+                          : fmtAppUpdateBytes(updateProgress.downloaded_bytes)}
+                        {updateProgress.speed_bps > 0
+                          ? ` · ${fmtAppUpdateSpeed(updateProgress.speed_bps)}`
+                          : ""}
+                      </span>
+                    )}
+                    {(updateProgress.stage === "verifying" ||
+                      updateProgress.stage === "launching" ||
+                      updateProgress.stage === "done") && (
+                      <span style={{ color: "var(--accent)", fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                        100%
+                      </span>
+                    )}
+                  </div>
+                  {updateProgress.stage !== "error" && (
+                    <div
+                      className="progress-track"
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(Math.max(0, Math.min(100, updateProgress.percent)))}
+                    >
+                      <div
+                        className="progress-fill"
+                        style={{
+                          width: `${
+                            updateProgress.stage === "downloading" && updateProgress.total_bytes === 0
+                              ? 35
+                              : Math.max(2, Math.min(100, updateProgress.percent))
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+            <div className="modal-actions">
+              {installingUpdate ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setUpdateModalOpen(false)}
+                  >
+                    后台继续下载
+                  </button>
+                  <button type="button" className="btn btn-primary" disabled>
+                    <Download size={14} />
+                    {updateProgress && updateProgress.total_bytes > 0 && updateProgress.stage === "downloading"
+                      ? `下载中 ${Math.round(updateProgress.percent)}%`
+                      : updateProgress?.stage === "verifying"
+                        ? "校验中…"
+                        : updateProgress?.stage === "launching"
+                          ? "正在启动安装…"
+                          : "正在下载…"}
+                  </button>
+                </>
+              ) : updateProgress?.stage === "done" ? (
+                <button
+                  ref={updateModalPrimaryBtnRef}
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setUpdateModalOpen(false)}
+                >
+                  关闭窗口
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleDismissUpdateModal}
+                  >
+                    稍后提醒
+                  </button>
+                  <button
+                    ref={updateModalPrimaryBtnRef}
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={checkingUpdate || installingUpdate}
+                    onClick={() => {
+                      setUpdateAutoCountdown(null);
+                      void handleInstallUpdate();
+                    }}
+                  >
+                    <Download size={14} />
+                    {updateProgress?.stage === "error" ? "重试下载安装" : "立即下载安装"}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <nav className="mobile-nav" aria-label="底部导航">
         {NAV_ITEMS.map((item) => (

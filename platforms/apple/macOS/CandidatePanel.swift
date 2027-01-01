@@ -681,7 +681,7 @@ struct CandidatePanelView: View {
                         .cornerRadius(7)
                     }
                     .buttonStyle(.plain)
-                    .help(vi.bothTracksEnabled ? "点击切换 基础单语 / AI 多语混输" : "当前语音轨道")
+                    .help(vi.bothTracksEnabled ? "点击切换语音模式" : "当前语音模式")
 
                     if !vi.isError && !vi.variantBadge.isEmpty {
                         Button(action: {
@@ -699,7 +699,7 @@ struct CandidatePanelView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(vi.processing)
-                        .help(vi.processing ? "识别转写中，暂不可切换两岸用词" : "点击切换两岸用词：自动 / 大陆简 / 台湾臺")
+                        .help(vi.processing ? "识别中，暂不可切换用词" : "切换简繁与用词：自动 / 大陆简 / 台湾臺")
                     }
 
                     if vi.listening {
@@ -851,7 +851,7 @@ struct CandidatePanelView: View {
                         }
                         .buttonStyle(.plain)
                         .overlay(RightClickActionOverlay(onRightClick: onVoiceCycleTrack))
-                        .help("左键：语音听写 · 右键：切换基础单语 / AI 多语混输")
+                        .help("左键听写，右键切换模式")
                     }
 
                     Button(action: onOpenSettings) {
@@ -862,7 +862,7 @@ struct CandidatePanelView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("打开星语设置中心")
+                    .help("偏好设置")
                 }
 
                 if skin.dividerVisible {

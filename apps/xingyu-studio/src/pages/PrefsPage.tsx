@@ -61,9 +61,9 @@ export const PrefsPage: React.FC<PrefsPageProps> = ({
     <div className="stack">
       <div className="page-head">
         <div>
-          <h1 className="page-title">置顶与删词记忆</h1>
+          <h1 className="page-title">置顶与屏蔽词</h1>
           <p className="page-desc">
-            基于 CRDT 冲突自由合并引擎：按「方案 + 编码」精准隔离，删除的词绝不会在多端同步后复活。
+            按方案与编码单独记录您的候选中置顶与隐藏偏好，跨设备同步时保持一致。
           </p>
         </div>
         <div className="page-actions">
@@ -74,7 +74,7 @@ export const PrefsPage: React.FC<PrefsPageProps> = ({
             disabled={busy}
           >
             <Download size={15} />
-            导入旧版 Rime 记忆
+            导入外部词频记忆
           </button>
         </div>
       </div>
@@ -213,7 +213,7 @@ export const PrefsPage: React.FC<PrefsPageProps> = ({
             }}
           >
             {prefs.length === 0
-              ? "还没有保存任何置顶或删词记录。你可以点击右上角「导入旧版 Rime 记忆」，或在上方手动添加。"
+              ? "尚未保存任何置顶或屏蔽记录，可点击右上角导入外部记忆，或在上方手动添加。"
               : "没有匹配当前筛选条件的记录。"}
           </div>
         ) : (

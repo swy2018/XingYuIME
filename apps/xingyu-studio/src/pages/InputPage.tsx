@@ -10,18 +10,18 @@ interface InputPageProps {
 const SCHEMAS = [
   {
     id: "wanxiang_pro",
-    title: "万象 · 小鹤双拼（简）",
-    desc: "主力方案：小鹤双拼 + 辅助码 + 尾声母整句 + 成熟商业级离线词库",
+    title: "简体中文",
+    desc: "支持全拼及常用双拼方案，内置完整离线词库",
   },
   {
     id: "wanxiang_pro_tw",
-    title: "万象 · 台湾繁体中文",
-    desc: "快捷键 Ctrl+Shift+F 一键切换，完整支持台湾用词与正体字形",
+    title: "台湾正体",
+    desc: "可按 Ctrl+Shift+F 快速切换，保持原有表达习惯",
   },
   {
     id: "jaroomaji",
-    title: "完整日语罗马音模式",
-    desc: "快捷键 Ctrl+Shift+J 一键切换，独立完整日语假名/汉字转换引擎",
+    title: "日语输入",
+    desc: "可按 Ctrl+Shift+J 快速切换，支持罗马音假名与汉字转换",
   },
 ];
 
@@ -37,7 +37,7 @@ export const InputPage: React.FC<InputPageProps> = ({
         <div>
           <h1 className="page-title">输入方案与习惯</h1>
           <p className="page-desc">
-            融合成熟商业级桌面输入习惯与小鹤双拼/音形高效输入，全部偏好本地保存并支持跨端一键迁移。
+            配置默认输入方案、候选词数量与应用兼容选项。
           </p>
         </div>
       </div>
@@ -110,46 +110,34 @@ export const InputPage: React.FC<InputPageProps> = ({
         </div>
         <div className="switch-list">
           <SwitchRow
-            title="启用小鹤音形辅助码筛选（Shift 大写触发）"
-            description="双拼后按 Shift 输入大写形码（如 uiH）或 /h 精准筛选重码字，避免连打小写误触生僻字"
+            title="启用小鹤音形辅助码"
+            description="按 Shift 输入大写形码或以 / 引导，精准筛选重码字"
             checked={inp.xiaohe_aux_enabled}
             onChange={(v) => onPatchInput({ xiaohe_aux_enabled: v })}
           />
           <SwitchRow
-            title="默认关闭拆字提示（按快捷键再展开）"
-            description="保持候选窗清爽紧凑，需要查小鹤拆法时按 Ctrl+C 临时展开"
-            checked={!inp.chaifen_default_on}
-            onChange={(v) => onPatchInput({ chaifen_default_on: !v })}
-          />
-          <SwitchRow
-            title="尾声母简拼整句（如 bir → 比如、womkt → 我明天）"
-            description="仅允许最后一个字只打声母，严禁全声母乱匹配（拒绝 rwkk）"
-            checked={inp.last_initial_enabled}
-            onChange={(v) => onPatchInput({ last_initial_enabled: v })}
+            title="默认显示拆字提示"
+            description="关闭时可在组词过程中按 Ctrl+C 临时展开"
+            checked={inp.chaifen_default_on}
+            onChange={(v) => onPatchInput({ chaifen_default_on: v })}
           />
           <SwitchRow
             title="以词定字（按 [ 选首字，按 ] 选末字）"
-            description="如输入 bwjk（北京），按 [ 上屏「北」、按 ] 上屏「京」"
+            description="选中多字词时截取首字或末字上屏"
             checked={inp.partial_commit_brackets}
             onChange={(v) => onPatchInput({ partial_commit_brackets: v })}
           />
           <SwitchRow
-            title="候选框内展开全拼提示（wo'ui [wo'shi]）"
-            description="输入编码留在悬浮窗内而非干扰正文，并同步显示对应全拼"
+            title="双拼时显示全拼提示"
+            description="在编码栏同步显示对应全拼（如 wo'ui [wo'shi]）"
             checked={inp.full_pinyin_preedit}
             onChange={(v) => onPatchInput({ full_pinyin_preedit: v })}
           />
           <SwitchRow
-            title="候选内嵌 Emoji 与完整国旗（含 🇹🇼）"
-            description="在候选中直接提供语义 Emoji 与常用符号提示，拒绝图片表情包"
+            title="候选中显示 Emoji 与国旗符号"
+            description="输入对应词语时在候选栏提供原生 Emoji 建议"
             checked={inp.emoji_enabled}
             onChange={(v) => onPatchInput({ emoji_enabled: v })}
-          />
-          <SwitchRow
-            title="颜文字仅通过快捷键召唤"
-            description="日常打字绝不弹出颜文字干扰选词，按 Ctrl+Shift+E 才呼出"
-            checked={inp.kaomoji_shortcut_only}
-            onChange={(v) => onPatchInput({ kaomoji_shortcut_only: v })}
           />
         </div>
       </section>
@@ -158,9 +146,9 @@ export const InputPage: React.FC<InputPageProps> = ({
       <section className="card">
         <div className="card-head">
           <div>
-            <h2 className="card-title">游戏防吞键与终端默认英文</h2>
+            <h2 className="card-title">应用兼容设置</h2>
             <p className="card-subtitle">
-              游戏内默认中文且禁止内嵌预编辑，避免 CS2 / Dota2 / WoW / FF14 / 燕云十六声丢键或错位。
+              自动适配全屏游戏与开发终端的输入状态。
             </p>
           </div>
         </div>
