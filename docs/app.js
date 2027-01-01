@@ -1,11 +1,11 @@
-/* 星语输入法 · XingYu IME v1.4.5 — Interactive Site Script
+/* 星语输入法 · XingYu IME v1.4.6 — Interactive Site Script
    Zero dependencies · Accessible ARIA tabs · Live GitHub Releases detection
    Copyright (c) 2026 Wanyan Su · Apache-2.0 */
 
 (() => {
   'use strict';
 
-  const FALLBACK_VERSION = 'v1.4.5';
+  const FALLBACK_VERSION = 'v1.4.6';
   const REPO = 'swy2018/XingYuIME';
 
   const state = {

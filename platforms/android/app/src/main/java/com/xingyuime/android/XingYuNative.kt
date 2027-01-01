@@ -346,7 +346,7 @@ object XingYuCoreHolder {
     fun computeAppVersion(context: Context): String {
         return runCatching {
             context.applicationContext.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.4.5"
+        }.getOrNull()?.trim()?.trimStart('v', 'V').takeIf { !it.isNullOrEmpty() } ?: "1.4.6"
     }
 
     fun validateReleaseDownloadUrl(raw: String) {

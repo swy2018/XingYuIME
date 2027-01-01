@@ -15,6 +15,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -165,7 +166,7 @@ class XingYuImeService : InputMethodService() {
     private var aiPollDeadlineMs: Long = 0L
     private val letterKeyViews: ArrayList<Pair<Char, TextView>> = ArrayList(26)
     private var shiftKeyBtn: TextView? = null
-    private var langToggleKeyBtn: TextView? = null
+    private var emojiKeyBtn: TextView? = null
     private var commaKeyBtn: TextView? = null
     private var spaceKeyBtn: TextView? = null
     private var punctKeyBtn: TextView? = null
@@ -186,8 +187,22 @@ class XingYuImeService : InputMethodService() {
         var cornerHint: String = "",
         var bottomRightBadge: String = "",
     ) : TextView(context) {
+        var centerIcon: Drawable? = null
+        var centerIconSizeDp: Float = 21f
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            centerIcon?.let { d ->
+                if (width > 0 && height > 0) {
+                    val sz = dp(centerIconSizeDp)
+                        .coerceAtMost(minOf(width, height) - dp(6))
+                        .coerceAtLeast(dp(14))
+                    val l = (width - sz) / 2
+                    val t = (height - sz) / 2
+                    d.setBounds(l, t, l + sz, t + sz)
+                    d.draw(canvas)
+                }
+            }
             if (cornerHint.isNotEmpty() && width > 0 && height > 0) {
                 keyHintPaint.textSize = dp(9f).toFloat()
                 keyHintPaint.color = ColorUtils.setAlphaComponent(skin.labelColor, 175)
@@ -477,6 +492,202 @@ class XingYuImeService : InputMethodService() {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
+    /** Native-proportioned wide vector Shift / Shift-Active / Caps-Lock icon (replaces skinny Unicode ⇧). */
+    private class ShiftIconDrawable(
+        private val shiftState: Int,
+        private val tintColor: Int,
+    ) : Drawable() {
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = tintColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL_AND_STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = tintColor
+        }
+        private val path = Path()
+
+        private fun buildRoundedPolygon(pts: FloatArray, radius: Float) {
+            path.reset()
+            val n = pts.size / 2
+            for (i in 0 until n) {
+                val p0x = pts[((i - 1 + n) % n) * 2]
+                val p0y = pts[((i - 1 + n) % n) * 2 + 1]
+                val p1x = pts[i * 2]
+                val p1y = pts[i * 2 + 1]
+                val p2x = pts[((i + 1) % n) * 2]
+                val p2y = pts[((i + 1) % n) * 2 + 1]
+                val v1x = p0x - p1x
+                val v1y = p0y - p1y
+                val v2x = p2x - p1x
+                val v2y = p2y - p1y
+                val l1 = kotlin.math.hypot(v1x.toDouble(), v1y.toDouble()).toFloat().coerceAtLeast(0.001f)
+                val l2 = kotlin.math.hypot(v2x.toDouble(), v2y.toDouble()).toFloat().coerceAtLeast(0.001f)
+                val r = minOf(radius, l1 * 0.38f, l2 * 0.38f)
+                val sx = p1x + (v1x / l1) * r
+                val sy = p1y + (v1y / l1) * r
+                val ex = p1x + (v2x / l2) * r
+                val ey = p1y + (v2y / l2) * r
+                if (i == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                path.quadTo(p1x, p1y, ex, ey)
+            }
+            path.close()
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            val isCaps = shiftState == 2
+            val yOff = if (isCaps) -1.2f * u else 0f
+            val baseY = if (isCaps) cy + 4.3f * u else cy + 6.4f * u
+            val pts = floatArrayOf(
+                cx, cy - 7.4f * u + yOff,
+                cx + 8.3f * u, cy + 0.9f * u + yOff,
+                cx + 3.6f * u, cy + 0.9f * u + yOff,
+                cx + 3.6f * u, baseY,
+                cx - 3.6f * u, baseY,
+                cx - 3.6f * u, cy + 0.9f * u + yOff,
+                cx - 8.3f * u, cy + 0.9f * u + yOff,
+            )
+            buildRoundedPolygon(pts, 1.35f * u)
+            if (shiftState == 0) {
+                strokePaint.strokeWidth = (1.95f * u).coerceAtLeast(1.6f)
+                canvas.drawPath(path, strokePaint)
+            } else {
+                fillPaint.strokeWidth = (0.7f * u).coerceAtLeast(0.6f)
+                canvas.drawPath(path, fillPaint)
+                if (isCaps) {
+                    val bar = RectF(cx - 4.3f * u, cy + 6.5f * u, cx + 4.3f * u, cy + 8.5f * u)
+                    canvas.drawRoundRect(bar, 1.0f * u, 1.0f * u, fillPaint)
+                }
+            }
+        }
+
+        override fun setAlpha(alpha: Int) { strokePaint.alpha = alpha; fillPaint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            strokePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+        }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Precision 8-tooth rounded vector Settings Gear icon (matching Mic & Clipboard stroke geometry). */
+    private class GearIconDrawable(private val strokeColor: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = strokeColor
+        }
+        private val path = Path()
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            paint.strokeWidth = (1.85f * u).coerceAtLeast(1.5f)
+
+            val teeth = 8
+            val rOut = 9.2f * u
+            val rIn = 6.85f * u
+            val step = (2.0 * Math.PI) / teeth
+            val pts = FloatArray(teeth * 4 * 2)
+            val offsets = doubleArrayOf(-0.29, -0.155, 0.155, 0.29)
+            val radii = floatArrayOf(rIn, rOut, rOut, rIn)
+            var idx = 0
+            for (i in 0 until teeth) {
+                val baseAngle = i * step - Math.PI / 2.0
+                for (j in 0 until 4) {
+                    val a = baseAngle + offsets[j] * step
+                    val r = radii[j]
+                    pts[idx++] = cx + (kotlin.math.cos(a) * r).toFloat()
+                    pts[idx++] = cy + (kotlin.math.sin(a) * r).toFloat()
+                }
+            }
+            path.reset()
+            val n = teeth * 4
+            val cornerR = 1.05f * u
+            for (i in 0 until n) {
+                val p0x = pts[((i - 1 + n) % n) * 2]
+                val p0y = pts[((i - 1 + n) % n) * 2 + 1]
+                val p1x = pts[i * 2]
+                val p1y = pts[i * 2 + 1]
+                val p2x = pts[((i + 1) % n) * 2]
+                val p2y = pts[((i + 1) % n) * 2 + 1]
+                val v1x = p0x - p1x
+                val v1y = p0y - p1y
+                val v2x = p2x - p1x
+                val v2y = p2y - p1y
+                val l1 = kotlin.math.hypot(v1x.toDouble(), v1y.toDouble()).toFloat().coerceAtLeast(0.001f)
+                val l2 = kotlin.math.hypot(v2x.toDouble(), v2y.toDouble()).toFloat().coerceAtLeast(0.001f)
+                val cr = minOf(cornerR, l1 * 0.42f, l2 * 0.42f)
+                val sx = p1x + (v1x / l1) * cr
+                val sy = p1y + (v1y / l1) * cr
+                val ex = p1x + (v2x / l2) * cr
+                val ey = p1y + (v2y / l2) * cr
+                if (i == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                path.quadTo(p1x, p1y, ex, ey)
+            }
+            path.close()
+            canvas.drawPath(path, paint)
+            canvas.drawCircle(cx, cy, 2.95f * u, paint)
+        }
+
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** Crisp native-keyboard style monochrome vector Emoji smiley icon (for the 123-right key). */
+    private class EmojiIconDrawable(private val strokeColor: Int) : Drawable() {
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = strokeColor
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = strokeColor
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val s = minOf(b.width(), b.height()).toFloat()
+            if (s <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val u = s / 24f
+            strokePaint.strokeWidth = (1.85f * u).coerceAtLeast(1.5f)
+            canvas.drawCircle(cx, cy, 8.6f * u, strokePaint)
+            canvas.drawCircle(cx - 3.0f * u, cy - 2.0f * u, 1.25f * u, fillPaint)
+            canvas.drawCircle(cx + 3.0f * u, cy - 2.0f * u, 1.25f * u, fillPaint)
+            val mouth = RectF(cx - 4.4f * u, cy - 3.0f * u, cx + 4.4f * u, cy + 4.8f * u)
+            canvas.drawArc(mouth, 22f, 136f, false, strokePaint)
+        }
+
+        override fun setAlpha(alpha: Int) { strokePaint.alpha = alpha; fillPaint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            strokePaint.colorFilter = colorFilter
+            fillPaint.colorFilter = colorFilter
+        }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
     /** Smooth 16-bar live audio equalizer rendered directly inside the embedded dictation panel. */
     private class VoiceWaveView(context: Context) : View(context) {
         private val bars = FloatArray(16) { 0.16f }
@@ -556,12 +767,9 @@ class XingYuImeService : InputMethodService() {
     private lateinit var enSuggestionBar: LinearLayout
     private lateinit var accentPopupStrip: LinearLayout
     private lateinit var keyboardBodySlot: FrameLayout
-    private lateinit var modeBadgeBtn: TextView
-    private lateinit var twBadgeBtn: TextView
-    private lateinit var jaBadgeBtn: TextView
     private var lastShownAiStatus: String = ""
-    // Full Mobile English & Authentic 12-Key Japanese Kana Flick state
-    private var jaMobileLayout: String = "flick12" // "flick12" (default 12キー・フリック入力) | "romaji" (QWERTY)
+    // Full Mobile English & Japanese mobile layout state (defaults to Romaji QWERTY; optional 12-key Kana Flick)
+    private var jaMobileLayout: String = "romaji" // "romaji" (default QWERTY ローマ字) | "flick12" (12キー・フリック入力)
     private var enSmartTrailingSpaceActive: Boolean = false
     private var enSmartSpaceSessionGen: Long = -1L
     private var enSmartSpaceExpectedEndPos: Int = -1
@@ -679,25 +887,36 @@ class XingYuImeService : InputMethodService() {
 
     private fun loadJaMobileLayoutPref() {
         val prefs = getSharedPreferences("xingyu_ime_prefs", MODE_PRIVATE)
-        val saved = prefs.getString("ja_mobile_layout", "flick12")
-        jaMobileLayout = if (saved == "romaji") "romaji" else "flick12"
+        val saved = prefs.getString("ja_mobile_layout", "romaji")
+        jaMobileLayout = if (saved == "flick12") "flick12" else "romaji"
     }
 
     private fun switchJaMobileLayout(next: String) {
-        val target = if (next == "romaji") "romaji" else "flick12"
-        if (jaMobileLayout == target) return
-        jaMobileLayout = target
-        jaFlickLastKeyIdx = -1
-        getSharedPreferences("xingyu_ime_prefs", MODE_PRIVATE).edit()
-            .putString("ja_mobile_layout", target)
-            .apply()
-        if (nativeHandle != 0L && currentSnapshot?.isComposing == true) {
-            clearInlineComposingInEditor()
-            runCatching { XingYuNative.clearComposition(nativeHandle) }
-            refreshSnapshotFromNative()
+        val target = if (next == "flick12") "flick12" else "romaji"
+        val changed = jaMobileLayout != target
+        if (changed) {
+            jaMobileLayout = target
+            jaFlickLastKeyIdx = -1
+            getSharedPreferences("xingyu_ime_prefs", MODE_PRIVATE).edit()
+                .putString("ja_mobile_layout", target)
+                .apply()
+            if (nativeHandle != 0L && currentSnapshot?.isComposing == true) {
+                clearInlineComposingInEditor()
+                runCatching { XingYuNative.clearComposition(nativeHandle) }
+                refreshSnapshotFromNative()
+            }
         }
+        val needReturnLetters = panelMode != PanelMode.LETTERS || candidateGridExpanded || quickMenuOpen || inlineAccentTarget != null
+        if (!changed && !needReturnLetters) return
+        inlineAccentTarget = null
+        accentPopupStrip.visibility = View.GONE
+        numbersAsciiSubPage = false
+        panelMode = PanelMode.LETTERS
+        candidateGridExpanded = false
+        quickMenuOpen = false
         renderTopArea()
         rebuildBody()
+        updateTopVoiceMicStyle()
     }
 
     private fun showKeyPopup(anchor: View, label: String) {
@@ -1826,21 +2045,11 @@ class XingYuImeService : InputMethodService() {
             }
         }
 
-        modeBadgeBtn = makeMenuChip("中") {
-            if (!sensitiveField) {
-                when (currentSnapshot?.modeBadge) {
-                    "名" -> toggleModeCmd(6)
-                    "拆" -> toggleModeCmd(7)
-                    else -> toggleModeCmd(0)
-                }
-            }
-        }
+        // Quick settings menu keeps ONLY tools not already present in the bottom status bar or keyboard row.
         val schemeBtn = makeMenuChip(inputModeLabel) {
             if (!sensitiveField) cycleInputSchemeInKeyboard()
         }
         schemeCycleBadgeBtn = schemeBtn
-        twBadgeBtn = makeMenuChip("繁") { if (!sensitiveField) toggleModeCmd(1) }
-        jaBadgeBtn = makeMenuChip("あ") { if (!sensitiveField) toggleModeCmd(2) }
         val nmBtn = makeMenuChip("人名") {
             if (!sensitiveField) {
                 quickMenuOpen = false
@@ -1888,43 +2097,15 @@ class XingYuImeService : InputMethodService() {
             setOnLongClickListener {
                 if (!sensitiveField) {
                     performHaptic(it)
-                    quickMenuOpen = false
-                    panelMode = PanelMode.LETTERS
-                    candidateGridExpanded = false
                     toggleModeCmd(4)
                 }
                 true
             }
         }
-        val clipBtn = makeMenuChip("剪贴板") {
-            quickMenuOpen = false
-            panelMode = if (panelMode == PanelMode.CLIPBOARD) PanelMode.LETTERS else PanelMode.CLIPBOARD
-            candidateGridExpanded = false
-            if (panelMode == PanelMode.CLIPBOARD) {
-                captureSystemClipboard(markFresh = false)
-            }
-            updateTopVoiceMicStyle()
-            renderTopArea()
-            rebuildBody()
-        }
-        val emojiBtn = makeMenuChip("😊") {
-            quickMenuOpen = false
-            panelMode = if (panelMode == PanelMode.EMOJI) PanelMode.LETTERS else PanelMode.EMOJI
-            candidateGridExpanded = false
-            renderTopArea()
-            rebuildBody()
-        }
         val punctBtn = makeMenuChip("中标") { if (!sensitiveField) toggleModeCmd(3) }
         punctBadgeBtn = punctBtn
         val fullBtn = makeMenuChip("半角") { if (!sensitiveField) toggleModeCmd(5) }
         fullShapeBadgeBtn = fullBtn
-        val imePickerBtn = makeMenuChip("切输入法") {
-            quickMenuOpen = false
-            renderTopArea()
-            runCatching {
-                (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-            }
-        }
         val settingsBtn = makeMenuChip("完整设置") {
             quickMenuOpen = false
             renderTopArea()
@@ -1935,10 +2116,6 @@ class XingYuImeService : InputMethodService() {
                 startActivity(i)
             }
         }
-        val hideBtn = makeMenuChip("收起⌄") {
-            quickMenuOpen = false
-            requestHideSelf(0)
-        }
 
         val closeMenuBtn = makeMenuChip("✕") {
             quickMenuOpen = false
@@ -1946,8 +2123,8 @@ class XingYuImeService : InputMethodService() {
         }
 
         listOf(
-            modeBadgeBtn, schemeBtn, twBadgeBtn, jaBadgeBtn, punctBtn, fullBtn,
-            nmBtn, radBtn, layBtn, handBtn, symBtn, clipBtn, emojiBtn, imePickerBtn, settingsBtn, hideBtn, closeMenuBtn
+            schemeBtn, punctBtn, fullBtn,
+            nmBtn, radBtn, layBtn, handBtn, symBtn, settingsBtn, closeMenuBtn
         ).forEach { row.addView(it) }
         return row
     }
@@ -2603,14 +2780,18 @@ class XingYuImeService : InputMethodService() {
             }
         }
 
-        val langBtn = makeChinModeBtn("中", "中英切换") {
-            if (!sensitiveField) toggleModeCmd(0)
+        val langBtn = makeChinModeBtn("中", "中英切换", onLongPress = {
+            runCatching {
+                (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
+            }
+        }) {
+            tapStatusLangBtn()
         }
         bottomLangModeBtn = langBtn
         bar.addView(langBtn)
 
         val twBtn = makeChinModeBtn("繁", "简繁切换") {
-            if (!sensitiveField) toggleModeCmd(1)
+            tapStatusTwBtn()
         }
         bottomTwModeBtn = twBtn
         bar.addView(twBtn)
@@ -2621,7 +2802,7 @@ class XingYuImeService : InputMethodService() {
                 switchJaMobileLayout(nextJa)
             }
         }) {
-            if (!sensitiveField) toggleModeCmd(2)
+            tapStatusJaBtn()
         }
         bottomJaModeBtn = jaBtn
         bar.addView(jaBtn)
@@ -2679,7 +2860,8 @@ class XingYuImeService : InputMethodService() {
         bottomVoiceMicBtn = mic
         bar.addView(mic)
 
-        val aiOrCfg = TextView(this).apply {
+        val aiOrCfg = KeyCapView(this).apply {
+            centerIconSizeDp = 21.5f
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = false
@@ -2692,6 +2874,10 @@ class XingYuImeService : InputMethodService() {
                 if (isBottomKeyAiMode()) {
                     triggerAiMixedInput()
                 } else {
+                    if (inlineAccentTarget != null) {
+                        inlineAccentTarget = null
+                        accentPopupStrip.visibility = View.GONE
+                    }
                     quickMenuOpen = !quickMenuOpen
                     renderTopArea()
                 }
@@ -2727,19 +2913,36 @@ class XingYuImeService : InputMethodService() {
         val isCn = !isEn && !isJa
 
         bottomLangModeBtn?.let { btn ->
-            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
-            val want = if (isEn) "英" else "中"
+            btn.visibility = when {
+                sensitiveField -> View.GONE
+                hideInner -> View.INVISIBLE
+                else -> View.VISIBLE
+            }
+            val want = when {
+                isEn -> "英"
+                snap?.modeBadge == "名" -> "名"
+                snap?.modeBadge == "拆" -> "拆"
+                else -> "中"
+            }
             if (!btn.text.contentEquals(want)) btn.text = want
             btn.typeface = if (isCn || isEn) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             btn.setTextColor(if (isCn) skin.accentColor else iconTint)
         }
         bottomTwModeBtn?.let { btn ->
-            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            btn.visibility = when {
+                sensitiveField -> View.GONE
+                hideInner -> View.INVISIBLE
+                else -> View.VISIBLE
+            }
             btn.typeface = if (isTw) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             btn.setTextColor(if (isTw) skin.accentColor else mutedTint)
         }
         bottomJaModeBtn?.let { btn ->
-            btn.visibility = if (hideInner) View.INVISIBLE else View.VISIBLE
+            btn.visibility = when {
+                sensitiveField -> View.GONE
+                hideInner -> View.INVISIBLE
+                else -> View.VISIBLE
+            }
             btn.typeface = if (isJa) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             btn.setTextColor(if (isJa) skin.accentColor else mutedTint)
         }
@@ -4123,6 +4326,7 @@ class XingYuImeService : InputMethodService() {
         btn.setCompoundDrawables(null, null, null, null)
         val mutedTint = ColorUtils.setAlphaComponent(skin.textColor, if (skin.isDark) 205 else 185)
         if (aiMode) {
+            (btn as? KeyCapView)?.centerIcon = null
             btn.contentDescription = "AI 混输"
             val wantText = if (currentSnapshot?.aiLoading == true) "…" else "AI"
             btn.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -4135,16 +4339,20 @@ class XingYuImeService : InputMethodService() {
             if (!btn.text.contentEquals(wantText)) {
                 btn.text = wantText
             }
+            btn.invalidate()
         } else {
             btn.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE)
             btn.letterSpacing = 0f
             btn.typeface = Typeface.DEFAULT
-            btn.setPadding(dp(4), dp(2), dp(4), dp(2))
-            btn.setTextColor(if (quickMenuOpen) skin.accentColor else mutedTint)
-            if (!btn.text.contentEquals("⚙")) {
-                btn.text = "⚙"
+            btn.setPadding(0, 0, 0, 0)
+            if (btn.text.isNotEmpty()) {
+                btn.text = ""
             }
-            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
+            (btn as? KeyCapView)?.let { cap ->
+                cap.centerIconSizeDp = 21.5f
+                cap.centerIcon = GearIconDrawable(if (quickMenuOpen) skin.accentColor else mutedTint)
+                cap.invalidate()
+            }
             btn.contentDescription = "快捷设置"
         }
     }
@@ -4343,24 +4551,22 @@ class XingYuImeService : InputMethodService() {
 
     private fun styleToolbarBadges(snap: CompositionSnapshot?) {
         val isEn = sensitiveField || (snap?.isAsciiMode == true)
-        val isTw = !isEn && (snap?.isTraditional == true) && (snap?.isJaMode != true)
         val isJa = !isEn && (snap?.isJaMode == true)
         val isAsciiPunct = isEn || (snap?.isAsciiPunct == true)
         val isFullShape = !isEn && (snap?.isFullShape == true)
-        modeBadgeBtn.text = when {
-            isEn -> "英"
-            snap?.modeBadge == "名" -> "名"
-            snap?.modeBadge == "拆" -> "拆"
-            else -> "中"
-        }
+        val showLayoutToggle = !sensitiveField && !isEn &&
+            ((isJa && jaMobileLayout != "flick12") || (!isJa && mobileLayout != "t9"))
+        schemeCycleBadgeBtn?.visibility = if (sensitiveField) View.GONE else View.VISIBLE
+        punctBadgeBtn?.visibility = if (sensitiveField) View.GONE else View.VISIBLE
+        fullShapeBadgeBtn?.visibility = if (sensitiveField) View.GONE else View.VISIBLE
+        nameBadgeBtn?.visibility = if (sensitiveField) View.GONE else View.VISIBLE
+        radicalBadgeBtn?.visibility = if (sensitiveField) View.GONE else View.VISIBLE
+        layoutTogglePill?.visibility = if (showLayoutToggle) View.VISIBLE else View.GONE
+        oneHandTogglePill?.visibility = if (isLandscape) View.GONE else View.VISIBLE
         schemeCycleBadgeBtn?.text = inputModeLabel
         punctBadgeBtn?.text = if (isAsciiPunct) "英标" else "中标"
         fullShapeBadgeBtn?.text = if (isFullShape) "全角" else "半角"
-        layoutTogglePill?.text = when {
-            isJa -> if (jaMobileLayout == "flick12") "ローマ字" else "12キー"
-            mobileLayout == "t9" -> "26键"
-            else -> "九宫格"
-        }
+        layoutTogglePill?.text = if (isJa) "12キー" else "九宫格"
         oneHandTogglePill?.text = when {
             isLandscape -> "单手"
             oneHandedMode == "left" -> "⇤左"
@@ -4371,14 +4577,11 @@ class XingYuImeService : InputMethodService() {
         for (i in 0 until toolbarRow.childCount) {
             val tv = toolbarRow.getChildAt(i) as? TextView ?: continue
             val active = when (tv) {
-                modeBadgeBtn -> !isEn && !isJa
-                twBadgeBtn -> isTw
-                jaBadgeBtn -> isJa
                 punctBadgeBtn -> !isAsciiPunct
                 fullShapeBadgeBtn -> isFullShape
                 nameBadgeBtn -> snap?.modeBadge == "名"
                 radicalBadgeBtn -> snap?.modeBadge == "拆"
-                layoutTogglePill -> mobileLayout == "t9" && !isEn && !isJa
+                layoutTogglePill -> false
                 oneHandTogglePill -> !isLandscape && oneHandedMode != "off"
                 else -> false
             }
@@ -4489,7 +4692,7 @@ class XingYuImeService : InputMethodService() {
         dismissFlickCrossPopup()
         letterKeyViews.clear()
         shiftKeyBtn = null
-        langToggleKeyBtn = null
+        emojiKeyBtn = null
         commaKeyBtn = null
         spaceKeyBtn = null
         punctKeyBtn = null
@@ -4643,27 +4846,31 @@ class XingYuImeService : InputMethodService() {
                 setMargins(dp(2), dp(2), dp(3), dp(2))
             }
         })
-        leftCol.addView(makeKeyButton("😊", 1f, isSpecial = true) {
+        leftCol.addView(makeKeyButton("", 1f, isSpecial = true) {
             jaFlickLastKeyIdx = -1
+            quickMenuOpen = false
+            candidateGridExpanded = false
             panelMode = PanelMode.EMOJI
+            renderTopArea()
             rebuildBody()
+        }.apply {
+            contentDescription = "表情"
+            (this as? KeyCapView)?.let { cap ->
+                cap.centerIconSizeDp = 20.5f
+                cap.centerIcon = EmojiIconDrawable(skin.textColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                setMargins(dp(2), dp(2), dp(3), dp(2))
+            }
+        })
+        leftCol.addView(makeKeyButton("ローマ字", 1f, isSpecial = true) {
+            jaFlickLastKeyIdx = -1
+            switchJaMobileLayout("romaji")
         }.apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 setMargins(dp(2), dp(2), dp(3), dp(2))
             }
         })
-        val langBtn = makeKeyButton("英/中", 1f, isSpecial = true, onLongPress = {
-            switchJaMobileLayout("romaji")
-        }) {
-            jaFlickLastKeyIdx = -1
-            if (!sensitiveField) toggleModeCmd(0)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                setMargins(dp(2), dp(2), dp(3), dp(2))
-            }
-        }
-        langToggleKeyBtn = langBtn
-        leftCol.addView(langBtn)
         grid.addView(leftCol)
 
         // Center 3x4 Authentic Apple/Gboard 12-Key Japanese Kana Flick Matrix
@@ -5110,24 +5317,27 @@ class XingYuImeService : InputMethodService() {
         upper.addView(rightCol)
         box.addView(upper)
 
-        // Bottom row: 123 | 英 | 空格 (with slide cursor) | 26键 | 🌐
+        // Bottom row: 123 | Emoji | 空格 (with slide cursor) | 26键
         box.addView(makeKeyRow().apply {
             addView(makeKeyButton("123", 1.25f, isSpecial = true) {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            addView(makeKeyButton(
-                label = "英",
-                weight = 1.1f,
-                isSpecial = true,
-                onLongPress = {
-                    runCatching {
-                        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-                    }
+            val t9Emoji = makeKeyButton("", 1.1f, isSpecial = true) {
+                quickMenuOpen = false
+                candidateGridExpanded = false
+                panelMode = PanelMode.EMOJI
+                renderTopArea()
+                rebuildBody()
+            }.apply {
+                contentDescription = "表情"
+                (this as? KeyCapView)?.let { cap ->
+                    cap.centerIconSizeDp = 20.5f
+                    cap.centerIcon = EmojiIconDrawable(skin.textColor)
                 }
-            ) {
-                if (!sensitiveField) toggleModeCmd(0)
-            })
+            }
+            emojiKeyBtn = t9Emoji
+            addView(t9Emoji)
             val t9Badge = if (currentSnapshot?.isTraditional == true) "九·繁" else "九"
             val spBtn = makeSpaceKeyButton("空格", 4.1f, t9Badge)
             spaceKeyBtn = spBtn
@@ -5237,18 +5447,25 @@ class XingYuImeService : InputMethodService() {
             if (!tv.text.contentEquals(want)) tv.text = want
         }
         shiftKeyBtn?.let { btn ->
-            val shiftLabel = when (shiftState) {
-                2 -> "⇪"
-                1 -> "⬆"
-                else -> "⇧"
+            styleKeyButton(btn, isSpecial = shiftState == 0, isPrimary = shiftState > 0)
+            (btn as? KeyCapView)?.let { cap ->
+                cap.centerIconSizeDp = 21f
+                cap.centerIcon = ShiftIconDrawable(
+                    shiftState = shiftState,
+                    tintColor = if (shiftState > 0) accentTextColor() else skin.textColor,
+                )
+                cap.invalidate()
             }
-            if (!btn.text.contentEquals(shiftLabel)) btn.text = shiftLabel
-            styleKeyButton(btn, isSpecial = true, isPrimary = shiftState > 0)
+        }
+        emojiKeyBtn?.let { btn ->
+            (btn as? KeyCapView)?.let { cap ->
+                cap.centerIconSizeDp = 20.5f
+                cap.centerIcon = EmojiIconDrawable(skin.textColor)
+                cap.invalidate()
+            }
         }
         val snap = currentSnapshot
         val isEn = sensitiveField || (snap?.isAsciiMode == true)
-        val langLabel = if (isEn) "中" else "英"
-        langToggleKeyBtn?.let { if (!it.text.contentEquals(langLabel)) it.text = langLabel }
         val commaLabel = when {
             isEn -> ","
             snap?.isJaMode == true -> "、"
@@ -5614,12 +5831,13 @@ class XingYuImeService : InputMethodService() {
 
         // Row 3: Shift + z..m + Backspace
         box.addView(makeKeyRow().apply {
-            val shiftLabel = when (shiftState) {
-                2 -> "⇪"
-                1 -> "⬆"
-                else -> "⇧"
-            }
-            val sBtn = makeKeyButton(shiftLabel, 1.45f, isSpecial = true, isPrimary = shiftState > 0) {
+            val sBtn = makeKeyButton(
+                label = "",
+                weight = 1.45f,
+                isSpecial = shiftState == 0,
+                isPrimary = shiftState > 0,
+                isPrimaryNow = { shiftState > 0 },
+            ) {
                 val now = System.currentTimeMillis()
                 val snap = currentSnapshot
                 val allowCapsLock = sensitiveField || (snap != null && !snap.isComposing && snap.isAsciiMode) || nativeHandle == 0L
@@ -5635,6 +5853,15 @@ class XingYuImeService : InputMethodService() {
                 }
                 lastShiftTapMs = now
                 updateLettersKeyboardDynamicLabels()
+            }.apply {
+                contentDescription = "大小写切换"
+                (this as? KeyCapView)?.let { cap ->
+                    cap.centerIconSizeDp = 21f
+                    cap.centerIcon = ShiftIconDrawable(
+                        shiftState = shiftState,
+                        tintColor = if (shiftState > 0) accentTextColor() else skin.textColor,
+                    )
+                }
             }
             shiftKeyBtn = sBtn
             addView(sBtn)
@@ -5642,7 +5869,7 @@ class XingYuImeService : InputMethodService() {
             addView(makeBackspaceButton(1.45f))
         })
 
-        // Row 4: 123 | 中/英 | 🌐 | Space (dynamic mode label) | 。/, | Enter
+        // Row 4: 123 | Emoji | , | Space (dynamic mode label) | 。/. | Enter
         val snap = currentSnapshot
         val isEn = sensitiveField || (snap?.isAsciiMode == true)
         val (spaceLabel, spaceBadge) = resolveSpaceTitleAndBadge(snap)
@@ -5662,21 +5889,21 @@ class XingYuImeService : InputMethodService() {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            val lBtn = makeKeyButton(
-                label = if (isEn) "中" else "英",
-                weight = 1.05f,
-                isSpecial = true,
-                onLongPress = {
-                    runCatching {
-                        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
-                    }
+            val eKeyBtn = makeKeyButton("", 1.05f, isSpecial = true) {
+                quickMenuOpen = false
+                candidateGridExpanded = false
+                panelMode = PanelMode.EMOJI
+                renderTopArea()
+                rebuildBody()
+            }.apply {
+                contentDescription = "表情"
+                (this as? KeyCapView)?.let { cap ->
+                    cap.centerIconSizeDp = 20.5f
+                    cap.centerIcon = EmojiIconDrawable(skin.textColor)
                 }
-            ) {
-                // CORE01: Soft-keyboard 中/英 toggle always works regardless of hardware Shift-tap setting!
-                if (!sensitiveField) toggleModeCmd(0)
             }
-            langToggleKeyBtn = lBtn
-            addView(lBtn)
+            emojiKeyBtn = eKeyBtn
+            addView(eKeyBtn)
             val cBtn = makeKeyButton(commaKey, 0.85f) {
                 handlePunctKey(',')
             }
@@ -5783,38 +6010,35 @@ class XingYuImeService : InputMethodService() {
         scroll.addView(rowsBox)
         box.addView(scroll)
         box.addView(makeKeyRow().apply {
-            addView(makeKeyButton("返回", 1.3f, isPrimary = true) {
+            addView(makeKeyButton("返回", 1.4f, isPrimary = true) {
                 panelMode = PanelMode.LETTERS
                 rebuildBody()
             })
-            addView(makeKeyButton("123", 1.0f, isSpecial = true) {
+            addView(makeKeyButton("123", 1.15f, isSpecial = true) {
                 panelMode = PanelMode.NUMBERS
                 rebuildBody()
             })
-            addView(makeKeyButton("人名", 1.05f, isSpecial = true) {
-                if (!sensitiveField) {
-                    panelMode = PanelMode.LETTERS
-                    toggleModeCmd(6)
-                }
-            })
-            addView(makeKeyButton("U拆", 1.05f, isSpecial = true) {
-                if (!sensitiveField) {
-                    panelMode = PanelMode.LETTERS
-                    toggleModeCmd(7)
-                }
-            })
             // AND12: Direct entry to full native accented-letter picker (ă, ě, ı, ű, é, ö, ü, ñ, ß...)
-            addView(makeKeyButton("变音é", 1.15f, isSpecial = true) {
+            addView(makeKeyButton("变音é", 1.35f, isSpecial = true) {
                 if (!sensitiveField) {
-                    panelMode = PanelMode.LETTERS
                     toggleModeCmd(4)
                 }
             })
-            addView(makeKeyButton("😊", 0.9f, isSpecial = true) {
+            val symEmoji = makeKeyButton("", 1.05f, isSpecial = true) {
+                quickMenuOpen = false
+                candidateGridExpanded = false
                 panelMode = PanelMode.EMOJI
+                renderTopArea()
                 rebuildBody()
-            })
-            addView(makeBackspaceButton(1.1f))
+            }.apply {
+                contentDescription = "表情"
+                (this as? KeyCapView)?.let { cap ->
+                    cap.centerIconSizeDp = 20.5f
+                    cap.centerIcon = EmojiIconDrawable(skin.textColor)
+                }
+            }
+            addView(symEmoji)
+            addView(makeBackspaceButton(1.25f))
         })
         return box
     }
@@ -5940,10 +6164,14 @@ class XingYuImeService : InputMethodService() {
         }
         val rowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val rows = listOf(
-            listOf("😀", "😎", "🥳", "😴", "😭", "😮", "🤝", "👌", "🙌", "💪"),
-            listOf("😊", "😂", "🤣", "🥹", "😍", "🤔", "😅", "🙏", "👍", "👏"),
-            listOf("❤️", "🔥", "✨", "⭐", "🎉", "🚀", "💡", "⚡", "📌", "✅"),
-            listOf("💻", "📱", "🎓", "📊", "📝", "📅", "☕", "🍜", "🍣", "🎮"),
+            listOf("😀", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉", "😊"),
+            listOf("😍", "🥰", "😘", "😋", "😎", "🥳", "🤩", "🤔", "🤗", "🤭"),
+            listOf("🥹", "😭", "😢", "😮", "😳", "🥺", "😤", "😡", "😴", "🤯"),
+            listOf("👍", "👎", "👌", "✌️", "🤝", "🙏", "👏", "🙌", "💪", "🫶"),
+            listOf("❤️", "🧡", "💛", "💚", "💙", "💜", "🔥", "✨", "⭐", "💯"),
+            listOf("🎉", "🎊", "🎁", "🚀", "💡", "⚡", "📌", "✅", "❌", "⚠️"),
+            listOf("💻", "📱", "🎧", "📷", "🎮", "🎓", "📊", "📝", "📅", "🔔"),
+            listOf("☕", "🧋", "🍜", "🍣", "🍰", "🍺", "🌸", "🌙", "☀️", "🌈"),
         )
         rows.forEach { r ->
             rowsBox.addView(makeKeyRow().apply {
@@ -6005,6 +6233,10 @@ class XingYuImeService : InputMethodService() {
             }
             hasAccent -> {
                 {
+                    if (quickMenuOpen) {
+                        quickMenuOpen = false
+                        renderTopArea()
+                    }
                     inlineAccentTarget = if (shiftState > 0) ch.uppercaseChar() else ch
                     renderInlineAccentStrip()
                 }
@@ -6088,7 +6320,9 @@ class XingYuImeService : InputMethodService() {
         return KeyCapView(this, cornerHint).apply {
             typeface = Typeface.DEFAULT
             gravity = Gravity.CENTER
-            if (label == "⚙") {
+            if (label.isEmpty()) {
+                text = ""
+            } else if (label == "⚙") {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             } else {
@@ -7031,27 +7265,81 @@ class XingYuImeService : InputMethodService() {
         return res.handled && !res.commit.isNullOrEmpty() && applied
     }
 
-    private fun toggleModeCmd(cmd: Int) {
-        if (nativeHandle == 0L) return
+    private fun tapStatusLangBtn() {
+        if (sensitiveField || nativeHandle == 0L) return
+        val snap = currentSnapshot
+        when {
+            snap?.modeBadge == "名" -> toggleModeCmd(6)
+            snap?.modeBadge == "拆" -> toggleModeCmd(7)
+            snap?.isAsciiMode == true -> {
+                // Always run cmd=0 first so active English preedit commits via shiftCommitAscii;
+                // abort if commit fails, then exit underlying JA schema so user lands cleanly on CN.
+                if (!toggleModeCmd(0)) return
+                if (currentSnapshot?.isJaMode == true) toggleModeCmd(2)
+            }
+            snap?.isJaMode == true -> toggleModeCmd(2)
+            else -> toggleModeCmd(0)
+        }
+    }
+
+    private fun tapStatusTwBtn() {
+        if (sensitiveField || nativeHandle == 0L) return
+        val snap = currentSnapshot
+        if (snap?.isAsciiMode == true || snap?.isJaMode == true) {
+            if (snap.isAsciiMode) {
+                if (!toggleModeCmd(0)) return
+            }
+            if (currentSnapshot?.isJaMode == true) {
+                if (!toggleModeCmd(2)) return
+            }
+            if (currentSnapshot?.isTraditional != true) toggleModeCmd(1)
+        } else {
+            toggleModeCmd(1)
+        }
+    }
+
+    private fun tapStatusJaBtn() {
+        if (sensitiveField || nativeHandle == 0L) return
+        val snap = currentSnapshot
+        if (snap?.isAsciiMode == true) {
+            if (!toggleModeCmd(0)) return
+            if (currentSnapshot?.isJaMode != true) toggleModeCmd(2)
+        } else {
+            toggleModeCmd(2)
+        }
+    }
+
+    private fun toggleModeCmd(cmd: Int): Boolean {
+        if (nativeHandle == 0L) return false
         mainHandler.removeCallbacks(aiPoller)
         // AND24 + N02b: Soft 中/英 key respects settings.hotkeys.shift_commit_ascii to preserve typed pinyin before toggling;
         // if host rejects commitText (or unreleased composing span blocks write), abort immediately instead of wiping preedit!
         if (cmd == 0 && !sensitiveField && shiftCommitAscii) {
             val snap = currentSnapshot
             if (snap != null && snap.isComposing && snap.rawInput.isNotEmpty() && snap.rawInput != "/ac") {
-                if (!ensureHostComposingReleased()) return
+                if (!ensureHostComposingReleased()) return false
                 if (safeIc { it.commitText(snap.rawInput, 1) } == true) {
                     activeInlineComposing = ""
                     activeInlineComposingStart = -1
                 } else {
-                    return
+                    return false
                 }
             }
         }
-        val raw = runCatching { XingYuNative.toggleMode(nativeHandle, cmd) }.getOrNull() ?: return
+        val raw = runCatching { XingYuNative.toggleMode(nativeHandle, cmd) }.getOrNull() ?: return false
         val res = XingYuCoreHolder.parseKeyResult(raw)
-        val keepMenu = cmd == 0 || cmd == 1 || cmd == 2 || cmd == 3 || cmd == 5
-        applyKeyResult(res, preserveQuickMenu = keepMenu)
+        if (!res.handled || res.snapshot == null) return false
+        val isLangOrSpecialSwitch = cmd == 0 || cmd == 1 || cmd == 2 || cmd == 4 || cmd == 6 || cmd == 7
+        val switchedFromNonLetters = isLangOrSpecialSwitch && panelMode != PanelMode.LETTERS
+        val keepMenu = !switchedFromNonLetters && (cmd == 0 || cmd == 1 || cmd == 2 || cmd == 3 || cmd == 5)
+        if (!applyKeyResult(res, preserveQuickMenu = keepMenu)) return false
+        if (switchedFromNonLetters) {
+            numbersAsciiSubPage = false
+            panelMode = PanelMode.LETTERS
+            candidateGridExpanded = false
+            quickMenuOpen = false
+            renderTopArea()
+        }
         // AND07: Recompute auto-Shift on mode transitions (CN <-> EN / JA), preserving manual Shift & Caps Lock!
         syncAutoCapitalizeFromCursor(currentInputEditorInfo, updateUi = false)
         val wantKind = resolveExpectedBodyKind()
@@ -7062,6 +7350,8 @@ class XingYuImeService : InputMethodService() {
         } else if (currentBodyKind == "T9") {
             updateT9DynamicState()
         }
+        updateTopVoiceMicStyle()
+        return true
     }
 
     private fun triggerAiMixedInput() {

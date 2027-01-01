@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.4.5"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "1.4.6"
+    CURRENT_PROJECT_VERSION: "20"
     XINGYU_APP_GROUP: group.com.xingyuime.shared
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 

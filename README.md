@@ -17,7 +17,7 @@
 
 ---
 
-> **升级提示**：**Windows / macOS** 从 `v1.4.0` 及更早版本升级时，由于 `v1.4.5` 起桌面安装包内置基础三语离线语音（约 255–304 MiB，高于旧版应用内更新器的体积上限），请直接从 [GitHub Releases](https://github.com/swy2018/XingYuIME/releases/latest) 下载最新安装程序 / DMG 覆盖安装（个人词库与设置完整保留）；**Android** 保持精简 APK（约 50 MiB，基础三语离线语音改在应用内按需下载），支持从所有旧版直接在应用内一键 OTA 覆盖更新。
+> **升级提示**：**Windows / macOS** 从 `v1.4.0` 及更早版本升级时，由于 `v1.4.6` 起桌面安装包内置基础三语离线语音（约 255–304 MiB，高于旧版应用内更新器的体积上限），请直接从 [GitHub Releases](https://github.com/swy2018/XingYuIME/releases/latest) 下载最新安装程序 / DMG 覆盖安装（个人词库与设置完整保留）；**Android** 保持精简 APK（约 50–60 MiB，基础三语离线语音改在应用内按需下载），支持从所有旧版直接在应用内一键 OTA 覆盖更新。
 
 ## 核心特性
 
@@ -57,7 +57,7 @@
 ### 3. 全语种输入引擎与高负载稳定体验
 
 - **中文输入**：44 万+ 核心词库叠加 11.17 MB 纯 Rust INT8 双向神经重排器；开箱支持全拼、8 套主流双拼（小鹤、自然码、智能 ABC、紫光、拼音加加、国标等）、11 组模糊音、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`），以及 23 套开源专业扩展词库（支持批量勾选下载、更新与删除，并支持本地导入 `.dict.yaml / .txt / .tsv`）。
-- **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端提供原生 **12 键假名滑行输入（フリック入力）** 与罗马字全键盘一键切换。
+- **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端默认罗马字全键盘并支持一键切换原生 **12 键假名滑行输入（フリック入力）**。
 - **全功能移动端英语（12 万词三栏）**：Android 与 iOS 配备系统级三栏建议条、键盘物理邻近加权纠错、缩略词自动补全、空格纠错后退格即时撤回、空闲语境预测，以及 `< 0.05 ms` 动态隐形触控热区（桌面英文保持原生直通，完美适配代码编辑器与终端）。
 - **全功能移动端体验（单行底栏 · 内存剪贴板 · 自动填充内联）**：Android 键盘下方严格保留系统原生单行底栏，在系统收起键与切换键之间集成常用状态与快捷入口；Android 与 iOS 均提供一键粘贴与纯内存剪贴板历史（不落盘、不同步、不学习）；Android 11+ 原生支持官方 Inline Autofill 协议，无需申请短信权限即可在键盘顶栏无缝承接密码管理器（如 Bitwarden）与系统短信验证码。
 - **高负载低延迟与全屏游戏适配**：采用异步词库重编译、零冗余内存驻留与低延迟按键通道，在系统高 CPU / 内存占用下依然稳定响应；Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景屏蔽 Emoji 候选，告别方块乱码。
@@ -165,7 +165,7 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.5
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.6
 ```
 
 ---
