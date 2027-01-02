@@ -3111,8 +3111,12 @@ bool XingYuTextService::QueryCaretRect(
     out_rc = {};
     if (!pic || (!ignore_host_draw && ui_policy_ == xingyu::ipc::UiPolicy::HostDraw)) return false;
     ULONGLONG now = GetTickCount64();
-    if (!force_query && cached_composing_ && has_sent_caret_ &&
-        last_caret_query_tick_ != 0 && (now - last_caret_query_tick_) < 120) {
+    // PERF-GAME + T1: Throttle normal caret polls to 120ms once anchored, and use a short 25ms retry gap
+    // while !has_sent_caret_ so async-layout hosts (Chromium/Electron/Word TF_E_NOLAYOUT on key #1) recover on key #2
+    // without spamming synchronous TF_ES_SYNC twice on the exact same keystroke in games!
+    ULONGLONG min_gap_ms = has_sent_caret_ ? 120ULL : 25ULL;
+    if (!force_query && cached_composing_ &&
+        last_caret_query_tick_ != 0 && (now - last_caret_query_tick_) < min_gap_ms) {
         return false;
     }
     last_caret_query_tick_ = now;
@@ -3150,38 +3154,51 @@ bool XingYuTextService::QueryCaretRect(
             }
         }
         // D7: Probe IMM32 candidate/composition anchor on same-process hwndFocus first, then fg!
-        if (HMODULE imm = GetModuleHandleW(L"imm32.dll")) {
-            using PfnImmGetContext = HIMC(WINAPI*)(HWND);
-            using PfnImmReleaseContext = BOOL(WINAPI*)(HWND, HIMC);
-            using PfnImmGetCandidateWindow = BOOL(WINAPI*)(HIMC, DWORD, LPCANDIDATEFORM);
-            using PfnImmGetCompositionWindow = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
-            auto pGetCtx = reinterpret_cast<PfnImmGetContext>(GetProcAddress(imm, "ImmGetContext"));
-            auto pRelCtx = reinterpret_cast<PfnImmReleaseContext>(GetProcAddress(imm, "ImmReleaseContext"));
-            auto pGetCand = reinterpret_cast<PfnImmGetCandidateWindow>(GetProcAddress(imm, "ImmGetCandidateWindow"));
-            auto pGetComp = reinterpret_cast<PfnImmGetCompositionWindow>(GetProcAddress(imm, "ImmGetCompositionWindow"));
+        // Cache imm32.dll entry points once so keystrokes never repeat GetProcAddress lookups.
+        using PfnImmGetContext = HIMC(WINAPI*)(HWND);
+        using PfnImmReleaseContext = BOOL(WINAPI*)(HWND, HIMC);
+        using PfnImmGetCandidateWindow = BOOL(WINAPI*)(HIMC, DWORD, LPCANDIDATEFORM);
+        using PfnImmGetCompositionWindow = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+        struct ImmProcs {
+            PfnImmGetContext get_ctx = nullptr;
+            PfnImmReleaseContext rel_ctx = nullptr;
+            PfnImmGetCandidateWindow get_cand = nullptr;
+            PfnImmGetCompositionWindow get_comp = nullptr;
+        };
+        static const ImmProcs s_imm = []() -> ImmProcs {
+            ImmProcs p{};
+            if (HMODULE imm = GetModuleHandleW(L"imm32.dll")) {
+                p.get_ctx = reinterpret_cast<PfnImmGetContext>(GetProcAddress(imm, "ImmGetContext"));
+                p.rel_ctx = reinterpret_cast<PfnImmReleaseContext>(GetProcAddress(imm, "ImmReleaseContext"));
+                p.get_cand = reinterpret_cast<PfnImmGetCandidateWindow>(GetProcAddress(imm, "ImmGetCandidateWindow"));
+                p.get_comp = reinterpret_cast<PfnImmGetCompositionWindow>(GetProcAddress(imm, "ImmGetCompositionWindow"));
+            }
+            return p;
+        }();
+        if (s_imm.get_ctx && s_imm.rel_ctx) {
             auto try_imm_hwnd = [&](HWND target) -> bool {
-                if (!target || !pGetCtx || !pRelCtx) return false;
-                HIMC himc = pGetCtx(target);
+                if (!target) return false;
+                HIMC himc = s_imm.get_ctx(target);
                 if (!himc) return false;
                 POINT pt{ 0, 0 };
                 bool got_pt = false;
-                if (pGetCand) {
+                if (s_imm.get_cand) {
                     CANDIDATEFORM cf{};
-                    if (pGetCand(himc, 0, &cf) && cf.dwStyle != CFS_DEFAULT &&
+                    if (s_imm.get_cand(himc, 0, &cf) && cf.dwStyle != CFS_DEFAULT &&
                         (cf.ptCurrentPos.x != 0 || cf.ptCurrentPos.y != 0)) {
                         pt = cf.ptCurrentPos;
                         got_pt = true;
                     }
                 }
-                if (!got_pt && pGetComp) {
+                if (!got_pt && s_imm.get_comp) {
                     COMPOSITIONFORM cmf{};
-                    if (pGetComp(himc, &cmf) && cmf.dwStyle != CFS_DEFAULT &&
+                    if (s_imm.get_comp(himc, &cmf) && cmf.dwStyle != CFS_DEFAULT &&
                         (cmf.ptCurrentPos.x != 0 || cmf.ptCurrentPos.y != 0)) {
                         pt = cmf.ptCurrentPos;
                         got_pt = true;
                     }
                 }
-                pRelCtx(target, himc);
+                s_imm.rel_ctx(target, himc);
                 if (!got_pt || !ClientToScreen(target, &pt)) return false;
                 RECT wrc{};
                 if (GetWindowRect(target, &wrc)) {
@@ -4877,9 +4894,16 @@ bool XingYuTextService::ProcessSingleKeyIpc(
     // R06 + F09: EnsurePipe() BEFORE deciding piggyback so reconnects to a different/older server PID
     // never construct a 24-byte KeyWithCaretPayload until the server advertises kRespFlagCapKeyWithCaret!
     bool pipe_ready = EnsurePipe();
+    bool was_composing_before = cached_composing_;
+    bool had_sent_caret_before = has_sent_caret_;
+    // PERF-GAME: Skip synchronous TF_ES_SYNC CaretRectEditSession + ImmGetContext on commit/cancel/nav/backspace
+    // keys while already composing so Space/1-9/Enter commit lands on screen immediately without stalling the game UI thread!
+    bool skip_caret_query = was_composing_before &&
+        (kc == 0x20 || kc == 0xFF0D || kc == 0xFF1B || kc == 0xFF08 ||
+         (kc >= '1' && kc <= '9') || (kc >= 0xFF51 && kc <= 0xFF56));
     RECT caret_rc{};
-    bool queried_caret = QueryCaretRect(pic, caret_rc, !cached_composing_ || !has_sent_caret_);
-    bool attach_caret = queried_caret && (!cached_composing_ || !has_sent_caret_ ||
+    bool queried_caret = !skip_caret_query && QueryCaretRect(pic, caret_rc, !was_composing_before);
+    bool attach_caret = queried_caret && (!was_composing_before || !has_sent_caret_ ||
         caret_rc.left != last_sent_caret_.left || caret_rc.top != last_sent_caret_.top ||
         caret_rc.right != last_sent_caret_.right || caret_rc.bottom != last_sent_caret_.bottom);
     bool use_piggyback = pipe_ready && attach_caret && server_supports_key_with_caret_;
@@ -4938,9 +4962,24 @@ bool XingYuTextService::ProcessSingleKeyIpc(
         }
     }
     HandleServerReply(pic, reply);
-    // FG02: If no caret rect was available before KeyDown (or payload downgraded on reconnect), send it once after composition starts.
-    if (!has_sent_caret_ && reply.ok && reply.handled && reply.is_composing) {
-        SendCaretRect(pic);
+    // FG02 + R06a + PERF-GAME:
+    // 1. If a piggybacked KeyWithCaretPayload downgraded to KeyPayload on mid-composition reconnect,
+    //    forward the already-queried `caret_rc` directly via UpdateCaretRect (0 extra TF_ES_SYNC!).
+    // 2. Otherwise, if no caret rect was available before composition started (e.g. RichEdit needs an active
+    //    composition range), query once strictly on the false->true transition in non-HostDraw apps.
+    if (!has_sent_caret_ && ui_policy_ != xingyu::ipc::UiPolicy::HostDraw &&
+        reply.ok && reply.handled && reply.is_composing) {
+        if (queried_caret && !reply.used_caret_payload &&
+            (caret_rc.left != 0 || caret_rc.top != 0 || caret_rc.right != 0 || caret_rc.bottom != 0)) {
+            xingyu::ipc::RectPayload rp{ caret_rc.left, caret_rc.top, caret_rc.right, caret_rc.bottom };
+            auto cr = RoundTrip(xingyu::ipc::MsgType::UpdateCaretRect, &rp, sizeof(rp));
+            if (cr.ok && cr.handled) {
+                last_sent_caret_ = caret_rc;
+                has_sent_caret_ = true;
+            }
+        } else if (!was_composing_before || had_sent_caret_before) {
+            SendCaretRect(pic);
+        }
     }
     SyncSharedState();
     return true;

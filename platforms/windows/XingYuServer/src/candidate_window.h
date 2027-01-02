@@ -268,6 +268,12 @@ private:
         float text_w = 0.0f;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> comment;
     };
+    struct CachedLabelLayout {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float width = 0.0f;
+        float height = 0.0f;
+    };
+    std::array<CachedLabelLayout, 9> label_cache_;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> preedit_layout_;
     std::vector<CachedCandLayout> cand_layouts_;
 };

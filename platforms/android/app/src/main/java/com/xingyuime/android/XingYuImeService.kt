@@ -105,7 +105,7 @@ class XingYuImeService : InputMethodService() {
     private var mobileLayout: String = "qwerty" // "qwerty" | "t9"
     private var keyboardHeightMode: String = "normal" // "compact" | "normal" | "tall"
     private var oneHandedMode: String = "off" // "off" | "left" | "right"
-    private var hapticFeedbackEnabled: Boolean = true
+    private var hapticFeedbackEnabled: Boolean = false
     private var adaptiveTouchHitboxEnabled: Boolean = true
     private var nextKeyWeights: FloatArray = FloatArray(26) { 0.5f }
     private var keyPopupPreviewEnabled: Boolean = true
@@ -235,6 +235,8 @@ class XingYuImeService : InputMethodService() {
 
     private lateinit var outerRoot: FrameLayout
     private lateinit var keyPopupBubble: TextView
+    private var keyPopupGen: Long = 0L
+    private var keyPopupHideRunnable: Runnable? = null
     private lateinit var rootContainer: LinearLayout
     private lateinit var topHeaderBar: FrameLayout
     private lateinit var toolbarScroll: HorizontalScrollView
@@ -919,37 +921,82 @@ class XingYuImeService : InputMethodService() {
         updateTopVoiceMicStyle()
     }
 
+    private fun ensureKeyContrastColor(startBg: Int, fgColor: Int, towardWhite: Boolean): Int {
+        val opaqueFg = ColorUtils.setAlphaComponent(fgColor, 255)
+        var cur = ColorUtils.setAlphaComponent(startBg, 255)
+        val target = if (towardWhite) Color.WHITE else Color.BLACK
+        for (i in 0 until 12) {
+            if (ColorUtils.calculateContrast(opaqueFg, cur) >= 4.5) return cur
+            cur = ColorUtils.blendARGB(cur, target, 0.25f)
+        }
+        return cur
+    }
+
     private fun showKeyPopup(anchor: View, label: String) {
         // AND04: Never show magnified key popup bubble in password/sensitive fields!
         if (sensitiveField || !keyPopupPreviewEnabled || !::keyPopupBubble.isInitialized || !::outerRoot.isInitialized || label.isEmpty()) return
+        if (outerRoot.width <= 0 || anchor.width <= 0) return
+        keyPopupHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        keyPopupHideRunnable = null
+        keyPopupGen += 1L
         val anchorLoc = IntArray(2)
         val rootLoc = IntArray(2)
         anchor.getLocationInWindow(anchorLoc)
         outerRoot.getLocationInWindow(rootLoc)
-        val popW = maxOf(anchor.width + dp(12), dp(46))
-        val popH = dp(52)
+        val anchorTop = anchorLoc[1] - rootLoc[1]
+        val popW = (anchor.width * 1.72f).toInt().coerceIn(dp(58), dp(84))
+        val popH = if (anchorTop >= dp(62)) dp(64) else maxOf(dp(52), anchorTop + dp(4))
         val cx = (anchorLoc[0] - rootLoc[0]) + anchor.width / 2
-        val maxLeft = (outerRoot.width - popW - dp(2)).coerceAtLeast(0)
-        val left = (cx - popW / 2).coerceIn(dp(2), maxLeft)
-        val top = ((anchorLoc[1] - rootLoc[1]) - popH - dp(4)).coerceAtLeast(dp(2))
+        val minLeft = dp(4)
+        val maxLeft = (outerRoot.width - popW - minLeft).coerceAtLeast(minLeft)
+        val left = (cx - popW / 2).coerceIn(minLeft, maxLeft)
+        val top = (anchorTop - popH + dp(2)).coerceAtLeast(dp(2))
         val lp = (keyPopupBubble.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(popW, popH)
         lp.width = popW
         lp.height = popH
         lp.leftMargin = left
         lp.topMargin = top
         keyPopupBubble.layoutParams = lp
+        keyPopupBubble.typeface = Typeface.DEFAULT
+        keyPopupBubble.includeFontPadding = false
+        val visualCount = label.codePointCount(0, label.length)
+        keyPopupBubble.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            when {
+                visualCount >= 3 -> 19f
+                visualCount == 2 -> 24f
+                else -> 34f
+            }
+        )
         keyPopupBubble.text = label
         keyPopupBubble.setTextColor(skin.textColor)
-        applyRoundedBg(keyPopupBubble, skin.panelBg, skin.accentColor, 10f)
-        keyPopupBubble.elevation = dp(6).toFloat()
+        val rawPopFill = if (skin.isDark) ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.30f) else Color.WHITE
+        val popFill = ensureKeyContrastColor(rawPopFill, skin.textColor, towardWhite = !skin.isDark)
+        val popBorder = if (skin.isDark) ColorUtils.setAlphaComponent(Color.WHITE, 48) else Color.parseColor("#180F172A")
+        applyRoundedBg(keyPopupBubble, popFill, popBorder, 15f)
+        keyPopupBubble.elevation = dp(11).toFloat()
         keyPopupBubble.visibility = View.VISIBLE
         keyPopupBubble.bringToFront()
     }
 
-    private fun hideKeyPopup() {
-        if (::keyPopupBubble.isInitialized && keyPopupBubble.visibility != View.GONE) {
-            keyPopupBubble.visibility = View.GONE
+    private fun hideKeyPopup(delayMs: Long = 0L) {
+        keyPopupHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        keyPopupHideRunnable = null
+        val gen = ++keyPopupGen
+        if (!::keyPopupBubble.isInitialized) return
+        if (delayMs <= 0L) {
+            if (keyPopupBubble.visibility != View.GONE) {
+                keyPopupBubble.visibility = View.GONE
+            }
+            return
         }
+        val r = Runnable {
+            if (gen == keyPopupGen && ::keyPopupBubble.isInitialized && keyPopupBubble.visibility != View.GONE) {
+                keyPopupBubble.visibility = View.GONE
+            }
+        }
+        keyPopupHideRunnable = r
+        mainHandler.postDelayed(r, delayMs)
     }
 
     private fun isSystemDarkMode(config: Configuration = resources.configuration): Boolean {
@@ -1091,6 +1138,7 @@ class XingYuImeService : InputMethodService() {
     override fun onFinishInput() {
         lastAutofillFieldKey = null
         clearInlineAutofillSuggestions(refreshTop = false)
+        hideKeyPopup()
         cancelVoiceOverlay()
         stopRepeaterAndPoller()
         safeDismissCandidateDialog()
@@ -1245,17 +1293,22 @@ class XingYuImeService : InputMethodService() {
         outerRoot.addView(rootContainer)
 
         keyPopupBubble = TextView(this).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 25f)
+            typeface = Typeface.DEFAULT
+            includeFontPadding = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
             gravity = Gravity.CENTER
+            isClickable = false
+            isFocusable = false
+            isSoundEffectsEnabled = false
             visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(dp(48), dp(52), Gravity.TOP or Gravity.START)
+            layoutParams = FrameLayout.LayoutParams(dp(58), dp(64), Gravity.TOP or Gravity.START)
         }
         outerRoot.addView(keyPopupBubble)
 
         applySkinToContainers()
         refreshSnapshotFromNative()
         rebuildBody()
+        syncHapticEnabledRecursive(outerRoot, !sensitiveField && hapticFeedbackEnabled)
         ViewCompat.requestApplyInsets(outerRoot)
         return outerRoot
     }
@@ -1890,7 +1943,7 @@ class XingYuImeService : InputMethodService() {
         mobileLayout = inpObj?.optString("mobile_layout", "qwerty") ?: "qwerty"
         keyboardHeightMode = inpObj?.optString("keyboard_height", "normal") ?: "normal"
         oneHandedMode = inpObj?.optString("one_handed_mode", "off") ?: "off"
-        hapticFeedbackEnabled = inpObj?.optBoolean("haptic_feedback", true) ?: true
+        hapticFeedbackEnabled = inpObj?.optBoolean("haptic_feedback", false) ?: false
         adaptiveTouchHitboxEnabled = inpObj?.optBoolean("adaptive_touch_hitbox", true) ?: true
         keyPopupPreviewEnabled = inpObj?.optBoolean("key_popup_preview", true) ?: true
         refreshNextKeyWeights()
@@ -1916,10 +1969,13 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    // AND04: Propagate haptic feedback suppression across ALL reused views whenever sensitiveField or setting changes!
+    // AND04: Propagate haptic feedback setting & ALWAYS keep Android touch click sound OFF across ALL keyboard views!
     private fun syncHapticEnabledRecursive(v: View, enabled: Boolean) {
         if (v.isHapticFeedbackEnabled != enabled) {
             v.isHapticFeedbackEnabled = enabled
+        }
+        if (v.isSoundEffectsEnabled) {
+            v.isSoundEffectsEnabled = false
         }
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) {
@@ -4180,6 +4236,7 @@ class XingYuImeService : InputMethodService() {
                 typeface = Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 gravity = Gravity.CENTER
+                isSoundEffectsEnabled = false
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setPadding(dp(11), dp(4), dp(11), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
@@ -4366,6 +4423,8 @@ class XingYuImeService : InputMethodService() {
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL
+            isSoundEffectsEnabled = false
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             setTextColor(skin.hiliteText)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             applyRoundedBg(this, fill = skin.hiliteBg, stroke = skin.hiliteBorder, radiusDp = 14f)
@@ -4424,6 +4483,7 @@ class XingYuImeService : InputMethodService() {
                 isSingleLine = true
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
+                isSoundEffectsEnabled = false
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setPadding(dp(6), dp(5), dp(6), dp(5))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
@@ -4489,6 +4549,8 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
             gravity = Gravity.CENTER
+            isSoundEffectsEnabled = false
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             layoutParams = LinearLayout.LayoutParams(dp(36), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
@@ -4525,6 +4587,7 @@ class XingYuImeService : InputMethodService() {
                 text = word
                 typeface = Typeface.DEFAULT
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                isSoundEffectsEnabled = false
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setTextColor(skin.textColor)
                 gravity = Gravity.CENTER
@@ -4625,6 +4688,8 @@ class XingYuImeService : InputMethodService() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
                 setTextColor(skin.hiliteText)
                 gravity = Gravity.CENTER
+                isSoundEffectsEnabled = false
+                isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
                 setOnClickListener {
                     performHaptic(it)
@@ -4645,6 +4710,8 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(skin.labelColor)
             gravity = Gravity.CENTER
+            isSoundEffectsEnabled = false
+            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             setOnClickListener {
                 inlineAccentTarget = null
@@ -4728,6 +4795,7 @@ class XingYuImeService : InputMethodService() {
             rawView
         }
         keyboardBodySlot.addView(finalView)
+        syncHapticEnabledRecursive(finalView, !sensitiveField && hapticFeedbackEnabled)
     }
 
     private fun wrapOneHanded(content: View): View {
@@ -5378,6 +5446,8 @@ class XingYuImeService : InputMethodService() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                     setTextColor(skin.hiliteText)
                     gravity = Gravity.CENTER
+                    isSoundEffectsEnabled = false
+                    isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                     setPadding(dp(2), dp(7), dp(2), dp(7))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -5405,6 +5475,8 @@ class XingYuImeService : InputMethodService() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                     setTextColor(skin.textColor)
                     gravity = Gravity.CENTER
+                    isSoundEffectsEnabled = false
+                    isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                     setPadding(dp(2), dp(6), dp(2), dp(6))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -5596,6 +5668,7 @@ class XingYuImeService : InputMethodService() {
                             cell.text = cand.text
                         }
                         cell.typeface = if (isTopHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        cell.isSoundEffectsEnabled = false
                         cell.isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                         cell.setTextColor(if (isTopHi) hiText else skin.textColor)
                         if (isTopHi) {
@@ -5904,7 +5977,7 @@ class XingYuImeService : InputMethodService() {
             }
             emojiKeyBtn = eKeyBtn
             addView(eKeyBtn)
-            val cBtn = makeKeyButton(commaKey, 0.85f) {
+            val cBtn = makeKeyButton(commaKey, 0.85f, showPopup = true) {
                 handlePunctKey(',')
             }
             commaKeyBtn = cBtn
@@ -5912,7 +5985,7 @@ class XingYuImeService : InputMethodService() {
             val spBtn = makeSpaceKeyButton(spaceLabel, 3.85f, spaceBadge)
             spaceKeyBtn = spBtn
             addView(spBtn)
-            val pBtn = makeKeyButton(punctKey, 0.85f) {
+            val pBtn = makeKeyButton(punctKey, 0.85f, showPopup = true) {
                 handlePunctKey('.')
             }
             punctKeyBtn = pBtn
@@ -5954,7 +6027,7 @@ class XingYuImeService : InputMethodService() {
             box.addView(makeKeyRow().apply {
                 r.forEach { sym ->
                     val explicitHalfWidthOnZh = numbersAsciiSubPage || (!isEn && (sym == "." || sym == ":"))
-                    addView(makeKeyButton(sym, 1f) {
+                    addView(makeKeyButton(sym, 1f, showPopup = true) {
                         handleNumbersSymbolKey(sym, explicitHalfWidthOnZh)
                     })
                 }
@@ -6273,12 +6346,36 @@ class XingYuImeService : InputMethodService() {
             skin.isDark -> ColorUtils.blendARGB(skin.panelBg, Color.WHITE, 0.22f)
             else -> Color.WHITE
         }
+        val keyFg = if (isPrimary) accentTextColor() else skin.textColor
         val keyBg = if (isPressed) {
-            ColorUtils.blendARGB(baseBg, if (skin.isDark || isPrimary) Color.WHITE else skin.accentColor, 0.22f)
+            when {
+                isPrimary -> {
+                    val primaryPressed = ColorUtils.blendARGB(
+                        baseBg,
+                        if (keyFg == Color.WHITE) Color.BLACK else Color.WHITE,
+                        0.22f
+                    )
+                    ensureKeyContrastColor(primaryPressed, keyFg, towardWhite = keyFg != Color.WHITE)
+                }
+                skin.isDark -> ensureKeyContrastColor(
+                    ColorUtils.blendARGB(baseBg, Color.BLACK, 0.36f),
+                    keyFg,
+                    towardWhite = false
+                )
+                isSpecial -> ensureKeyContrastColor(
+                    ColorUtils.blendARGB(baseBg, Color.parseColor("#334155"), 0.26f),
+                    keyFg,
+                    towardWhite = true
+                )
+                else -> ensureKeyContrastColor(
+                    ColorUtils.blendARGB(baseBg, Color.parseColor("#64748B"), 0.30f),
+                    keyFg,
+                    towardWhite = true
+                )
+            }
         } else {
             baseBg
         }
-        val keyFg = if (isPrimary) accentTextColor() else skin.textColor
         val keyStroke = if (isPrimary) Color.TRANSPARENT else ColorUtils.setAlphaComponent(skin.panelBorder, 150)
         tv.setTextColor(keyFg)
         applyRoundedBg(tv, keyBg, keyStroke, 7f)
@@ -6329,6 +6426,7 @@ class XingYuImeService : InputMethodService() {
                 setAdaptiveKeyLabel(this, label)
             }
             isClickable = true
+            isSoundEffectsEnabled = false
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             val curPrimary0 = isPrimaryNow?.invoke() ?: isPrimary
             val curSpecial0 = if (isPrimaryNow != null) !curPrimary0 else isSpecial
@@ -6341,22 +6439,40 @@ class XingYuImeService : InputMethodService() {
             var longFired = false
             var cancelled = false
             var downSessionGen = -1L
+            var pressVisualGen = 0L
+            var unpressRunnable: Runnable? = null
             val applyStyleNow: (Boolean) -> Unit = { pressed ->
                 val curPrimary = isPrimaryNow?.invoke() ?: isPrimary
                 val curSpecial = if (isPrimaryNow != null) !curPrimary else isSpecial
                 styleKeyButton(this, isSpecial = curSpecial, isPrimary = curPrimary, isPressed = pressed)
             }
+            val clearPressStyle: (Long) -> Unit = { delayMs ->
+                unpressRunnable?.let { mainHandler.removeCallbacks(it) }
+                unpressRunnable = null
+                val seq = ++pressVisualGen
+                if (delayMs <= 0L) {
+                    applyStyleNow(false)
+                } else {
+                    val r = Runnable {
+                        if (seq == pressVisualGen) {
+                            applyStyleNow(false)
+                        }
+                    }
+                    unpressRunnable = r
+                    mainHandler.postDelayed(r, delayMs)
+                }
+            }
             val longRunnable = if (onLongPress != null) {
                 Runnable {
                     if (cancelled || downSessionGen != inputSessionGen || !isInputViewShown) {
                         hideKeyPopup()
-                        applyStyleNow(false)
+                        clearPressStyle(0L)
                         return@Runnable
                     }
                     longFired = true
                     hideKeyPopup()
                     performHaptic(this)
-                    applyStyleNow(false)
+                    clearPressStyle(0L)
                     onLongPress()
                 }
             } else null
@@ -6366,6 +6482,9 @@ class XingYuImeService : InputMethodService() {
                         longFired = false
                         cancelled = false
                         downSessionGen = inputSessionGen
+                        unpressRunnable?.let { mainHandler.removeCallbacks(it) }
+                        unpressRunnable = null
+                        pressVisualGen += 1L
                         performHaptic(v)
                         applyStyleNow(true)
                         if (showPopup) {
@@ -6386,18 +6505,22 @@ class XingYuImeService : InputMethodService() {
                             downSessionGen = -1L
                             hideKeyPopup()
                             if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
-                            applyStyleNow(false)
+                            clearPressStyle(0L)
                         }
                         true
                     }
                     MotionEvent.ACTION_UP -> {
-                        hideKeyPopup()
                         if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
-                        applyStyleNow(false)
                         val sessionOk = (downSessionGen == inputSessionGen)
                         downSessionGen = -1L
-                        if (!longFired && !cancelled && sessionOk) {
+                        val validTap = !longFired && !cancelled && sessionOk
+                        if (validTap) {
+                            if (showPopup) hideKeyPopup(55L)
+                            clearPressStyle(55L)
                             v.performClick()
+                        } else {
+                            hideKeyPopup()
+                            clearPressStyle(0L)
                         }
                         true
                     }
@@ -6406,7 +6529,7 @@ class XingYuImeService : InputMethodService() {
                         downSessionGen = -1L
                         hideKeyPopup()
                         if (longRunnable != null) mainHandler.removeCallbacks(longRunnable)
-                        applyStyleNow(false)
+                        clearPressStyle(0L)
                         true
                     }
                     else -> false
@@ -6424,6 +6547,7 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (label.length > 3) 13f else 16f)
             gravity = Gravity.CENTER
             isClickable = true
+            isSoundEffectsEnabled = false
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             styleKeyButton(this, isSpecial = false, isPrimary = false)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
@@ -6603,6 +6727,7 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             gravity = Gravity.CENTER
             isClickable = true
+            isSoundEffectsEnabled = false
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             styleKeyButton(this, isSpecial = true)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {

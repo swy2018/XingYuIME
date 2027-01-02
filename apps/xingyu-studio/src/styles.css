@@ -395,6 +395,8 @@ textarea {
   color: var(--text-primary);
   font-size: 13.5px;
   font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease,
     transform 120ms ease, box-shadow 140ms ease;

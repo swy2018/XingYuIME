@@ -1709,6 +1709,10 @@ export default function App() {
         lastCommittedSettingsRef.current = saved;
         const nextUi = overlayUncommittedEdits(saved);
         settingsRef.current = nextUi;
+        if (Object.keys(failedPatchRef.current).length === 0) {
+          unresolvedOpErrorRef.current = null;
+          setUnresolvedOpError(null);
+        }
         setBoot((prev) =>
           prev ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) } : prev
         );
@@ -1767,6 +1771,10 @@ export default function App() {
         lastCommittedSettingsRef.current = saved;
         const nextUi = overlayUncommittedEdits(saved);
         settingsRef.current = nextUi;
+        if (Object.keys(failedPatchRef.current).length === 0) {
+          unresolvedOpErrorRef.current = null;
+          setUnresolvedOpError(null);
+        }
         setBoot((prev) =>
           prev
             ? {
@@ -1837,6 +1845,10 @@ export default function App() {
         lastCommittedSettingsRef.current = saved;
         const nextUi = overlayUncommittedEdits(saved);
         settingsRef.current = nextUi;
+        if (Object.keys(failedPatchRef.current).length === 0) {
+          unresolvedOpErrorRef.current = null;
+          setUnresolvedOpError(null);
+        }
         setBoot((prev) =>
           prev ? { ...prev, settings: nextUi, server_running: serverRunningFromReload(res.reload_status) } : prev
         );
@@ -2900,10 +2912,11 @@ export default function App() {
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
+              flexWrap: "wrap",
               gap: 12,
             }}
           >
-            <span style={{ fontSize: 13 }}>
+            <span style={{ fontSize: 13, flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>
               最新配置已保存，但未能自动通知运行中的输入法服务生效。
             </span>
             <button type="button" className="btn" onClick={handleHotReload}>
@@ -2922,15 +2935,28 @@ export default function App() {
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
+              flexWrap: "wrap",
               gap: 12,
             }}
           >
-            <span style={{ fontSize: 13 }}>
-              上次配置保存出现异常（{unresolvedOpError}），可刷新本地配置后重试。
+            <span style={{ fontSize: 13, flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>
+              上次操作未完成（{unresolvedOpError}），可刷新配置后重试。
             </span>
-            <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>
-              刷新配置
-            </button>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  unresolvedOpErrorRef.current = null;
+                  setUnresolvedOpError(null);
+                }}
+              >
+                关闭
+              </button>
+              <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>
+                刷新配置
+              </button>
+            </div>
           </div>
         )}
         {bootstrapStale && (
@@ -2944,10 +2970,11 @@ export default function App() {
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
+              flexWrap: "wrap",
               gap: 12,
             }}
           >
-            <span style={{ fontSize: 13 }}>
+            <span style={{ fontSize: 13, flex: "1 1 240px", minWidth: 0, overflowWrap: "anywhere" }}>
               本地配置状态待同步，为避免覆盖数据，暂已锁定保存。
             </span>
             <button type="button" className="btn btn-primary" onClick={refreshBootstrap}>

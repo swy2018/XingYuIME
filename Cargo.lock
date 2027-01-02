@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-core"
-version = "1.4.6"
+version = "1.4.7"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-ffi"
-version = "1.4.6"
+version = "1.4.7"
 dependencies = [
  "jni",
  "serde",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-sync-server"
-version = "1.4.6"
+version = "1.4.7"
 dependencies = [
  "argon2",
  "axum",

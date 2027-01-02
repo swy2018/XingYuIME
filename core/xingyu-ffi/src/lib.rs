@@ -310,6 +310,15 @@ pub extern "C" fn xingyu_close(handle: *mut XingYuHandle) {
     }
 }
 
+/// Pre-warms static `OnceLock` lexicon, `LmStore`, and `NeuralReranker` tables off the keystroke path
+/// so the very first keystroke after server startup never pays cold lazy-init latency.
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_warmup_static_models() {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        xingyu_core::builtin_engine::warmup_static_models();
+    }));
+}
+
 static RIME_ATTACH_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn attach_rime_off_lock(

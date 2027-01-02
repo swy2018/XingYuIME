@@ -114,7 +114,7 @@ final class MacUpdater: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var currentVersion: String {
-        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.6"
+        let raw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.7"
         return MacUpdateWorker.stripLeadingV(raw)
     }
 

@@ -2034,64 +2034,121 @@ pub enum ConditionalDictDownload {
     },
 }
 
+fn is_retryable_dict_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 429 | 500 | 502 | 503 | 504
+    )
+}
+
 /// Conditional download supporting HTTP `If-None-Match` ETag validation (304 Not Modified -> 0 bytes transferred)
-/// while enforcing the exact same 80 MiB cap, UTF-8 check, and dictionary normalizers.
+/// with automatic retry + HTTP/1.1 fallback on transient network/TLS resets, while enforcing the exact same
+/// 80 MiB cap, UTF-8 check, and dictionary normalizers.
 pub async fn download_extra_dict_bytes_conditional(
     id: &str,
     if_none_match: Option<&str>,
 ) -> Result<ConditionalDictDownload, String> {
+    const MAX_ATTEMPTS: usize = 4;
+    const BACKOFF_MS: [u64; 3] = [600, 1500, 3000];
+
     let spec = find_extra_dict(id).ok_or_else(|| format!("不支持的扩展词库 ID: {id}"))?;
     let url = extra_dict_download_url(spec);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
-    let mut req = client
-        .get(&url)
-        .header(
+    let clean_etag = if_none_match
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut last_err = String::new();
+    let mut final_bytes_opt: Option<(Vec<u8>, Option<String>)> = None;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            let delay_ms = BACKOFF_MS[(attempt - 1).min(BACKOFF_MS.len() - 1)];
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(180))
+            .pool_max_idle_per_host(0);
+        // Retry on fresh HTTP/1.1 connections to bypass transient HTTP/2 stream resets on raw.githubusercontent.com.
+        if attempt >= 1 {
+            builder = builder.http1_only();
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+        let mut req = client.get(&url).header(
             reqwest::header::USER_AGENT,
             format!("XingYuIME/{}", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-    }
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("下载词库 {} 失败: {e}", spec.name))?;
-    let resp_etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return Ok(ConditionalDictDownload::NotModified { etag: resp_etag });
-    }
-    if !resp.status().is_success() {
-        return Err(format!(
-            "下载词库 {} 返回 HTTP {}",
-            spec.name,
-            resp.status().as_u16()
-        ));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_EXTRA_DICT_BYTES {
-            return Err(format!("词库文件超过 80 MiB 限制 ({len} bytes)"));
+        if let Some(ref etag) = clean_etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag.as_str());
         }
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("读取词库 {} 数据流失败: {e}", spec.name))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_EXTRA_DICT_BYTES {
-            return Err("词库文件超过 80 MiB 限制".into());
+
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("下载词库 {} 失败（网络波动）: {e}", spec.name);
+                continue;
+            }
+        };
+        let resp_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(ConditionalDictDownload::NotModified { etag: resp_etag });
         }
-        bytes.extend_from_slice(&chunk);
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_msg = format!("下载词库 {} 返回 HTTP {}", spec.name, status.as_u16());
+            if is_retryable_dict_http_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                last_err = err_msg;
+                continue;
+            }
+            return Err(err_msg);
+        }
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_EXTRA_DICT_BYTES {
+                return Err(format!("词库文件超过 80 MiB 限制 ({len} bytes)"));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut stream_err: Option<String> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_EXTRA_DICT_BYTES {
+                        return Err("词库文件超过 80 MiB 限制".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    stream_err = Some(format!("读取词库 {} 数据流失败: {e}", spec.name));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = stream_err {
+            last_err = e;
+            continue;
+        }
+        final_bytes_opt = Some((bytes, resp_etag));
+        break;
     }
+
+    let (bytes, resp_etag) = match final_bytes_opt {
+        Some(v) => v,
+        None => {
+            return Err(format!(
+                "{last_err}（已自动重试 {MAX_ATTEMPTS} 次）"
+            ));
+        }
+    };
     let text = String::from_utf8(bytes).map_err(|_| "词库文件不是有效的 UTF-8 文本".to_string())?;
     let (final_bytes, entries) = match spec.format {
         DictDownloadFormat::WanxiangYaml => {

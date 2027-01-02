@@ -1,7 +1,7 @@
 //! Pure-Rust Zero-Copy INT8 Bidirectional Phonetic-Contrastive Neural LM Reranker (`XYNR` v1).
 //!
 //! Embedded in `__DATA_CONST` via `include_bytes!` (zero dirty heap RAM for weights, < 64 KB stack/scratch
-//! per rerank call — 100% iOS Jetsam safe, zero external C++/ONNX runtime, zero `unsafe`).
+//! per rerank call — 100% iOS Jetsam safe, zero external C++/ONNX runtime, runtime-dispatched AVX2/NEON SIMD).
 //!
 //! Architecture:
 //!   - Vocab V = 6144 (`0=PAD, 1=BOS, 2=EOS, 3=UNK, 4..V-1` sorted Unicode codepoints)
@@ -62,9 +62,9 @@ fn bg_hash(slot: u32, a: u16, b: u16, c: u16) -> usize {
     (x as usize) & BG_MASK
 }
 
-/// Auto-vectorization-friendly safe INT8×INT8 -> i32 dot product (8-way unrolled for AVX2 / ARM64 NEON).
+/// Auto-vectorization-friendly scalar INT8×INT8 -> i32 dot product (fallback & ground truth).
 #[inline]
-fn dot_i8_i8(a: &[u8], b: &[i8]) -> i32 {
+fn dot_i8_i8_scalar(a: &[u8], b: &[i8]) -> i32 {
     debug_assert_eq!(a.len(), b.len());
     let mut s0: i32 = 0;
     let mut s1: i32 = 0;
@@ -90,7 +90,7 @@ fn dot_i8_i8(a: &[u8], b: &[i8]) -> i32 {
 }
 
 #[inline]
-fn dot_i8_f32(w_u8: &[u8], x: &[f32]) -> f32 {
+fn dot_i8_f32_scalar(w_u8: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(w_u8.len(), x.len());
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
@@ -103,6 +103,287 @@ fn dot_i8_f32(w_u8: &[u8], x: &[f32]) -> f32 {
         s3 += (wc[3] as i8 as f32) * xc[3];
     }
     (s0 + s1) + (s2 + s3)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum_epi32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+
+    let hi = _mm256_extracti128_si256(v, 1);
+    let lo = _mm256_castsi256_si128(v);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let shuf = _mm_shuffle_epi32(sum128, 0b01_00_11_10);
+    let s2 = _mm_add_epi32(sum128, shuf);
+    let shuf2 = _mm_shuffle_epi32(s2, 0b00_00_00_01);
+    _mm_cvtsi128_si32(_mm_add_epi32(s2, shuf2))
+}
+
+/// Bit-exact AVX2 signed INT8×INT8 -> i32 dot product (`cvtepi8_epi16` + `madd_epi16`: zero overflow even at `-128 * -128`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_avx2(a: &[u8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    unsafe {
+        while i + 32 <= n {
+            let a0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i));
+            let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a0, b0));
+
+            let a1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i + 16) as *const __m128i));
+            let b1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i + 16) as *const __m128i));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(a1, b1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let a0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i));
+            let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a0, b0));
+            i += 16;
+        }
+        let mut total = hsum_epi32_avx2(_mm256_add_epi32(acc0, acc1));
+        while i < n {
+            total += (*ap.add(i) as i8 as i32) * (*bp.add(i) as i32);
+            i += 1;
+        }
+        total
+    }
+}
+
+/// Fused bit-exact AVX2 dual dot product for SwiGLU `(W_g · x_q, W_u · x_q)` — loads & widens `x_q` ONCE!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_pair_avx2(a0: &[u8], a1: &[u8], b: &[i8]) -> (i32, i32) {
+    use std::arch::x86_64::*;
+
+    let n = a0.len().min(a1.len()).min(b.len());
+    let p0 = a0.as_ptr();
+    let p1 = a1.as_ptr();
+    let bp = b.as_ptr();
+    let mut g0 = _mm256_setzero_si256();
+    let mut g1 = _mm256_setzero_si256();
+    let mut u0 = _mm256_setzero_si256();
+    let mut u1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    unsafe {
+        while i + 32 <= n {
+            let bv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+            let gv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(i) as *const __m128i));
+            let uv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(i) as *const __m128i));
+            g0 = _mm256_add_epi32(g0, _mm256_madd_epi16(gv0, bv0));
+            u0 = _mm256_add_epi32(u0, _mm256_madd_epi16(uv0, bv0));
+
+            let bv1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i + 16) as *const __m128i));
+            let gv1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(i + 16) as *const __m128i));
+            let uv1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(i + 16) as *const __m128i));
+            g1 = _mm256_add_epi32(g1, _mm256_madd_epi16(gv1, bv1));
+            u1 = _mm256_add_epi32(u1, _mm256_madd_epi16(uv1, bv1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let bv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+            let gv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(i) as *const __m128i));
+            let uv0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(i) as *const __m128i));
+            g0 = _mm256_add_epi32(g0, _mm256_madd_epi16(gv0, bv0));
+            u0 = _mm256_add_epi32(u0, _mm256_madd_epi16(uv0, bv0));
+            i += 16;
+        }
+        let mut tg = hsum_epi32_avx2(_mm256_add_epi32(g0, g1));
+        let mut tu = hsum_epi32_avx2(_mm256_add_epi32(u0, u1));
+        while i < n {
+            let bv = *bp.add(i) as i32;
+            tg += (*p0.add(i) as i8 as i32) * bv;
+            tu += (*p1.add(i) as i8 as i32) * bv;
+            i += 1;
+        }
+        (tg, tu)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_f32_avx2(w_u8: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let n = w_u8.len().min(x.len());
+    let wp = w_u8.as_ptr();
+    let xp = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    unsafe {
+        while i + 16 <= n {
+            let w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(wp.add(i) as *const __m128i)));
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(w0, x0));
+
+            let w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(wp.add(i + 8) as *const __m128i)));
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(w1, x1));
+            i += 16;
+        }
+        let sum256 = _mm256_add_ps(acc0, acc1);
+        let hi = _mm256_extractf128_ps(sum256, 1);
+        let lo = _mm256_castps256_ps128(sum256);
+        let s128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(s128);
+        let s2 = _mm_add_ps(s128, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, s2);
+        let mut total = _mm_cvtss_f32(_mm_add_ss(s2, shuf2));
+        while i < n {
+            total += (*wp.add(i) as i8 as f32) * *xp.add(i);
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_i8_neon(a: &[u8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr() as *const i8;
+    let bp = b.as_ptr();
+    unsafe {
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let va0 = vld1q_s8(ap.add(i));
+            let vb0 = vld1q_s8(bp.add(i));
+            acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va0), vget_low_s8(vb0)));
+            acc0 = vpadalq_s16(acc0, vmull_high_s8(va0, vb0));
+
+            let va1 = vld1q_s8(ap.add(i + 16));
+            let vb1 = vld1q_s8(bp.add(i + 16));
+            acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(va1), vget_low_s8(vb1)));
+            acc1 = vpadalq_s16(acc1, vmull_high_s8(va1, vb1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let va0 = vld1q_s8(ap.add(i));
+            let vb0 = vld1q_s8(bp.add(i));
+            acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va0), vget_low_s8(vb0)));
+            acc0 = vpadalq_s16(acc0, vmull_high_s8(va0, vb0));
+            i += 16;
+        }
+        let mut total = vaddvq_s32(vaddq_s32(acc0, acc1));
+        while i < n {
+            total += (*ap.add(i) as i32) * (*bp.add(i) as i32);
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_i8_pair_neon(a0: &[u8], a1: &[u8], b: &[i8]) -> (i32, i32) {
+    use std::arch::aarch64::*;
+
+    let n = a0.len().min(a1.len()).min(b.len());
+    let p0 = a0.as_ptr() as *const i8;
+    let p1 = a1.as_ptr() as *const i8;
+    let bp = b.as_ptr();
+    unsafe {
+        let mut g0 = vdupq_n_s32(0);
+        let mut u0 = vdupq_n_s32(0);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let vb = vld1q_s8(bp.add(i));
+            let vb_lo = vget_low_s8(vb);
+            let vg = vld1q_s8(p0.add(i));
+            let vu = vld1q_s8(p1.add(i));
+            g0 = vpadalq_s16(g0, vmull_s8(vget_low_s8(vg), vb_lo));
+            g0 = vpadalq_s16(g0, vmull_high_s8(vg, vb));
+            u0 = vpadalq_s16(u0, vmull_s8(vget_low_s8(vu), vb_lo));
+            u0 = vpadalq_s16(u0, vmull_high_s8(vu, vb));
+            i += 16;
+        }
+        let mut tg = vaddvq_s32(g0);
+        let mut tu = vaddvq_s32(u0);
+        while i < n {
+            let bv = *bp.add(i) as i32;
+            tg += (*p0.add(i) as i32) * bv;
+            tu += (*p1.add(i) as i32) * bv;
+            i += 1;
+        }
+        (tg, tu)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_f32_neon(w_u8: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let n = w_u8.len().min(x.len());
+    let wp = w_u8.as_ptr() as *const i8;
+    let xp = x.as_ptr();
+    unsafe {
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let w8 = vld1_s8(wp.add(i));
+            let w16 = vmovl_s8(w8);
+            let w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16)));
+            let w1 = vcvtq_f32_s32(vmovl_high_s16(w16));
+            let x0 = vld1q_f32(xp.add(i));
+            let x1 = vld1q_f32(xp.add(i + 4));
+            acc0 = vfmaq_f32(acc0, w0, x0);
+            acc1 = vfmaq_f32(acc1, w1, x1);
+            i += 8;
+        }
+        let mut total = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            total += (*wp.add(i) as f32) * *xp.add(i);
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn dot_i8_i8(a: &[u8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_i8_i8_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { dot_i8_i8_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    dot_i8_i8_scalar(a, b)
+}
+
+#[inline]
+fn dot_i8_f32(w_u8: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_i8_f32_avx2(w_u8, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { dot_i8_f32_neon(w_u8, x) };
+    }
+    #[allow(unreachable_code)]
+    dot_i8_f32_scalar(w_u8, x)
 }
 
 #[inline]
@@ -252,6 +533,158 @@ impl NeuralReranker {
 
     /// Encode one 8-slot bidirectional context window `[c-4, c-3, c-2, c-1, c+1, c+2, c+3, c+4]` -> `h [256]`.
     pub fn encode_window(&self, win: &[u16; 8]) -> [f32; OUT_DIM] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { self.encode_window_avx2(win) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return self.encode_window_neon(win);
+        }
+        #[allow(unreachable_code)]
+        self.encode_window_scalar(win)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn encode_window_avx2(&self, win: &[u16; 8]) -> [f32; OUT_DIM] {
+        let mut x = [0.0f32; IN_DIM];
+
+        for slot in 0..8 {
+            let tid = (win[slot] as usize).min(VOCAB_EXPECTED - 1);
+            let sc = read_f32(self.data, self.eu_sc_off + tid * 4);
+            let row = &self.data[self.eu_q_off + tid * EMB_DIM..self.eu_q_off + (tid + 1) * EMB_DIM];
+            let dst = &mut x[slot * EMB_DIM..(slot + 1) * EMB_DIM];
+            for k in 0..EMB_DIM {
+                dst[k] = (row[k] as i8 as f32) * sc;
+            }
+        }
+
+        let hashes = [
+            bg_hash(0, win[1], win[2], 0),
+            bg_hash(1, win[2], win[3], 0),
+            bg_hash(2, win[3], win[4], 0),
+            bg_hash(3, win[4], win[5], 0),
+            bg_hash(4, win[5], win[6], 0),
+            bg_hash(5, win[2], win[3], win[4]),
+            bg_hash(6, win[3], win[4], win[5]),
+        ];
+        const INV7: f32 = 1.0 / 7.0;
+        let xbg = &mut x[8 * EMB_DIM..IN_DIM];
+        for &h_idx in &hashes {
+            let sc = read_f32(self.data, self.ebg_sc_off + h_idx * 4) * INV7;
+            let row = &self.data[self.ebg_q_off + h_idx * BG_DIM..self.ebg_q_off + (h_idx + 1) * BG_DIM];
+            for k in 0..BG_DIM {
+                xbg[k] += (row[k] as i8 as f32) * sc;
+            }
+        }
+
+        let mut x_q = [0i8; IN_DIM];
+        let x_sc = quantize_f32_to_i8(&x, &mut x_q);
+        let mut act = [0.0f32; HIDDEN_DIM];
+        for r in 0..HIDDEN_DIM {
+            let wg_row = &self.data[self.wg_q_off + r * IN_DIM..self.wg_q_off + (r + 1) * IN_DIM];
+            let wu_row = &self.data[self.wu_q_off + r * IN_DIM..self.wu_q_off + (r + 1) * IN_DIM];
+            let (g_i, u_i) = unsafe { dot_i8_i8_pair_avx2(wg_row, wu_row, &x_q) };
+            let g = (g_i as f32) * (read_f32(self.data, self.wg_sc_off + r * 4) * x_sc)
+                + read_f32(self.data, self.bg_b_off + r * 4);
+            let u = (u_i as f32) * (read_f32(self.data, self.wu_sc_off + r * 4) * x_sc)
+                + read_f32(self.data, self.bu_b_off + r * 4);
+            let silu = g / (1.0 + (-g).exp());
+            act[r] = silu * u;
+        }
+
+        let mut act_q = [0i8; HIDDEN_DIM];
+        let act_sc = quantize_f32_to_i8(&act, &mut act_q);
+        let mut pre = [0.0f32; OUT_DIM];
+        let mut sq_sum = 0.0f32;
+        for o in 0..OUT_DIM {
+            let wd_row = &self.data[self.wd_q_off + o * HIDDEN_DIM..self.wd_q_off + (o + 1) * HIDDEN_DIM];
+            let v = (unsafe { dot_i8_i8_avx2(wd_row, &act_q) } as f32)
+                * (read_f32(self.data, self.wd_sc_off + o * 4) * act_sc)
+                + read_f32(self.data, self.bd_b_off + o * 4);
+            pre[o] = v;
+            sq_sum += v * v;
+        }
+        let inv_rms = 1.0 / (sq_sum / (OUT_DIM as f32) + 1e-5).sqrt();
+        let mut h = [0.0f32; OUT_DIM];
+        for o in 0..OUT_DIM {
+            h[o] = pre[o] * inv_rms * read_f32(self.data, self.rms_w_off + o * 4);
+        }
+        h
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn encode_window_neon(&self, win: &[u16; 8]) -> [f32; OUT_DIM] {
+        let mut x = [0.0f32; IN_DIM];
+
+        for slot in 0..8 {
+            let tid = (win[slot] as usize).min(VOCAB_EXPECTED - 1);
+            let sc = read_f32(self.data, self.eu_sc_off + tid * 4);
+            let row = &self.data[self.eu_q_off + tid * EMB_DIM..self.eu_q_off + (tid + 1) * EMB_DIM];
+            let dst = &mut x[slot * EMB_DIM..(slot + 1) * EMB_DIM];
+            for k in 0..EMB_DIM {
+                dst[k] = (row[k] as i8 as f32) * sc;
+            }
+        }
+
+        let hashes = [
+            bg_hash(0, win[1], win[2], 0),
+            bg_hash(1, win[2], win[3], 0),
+            bg_hash(2, win[3], win[4], 0),
+            bg_hash(3, win[4], win[5], 0),
+            bg_hash(4, win[5], win[6], 0),
+            bg_hash(5, win[2], win[3], win[4]),
+            bg_hash(6, win[3], win[4], win[5]),
+        ];
+        const INV7: f32 = 1.0 / 7.0;
+        let xbg = &mut x[8 * EMB_DIM..IN_DIM];
+        for &h_idx in &hashes {
+            let sc = read_f32(self.data, self.ebg_sc_off + h_idx * 4) * INV7;
+            let row = &self.data[self.ebg_q_off + h_idx * BG_DIM..self.ebg_q_off + (h_idx + 1) * BG_DIM];
+            for k in 0..BG_DIM {
+                xbg[k] += (row[k] as i8 as f32) * sc;
+            }
+        }
+
+        let mut x_q = [0i8; IN_DIM];
+        let x_sc = quantize_f32_to_i8(&x, &mut x_q);
+        let mut act = [0.0f32; HIDDEN_DIM];
+        for r in 0..HIDDEN_DIM {
+            let wg_row = &self.data[self.wg_q_off + r * IN_DIM..self.wg_q_off + (r + 1) * IN_DIM];
+            let wu_row = &self.data[self.wu_q_off + r * IN_DIM..self.wu_q_off + (r + 1) * IN_DIM];
+            let (g_i, u_i) = unsafe { dot_i8_i8_pair_neon(wg_row, wu_row, &x_q) };
+            let g = (g_i as f32) * (read_f32(self.data, self.wg_sc_off + r * 4) * x_sc)
+                + read_f32(self.data, self.bg_b_off + r * 4);
+            let u = (u_i as f32) * (read_f32(self.data, self.wu_sc_off + r * 4) * x_sc)
+                + read_f32(self.data, self.bu_b_off + r * 4);
+            let silu = g / (1.0 + (-g).exp());
+            act[r] = silu * u;
+        }
+
+        let mut act_q = [0i8; HIDDEN_DIM];
+        let act_sc = quantize_f32_to_i8(&act, &mut act_q);
+        let mut pre = [0.0f32; OUT_DIM];
+        let mut sq_sum = 0.0f32;
+        for o in 0..OUT_DIM {
+            let wd_row = &self.data[self.wd_q_off + o * HIDDEN_DIM..self.wd_q_off + (o + 1) * HIDDEN_DIM];
+            let v = (unsafe { dot_i8_i8_neon(wd_row, &act_q) } as f32)
+                * (read_f32(self.data, self.wd_sc_off + o * 4) * act_sc)
+                + read_f32(self.data, self.bd_b_off + o * 4);
+            pre[o] = v;
+            sq_sum += v * v;
+        }
+        let inv_rms = 1.0 / (sq_sum / (OUT_DIM as f32) + 1e-5).sqrt();
+        let mut h = [0.0f32; OUT_DIM];
+        for o in 0..OUT_DIM {
+            h[o] = pre[o] * inv_rms * read_f32(self.data, self.rms_w_off + o * 4);
+        }
+        h
+    }
+
+    fn encode_window_scalar(&self, win: &[u16; 8]) -> [f32; OUT_DIM] {
         let mut x = [0.0f32; IN_DIM];
 
         // 1. Gather 8 unigram context embeddings into x[0..768]
@@ -292,8 +725,8 @@ impl NeuralReranker {
         for r in 0..HIDDEN_DIM {
             let wg_row = &self.data[self.wg_q_off + r * IN_DIM..self.wg_q_off + (r + 1) * IN_DIM];
             let wu_row = &self.data[self.wu_q_off + r * IN_DIM..self.wu_q_off + (r + 1) * IN_DIM];
-            let g_dot = dot_i8_i8(wg_row, &x_q) as f32;
-            let u_dot = dot_i8_i8(wu_row, &x_q) as f32;
+            let g_dot = dot_i8_i8_scalar(wg_row, &x_q) as f32;
+            let u_dot = dot_i8_i8_scalar(wu_row, &x_q) as f32;
             let g = g_dot * (read_f32(self.data, self.wg_sc_off + r * 4) * x_sc)
                 + read_f32(self.data, self.bg_b_off + r * 4);
             let u = u_dot * (read_f32(self.data, self.wu_sc_off + r * 4) * x_sc)
@@ -309,7 +742,7 @@ impl NeuralReranker {
         let mut sq_sum = 0.0f32;
         for o in 0..OUT_DIM {
             let wd_row = &self.data[self.wd_q_off + o * HIDDEN_DIM..self.wd_q_off + (o + 1) * HIDDEN_DIM];
-            let v = (dot_i8_i8(wd_row, &act_q) as f32)
+            let v = (dot_i8_i8_scalar(wd_row, &act_q) as f32)
                 * (read_f32(self.data, self.wd_sc_off + o * 4) * act_sc)
                 + read_f32(self.data, self.bd_b_off + o * 4);
             pre[o] = v;
@@ -549,6 +982,59 @@ mod tests {
                 || (sc_with_oov[1] - sc_after_punct[1]).abs() > 1e-4,
             "R6-23 regression: OOV Hanzi `'龘'` truncated left context identically to punctuation: {sc_with_oov:?} vs {sc_after_punct:?}"
         );
+
+        // Verify SIMD encode_window matches scalar reference to tight floating-point tolerance
+        let win = [PAD_ID, BOS_ID, c0, c1, c2, c3, EOS_ID, PAD_ID];
+        let h_simd = rr.encode_window(&win);
+        let h_scalar = rr.encode_window_scalar(&win);
+        for i in 0..OUT_DIM {
+            assert!(
+                (h_simd[i] - h_scalar[i]).abs() < 1e-4,
+                "SIMD encode_window diverged at dim {i}: simd={} scalar={}",
+                h_simd[i],
+                h_scalar[i]
+            );
+        }
+    }
+
+    #[test]
+    fn simd_dot_matches_scalar_exact_including_i8_extremes() {
+        let mut a = vec![0u8; IN_DIM];
+        let mut a2 = vec![0u8; IN_DIM];
+        let mut b = vec![0i8; IN_DIM];
+        let mut xf = vec![0.0f32; OUT_DIM];
+        for i in 0..IN_DIM {
+            let v1: i8 = match i % 5 {
+                0 => -128,
+                1 => 127,
+                2 => -127,
+                3 => 0,
+                _ => ((i as i32 * 37) % 255 - 128) as i8,
+            };
+            let v2: i8 = match i % 4 {
+                0 => -128,
+                1 => -127,
+                2 => 127,
+                _ => ((i as i32 * 53) % 255 - 128) as i8,
+            };
+            a[i] = v1 as u8;
+            a2[i] = ((i as i32 * 71) % 255 - 128) as i8 as u8;
+            b[i] = v2;
+        }
+        for i in 0..OUT_DIM {
+            xf[i] = ((i as f32) - 128.0) * 0.03125;
+        }
+        assert_eq!(dot_i8_i8(&a, &b), dot_i8_i8_scalar(&a, &b));
+        assert_eq!(dot_i8_i8(&a[..HIDDEN_DIM], &b[..HIDDEN_DIM]), dot_i8_i8_scalar(&a[..HIDDEN_DIM], &b[..HIDDEN_DIM]));
+        let f_simd = dot_i8_f32(&a[..OUT_DIM], &xf);
+        let f_scalar = dot_i8_f32_scalar(&a[..OUT_DIM], &xf);
+        assert!((f_simd - f_scalar).abs() < 1e-3, "dot_i8_f32 mismatch: simd={f_simd} scalar={f_scalar}");
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let (g, u) = unsafe { dot_i8_i8_pair_avx2(&a, &a2, &b) };
+            assert_eq!(g, dot_i8_i8_scalar(&a, &b));
+            assert_eq!(u, dot_i8_i8_scalar(&a2, &b));
+        }
     }
 
     #[cfg(not(feature = "neural_reranker_embedded"))]

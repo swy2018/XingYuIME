@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND01: Use process-wide XingYuCoreHolder.coreIo / scheduledUpdateExecutor / appUpdateExecutor
     // so Activity destruction/recreation NEVER orphans flags or throws RejectedExecutionException!
-    private var cachedAppVersion: String = "1.4.6"
+    private var cachedAppVersion: String = "1.4.7"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null
@@ -1422,7 +1422,7 @@ class MainActivity : AppCompatActivity() {
                     .put("double_space_period", v)
             }
         })
-        layoutCard.addView(makeSwitchRow("按键震动反馈", inputObj.optBoolean("haptic_feedback", true)) { v ->
+        layoutCard.addView(makeSwitchRow("按键震动反馈", inputObj.optBoolean("haptic_feedback", false)) { v ->
             saveSettingsPatch { root ->
                 (root.optJSONObject("input") ?: JSONObject().also { root.put("input", it) })
                     .put("haptic_feedback", v)
@@ -4551,7 +4551,7 @@ class MainActivity : AppCompatActivity() {
                         inp.put("mobile_layout", "qwerty")
                         inp.put("keyboard_height", "normal")
                         inp.put("one_handed_mode", "off")
-                        inp.put("haptic_feedback", true)
+                        inp.put("haptic_feedback", false)
                         inp.put("adaptive_touch_hitbox", true)
                         inp.put("key_popup_preview", true)
                         inp.put("auto_capitalize", true)

@@ -40,7 +40,7 @@
               <img src="assets/xingyu-icon.png" width="30" height="30" alt="" fetchpriority="high">
             </picture>
             <span data-zh="星语输入法" data-en="XingYu IME" data-ja="星語入力法">星语输入法</span>
-            <span class="version-tag" id="header-version">v1.4.6</span>
+            <span class="version-tag" id="header-version">v1.4.7</span>
           </a>
           <a href="#ai-mixed" data-zh="AI 混输" data-en="AI Mixed" data-ja="AI 混在">AI 混输</a>
           <a href="#playground" data-zh="在线试打" data-en="Playground" data-ja="試打体験">在线试打</a>
@@ -212,9 +212,9 @@
               <div class="vp-block">
                 <h3 data-zh="高负载低延迟与全屏游戏适配" data-en="High-Load Responsiveness &amp; Game Support" data-ja="高負荷時の安定応答とゲーム最適化">高负载低延迟与全屏游戏适配</h3>
                 <ul>
-                  <li data-zh="高优先级按键通道与异步词库编译，CPU 或内存高占用下依然流畅响应、不卡顿不吞字。" data-en="High-priority keystroke pipeline and background dictionary compilation prevent freezes and dropped keys under heavy CPU or RAM load." data-ja="高優先度入力パイプラインと非同期辞書構築により、CPU・メモリ高負荷時でもキー取りこぼしやフリーズを防ぎます。">高优先级按键通道与异步词库编译，CPU 或内存高占用下依然流畅响应、不卡顿不吞字。</li>
-                  <li data-zh="零冗余内存管理：加载外部扩展词库后自动释放重复索引，后台常驻内存减少高达 87%。" data-en="Zero duplicate lexicon retention releases redundant indexes automatically, cutting idle resident memory by up to 87%." data-ja="重複辞書インデックスを自動解放し、拡張辞書利用時の常駐メモリを最大 87% 削減。">零冗余内存管理：加载外部扩展词库后自动释放重复索引，后台常驻内存减少高达 87%。</li>
-                  <li data-zh="Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景隐藏 Emoji 候选，避免方框乱码。" data-en="Automatic native candidate rendering in fullscreen DirectX games on Windows, with default game Emoji suppression to eliminate missing-glyph boxes." data-ja="Windows の全画面 DirectX ゲームでネイティブ候補表示に対応。ゲーム中の絵文字候補を既定で非表示にし文字化けを防止。">Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景隐藏 Emoji 候选，避免方框乱码。</li>
+                  <li data-zh="纯 Rust AVX2 / NEON SIMD 神经重排与精确候选缓存，满核高负载下空格与数字键上屏低至 0.06 ms，不卡顿不吞字。" data-en="Pure-Rust AVX2 / NEON SIMD neural reranking and exact candidate caching keep Space and digit commits as low as 0.06 ms even under 100% all-core CPU load." data-ja="純 Rust の AVX2 / NEON SIMD 神経再順位と高精度候補キャッシュにより、CPU 100% 高負荷時でもスペース・数字確定 0.06 ms の即応性を実現。">纯 Rust AVX2 / NEON SIMD 神经重排与精确候选缓存，满核高负载下空格与数字键上屏低至 0.06 ms，不卡顿不吞字。</li>
+                  <li data-zh="后台零阻塞预热与精简常驻内存：启动后静默预热词库与神经模型，首字冷启动无感直出，内存占用最高降低 87%。" data-en="Zero-stall background warmup preloads lexicon and neural weights after startup for instant first-word response while cutting idle memory by up to 87%." data-ja="起動直後のバックグラウンド予熱で初回入力の遅延を解消しつつ、常駐メモリを最大 87% 削減。">后台零阻塞预热与精简常驻内存：启动后静默预热词库与神经模型，首字冷启动无感直出，内存占用最高降低 87%。</li>
+                  <li data-zh="Windows 全屏 DirectX 游戏自动适配原生候选显示并跳过上屏光标准查，默认在游戏场景隐藏 Emoji 候选，避免方框乱码。" data-en="Automatic native candidate rendering in fullscreen DirectX games on Windows with zero-stall commit paths and default game Emoji suppression to eliminate missing-glyph boxes." data-ja="Windows 全画面 DirectX ゲームでのネイティブ候補表示と低遅延確定に対応。ゲーム中の絵文字候補を既定で非表示にし文字化けを防止。">Windows 全屏 DirectX 游戏自动适配原生候选显示并跳过上屏光标准查，默认在游戏场景隐藏 Emoji 候选，避免方框乱码。</li>
                 </ul>
               </div>
             </div>
@@ -224,12 +224,12 @@
         <div class="other">
           <div class="stat-ledger">
             <div class="ledger-item">
-              <span class="ledger-num">-87.6%</span>
-              <span class="ledger-desc" data-zh="多词库启用后常驻内存降幅（183 MB → 22.7 MB）" data-en="Resident RAM reduction with extra dicts (183 MB → 22.7 MB)" data-ja="拡張辞書有効時の常駐メモリ削減（183 MB → 22.7 MB）">多词库启用后常驻内存降幅（183 MB → 22.7 MB）</span>
+              <span class="ledger-num">0.06 ms</span>
+              <span class="ledger-desc" data-zh="100% 满核负载下空格 / 数字键秒上屏中位延迟" data-en="Median Space / digit commit latency under 100% all-core CPU load" data-ja="CPU 100% 高負荷時のスペース・数字確定中央値">100% 满核负载下空格 / 数字键秒上屏中位延迟</span>
             </div>
             <div class="ledger-item">
-              <span class="ledger-num">0 ms</span>
-              <span class="ledger-desc" data-zh="词库重编译期间打字阻塞（后台无感切换）" data-en="Typing freeze during dictionary rebuild (background swap)" data-ja="辞書再構築中の入力停止（バックグラウンド切替）">词库重编译期间打字阻塞（后台无感切换）</span>
+              <span class="ledger-num">AVX2 · NEON</span>
+              <span class="ledger-desc" data-zh="端侧神经重排 SIMD 硬件加速 + 后台零阻塞预热" data-en="Hardware SIMD neural reranking + zero-stall background warmup" data-ja="SIMD 神経再順位アクセラレーション＋バックグラウンド予熱">端侧神经重排 SIMD 硬件加速 + 后台零阻塞预热</span>
             </div>
             <div class="ledger-item">
               <span class="ledger-num">3 语内置</span>

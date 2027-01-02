@@ -119,7 +119,7 @@ impl Default for InputSettings {
             mobile_layout: "qwerty".to_string(),
             keyboard_height: "normal".to_string(),
             one_handed_mode: "off".to_string(),
-            haptic_feedback: true,
+            haptic_feedback: false,
             key_popup_preview: true,
             auto_capitalize: true,
             double_space_period: true,
@@ -1238,6 +1238,8 @@ mod tests {
         assert!(parsed.app_compat.auto_game_compat);
         assert!(parsed.appearance.floating_bar.show_floating_bar);
         assert!(!parsed.dict.custom_phrases.is_empty());
+        assert!(!parsed.input.haptic_feedback);
+        assert!(parsed.input.key_popup_preview);
         assert_eq!(parsed.hotkeys.toggle_name_mode, "Ctrl+Shift+R");
         assert_eq!(parsed.hotkeys.toggle_radical, "Shift+U");
     }

@@ -195,6 +195,8 @@ char* xingyu_delete_account_for(
     const char* expected_user_id,
     const char* expected_server_url);
 
+void xingyu_warmup_static_models(void);
+
 #ifdef __cplusplus
 }
 #endif

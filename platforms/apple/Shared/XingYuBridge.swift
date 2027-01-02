@@ -381,6 +381,11 @@ public struct ResolvedSkinPalette: Equatable {
     public let keyboardShellBg: Color
     public let keyCapNormal: Color
     public let keyCapSpecial: Color
+    public let keyCapNormalPressed: Color
+    public let keyCapSpecialPressed: Color
+    public let accentColorPressed: Color
+    public let keyPopupBg: Color
+    public let keyPopupBorder: Color
 
     public init(skin: ResolvedSkin) {
         self.skin = skin
@@ -463,6 +468,26 @@ public struct ResolvedSkinPalette: Equatable {
         self.keyboardShellBg = Color(.sRGB, red: shellRgb.0, green: shellRgb.1, blue: shellRgb.2, opacity: 1.0)
         self.keyCapNormal = Color(.sRGB, red: capNormalRgb.0, green: capNormalRgb.1, blue: capNormalRgb.2, opacity: 1.0)
         self.keyCapSpecial = Color(.sRGB, red: capSpecialRgb.0, green: capSpecialRgb.1, blue: capSpecialRgb.2, opacity: 1.0)
+        let capNormalPressedRgb = dark
+            ? ensureKeyContrast(blendRgb(capNormalRgb, (0.0, 0.0, 0.0), 0.36), false)
+            : ensureKeyContrast(blendRgb(capNormalRgb, (0.39, 0.44, 0.51), 0.30), true)
+        let capSpecialPressedRgb = dark
+            ? ensureKeyContrast(blendRgb(capSpecialRgb, (0.0, 0.0, 0.0), 0.36), false)
+            : ensureKeyContrast(blendRgb(capSpecialRgb, (0.20, 0.25, 0.33), 0.26), true)
+        let accentUsesLightFg = lightContrast > darkContrast
+        let accentPressedRgb = blendRgb(
+            (effAr, effAg, effAb),
+            accentUsesLightFg ? (0.0, 0.0, 0.0) : (1.0, 1.0, 1.0),
+            0.22
+        )
+        let popupBgRgb = dark
+            ? ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.30), false)
+            : (1.0, 1.0, 1.0)
+        self.keyCapNormalPressed = Color(.sRGB, red: capNormalPressedRgb.0, green: capNormalPressedRgb.1, blue: capNormalPressedRgb.2, opacity: 1.0)
+        self.keyCapSpecialPressed = Color(.sRGB, red: capSpecialPressedRgb.0, green: capSpecialPressedRgb.1, blue: capSpecialPressedRgb.2, opacity: 1.0)
+        self.accentColorPressed = Color(.sRGB, red: accentPressedRgb.0, green: accentPressedRgb.1, blue: accentPressedRgb.2, opacity: 1.0)
+        self.keyPopupBg = Color(.sRGB, red: popupBgRgb.0, green: popupBgRgb.1, blue: popupBgRgb.2, opacity: 1.0)
+        self.keyPopupBorder = dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08)
     }
 
     public static func == (lhs: ResolvedSkinPalette, rhs: ResolvedSkinPalette) -> Bool {

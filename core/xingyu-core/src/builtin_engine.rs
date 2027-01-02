@@ -8,6 +8,7 @@
 use crate::prefs::{CandidateItem, CandidatePrefStore};
 use crate::rime_engine::{CandidateSource, CompositionSnapshot};
 use crate::settings::{FuzzyPinyinSettings, XingYuSettings};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2675,6 +2676,86 @@ struct LastCommitTrace {
     backspaces_seen: usize,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CandCacheKey {
+    raw_buffer: String,
+    raw_is_t9: bool,
+    is_ja_mode: bool,
+    is_traditional: bool,
+    is_ascii_mode: bool,
+    chaifen_on: bool,
+    continuous_candidates: bool,
+    mobile_en_composing: bool,
+    ephemeral_no_learn: bool,
+    accent_mode: bool,
+    emoji_suppressed_for_game: bool,
+    active_app_key: String,
+    last_committed_word: String,
+    recent_context: String,
+    editor_context: String,
+    settings_fp: u64,
+    day_epoch: u32,
+    state_epoch: u64,
+}
+
+type BuildAllCandidatesResult = (String, Vec<(CandidateItem, usize)>, Vec<String>, Option<usize>);
+
+struct CachedAllCandidates {
+    key: CandCacheKey,
+    result: BuildAllCandidatesResult,
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    *h ^= 0xFF;
+    *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+}
+
+fn settings_decode_fingerprint(settings: &XingYuSettings) -> u64 {
+    let inp = &settings.input;
+    let fz = &inp.fuzzy;
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    fnv1a_update(&mut h, inp.input_mode.as_bytes());
+    fnv1a_update(&mut h, inp.shuangpin_scheme.as_bytes());
+    fnv1a_update(&mut h, inp.mobile_layout.as_bytes());
+    let flags: [u8; 21] = [
+        inp.xiaohe_aux_enabled as u8,
+        inp.super_jianpin as u8,
+        inp.last_initial_enabled as u8,
+        inp.emoji_enabled as u8,
+        inp.full_pinyin_preedit as u8,
+        inp.pinyin_correction as u8,
+        inp.url_email_completion as u8,
+        inp.brand_case_autocorrect as u8,
+        fz.enabled as u8,
+        fz.z_zh as u8,
+        fz.c_ch as u8,
+        fz.s_sh as u8,
+        fz.l_n as u8,
+        fz.f_h as u8,
+        fz.r_l as u8,
+        fz.an_ang as u8,
+        fz.en_eng as u8,
+        fz.in_ing as u8,
+        fz.ian_iang as u8,
+        fz.uan_uang as u8,
+        inp.page_size,
+    ];
+    fnv1a_update(&mut h, &flags);
+    h
+}
+
+/// Pre-warms static `OnceLock` lexicon, `LmStore`, and `NeuralReranker` tables off the keystroke path
+/// so the very first keystroke after startup never pays cold lazy-init latency.
+pub fn warmup_static_models() {
+    let _ = lexicon();
+    let _ = crate::lm_store::LmStore::global();
+    let _ = crate::neural_reranker::NeuralReranker::global();
+}
+
 pub struct BuiltinEngine {
     raw_buffer: String,
     /// T905: Explicitly tracks whether the active `raw_buffer` was composed via T9 9-key input.
@@ -2763,6 +2844,10 @@ pub struct BuiltinEngine {
     /// R29-08: Active profile marker bound when this engine's userdb was loaded so stale handles can
     /// NEVER flush old account words into a newly switched same-directory sandbox profile!
     profile_marker: String,
+    /// PERF: Exact-keyed single-entry candidate cache eliminating redundant Viterbi + NeuralReranker
+    /// recomputations on Space/digit commits, arrow navigation, paging, and snapshot_atomic()!
+    cand_cache_epoch: u64,
+    cand_cache: RefCell<Option<CachedAllCandidates>>,
 }
 
 impl BuiltinEngine {
@@ -3044,7 +3129,15 @@ impl BuiltinEngine {
             ja_clauses: Vec::new(),
             ja_active_clause: None,
             profile_marker,
+            cand_cache_epoch: 1,
+            cand_cache: RefCell::new(None),
         }
+    }
+
+    #[inline]
+    fn invalidate_cand_cache(&mut self) {
+        self.cand_cache_epoch = self.cand_cache_epoch.wrapping_add(1);
+        *self.cand_cache.get_mut() = None;
     }
 
     pub(crate) fn set_profile_marker(&mut self, marker: String) {
@@ -3219,6 +3312,7 @@ impl BuiltinEngine {
             self.dirty_evolution = true;
             self.async_evolution_pending = true;
             self.async_evolution_seq = 0;
+            self.invalidate_cand_cache();
             true
         } else {
             false
@@ -3258,6 +3352,7 @@ impl BuiltinEngine {
             self.dirty_evolution = true;
             self.async_evolution_pending = true;
             self.async_evolution_seq = 0;
+            self.invalidate_cand_cache();
             true
         } else {
             false
@@ -3280,6 +3375,7 @@ impl BuiltinEngine {
             self.dirty_evolution = true;
             self.async_evolution_pending = true;
             self.async_evolution_seq = 0;
+            self.invalidate_cand_cache();
             true
         } else {
             false
@@ -5494,6 +5590,7 @@ impl BuiltinEngine {
         self.user_freq = freq;
         self.user_bigrams = bigrams;
         self.evolution = evo;
+        self.invalidate_cand_cache();
         self.reset_clean_userdb_tracking();
         if clear_advanced {
             self.last_committed_word.clear();
@@ -5897,6 +5994,7 @@ impl BuiltinEngine {
         self.user_bigrams_path = profile_dir.join("builtin_user_bigrams.json");
         self.evolution = evolution;
         self.evolution_path = profile_dir.join("builtin_user_evolution.json");
+        self.invalidate_cand_cache();
         let j_dir = self.journal_data_dir();
         self.profile_marker = crate::read_active_profile_marker(&j_dir).unwrap_or_default();
         self.reset_clean_userdb_tracking();
@@ -6480,6 +6578,7 @@ impl BuiltinEngine {
     ) -> ExtraDictStore {
         self.loaded_extra_sig = sig;
         self.loaded_extra_stats = stats;
+        self.invalidate_cand_cache();
         std::mem::replace(&mut self.extra_dicts, store)
     }
 
@@ -6494,6 +6593,7 @@ impl BuiltinEngine {
         }
         self.loaded_extra_sig.clear();
         self.loaded_extra_stats.clear();
+        self.invalidate_cand_cache();
         Some(std::mem::take(&mut self.extra_dicts))
     }
 
@@ -6505,6 +6605,7 @@ impl BuiltinEngine {
             return None;
         }
         self.loaded_extra_sig.clear();
+        self.invalidate_cand_cache();
         Some(std::mem::take(&mut self.extra_dicts))
     }
 
@@ -6518,6 +6619,7 @@ impl BuiltinEngine {
         if self.extra_dicts.is_empty() {
             None
         } else {
+            self.invalidate_cand_cache();
             Some(std::mem::take(&mut self.extra_dicts))
         }
     }
@@ -6681,6 +6783,9 @@ impl BuiltinEngine {
             self.dirty_bigrams = true;
             self.async_bigrams_pending = true;
             self.async_bigrams_seq = 0;
+        }
+        if freq_added > 0 || bg_added > 0 {
+            self.invalidate_cand_cache();
         }
         (freq_added, bg_added)
     }
@@ -7321,6 +7426,7 @@ impl BuiltinEngine {
         self.dirty_freq = true;
         self.user_freq_updated_at_ms = now_ms;
         self.pending_freq_writes = self.pending_freq_writes.saturating_add(1);
+        self.invalidate_cand_cache();
         Some(now_ms)
     }
 
@@ -7398,6 +7504,7 @@ impl BuiltinEngine {
             self.user_freq = bf;
             self.user_bigrams = bb;
             self.evolution = be;
+            self.invalidate_cand_cache();
             self.pending_freq_writes = 0;
             let freq_item = Some((self.user_freq_path.clone(), freq_bytes));
             let bg_item = Some((self.user_bigrams_path.clone(), bg_bytes));
@@ -7544,6 +7651,7 @@ impl BuiltinEngine {
         self.dirty_bigrams = true;
         self.async_bigrams_pending = true;
         self.async_bigrams_seq = 0;
+        self.invalidate_cand_cache();
     }
 
     /// Systemic Chinese numeral transition grammar: boosts valid descending Chinese number chains
@@ -8660,6 +8768,7 @@ impl BuiltinEngine {
         self.user_freq = merged_f;
         self.user_bigrams = merged_b;
         self.evolution = merged_e;
+        self.invalidate_cand_cache();
         self.base_cleared_at_ms = effective_clear;
         if !(freq_differs || bg_differs || evo_differs) {
             self.clear_pending_ops_clean();
@@ -9164,6 +9273,8 @@ impl BuiltinEngine {
                     5..=7 => 500,
                     _ => 0,
                 };
+                let bucket = &mut dp[next_i];
+                let beam_lim = if n >= 3 { 16 } else { 12 };
                 for (w, wt, pen) in span_words {
                     let uf_eff = self.evolution.decayed_user_freq(&self.user_freq, w, now_day);
                     let uf_bonus = if uf_eff > 0.05 {
@@ -9190,27 +9301,30 @@ impl BuiltinEngine {
                         + demo_pen
                         + pen
                         + multi_span_bonus;
+                    let w_len = w.len();
                     for (prev_score, prev_text, prev_last) in &prev_states {
                         // F12: Single zero-alloc octagram transition evaluation per DP edge!
                         let bg = self.bigram_bonus_with_ctx(prev_text.as_str(), prev_last.as_str(), w);
                         let score = prev_score + unigram + bg;
-                        let mut next_text = String::with_capacity(prev_text.len() + w.len());
-                        next_text.push_str(prev_text);
-                        next_text.push_str(w);
-                        let bucket = &mut dp[next_i];
-                        if let Some(existing) =
-                            bucket.iter_mut().find(|(_, t, lw)| *t == next_text && lw == w)
-                        {
+                        let target_len = prev_text.len() + w_len;
+                        // PERF: Compare slice-by-slice BEFORE heap-allocating `next_text` & `w.to_string()`!
+                        if let Some(existing) = bucket.iter_mut().find(|(_, t, lw)| {
+                            lw.as_str() == w
+                                && t.len() == target_len
+                                && t.starts_with(prev_text.as_str())
+                                && t.ends_with(w)
+                        }) {
                             if score > existing.0 {
                                 existing.0 = score;
                             }
                         } else {
+                            let mut next_text = String::with_capacity(target_len);
+                            next_text.push_str(prev_text);
+                            next_text.push_str(w);
                             bucket.push((score, next_text, w.to_string()));
                         }
                     }
                 }
-                let bucket = &mut dp[next_i];
-                let beam_lim = if n >= 3 { 16 } else { 12 };
                 if bucket.len() > beam_lim {
                     bucket.sort_unstable_by(|a, b| b.0.cmp(&a.0));
                     bucket.truncate(beam_lim);
@@ -10269,10 +10383,74 @@ impl BuiltinEngine {
     fn build_all_candidates(
         &self,
         settings: &XingYuSettings,
-    ) -> (String, Vec<(CandidateItem, usize)>, Vec<String>, Option<usize>) {
+    ) -> BuildAllCandidatesResult {
         if self.raw_buffer.is_empty() {
             return (String::new(), Vec::new(), Vec::new(), None);
         }
+        // Skip caching in Japanese Bunsetsu clause mode (already an O(1) vec copy).
+        if self.is_ja_mode && !self.ja_clauses.is_empty() {
+            return self.build_all_candidates_uncached(settings);
+        }
+        let settings_fp = settings_decode_fingerprint(settings);
+        let day_epoch = crate::evolution::today_epoch_day();
+        {
+            let cache = self.cand_cache.borrow();
+            if let Some(entry) = cache.as_ref() {
+                let k = &entry.key;
+                if k.state_epoch == self.cand_cache_epoch
+                    && k.settings_fp == settings_fp
+                    && k.day_epoch == day_epoch
+                    && k.raw_is_t9 == self.raw_is_t9
+                    && k.is_ja_mode == self.is_ja_mode
+                    && k.is_traditional == self.is_traditional
+                    && k.is_ascii_mode == self.is_ascii_mode
+                    && k.chaifen_on == self.chaifen_on
+                    && k.continuous_candidates == self.continuous_candidates
+                    && k.mobile_en_composing == self.mobile_en_composing
+                    && k.ephemeral_no_learn == self.ephemeral_no_learn
+                    && k.accent_mode == self.accent_mode
+                    && k.emoji_suppressed_for_game == self.emoji_suppressed_for_game
+                    && k.raw_buffer == self.raw_buffer
+                    && k.active_app_key == self.active_app_key
+                    && k.last_committed_word == self.last_committed_word
+                    && k.recent_context == self.recent_context
+                    && k.editor_context == self.editor_context
+                {
+                    return entry.result.clone();
+                }
+            }
+        }
+        let result = self.build_all_candidates_uncached(settings);
+        *self.cand_cache.borrow_mut() = Some(CachedAllCandidates {
+            key: CandCacheKey {
+                raw_buffer: self.raw_buffer.clone(),
+                raw_is_t9: self.raw_is_t9,
+                is_ja_mode: self.is_ja_mode,
+                is_traditional: self.is_traditional,
+                is_ascii_mode: self.is_ascii_mode,
+                chaifen_on: self.chaifen_on,
+                continuous_candidates: self.continuous_candidates,
+                mobile_en_composing: self.mobile_en_composing,
+                ephemeral_no_learn: self.ephemeral_no_learn,
+                accent_mode: self.accent_mode,
+                emoji_suppressed_for_game: self.emoji_suppressed_for_game,
+                active_app_key: self.active_app_key.clone(),
+                last_committed_word: self.last_committed_word.clone(),
+                recent_context: self.recent_context.clone(),
+                editor_context: self.editor_context.clone(),
+                settings_fp,
+                day_epoch,
+                state_epoch: self.cand_cache_epoch,
+            },
+            result: result.clone(),
+        });
+        result
+    }
+
+    fn build_all_candidates_uncached(
+        &self,
+        settings: &XingYuSettings,
+    ) -> BuildAllCandidatesResult {
         let full_len = self.raw_buffer.len();
         let inp = &settings.input;
 
@@ -13040,5 +13218,71 @@ mod tests {
             BuiltinEngine::extract_trad_continuation_text("所以", 2, "所以乾脆", "干"),
             "乾脆"
         );
+    }
+
+    #[test]
+    fn cand_cache_hits_and_invalidates_cleanly_on_mutations() {
+        let dir = std::env::temp_dir().join(format!("xy_cand_cache_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut eng = BuiltinEngine::new(&dir);
+        let mut s = XingYuSettings::default();
+        s.input.input_mode = "quanpin".into();
+        s.input.emoji_enabled = true;
+
+        for ch in "kaixin".chars() {
+            let _ = eng.process_key(ch as i32, 0, &s);
+        }
+        let first = eng.build_all_candidates(&s);
+        assert!(eng.cand_cache.borrow().is_some(), "cache must populate on first decode");
+        let second = eng.build_all_candidates(&s);
+        assert_eq!(first.0, second.0);
+        assert_eq!(first.1.len(), second.1.len());
+        assert_eq!(first.1[0].0.text, second.1[0].0.text);
+
+        // Mutating settings (emoji toggle) MUST miss stale cache immediately
+        s.input.emoji_enabled = false;
+        let no_emoji = eng.build_all_candidates(&s);
+        assert!(
+            no_emoji.1.iter().all(|(c, _)| !crate::contains_emoji(&c.text)),
+            "disabling emoji must bypass/refresh candidate cache immediately"
+        );
+
+        // Mutating traditional flag MUST miss stale cache immediately
+        eng.set_option("s2tw", true);
+        let trad = eng.build_all_candidates(&s);
+        assert_eq!(trad.1[0].0.text, "開心");
+        eng.set_option("s2tw", false);
+
+        // Mutating user_freq MUST invalidate cache so a boosted candidate overtakes #1 immediately
+        let alt_word = first
+            .1
+            .iter()
+            .skip(1)
+            .find(|(c, _)| c.text != "开心" && c.text.chars().count() == 2 && c.text.chars().all(is_cjk_unified_ideograph))
+            .map(|(c, _)| c.text.clone())
+            .expect("expected a second 2-char CJK candidate for kaixin");
+        let _ = eng.record_freq_delta(&alt_word, 200, true);
+        assert!(eng.cand_cache.borrow().is_none(), "record_freq_delta must invalidate candidate cache");
+        let after_learn = eng.build_all_candidates(&s);
+        assert_eq!(after_learn.1[0].0.text, alt_word);
+
+        // Mutating learned OOV phrases MUST invalidate cache immediately too
+        let today = crate::evolution::today_epoch_day().max(1);
+        assert!(eng.record_learned_phrase("kai xin", "开鑫", 10, today));
+        assert!(eng.cand_cache.borrow().is_none(), "record_learned_phrase must invalidate candidate cache");
+        let after_oov = eng.build_all_candidates(&s);
+        assert!(after_oov.1.iter().any(|(c, _)| c.text == "开鑫"));
+
+        // Toggling ephemeral_no_learn / last_committed_word MUST bypass stale cache key cleanly
+        eng.set_option("ascii_mode", true);
+        eng.set_mobile_en_composing(true);
+        eng.raw_buffer = "hell".into();
+        let en_normal = eng.build_all_candidates(&s);
+        assert!(en_normal.1.iter().any(|(c, _)| c.text == "hello"));
+        eng.set_ephemeral_no_learn(true);
+        let en_ephem = eng.build_all_candidates(&s);
+        assert_ne!(en_normal.1.len(), en_ephem.1.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

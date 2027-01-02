@@ -60,7 +60,7 @@
 - **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端默认罗马字全键盘并支持一键切换原生 **12 键假名滑行输入（フリック入力）**。
 - **全功能移动端英语（12 万词三栏）**：Android 与 iOS 配备系统级三栏建议条、键盘物理邻近加权纠错、缩略词自动补全、空格纠错后退格即时撤回、空闲语境预测，以及 `< 0.05 ms` 动态隐形触控热区（桌面英文保持原生直通，完美适配代码编辑器与终端）。
 - **全功能移动端体验（单行底栏 · 内存剪贴板 · 自动填充内联）**：Android 键盘下方严格保留系统原生单行底栏，在系统收起键与切换键之间集成常用状态与快捷入口；Android 与 iOS 均提供一键粘贴与纯内存剪贴板历史（不落盘、不同步、不学习）；Android 11+ 原生支持官方 Inline Autofill 协议，无需申请短信权限即可在键盘顶栏无缝承接密码管理器（如 Bitwarden）与系统短信验证码。
-- **高负载低延迟与全屏游戏适配**：采用异步词库重编译、零冗余内存驻留与低延迟按键通道，在系统高 CPU / 内存占用下依然稳定响应；Windows 全屏 DirectX 游戏自动适配原生候选显示，默认在游戏场景屏蔽 Emoji 候选，告别方块乱码。
+- **高负载低延迟与全屏游戏秒上屏**：纯 Rust 端侧神经重排内置 AVX2 / ARM64 NEON 硬件 SIMD 加速与精确候选缓存，搭配后台零阻塞预热、高优先级按键通道与游戏上屏快速路径，100% 满核负载下空格与数字键上屏中位延迟低至 **`0.06 ms`**；Windows 全屏 DirectX 游戏自动适配原生候选显示并默认屏蔽 Emoji 候选，告别卡顿、吞字与方块乱码。
 - **全自动平滑更新（可随时关闭）**：Windows、macOS 与 Android 默认每 8 小时检查一次软件本体更新（检测到新版本后弹窗确认，并在取消前自动下载安装并实时显示进度条），已安装的扩展词库与已装语音/AI 模型默认每日自动检查更新；所有自动更新开关均可在设置中随时关闭或手动触发（iPhone & iPad 版遵循 App Store 规范，仅提供扩展词库更新）。
 
 ### 4. 离线隐私主权
@@ -165,7 +165,7 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.6
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.7
 ```
 
 ---

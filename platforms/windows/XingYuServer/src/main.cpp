@@ -57,6 +57,7 @@ struct FfiApi {
     decltype(&xingyu_free_string) free_string = nullptr;
     decltype(&xingyu_open) open = nullptr;
     decltype(&xingyu_close) close = nullptr;
+    decltype(&xingyu_warmup_static_models) warmup_static_models = nullptr;
     decltype(&xingyu_attach_rime) attach_rime = nullptr;
     decltype(&xingyu_reload_settings) reload_settings = nullptr;
     decltype(&xingyu_flush_user_freq) flush_user_freq = nullptr;
@@ -101,6 +102,7 @@ struct FfiApi {
         free_string = reinterpret_cast<decltype(free_string)>(GetProcAddress(mod, "xingyu_free_string"));
         open = reinterpret_cast<decltype(open)>(GetProcAddress(mod, "xingyu_open"));
         close = reinterpret_cast<decltype(close)>(GetProcAddress(mod, "xingyu_close"));
+        warmup_static_models = reinterpret_cast<decltype(warmup_static_models)>(GetProcAddress(mod, "xingyu_warmup_static_models"));
         attach_rime = reinterpret_cast<decltype(attach_rime)>(GetProcAddress(mod, "xingyu_attach_rime"));
         reload_settings = reinterpret_cast<decltype(reload_settings)>(GetProcAddress(mod, "xingyu_reload_settings"));
         flush_user_freq = reinterpret_cast<decltype(flush_user_freq)>(GetProcAddress(mod, "xingyu_flush_user_freq"));
@@ -607,18 +609,21 @@ private:
     }
 };
 
-xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
+xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap, bool parse_candidates = true) {
     xingyu::ui::RenderState st;
     if (!snap || !snap->IsObject()) return st;
 
+    if (auto* v = snap->Get("is_composing")) st.is_composing = v->AsBool(false);
     if (auto* v = snap->Get("schema_id")) st.schema_id = v->AsString();
-    if (auto* v = snap->Get("raw_input")) st.raw_input = v->AsString();
-    if (auto* v = snap->Get("preedit")) st.preedit = Utf8ToWide(v->AsString());
     if (auto* v = snap->Get("mode_badge")) {
         auto b = v->AsString();
         if (!b.empty()) st.mode_badge = Utf8ToWide(b);
     }
-    if (auto* v = snap->Get("is_composing")) st.is_composing = v->AsBool(false);
+    if (!st.is_composing) {
+        return st;
+    }
+    if (auto* v = snap->Get("raw_input")) st.raw_input = v->AsString();
+    if (auto* v = snap->Get("preedit")) st.preedit = Utf8ToWide(v->AsString());
     if (auto* v = snap->Get("chaifen_active")) st.chaifen_active = v->AsBool(false);
     if (auto* v = snap->Get("highlighted_index")) st.highlighted_index = static_cast<int>(v->AsNumber(0));
     if (auto* v = snap->Get("ai_loading")) st.ai_loading = v->AsBool(false);
@@ -630,6 +635,7 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
         }
     }
 
+    if (parse_candidates) {
     if (auto* arr_val = snap->Get("candidates"); arr_val && arr_val->IsArray()) {
         const auto& arr = std::get<JsonArray>(arr_val->data);
         const JsonArray* ranks_arr = nullptr;
@@ -662,6 +668,7 @@ xingyu::ui::RenderState ParseSnapshotObj(const JsonValue* snap) {
             cv.next_word_utf8 = std::move(next_w);
             st.candidates.push_back(std::move(cv));
         }
+    }
     }
     return st;
 }
@@ -3959,7 +3966,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
         SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetProcessPriorityBoost(GetCurrentProcess(), FALSE);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     {
         PROCESS_POWER_THROTTLING_STATE pts{};
         pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -4031,12 +4039,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         }
         exit_code = 2;
     } else {
-    // WIN04: Resolve optional bundled BSD-3-Clause librime.dll path up front, but mount it on a background thread
-    // AFTER Named Pipe startup so Ping / GracefulShutdown / built-in Rust IME are live in <0.4s even on heavy Rime upgrades!
+    // Pure-Rust default: NEVER silently hijack users into legacy `%LOCALAPPDATA%\XingYuIME\runtime\rime.dll`
+    // left over from early dev builds (which adds 10-56ms Lua/LevelDB/384MB-gram latency spikes during games).
+    // Legacy librime attach remains strictly opt-in via `XINGYU_ENABLE_LEGACY_RIME=1` for explicit compatibility testing.
     std::string rime_dll_utf8;
     std::string rime_shared_utf8;
     std::string rime_user_utf8;
-    if (app.core && app.ffi.attach_rime) {
+    wchar_t legacy_rime_env[16]{};
+    bool allow_legacy_rime =
+        GetEnvironmentVariableW(L"XINGYU_ENABLE_LEGACY_RIME", legacy_rime_env, static_cast<DWORD>(std::size(legacy_rime_env))) > 0 &&
+        wcscmp(legacy_rime_env, L"1") == 0;
+    if (allow_legacy_rime && app.core && app.ffi.attach_rime) {
         std::wstring rime_dll = ResolveBundledFile(app.exe_dir, {
             L"runtime\\rime.dll",
             L"rime.dll",
@@ -4762,15 +4775,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         bool shift_sw = root.Get("shift_switch") ? root.Get("shift_switch")->AsBool(true) : true;
         std::string cn_en = root.Get("cn_en_switch") ? root.Get("cn_en_switch")->AsString() : std::string();
         const JsonValue* snap_val = root.Get("snapshot");
-        auto snap = ParseSnapshotObj(snap_val);
+        auto pol = static_cast<xingyu::ipc::UiPolicy>(hdr.ui_policy);
+        bool parse_cands = (pol != xingyu::ipc::UiPolicy::HostDraw);
+        auto snap = ParseSnapshotObj(snap_val, parse_cands);
         snap.revision = out.state_revision;
         auto bar = AppContext::ParseBarStatus(snap_val);
         out.is_composing = snap.is_composing;
         out.state_flags = app.ComputeStateFlags(snap_val, shift_sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
-        if (snap_val && snap_val->IsObject()) {
+        if (out.is_composing && snap_val && snap_val->IsObject()) {
             if (auto* pv = snap_val->Get("preedit")) out.preedit_utf8 = pv->AsString();
         }
-        auto pol = static_cast<xingyu::ipc::UiPolicy>(hdr.ui_policy);
         bool want_snap = force_snapshot ||
             (hdr.flags & xingyu::ipc::kReqFlagWantSnapshot) != 0 ||
             (out.is_composing && (pol == xingyu::ipc::UiPolicy::Unknown || pol == xingyu::ipc::UiPolicy::HostDraw));
@@ -5792,10 +5806,23 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
     auto_upd->is_elevated = IsCurrentProcessElevated();
 
     std::thread rime_init_thread;
+    std::thread warmup_thread;
+    std::atomic<bool> warmup_done{ true };
     std::thread auto_update_thread;
     if (!pipe_ok) {
         exit_code = 1;
     } else {
+        // PERF: Pre-warm static Rust lexicon, LmStore, and NeuralReranker tables off the keystroke path
+        // right after Named Pipe startup so the very first keystroke never hits a ~28ms cold lazy-init stall!
+        if (app.ffi.warmup_static_models && !app.shutting_down.load(std::memory_order_acquire)) {
+            warmup_done.store(false, std::memory_order_release);
+            auto warmup_fn = app.ffi.warmup_static_models;
+            warmup_thread = std::thread([warmup_fn, &warmup_done]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                warmup_fn();
+                warmup_done.store(true, std::memory_order_release);
+            });
+        }
         // WIN04: Mount librime asynchronously off-lock now that the Named Pipe & builtin Rust IME are already live!
         if (!rime_dll_utf8.empty() && app.core && app.ffi.attach_rime && !app.shutting_down.load(std::memory_order_acquire)) {
             app.rime_init_done.store(false, std::memory_order_release);
@@ -6040,6 +6067,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             auto_update_thread.join();
         } else {
             auto_update_thread.detach();
+            bg_still_blocked = true;
+        }
+    }
+    if (warmup_thread.joinable()) {
+        for (int i = 0; i < 40 && !warmup_done.load(std::memory_order_acquire); ++i) {
+            Sleep(10);
+        }
+        if (warmup_done.load(std::memory_order_acquire)) {
+            warmup_thread.join();
+        } else {
+            warmup_thread.detach();
             bg_still_blocked = true;
         }
     }

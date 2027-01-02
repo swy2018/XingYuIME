@@ -125,6 +125,11 @@ void CandidateWindow::ReleaseDeviceResources() {
     brush_.Reset();
     preedit_layout_.Reset();
     cand_layouts_.clear();
+    for (auto& lc : label_cache_) {
+        lc.layout.Reset();
+        lc.width = 0.0f;
+        lc.height = 0.0f;
+    }
     swap_chain_.Reset();
     dcomp_visual_.Reset();
     dcomp_target_.Reset();
@@ -184,6 +189,11 @@ bool CandidateWindow::InitDeviceResources() {
 void CandidateWindow::RebuildFonts() {
     preedit_layout_.Reset();
     cand_layouts_.clear();
+    for (auto& lc : label_cache_) {
+        lc.layout.Reset();
+        lc.width = 0.0f;
+        lc.height = 0.0f;
+    }
     if (!dwrite_ || !d2d_ctx_) return;
 
     // Build custom DirectWrite RenderingParams with enhanced contrast so DengXian looks crisp & full on light themes!
@@ -590,10 +600,24 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         float max_item_w = 180.0f;
         for (size_t i = 0; i < state_.candidates.size(); ++i) {
             const auto& c = state_.candidates[i];
-            std::wstring lbl = std::to_wstring(i + 1) + L".";
             CachedCandLayout cl{};
-            D2D1_SIZE_F lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
-            cl.label_w = lsz.width;
+            D2D1_SIZE_F lsz{ 0.0f, 0.0f };
+            if (i < label_cache_.size()) {
+                auto& lc = label_cache_[i];
+                if (!lc.layout) {
+                    std::wstring lbl = std::to_wstring(i + 1) + L".";
+                    D2D1_SIZE_F m = measure_layout(lbl, fmt_label_.Get(), lc.layout);
+                    lc.width = m.width;
+                    lc.height = m.height;
+                }
+                cl.label = lc.layout;
+                cl.label_w = lc.width;
+                lsz = D2D1::SizeF(lc.width, lc.height);
+            } else {
+                std::wstring lbl = std::to_wstring(i + 1) + L".";
+                lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
+                cl.label_w = lsz.width;
+            }
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
@@ -621,10 +645,24 @@ void CandidateWindow::ComputeLayout(int& out_w, int& out_h) {
         float cand_row_h = 26.0f;
         for (size_t i = 0; i < state_.candidates.size(); ++i) {
             const auto& c = state_.candidates[i];
-            std::wstring lbl = std::to_wstring(i + 1) + L".";
             CachedCandLayout cl{};
-            D2D1_SIZE_F lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
-            cl.label_w = lsz.width;
+            D2D1_SIZE_F lsz{ 0.0f, 0.0f };
+            if (i < label_cache_.size()) {
+                auto& lc = label_cache_[i];
+                if (!lc.layout) {
+                    std::wstring lbl = std::to_wstring(i + 1) + L".";
+                    D2D1_SIZE_F m = measure_layout(lbl, fmt_label_.Get(), lc.layout);
+                    lc.width = m.width;
+                    lc.height = m.height;
+                }
+                cl.label = lc.layout;
+                cl.label_w = lc.width;
+                lsz = D2D1::SizeF(lc.width, lc.height);
+            } else {
+                std::wstring lbl = std::to_wstring(i + 1) + L".";
+                lsz = measure_layout(lbl, fmt_label_.Get(), cl.label);
+                cl.label_w = lsz.width;
+            }
             D2D1_SIZE_F tsz = measure_layout(c.text, fmt_text_.Get(), cl.text);
             cl.text_w = tsz.width;
             D2D1_SIZE_F csz{ 0.0f, 0.0f };
