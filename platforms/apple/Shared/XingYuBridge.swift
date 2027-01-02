@@ -386,11 +386,106 @@ public struct ResolvedSkinPalette: Equatable {
     public let accentColorPressed: Color
     public let keyPopupBg: Color
     public let keyPopupBorder: Color
+    public let candidatePressedBg: Color
+    public let hiliteBgPressed: Color
 
     public init(skin: ResolvedSkin) {
         self.skin = skin
         let dark = skin.isDark
         self.isDark = dark
+        #if os(iOS)
+        if skin.id == "porcelain_slate_light" || skin.id == "porcelain_slate_dark" {
+            // Native iOS default palette: transparent keyboardShellBg inherits Apple's exact UIInputView
+            // system backdrop seamlessly (zero color seam with the bottom Globe/Mic chin bar on Light, Dark & iOS 26!).
+            if dark {
+                let pBg = Color(.sRGB, red: 0.165, green: 0.165, blue: 0.173, opacity: 1.0)
+                let pBg2 = Color(.sRGB, red: 0.135, green: 0.135, blue: 0.145, opacity: 1.0)
+                let border = Color.white.opacity(0.14)
+                let div = Color.white.opacity(0.20)
+                let fg = Color.white
+                let lbl = Color(.sRGB, red: 0.682, green: 0.682, blue: 0.698, opacity: 1.0)
+                let hiBg = Color(.sRGB, red: 0.290, green: 0.290, blue: 0.302, opacity: 1.0)
+                let hiPressed = Color(.sRGB, red: 0.185, green: 0.185, blue: 0.196, opacity: 1.0)
+                let accent = Color(.sRGB, red: 0.0, green: 0.439, blue: 0.878, opacity: 1.0)
+                let accentPressed = Color(.sRGB, red: 0.0, green: 0.329, blue: 0.698, opacity: 1.0)
+                self.panelBg = pBg
+                self.panelBgFill = pBg
+                self.panelBg2Fill = pBg2
+                self.panelBorder = border
+                self.panelBorderSoft = Color.white.opacity(0.10)
+                self.dividerColor = div
+                self.dividerSoft = Color.white.opacity(0.12)
+                self.preeditText = fg
+                self.textColor = fg
+                self.labelColor = lbl
+                self.commentColor = lbl
+                self.hiliteBg = hiBg
+                self.hiliteBorder = border
+                self.hiliteText = fg
+                self.hiliteLabel = fg
+                self.accentColor = accent
+                self.accentOnColor = Color.white
+                self.accentBadgeBg = accent.opacity(0.20)
+                self.pillBg = pBg
+                self.pillBorder = border
+                self.pillHoverBg = hiBg
+                self.keyboardShellBg = Color.clear
+                self.keyCapNormal = Color(.sRGB, red: 0.365, green: 0.365, blue: 0.376, opacity: 1.0)
+                self.keyCapSpecial = Color(.sRGB, red: 0.255, green: 0.255, blue: 0.267, opacity: 1.0)
+                self.keyCapNormalPressed = Color(.sRGB, red: 0.215, green: 0.215, blue: 0.224, opacity: 1.0)
+                self.keyCapSpecialPressed = Color(.sRGB, red: 0.155, green: 0.155, blue: 0.165, opacity: 1.0)
+                self.accentColorPressed = accentPressed
+                self.keyPopupBg = Color(.sRGB, red: 0.325, green: 0.325, blue: 0.337, opacity: 1.0)
+                self.keyPopupBorder = Color.white.opacity(0.16)
+                self.candidatePressedBg = hiBg
+                self.hiliteBgPressed = hiPressed
+            } else {
+                let pBg = Color(.sRGB, red: 0.945, green: 0.949, blue: 0.961, opacity: 1.0)
+                let pBg2 = Color(.sRGB, red: 0.910, green: 0.914, blue: 0.929, opacity: 1.0)
+                let border = Color(.sRGB, red: 0.780, green: 0.788, blue: 0.816, opacity: 1.0)
+                let div = Color(.sRGB, red: 0.690, green: 0.702, blue: 0.733, opacity: 1.0)
+                let fg = Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 1.0)
+                let lbl = Color(.sRGB, red: 0.373, green: 0.388, blue: 0.416, opacity: 1.0)
+                let hiBg = Color(.sRGB, red: 0.988, green: 0.988, blue: 0.996, opacity: 1.0)
+                let pressedNeutral = Color(.sRGB, red: 0.808, green: 0.820, blue: 0.847, opacity: 1.0)
+                // R4: Apple system blue tuned to strict WCAG AA >= 4.5:1 (4.78:1 vs #FFFFFF).
+                let accent = Color(.sRGB, red: 0.0, green: 0.439, blue: 0.878, opacity: 1.0)
+                let accentPressed = Color(.sRGB, red: 0.0, green: 0.329, blue: 0.698, opacity: 1.0)
+                self.panelBg = pBg
+                self.panelBgFill = pBg
+                self.panelBg2Fill = pBg2
+                self.panelBorder = border
+                self.panelBorderSoft = Color.black.opacity(0.08)
+                self.dividerColor = div
+                self.dividerSoft = Color.black.opacity(0.10)
+                self.preeditText = fg
+                self.textColor = fg
+                self.labelColor = lbl
+                self.commentColor = lbl
+                self.hiliteBg = hiBg
+                self.hiliteBorder = Color.black.opacity(0.08)
+                self.hiliteText = fg
+                self.hiliteLabel = fg
+                self.accentColor = accent
+                self.accentOnColor = Color.white
+                self.accentBadgeBg = accent.opacity(0.14)
+                self.pillBg = Color.white
+                self.pillBorder = border
+                self.pillHoverBg = pressedNeutral
+                self.keyboardShellBg = Color.clear
+                self.keyCapNormal = Color.white
+                self.keyCapSpecial = Color(.sRGB, red: 0.953, green: 0.957, blue: 0.965, opacity: 1.0)
+                self.keyCapNormalPressed = pressedNeutral
+                self.keyCapSpecialPressed = Color(.sRGB, red: 0.780, green: 0.800, blue: 0.839, opacity: 1.0)
+                self.accentColorPressed = accentPressed
+                self.keyPopupBg = Color.white
+                self.keyPopupBorder = Color.black.opacity(0.08)
+                self.candidatePressedBg = pressedNeutral
+                self.hiliteBgPressed = pressedNeutral
+            }
+            return
+        }
+        #endif
         let opaqueBg = HexColor.swiftUI(skin.panelBg)
         self.panelBg = opaqueBg
         self.panelBgFill = HexColor.swiftUI(skin.panelBg, opacityMultiplier: skin.panelOpacity)
@@ -483,11 +578,33 @@ public struct ResolvedSkinPalette: Equatable {
         let popupBgRgb = dark
             ? ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.30), false)
             : (1.0, 1.0, 1.0)
+        let candPressedRgb = dark
+            ? ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.24), false)
+            : ensureKeyContrast(blendRgb(shellRgb, (0.39, 0.44, 0.51), 0.34), true)
+        let hiliteBgRgb = compositeOver(HexColor.rgba(from: skin.hiliteBg), pRgb)
+        let hiliteTextRgb = compositeOver(HexColor.rgba(from: skin.hiliteText), hiliteBgRgb)
+        let lHiliteText = HexColor.relativeLuminance(r: hiliteTextRgb.0, g: hiliteTextRgb.1, b: hiliteTextRgb.2)
+        let ensureHiliteContrast: ((Double, Double, Double), Bool) -> (Double, Double, Double) = { start, towardWhite in
+            let target: (Double, Double, Double) = towardWhite ? (1.0, 1.0, 1.0) : (0.0, 0.0, 0.0)
+            var cur = start
+            for _ in 0..<12 {
+                let lCur = HexColor.relativeLuminance(r: cur.0, g: cur.1, b: cur.2)
+                let cr = (max(lHiliteText, lCur) + 0.05) / (min(lHiliteText, lCur) + 0.05)
+                if cr >= 4.5 { return cur }
+                cur = blendRgb(cur, target, 0.28)
+            }
+            return cur
+        }
+        let hilitePressedRgb = lHiliteText > 0.179
+            ? ensureHiliteContrast(blendRgb(hiliteBgRgb, (0.0, 0.0, 0.0), 0.30), false)
+            : ensureHiliteContrast(blendRgb(hiliteBgRgb, (0.35, 0.40, 0.48), 0.28), true)
         self.keyCapNormalPressed = Color(.sRGB, red: capNormalPressedRgb.0, green: capNormalPressedRgb.1, blue: capNormalPressedRgb.2, opacity: 1.0)
         self.keyCapSpecialPressed = Color(.sRGB, red: capSpecialPressedRgb.0, green: capSpecialPressedRgb.1, blue: capSpecialPressedRgb.2, opacity: 1.0)
         self.accentColorPressed = Color(.sRGB, red: accentPressedRgb.0, green: accentPressedRgb.1, blue: accentPressedRgb.2, opacity: 1.0)
         self.keyPopupBg = Color(.sRGB, red: popupBgRgb.0, green: popupBgRgb.1, blue: popupBgRgb.2, opacity: 1.0)
         self.keyPopupBorder = dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08)
+        self.candidatePressedBg = Color(.sRGB, red: candPressedRgb.0, green: candPressedRgb.1, blue: candPressedRgb.2, opacity: 1.0)
+        self.hiliteBgPressed = Color(.sRGB, red: hilitePressedRgb.0, green: hilitePressedRgb.1, blue: hilitePressedRgb.2, opacity: 1.0)
     }
 
     public static func == (lhs: ResolvedSkinPalette, rhs: ResolvedSkinPalette) -> Bool {
@@ -686,11 +803,11 @@ public final class XingYuEngine {
     public let dataDir: URL
     public var onAsyncStateUpdate: ((UInt64) -> Void)?
 
-    public init(dataDir: URL) {
+    public init(dataDir: URL, deferExtraDicts: Bool = false) {
         self.dataDir = dataDir
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         let opened = dataDir.path.withCString { cstr in
-            xingyu_open(cstr)
+            xingyu_open_ex(cstr, deferExtraDicts ? 1 : 0)
         }
         self.handle = opened
         if let h = opened {
@@ -698,6 +815,15 @@ public final class XingYuEngine {
             self.wakeId = id
             xingyu_set_wake_callback(h, xingYuWakeTrampoline, UnsafeMutableRawPointer(bitPattern: id))
         }
+    }
+
+    public static func warmupStaticModels() {
+        xingyu_warmup_static_models()
+    }
+
+    public func setExtraDictsSuppressed(_ suppressed: Bool) {
+        guard let h = handle else { return }
+        _ = xingyu_set_extra_dicts_suppressed(h, suppressed ? 1 : 0)
     }
 
     deinit {

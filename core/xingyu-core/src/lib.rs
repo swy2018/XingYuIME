@@ -1102,6 +1102,10 @@ pub struct XingYuCore {
 
 impl XingYuCore {
     pub fn open(data_dir: &Path) -> std::io::Result<Self> {
+        Self::open_with_extra_dicts(data_dir, true)
+    }
+
+    pub fn open_with_extra_dicts(data_dir: &Path, load_extra_dicts_now: bool) -> std::io::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         // R3-06 + R4-09 + R7-17: Perform journal recovery AND load the entire consistent initial snapshot
         // (settings, auth_session, active_profile_marker, prefs, custom_phrases, sync_cursor, and BuiltinEngine userdb)
@@ -1161,11 +1165,13 @@ impl XingYuCore {
         } else {
             settings.input.schema_id.clone()
         };
-        builtin.reload_extra_dicts(
-            data_dir,
-            settings.dict.use_extended_dicts,
-            &settings.dict.enabled_extra_dicts,
-        );
+        if load_extra_dicts_now {
+            builtin.reload_extra_dicts(
+                data_dir,
+                settings.dict.use_extended_dicts,
+                &settings.dict.enabled_extra_dicts,
+            );
+        }
 
         let last_saved_settings = settings.clone();
         let ffi_observed_settings = settings.clone();

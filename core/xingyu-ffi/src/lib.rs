@@ -48,7 +48,19 @@ pub struct XingYuHandle {
 
 struct HandleSlot {
     closed: bool,
+    extra_dicts_suppressed: bool,
     core: XingYuCore,
+}
+
+#[cfg(target_os = "ios")]
+fn ios_has_extra_dict_headroom() -> bool {
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> usize;
+    }
+    let avail = unsafe { os_proc_available_memory() };
+    // Fail-open when simulator/platform returns 0; on real iOS Keyboard Extensions (~48-60 MiB ceiling)
+    // require >= 22 MiB free headroom before inflating ExtraDictStore to stay proactively Jetsam-safe!
+    avail == 0 || avail >= 22 * 1024 * 1024
 }
 
 struct RegistryEntry {
@@ -100,9 +112,9 @@ fn reload_extra_dicts_off_lock_ex(
             if core.closed {
                 return ReloadExtraOutcome::Superseded;
             }
-            if core.has_rime_attached() {
-                // PERF-MEM: When librime is attached and serving Chinese, skip loading ~180 MB of
-                // duplicate Builtin Chinese extra-dict HashMaps into memory.
+            if core.extra_dicts_suppressed || core.has_rime_attached() {
+                // PERF-MEM / IOS-JETSAM: Respect low-memory suppression (prevents reloadSettings()
+                // from re-inflating extra dicts before dropExtraDicts()) and skip duplicate maps when librime is attached.
                 return ReloadExtraOutcome::Applied;
             }
             if let Some(want) = expected_epoch {
@@ -126,6 +138,64 @@ fn reload_extra_dicts_off_lock_ex(
         if live_sig == loaded_sig {
             return ReloadExtraOutcome::Applied;
         }
+        // R1 + R2: Helper to drop extra dicts + stats + invalidate stale candidate history & wake UI off-lock.
+        let evict_extra_and_wake = || {
+            let dropped = {
+                if let Ok(mut core) = arc.lock() {
+                    if !core.closed && core.extra_dict_epoch == epoch {
+                        let res = core.drop_extra_dicts_memory();
+                        core.clamp_builtin_page();
+                        res
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((old_maps, wake_cb, rev)) = dropped {
+                drop(old_maps);
+                wake_cb.fire(rev);
+            }
+        };
+        #[cfg(target_os = "ios")]
+        if !ios_has_extra_dict_headroom() {
+            evict_extra_and_wake();
+            return ReloadExtraOutcome::Applied;
+        }
+        // MOBILE-MEM + R2: On iOS/Android drop the previous ExtraDictStore off-lock BEFORE building the new one
+        // so mobile processes never hold 2x ExtraDictStore in dirty RAM simultaneously, while bumping revision
+        // and clearing displayed_history so concurrent select_candidate_rev never resolves stale indices!
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let pre_dropped = {
+            let old_to_free = {
+                if let Ok(mut core) = arc.lock() {
+                    if !core.closed && !core.extra_dicts_suppressed && core.extra_dict_epoch == epoch {
+                        let old = core.builtin.clear_extra_dicts_maps_keep_stats();
+                        if old.is_some() {
+                            core.clamp_builtin_page();
+                            core.clear_displayed_history();
+                            core.bump_revision();
+                        }
+                        old
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let did_drop = old_to_free.is_some();
+            drop(old_to_free);
+            did_drop
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let pre_dropped = false;
+        #[cfg(target_os = "ios")]
+        if !ios_has_extra_dict_headroom() {
+            evict_extra_and_wake();
+            return ReloadExtraOutcome::Applied;
+        }
         let (built_sig, store, stats) =
             match xingyu_core::builtin_engine::BuiltinEngine::build_extra_dict_maps(
                 &data_dir,
@@ -133,13 +203,19 @@ fn reload_extra_dicts_off_lock_ex(
                 &enabled,
             ) {
                 Ok(v) => v,
-                Err(_) => return ReloadExtraOutcome::Failed,
+                Err(_) => {
+                    if pre_dropped {
+                        evict_extra_and_wake();
+                    }
+                    return ReloadExtraOutcome::Failed;
+                }
             };
         let outcome = {
             let Ok(mut core) = arc.lock() else {
                 return ReloadExtraOutcome::Failed;
             };
             if core.closed
+                || core.extra_dicts_suppressed
                 || core.has_rime_attached()
                 || core.extra_dict_epoch != epoch
                 || core.settings.dict.use_extended_dicts != use_ext
@@ -238,15 +314,30 @@ pub extern "C" fn xingyu_free_string(ptr: *mut c_char) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn xingyu_open(data_dir_utf8: *const c_char) -> *mut XingYuHandle {
+    xingyu_open_ex(data_dir_utf8, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_open_ex(
+    data_dir_utf8: *const c_char,
+    defer_extra_dicts: c_int,
+) -> *mut XingYuHandle {
     catch_unwind(AssertUnwindSafe(|| {
         let dir = cstr_arg(data_dir_utf8);
         if dir.is_empty() {
             return ptr::null_mut();
         }
-        match XingYuCore::open(Path::new(dir)) {
+        let load_now = defer_extra_dicts == 0;
+        #[cfg(target_os = "ios")]
+        let load_now = load_now && ios_has_extra_dict_headroom();
+        match XingYuCore::open_with_extra_dicts(Path::new(dir), load_now) {
             Ok(core) => {
                 let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-                let slot = Arc::new(Mutex::new(HandleSlot { closed: false, core }));
+                let slot = Arc::new(Mutex::new(HandleSlot {
+                    closed: false,
+                    extra_dicts_suppressed: false,
+                    core,
+                }));
                 let closed_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if let Ok(mut map) = registry().lock() {
                     map.insert(
@@ -264,6 +355,39 @@ pub extern "C" fn xingyu_open(data_dir_utf8: *const c_char) -> *mut XingYuHandle
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn xingyu_set_extra_dicts_suppressed(
+    handle: *mut XingYuHandle,
+    suppressed: c_int,
+) -> c_int {
+    ffi_int(|| {
+        let Some(arc) = lookup_handle(handle) else {
+            return 0;
+        };
+        let dropped = {
+            let Ok(mut slot) = arc.lock() else {
+                return 0;
+            };
+            if slot.closed {
+                return 0;
+            }
+            slot.extra_dicts_suppressed = suppressed != 0;
+            if suppressed != 0 {
+                let res = slot.drop_extra_dicts_memory();
+                slot.clamp_builtin_page();
+                res
+            } else {
+                None
+            }
+        };
+        if let Some((old_maps, wake_cb, rev)) = dropped {
+            drop(old_maps);
+            wake_cb.fire(rev);
+        }
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1540,6 +1664,10 @@ pub extern "C" fn xingyu_drop_extra_dicts(handle: *mut XingYuHandle) -> c_int {
             };
             if core.closed {
                 return 0;
+            }
+            #[cfg(target_os = "ios")]
+            {
+                core.extra_dicts_suppressed = true;
             }
             let res = core.drop_extra_dicts_memory();
             core.clamp_builtin_page();

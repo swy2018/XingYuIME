@@ -24,6 +24,7 @@ import javax.net.ssl.HttpsURLConnection
 
 object XingYuNative {
     @JvmStatic external fun open(dataDir: String): Long
+    @JvmStatic external fun warmupStaticModels()
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun processKey(handle: Long, keycode: Int, mask: Int, sensitive: Boolean): String
     @JvmStatic external fun selectCandidate(handle: Long, index: Int, expectedRev: Long): String
@@ -1248,12 +1249,14 @@ object XingYuCoreHolder {
         return File(context.applicationContext.filesDir, "xingyu_data")
     }
 
+    private val warmupDispatched = AtomicBoolean(false)
+
     fun ensureOpen(context: Context): Long {
         AndroidVoiceEngine.bindAppContext(context)
         val current = handle
         if (current != 0L) return current
         if (!ensureLibraryLoaded()) return 0L
-        synchronized(lock) {
+        val opened = synchronized(lock) {
             if (handle == 0L && nativeAvailable) {
                 try {
                     val dir = dataDir(context)
@@ -1265,8 +1268,19 @@ object XingYuCoreHolder {
                     handle = 0L
                 }
             }
-            return handle
+            handle
         }
+        // R7: Pre-warm static lexicon/LM/Reranker on an independent background thread AFTER releasing
+        // synchronized(lock) so cold-start handle publication & focusApp never stall!
+        if (opened != 0L && warmupDispatched.compareAndSet(false, true)) {
+            Thread({
+                runCatching { XingYuNative.warmupStaticModels() }
+            }, "xingyu-static-warmup").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }.start()
+        }
+        return opened
     }
 
     fun getResolvedSkinSafe(handle: Long, systemIsDark: Boolean): ResolvedSkin {

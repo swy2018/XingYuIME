@@ -11,6 +11,8 @@ typedef struct XingYuHandle XingYuHandle;
 typedef void (*XingYuWakeCallback)(void* userdata, uint64_t revision);
 
 XingYuHandle* xingyu_open(const char* data_dir_utf8);
+XingYuHandle* xingyu_open_ex(const char* data_dir_utf8, int defer_extra_dicts);
+int xingyu_set_extra_dicts_suppressed(XingYuHandle* handle, int suppressed);
 void xingyu_close(XingYuHandle* handle);
 void xingyu_free_string(char* ptr);
 

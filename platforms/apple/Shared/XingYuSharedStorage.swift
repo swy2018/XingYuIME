@@ -1062,15 +1062,17 @@ public final class XingYuSharedStorage {
         }
         var byKey: [PrefTupleKey: [String: Any]] = [:]
         for rec in baseRecords + incomingRecords {
-            let sc = rec["schema_id"] as! String
-            let cd = rec["code"] as! String
-            let wd = rec["word"] as! String
+            guard let sc = rec["schema_id"] as? String,
+                  let cd = rec["code"] as? String,
+                  let wd = rec["word"] as? String,
+                  let ts = exactInt64(rec["updated_at_ms"]),
+                  let dev = rec["device_id"] as? String else {
+                continue
+            }
             let key = PrefTupleKey(schemaId: sc, code: cd, word: wd)
-            let ts = (rec["updated_at_ms"] as! NSNumber).int64Value
-            let dev = rec["device_id"] as! String
-            if let existing = byKey[key] {
-                let ets = (existing["updated_at_ms"] as! NSNumber).int64Value
-                let edev = existing["device_id"] as! String
+            if let existing = byKey[key],
+               let ets = exactInt64(existing["updated_at_ms"]),
+               let edev = existing["device_id"] as? String {
                 let takeNew: Bool
                 if ts != ets {
                     takeNew = ts > ets

@@ -111,6 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppDelegate.refreshResolvedSkin()
         AppDelegate.refreshCachedInputFlags()
         VoiceDictationCoordinator.shared.refreshCachedVoiceSettings()
+        // Pre-warm static lexicon, LmStore & NeuralReranker off main thread so the first keystroke has zero cold stall.
+        DispatchQueue.global(qos: .utility).async {
+            XingYuEngine.warmupStaticModels()
+        }
 
         // AP-18: Dynamically re-resolve skin when macOS Light/Dark appearance changes.
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in

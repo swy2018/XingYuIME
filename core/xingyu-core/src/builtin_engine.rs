@@ -1471,6 +1471,46 @@ fn lexicon() -> &'static CompactLexicon {
             }
         }
 
+        // MEM-OPT: Reclaim ~4–7 MiB of Vec/HashMap doubling slack permanently across iOS/Android/macOS/Windows!
+        for list in by_full_py.values_mut() {
+            list.shrink_to_fit();
+        }
+        by_full_py.shrink_to_fit();
+        by_full_py_top.shrink_to_fit();
+        for list in top_chars_by_strict_initial.values_mut() {
+            list.shrink_to_fit();
+        }
+        top_chars_by_strict_initial.shrink_to_fit();
+        for list in by_joined.values_mut() {
+            list.shrink_to_fit();
+        }
+        by_joined.shrink_to_fit();
+        for list in by_initials.values_mut() {
+            list.shrink_to_fit();
+        }
+        by_initials.shrink_to_fit();
+        valid_syllables.shrink_to_fit();
+        known_word_weight.shrink_to_fit();
+        for list in next_by_first_char.values_mut() {
+            list.shrink_to_fit();
+        }
+        next_by_first_char.shrink_to_fit();
+        for list in next_by_prefix2.values_mut() {
+            list.shrink_to_fit();
+        }
+        next_by_prefix2.shrink_to_fit();
+        for list in s2tw_phrases_by_first.values_mut() {
+            list.shrink_to_fit();
+        }
+        s2tw_phrases_by_first.shrink_to_fit();
+        for list in tw2s_phrases_by_first.values_mut() {
+            list.shrink_to_fit();
+        }
+        tw2s_phrases_by_first.shrink_to_fit();
+        s2tw_chars.shrink_to_fit();
+        tw2s_chars.shrink_to_fit();
+        xiaohe_aux.shrink_to_fit();
+
         CompactLexicon {
             by_full_py,
             by_full_py_top,
@@ -6508,32 +6548,38 @@ impl BuiltinEngine {
         };
 
         let mut survived = vec![false; entry_owners.len()];
-        let mut by_full_py: HashMap<Box<str>, Box<[(u32, u32)]>> =
-            HashMap::with_capacity(by_full_py_tmp.len());
-        for (k, mut list) in by_full_py_tmp {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
-            let mut stripped = Vec::with_capacity(list.len());
-            for (wid, wt, eid) in list {
-                survived[eid] = true;
-                stripped.push((wid, wt));
+        let by_full_py = {
+            let mut map: HashMap<Box<str>, Box<[(u32, u32)]>> =
+                HashMap::with_capacity(by_full_py_tmp.len());
+            for (k, mut list) in by_full_py_tmp {
+                list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
+                let mut stripped = Vec::with_capacity(list.len());
+                for (wid, wt, eid) in list {
+                    survived[eid] = true;
+                    stripped.push((wid, wt));
+                }
+                map.insert(k, stripped.into_boxed_slice());
             }
-            by_full_py.insert(k, stripped.into_boxed_slice());
-        }
-        let mut by_joined: HashMap<Box<str>, Box<[(u32, u32)]>> =
-            HashMap::with_capacity(by_joined_tmp.len());
-        for (k, mut list) in by_joined_tmp {
-            list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
-            let mut stripped = Vec::with_capacity(list.len());
-            for (wid, wt, eid) in list {
-                survived[eid] = true;
-                stripped.push((wid, wt));
+            map.shrink_to_fit();
+            map
+        };
+        let by_joined = {
+            let mut map: HashMap<Box<str>, Box<[(u32, u32)]>> =
+                HashMap::with_capacity(by_joined_tmp.len());
+            for (k, mut list) in by_joined_tmp {
+                list.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| word_at(a.0).cmp(word_at(b.0))));
+                let mut stripped = Vec::with_capacity(list.len());
+                for (wid, wt, eid) in list {
+                    survived[eid] = true;
+                    stripped.push((wid, wt));
+                }
+                map.insert(k, stripped.into_boxed_slice());
             }
-            by_joined.insert(k, stripped.into_boxed_slice());
-        }
+            map.shrink_to_fit();
+            map
+        };
         words_arena.shrink_to_fit();
         word_offsets.shrink_to_fit();
-        by_full_py.shrink_to_fit();
-        by_joined.shrink_to_fit();
 
         let mut retained_per_dict = vec![0usize; dict_ids_order.len()];
         let mut evicted_per_dict = vec![false; dict_ids_order.len()];
@@ -6545,6 +6591,9 @@ impl BuiltinEngine {
                 evicted_per_dict[owner] = true;
             }
         }
+        drop(entry_owners);
+        drop(cap_evicted);
+        drop(survived);
         let mut stats: HashMap<String, (usize, bool)> = HashMap::with_capacity(stream_meta.len());
         for (dict_id, (_tot, budget_trunc)) in stream_meta {
             let (ret, evict) = dict_idx_map

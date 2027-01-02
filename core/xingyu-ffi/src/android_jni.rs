@@ -109,6 +109,14 @@ pub extern "system" fn Java_com_xingyuime_android_XingYuNative_open(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_xingyuime_android_XingYuNative_warmupStaticModels(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    crate::xingyu_warmup_static_models();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_xingyuime_android_XingYuNative_close(
     _env: JNIEnv,
     _cls: JClass,

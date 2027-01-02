@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
     private var activeTab: Int = 0
     // AND01: Use process-wide XingYuCoreHolder.coreIo / scheduledUpdateExecutor / appUpdateExecutor
     // so Activity destruction/recreation NEVER orphans flags or throws RejectedExecutionException!
-    private var cachedAppVersion: String = "1.4.7"
+    private var cachedAppVersion: String = "1.4.8"
     private var cachedOfficialSigned: Boolean = false
     private var imeStatusSubtitle: TextView? = null
     private var enableImeBtn: Button? = null

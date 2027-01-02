@@ -932,6 +932,52 @@ class XingYuImeService : InputMethodService() {
         return cur
     }
 
+    private fun applyCandidatePressBg(
+        v: View,
+        normalFill: Int,
+        stroke: Int = Color.TRANSPARENT,
+        fgColor: Int = skin.textColor,
+        radiusDp: Float = 8f,
+    ) {
+        val opaquePanel = ColorUtils.setAlphaComponent(skin.panelBg, 255)
+        val fgOpaque = ColorUtils.setAlphaComponent(fgColor, 255)
+        // R5: Exact WCAG geometric crossover (L > 0.1791) so mid-luminance foregrounds always reach >= 4.5:1!
+        val fgIsLight = ColorUtils.calculateContrast(fgOpaque, Color.BLACK) >=
+            ColorUtils.calculateContrast(fgOpaque, Color.WHITE)
+        val rawPressed = if (normalFill == Color.TRANSPARENT) {
+            if (skin.isDark) {
+                ColorUtils.blendARGB(opaquePanel, Color.WHITE, 0.24f)
+            } else {
+                Color.parseColor("#CFD6E0")
+            }
+        } else {
+            val baseOpaque = if (Color.alpha(normalFill) < 255) {
+                ColorUtils.compositeColors(normalFill, opaquePanel)
+            } else {
+                normalFill
+            }
+            if (fgIsLight) {
+                ColorUtils.blendARGB(baseOpaque, Color.BLACK, 0.34f)
+            } else {
+                ColorUtils.blendARGB(baseOpaque, Color.parseColor("#475569"), 0.28f)
+            }
+        }
+        val pressedFill = ensureKeyContrastColor(rawPressed, fgOpaque, towardWhite = !fgIsLight)
+        val sld = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedRect(pressedFill, stroke, radiusDp))
+            val normalDrawable: Drawable = if (normalFill == Color.TRANSPARENT && stroke == Color.TRANSPARENT) {
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            } else {
+                roundedRect(normalFill, stroke, radiusDp)
+            }
+            addState(android.util.StateSet.WILD_CARD, normalDrawable)
+        }
+        v.background = sld
+        v.isClickable = true
+        v.isSoundEffectsEnabled = false
+        v.isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+    }
+
     private fun showKeyPopup(anchor: View, label: String) {
         // AND04: Never show magnified key popup bubble in password/sensitive fields!
         if (sensitiveField || !keyPopupPreviewEnabled || !::keyPopupBubble.isInitialized || !::outerRoot.isInitialized || label.isEmpty()) return
@@ -4141,7 +4187,7 @@ class XingYuImeService : InputMethodService() {
         if (inlineAutofillBar?.visibility != View.GONE) inlineAutofillBar?.visibility = View.GONE
 
         // iOS-Native 3-Slot Mobile English Composing Bar (`"literal"` | primary autocorrect/completion | secondary)
-        val s = snap!!
+        val s = snap ?: return
         if (s.isEnComposing && !sensitiveField) {
             if (composingContainer.visibility != View.GONE) composingContainer.visibility = View.GONE
             if (expandedHeaderBar.visibility != View.GONE) expandedHeaderBar.visibility = View.GONE
@@ -4320,12 +4366,14 @@ class XingYuImeService : InputMethodService() {
                         else -> Color.WHITE
                     }
                     val hiText = if (isHc) skin.hiliteText else skin.textColor
+                    val curFg = if (isHi) hiText else skin.textColor
                     tv.typeface = if (isHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    tv.setTextColor(if (isHi) hiText else skin.textColor)
-                    applyRoundedBg(
+                    tv.setTextColor(curFg)
+                    applyCandidatePressBg(
                         tv,
-                        fill = if (isHi) hiFill else Color.TRANSPARENT,
+                        normalFill = if (isHi) hiFill else Color.TRANSPARENT,
                         stroke = Color.TRANSPARENT,
+                        fgColor = curFg,
                         radiusDp = 8f
                     )
                     st.lastHi = isHi
@@ -4427,7 +4475,7 @@ class XingYuImeService : InputMethodService() {
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             setTextColor(skin.hiliteText)
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            applyRoundedBg(this, fill = skin.hiliteBg, stroke = skin.hiliteBorder, radiusDp = 14f)
+            applyCandidatePressBg(this, normalFill = skin.hiliteBg, stroke = skin.hiliteBorder, fgColor = skin.hiliteText, radiusDp = 14f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(32),
@@ -4491,10 +4539,14 @@ class XingYuImeService : InputMethodService() {
                 }
                 if (isHighlighted && label.isNotEmpty()) {
                     setTextColor(skin.hiliteText)
-                    applyRoundedBg(this, fill = skin.hiliteBg, stroke = skin.hiliteBorder, radiusDp = 8f)
+                    applyCandidatePressBg(this, normalFill = skin.hiliteBg, stroke = skin.hiliteBorder, fgColor = skin.hiliteText, radiusDp = 8f)
                 } else {
                     setTextColor(skin.textColor)
-                    background = null
+                    if (label.isNotEmpty()) {
+                        applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, stroke = Color.TRANSPARENT, fgColor = skin.textColor, radiusDp = 8f)
+                    } else {
+                        background = null
+                    }
                 }
                 if (label.isNotEmpty()) {
                     setOnClickListener {
@@ -4549,8 +4601,7 @@ class XingYuImeService : InputMethodService() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
             gravity = Gravity.CENTER
-            isSoundEffectsEnabled = false
-            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+            applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.textColor, radiusDp = 8f)
             layoutParams = LinearLayout.LayoutParams(dp(36), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
@@ -4591,7 +4642,7 @@ class XingYuImeService : InputMethodService() {
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
                 setTextColor(skin.textColor)
                 gravity = Gravity.CENTER
-                background = null
+                applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.textColor, radiusDp = 8f)
                 setPadding(dp(11), 0, dp(11), 0)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -4648,22 +4699,26 @@ class XingYuImeService : InputMethodService() {
                 oneHandTogglePill -> !isLandscape && oneHandedMode != "off"
                 else -> false
             }
-            tv.setTextColor(if (active) skin.hiliteText else skin.textColor)
-            applyRoundedBg(
+            val fg = if (active) skin.hiliteText else skin.textColor
+            tv.setTextColor(fg)
+            applyCandidatePressBg(
                 tv,
-                fill = if (active) skin.hiliteBg else ColorUtils.setAlphaComponent(skin.dividerColor, 95),
+                normalFill = if (active) skin.hiliteBg else ColorUtils.setAlphaComponent(skin.dividerColor, 95),
                 stroke = if (active) skin.hiliteBorder else Color.TRANSPARENT,
+                fgColor = fg,
                 radiusDp = 8f
             )
         }
     }
 
     private fun styleMiniChip(tv: TextView, highlighted: Boolean) {
-        tv.setTextColor(if (highlighted) skin.hiliteText else skin.labelColor)
-        applyRoundedBg(
+        val fg = if (highlighted) skin.hiliteText else skin.labelColor
+        tv.setTextColor(fg)
+        applyCandidatePressBg(
             tv,
-            fill = if (highlighted) skin.hiliteBg else ColorUtils.setAlphaComponent(skin.dividerColor, 140),
+            normalFill = if (highlighted) skin.hiliteBg else ColorUtils.setAlphaComponent(skin.dividerColor, 140),
             stroke = if (highlighted) skin.hiliteBorder else Color.TRANSPARENT,
+            fgColor = fg,
             radiusDp = 6f
         )
     }
@@ -4688,8 +4743,7 @@ class XingYuImeService : InputMethodService() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
                 setTextColor(skin.hiliteText)
                 gravity = Gravity.CENTER
-                isSoundEffectsEnabled = false
-                isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+                applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.hiliteText, radiusDp = 7f)
                 layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
                 setOnClickListener {
                     performHaptic(it)
@@ -4707,11 +4761,11 @@ class XingYuImeService : InputMethodService() {
         }
         val closeBtn = TextView(this).apply {
             text = "✕"
+            typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(skin.labelColor)
+            setTextColor(skin.hiliteText)
             gravity = Gravity.CENTER
-            isSoundEffectsEnabled = false
-            isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+            applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.hiliteText, radiusDp = 7f)
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             setOnClickListener {
                 inlineAccentTarget = null
@@ -5438,8 +5492,9 @@ class XingYuImeService : InputMethodService() {
         updateQuickMenuToggleStyle()
         val list = t9SidebarList ?: return
         list.removeAllViews()
-        if (composing && snap!!.t9Syllables.isNotEmpty()) {
-            snap.t9Syllables.forEach { syl ->
+        val t9Syls = if (composing) snap?.t9Syllables.orEmpty() else emptyList()
+        if (t9Syls.isNotEmpty()) {
+            t9Syls.forEach { syl ->
                 val tv = TextView(this).apply {
                     text = syl
                     typeface = Typeface.DEFAULT_BOLD
@@ -5453,10 +5508,11 @@ class XingYuImeService : InputMethodService() {
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply { bottomMargin = dp(3) }
-                    applyRoundedBg(
+                    applyCandidatePressBg(
                         this,
-                        fill = skin.hiliteBg,
+                        normalFill = skin.hiliteBg,
                         stroke = Color.TRANSPARENT,
+                        fgColor = skin.hiliteText,
                         radiusDp = 6f
                     )
                     setOnClickListener {
@@ -5475,8 +5531,7 @@ class XingYuImeService : InputMethodService() {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                     setTextColor(skin.textColor)
                     gravity = Gravity.CENTER
-                    isSoundEffectsEnabled = false
-                    isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
+                    applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.textColor, radiusDp = 6f)
                     setPadding(dp(2), dp(6), dp(2), dp(6))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -5667,15 +5722,16 @@ class XingYuImeService : InputMethodService() {
                         } else {
                             cell.text = cand.text
                         }
+                        val curFg = if (isTopHi) hiText else skin.textColor
                         cell.typeface = if (isTopHi) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                        cell.isSoundEffectsEnabled = false
-                        cell.isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
-                        cell.setTextColor(if (isTopHi) hiText else skin.textColor)
-                        if (isTopHi) {
-                            applyRoundedBg(cell, hiFill, Color.TRANSPARENT, 8f)
-                        } else {
-                            cell.background = null
-                        }
+                        cell.setTextColor(curFg)
+                        applyCandidatePressBg(
+                            cell,
+                            normalFill = if (isTopHi) hiFill else Color.TRANSPARENT,
+                            stroke = Color.TRANSPARENT,
+                            fgColor = curFg,
+                            radiusDp = 8f
+                        )
                         val lp = (cell.layoutParams as? LinearLayout.LayoutParams) ?: LinearLayout.LayoutParams(0, dp(36), span.toFloat())
                         lp.width = 0
                         lp.height = dp(36)
@@ -6942,8 +6998,8 @@ class XingYuImeService : InputMethodService() {
             toggleModeCmd(3)
             return true
         }
-        if (ctrl && !shift && composing && keyCode == KeyEvent.KEYCODE_C &&
-            !snap!!.isJaMode && snap.rawInput != "/ac" &&
+        if (ctrl && !shift && keyCode == KeyEvent.KEYCODE_C &&
+            snap != null && snap.isComposing && !snap.isJaMode && snap.rawInput != "/ac" &&
             snap.modeBadge != "名" && snap.modeBadge != "拆"
         ) {
             val mask = (1 shl 2) or (if (capsLock) (1 shl 1) else 0)

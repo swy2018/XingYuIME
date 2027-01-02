@@ -15,9 +15,9 @@ pub const CUSTOM_DICT_PREFIX: &str = "custom_";
 const CUSTOM_TITLE_HEADER: &str = "# xingyu-title: ";
 const DICT_REV_HEADER: &str = "# xingyu-rev: ";
 #[cfg(target_os = "ios")]
-const MAX_TOTAL_EXTRA_ENTRIES: usize = 25_000;
+const MAX_TOTAL_EXTRA_ENTRIES: usize = 16_000;
 #[cfg(target_os = "android")]
-const MAX_TOTAL_EXTRA_ENTRIES: usize = 400_000;
+const MAX_TOTAL_EXTRA_ENTRIES: usize = 200_000;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const MAX_TOTAL_EXTRA_ENTRIES: usize = 1_200_000;
 
