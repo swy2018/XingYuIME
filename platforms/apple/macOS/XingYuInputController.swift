@@ -467,7 +467,7 @@ final class XingYuInputController: IMKInputController {
                        !first.text.isEmpty {
                         return first.text
                     }
-                    return snap.rawInput
+                    return snap.selectedPrefix + snap.rawInput
                 }()
                 client.insertText(textToCommit, replacementRange: NSRange(location: NSNotFound, length: 0))
             } else if hadMarked {

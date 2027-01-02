@@ -4742,7 +4742,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-core"
-version = "1.4.8"
+version = "1.4.9"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "xingyu-studio"
-version = "1.4.8"
+version = "1.4.9"
 dependencies = [
  "chrono",
  "serde",

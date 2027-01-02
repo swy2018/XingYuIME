@@ -180,11 +180,12 @@ public:
 
     bool ParseSnapshot(UiLessSnapshot& out) {
         out = {};
+        bool saw_snapshot_field = false;
         SkipWs();
         if (i_ >= s_.size() || s_[i_] != '{') return false;
         ++i_;
         SkipWs();
-        if (i_ < s_.size() && s_[i_] == '}') { ++i_; return true; }
+        if (i_ < s_.size() && s_[i_] == '}') { ++i_; return false; }
         while (i_ < s_.size()) {
             std::string key;
             if (!ReadString(key)) return false;
@@ -196,19 +197,24 @@ public:
                 std::string v;
                 if (!ReadString(v)) return false;
                 out.preedit = Utf8ToWideLocal(v);
+                saw_snapshot_field = true;
             } else if (key == "page_size") {
                 int v = 9;
                 if (!ReadInt(v)) return false;
                 out.page_size = std::clamp(v, 1, 16);
+                saw_snapshot_field = true;
             } else if (key == "page_no") {
                 int v = 0;
                 if (!ReadInt(v)) return false;
                 out.current_page = std::max(0, v);
+                saw_snapshot_field = true;
             } else if (key == "highlighted_index") {
                 int v = 0;
                 if (!ReadInt(v)) return false;
                 out.highlighted_index = std::max(0, v);
+                saw_snapshot_field = true;
             } else if (key == "candidates" && i_ < s_.size() && s_[i_] == '[') {
+                saw_snapshot_field = true;
                 ++i_;
                 SkipWs();
                 if (i_ < s_.size() && s_[i_] == ']') {
@@ -254,7 +260,7 @@ public:
             }
             SkipWs();
             if (i_ < s_.size() && s_[i_] == ',') { ++i_; continue; }
-            if (i_ < s_.size() && s_[i_] == '}') { ++i_; return true; }
+            if (i_ < s_.size() && s_[i_] == '}') { ++i_; return saw_snapshot_field; }
             return false;
         }
         return false;

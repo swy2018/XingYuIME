@@ -41,6 +41,7 @@ public struct CompositionSnapshot: Codable, Equatable {
     public let chaifenActive: Bool
     public let preedit: String
     public let rawInput: String
+    public let selectedPrefix: String
     public let cursorPos: Int
     public let pageSize: Int
     public let pageNo: Int
@@ -73,6 +74,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         case chaifenActive = "chaifen_active"
         case preedit
         case rawInput = "raw_input"
+        case selectedPrefix = "selected_prefix"
         case cursorPos = "cursor_pos"
         case pageSize = "page_size"
         case pageNo = "page_no"
@@ -107,6 +109,7 @@ public struct CompositionSnapshot: Codable, Equatable {
         self.chaifenActive = (try? c.decode(Bool.self, forKey: .chaifenActive)) ?? false
         self.preedit = try c.decode(String.self, forKey: .preedit)
         self.rawInput = try c.decode(String.self, forKey: .rawInput)
+        self.selectedPrefix = (try? c.decode(String.self, forKey: .selectedPrefix)) ?? ""
         self.cursorPos = try c.decode(Int.self, forKey: .cursorPos)
         self.pageSize = try c.decode(Int.self, forKey: .pageSize)
         self.pageNo = try c.decode(Int.self, forKey: .pageNo)

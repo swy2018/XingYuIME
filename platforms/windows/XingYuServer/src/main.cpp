@@ -3818,7 +3818,8 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                             }
                                         }
                                         if (preedit_commit.empty()) {
-                                            preedit_commit = raw_in;
+                                            std::string sel_pfx = sn->Get("selected_prefix") ? sn->Get("selected_prefix")->AsString("") : "";
+                                            preedit_commit = sel_pfx + raw_in;
                                         }
                                     }
                                 }
@@ -4425,6 +4426,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
         HWND notify_hwnd = nullptr;
         uint32_t owner_sid = 0;
         uint32_t owner_epoch = 0;
+        bool should_notify_tsf = false;
         {
             std::lock_guard<std::mutex> tx(app.tx_mu);
             if (app.shutting_down.load(std::memory_order_acquire)) return;
@@ -4456,6 +4458,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
             if (js) {
                 JsonValue root;
                 if (JsonParser(js).Parse(root) && root.IsObject()) {
+                    bool handled = root.Get("handled") ? root.Get("handled")->AsBool(false) : false;
                     if (auto* cv = root.Get("commit"); cv && !cv->IsNull()) {
                         commit = cv->AsString();
                     }
@@ -4467,7 +4470,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                     snap.revision = rev;
                     auto bar = AppContext::ParseBarStatus(snap_val);
                     uint32_t flags = app.ComputeStateFlags(snap_val, sw, cn_en, app.IsPidInNonInlineApps(app.active_owner_pid));
-                    if (!commit.empty()) {
+                    // D04: Enqueue both normal commits AND mouse partial-selection preedit updates (commit=="" && is_composing && rev advanced)
+                    // so host TSF inline preedit refreshes immediately on mouse partial candidate clicks!
+                    bool partial_preedit_sync = commit.empty() && handled && snap.is_composing && rev > app.last_published_rev;
+                    if (!commit.empty() || partial_preedit_sync) {
                         app.pending_mouse_commits.push_back({
                             app.next_mouse_commit_seq++,
                             owner_sid,
@@ -4475,6 +4481,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                             commit
                         });
                         flags |= xingyu::ipc::kRespFlagPendingCommit;
+                        should_notify_tsf = true;
                     }
                     if (rev >= app.last_published_rev) {
                         if (rev > 0) app.last_published_rev = rev;
@@ -4491,7 +4498,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
                 app.ffi.free_string(js);
             }
         }
-        if (!commit.empty() && notify_hwnd && IsWindow(notify_hwnd)) {
+        if (should_notify_tsf && notify_hwnd && IsWindow(notify_hwnd)) {
             PostMessageW(notify_hwnd, g_wm_drain_commit, owner_sid, owner_epoch);
         }
         app.PostUiUpdate();

@@ -56,10 +56,10 @@
 
 ### 3. 全语种输入引擎与高负载稳定体验
 
-- **中文输入**：44 万+ 核心词库叠加 11.17 MB 纯 Rust INT8 双向神经重排器；开箱支持全拼、8 套主流双拼（小鹤、自然码、智能 ABC、紫光、拼音加加、国标等）、11 组模糊音、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`），以及 23 套开源专业扩展词库（支持批量勾选下载、更新与删除，并支持本地导入 `.dict.yaml / .txt / .tsv`）。
+- **中文输入**：44 万+ 核心词库叠加 11.17 MB 纯 Rust INT8 双向神经重排器；开箱支持全拼、8 套主流双拼（小鹤、自然码、智能 ABC、紫光、拼音加加、国标等）、11 组模糊音、长句部分选词暂存与退格逐段重选（撤销片段不污染词频）、台湾正体（`Ctrl+Shift+F`）、偏旁拆字（`Shift+U`）、人名模式（`Ctrl+Shift+R`），以及 23 套开源专业扩展词库（支持批量勾选下载、更新与删除，并支持本地导入 `.dict.yaml / .txt / .tsv`）。
 - **全功能四端日语（72.8 万词形态学）**：728,656 词条搭配 2672×2672 词性矩阵；桌面端支持完整文节切分（`Space`、`←/→`、`Shift+←/→` 调整边界、`F6–F10` 转换假名与英数），移动端默认罗马字全键盘并支持一键切换原生 **12 键假名滑行输入（フリック入力）**。
 - **全功能移动端英语（12 万词三栏）**：Android 与 iOS 配备系统级三栏建议条、键盘物理邻近加权纠错、缩略词自动补全、空格纠错后退格即时撤回、空闲语境预测，以及 `< 0.05 ms` 动态隐形触控热区（桌面英文保持原生直通，完美适配代码编辑器与终端）。
-- **全功能移动端体验（系统原生手感 · 内存剪贴板 · 自动填充内联）**：Android 与 iOS 均提供清晰的大号悬浮按键预览、键帽与候选词同步按压反馈、默认静音无震动及低内存主动防护（iOS 默认皮肤与系统底栏零色差融合）；Android 键盘下方严格保留系统原生单行底栏并支持官方 Inline Autofill 协议（无缝承接 Bitwarden 等密码管理器与短信验证码），双端均提供纯内存剪贴板历史（不落盘、不同步、不学习）。
+- **全功能移动端体验（系统原生手感 · 内存剪贴板 · 自动填充内联）**：Android 与 iOS 均提供贴顶紧凑候选栏、清晰的大号悬浮按键预览、键帽与候选词零淡出瞬时按压反馈、全宽防误触横向滑动与大热区展开按钮、默认静音无震动及低内存主动防护（iOS 默认皮肤与系统底栏零色差融合）；Android 键盘下方严格保留系统原生单行底栏并支持官方 Inline Autofill 协议（无缝承接 Bitwarden 等密码管理器与短信验证码），双端均提供纯内存剪贴板历史（不落盘、不同步、不学习）。
 - **高负载低延迟与全屏游戏秒上屏**：纯 Rust 端侧神经重排内置 AVX2 / ARM64 NEON 硬件 SIMD 加速与精确候选缓存，搭配后台零阻塞预热、高优先级按键通道与游戏上屏快速路径，100% 满核负载下空格与数字键上屏中位延迟低至 **`0.06 ms`**；Windows 全屏 DirectX 游戏自动适配原生候选显示并默认屏蔽 Emoji 候选，告别卡顿、吞字与方块乱码。
 - **全自动平滑更新（可随时关闭）**：Windows、macOS 与 Android 默认每 8 小时检查一次软件本体更新（检测到新版本后弹窗确认，并在取消前自动下载安装并实时显示进度条），已安装的扩展词库与已装语音/AI 模型默认每日自动检查更新；所有自动更新开关均可在设置中随时关闭或手动触发（iPhone & iPad 版遵循 App Store 规范，仅提供扩展词库更新）。
 
@@ -165,7 +165,7 @@ cmake -S platforms/windows -B platforms/windows/build -A x64 && cmake --build pl
 cmake -S platforms/windows -B platforms/windows/build_x86 -A Win32 && cmake --build platforms/windows/build_x86 --config Release --target XingYuTSF XingYuTSFCore
 cd apps/xingyu-studio && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle
 cd ../..
-pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.8
+pwsh -NoProfile -ExecutionPolicy Bypass -File platforms/windows/installer/build_installer.ps1 -Version 1.4.9
 ```
 
 ---

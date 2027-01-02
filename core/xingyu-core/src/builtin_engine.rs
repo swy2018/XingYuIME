@@ -2796,10 +2796,42 @@ pub fn warmup_static_models() {
     let _ = crate::neural_reranker::NeuralReranker::global();
 }
 
+#[derive(Debug, Clone)]
+struct SelectedSegment {
+    /// Display & commit text chosen by the user for this prefix segment.
+    text: String,
+    /// Exact raw slice drained from `raw_buffer` when this segment was selected (restored on Backspace).
+    consumed_raw: String,
+    /// Whether `raw_is_t9` was active when this segment was selected.
+    was_t9: bool,
+    /// Whether this segment may contribute to self-evolution learning on final commit.
+    can_evolve: bool,
+    /// D02: Whether this segment may record user_freq / user_bigrams / context on final commit
+    /// (cleared to false on forget_word / clear_all_user_data / reset_volatile_evolution_session).
+    can_learn_freq: bool,
+    /// Decoded syllables for this segment (for multi-segment phrase synthesis & EVO02).
+    consumed_syls: Vec<String>,
+    /// Simplified lookup key of `text`.
+    out_simp: String,
+    /// Skipped Top-1 candidate (simplified) on the same span if user picked non-Top-1 (applied only on final commit).
+    skipped_top1_simp: Option<String>,
+    /// Whether this segment was picked at index > 0 (for deferred +1 boost on final commit).
+    was_non_top1: bool,
+    /// Count of raw characters typed AFTER this segment was selected (Backspace deletes those first, then pops segment).
+    typed_after: usize,
+    /// D05: Count of T9 sidebar syllable locks performed AFTER this segment was selected.
+    t9_locks_after: usize,
+    /// Clamped mutation timestamp captured when this segment was selected.
+    origin_ms: i64,
+}
+
 pub struct BuiltinEngine {
     raw_buffer: String,
     /// T905: Explicitly tracks whether the active `raw_buffer` was composed via T9 9-key input.
     raw_is_t9: bool,
+    /// Commercial partial-selection staging stack (Sogou / Rime / Apple Pinyin / Gboard parity):
+    /// Selected prefixes stay in preedit until the final segment completes, allowing Backspace to undo & re-select!
+    selected_segments: Vec<SelectedSegment>,
     page_no: usize,
     highlighted_index: usize,
     is_ascii_mode: bool,
@@ -3107,6 +3139,7 @@ impl BuiltinEngine {
         Self {
             raw_buffer: String::new(),
             raw_is_t9: false,
+            selected_segments: Vec::new(),
             page_no: 0,
             highlighted_index: 0,
             is_ascii_mode: false,
@@ -3188,6 +3221,10 @@ impl BuiltinEngine {
         self.partial_syls.clear();
         self.partial_text.clear();
         self.partial_origin_ms = 0;
+        for seg in &mut self.selected_segments {
+            seg.can_evolve = false;
+            seg.can_learn_freq = false;
+        }
         self.prev_commit_syls.clear();
         self.prev_commit_word.clear();
         self.prev_commit_wall_ms = 0;
@@ -3967,6 +4004,12 @@ impl BuiltinEngine {
             || self.editor_context.contains(&simp)
             || self.partial_text.contains(trimmed)
             || self.partial_text.contains(&simp)
+            || self.selected_segments.iter().any(|s| {
+                s.text.contains(trimmed)
+                    || s.text.contains(&simp)
+                    || s.out_simp.contains(trimmed)
+                    || s.out_simp.contains(&simp)
+            })
             || self.last_commit_trace.as_ref().is_some_and(|t| {
                 t.word_simp == trimmed || t.word_simp == simp
             })
@@ -5580,6 +5623,9 @@ impl BuiltinEngine {
                     && (self.prev_commit_word == ws || prev_cw_simp == ws))
                 || (!self.partial_text.is_empty()
                     && (self.partial_text.contains(ws) || partial_simp.contains(ws)))
+                || self.selected_segments.iter().any(|s| {
+                    s.text.contains(ws) || s.out_simp.contains(ws)
+                })
                 || (!self.recent_context.is_empty()
                     && (self.recent_context.contains(ws) || recent_simp.contains(ws)))
                 || (!self.editor_context.is_empty()
@@ -6722,7 +6768,48 @@ impl BuiltinEngine {
     }
 
     pub fn is_composing(&self) -> bool {
-        self.accent_mode || !self.raw_buffer.is_empty()
+        self.accent_mode || !self.raw_buffer.is_empty() || !self.selected_segments.is_empty()
+    }
+
+    pub fn selected_prefix_text(&self) -> String {
+        if self.selected_segments.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for seg in &self.selected_segments {
+            out.push_str(&seg.text);
+        }
+        out
+    }
+
+    pub fn has_selected_segments(&self) -> bool {
+        !self.selected_segments.is_empty()
+    }
+
+    pub fn staged_segments_all_learnable(&self) -> bool {
+        self.selected_segments.iter().all(|s| s.can_learn_freq)
+    }
+
+    fn total_raw_len(&self) -> usize {
+        self.selected_segments
+            .iter()
+            .map(|s| s.consumed_raw.len())
+            .sum::<usize>()
+            + self.raw_buffer.len()
+    }
+
+    fn effective_last_word(&self) -> &str {
+        self.selected_segments
+            .last()
+            .map(|s| s.text.as_str())
+            .unwrap_or(self.last_committed_word.as_str())
+    }
+
+    #[inline]
+    fn bump_typed_after_select(&mut self) {
+        if let Some(last) = self.selected_segments.last_mut() {
+            last.typed_after = last.typed_after.saturating_add(1);
+        }
     }
 
     pub fn reset_nav(&mut self) {
@@ -6860,6 +6947,12 @@ impl BuiltinEngine {
         }
         if !settings.input.learn_freq || !settings.input.learn_new_word {
             self.last_committed_learnable = false;
+            for seg in &mut self.selected_segments {
+                seg.can_evolve = false;
+                if !settings.input.learn_freq {
+                    seg.can_learn_freq = false;
+                }
+            }
         }
         if let Some(a) = preserved_ascii {
             self.is_ascii_mode = a;
@@ -6907,11 +7000,19 @@ impl BuiltinEngine {
                 self.clear();
             }
         }
-        // BG07: If learning settings changed, revoke prior word's bigram learning eligibility immediately.
+        // BG07 + B4: If learning settings changed, revoke prior word's bigram learning & staged evolution eligibility immediately.
         if prev.input.learn_freq != next.input.learn_freq
             || prev.input.learn_new_word != next.input.learn_new_word
         {
             self.last_committed_learnable = false;
+            if !next.input.learn_freq || !next.input.learn_new_word {
+                for seg in &mut self.selected_segments {
+                    seg.can_evolve = false;
+                    if !next.input.learn_freq {
+                        seg.can_learn_freq = false;
+                    }
+                }
+            }
         }
         // T907: Distinguish actual mobile_layout change from temporary accent-picker pause (`accent_mode == true`).
         let layout_changed = (prev.input.mobile_layout == "t9") != (next.input.mobile_layout == "t9");
@@ -7089,6 +7190,15 @@ impl BuiltinEngine {
     #[inline]
     pub fn is_ja_clause_mode(&self) -> bool {
         self.is_ja_mode && !self.ja_clauses.is_empty()
+    }
+
+    #[inline]
+    pub fn ja_active_clause_index(&self) -> Option<usize> {
+        if self.is_ja_mode && !self.ja_clauses.is_empty() {
+            Some(self.ja_active_clause.unwrap_or(0).min(self.ja_clauses.len() - 1))
+        } else {
+            None
+        }
     }
 
     pub fn ja_active_clause_reading(&self) -> Option<String> {
@@ -7386,8 +7496,13 @@ impl BuiltinEngine {
     }
 
     pub fn clear(&mut self) {
+        let had_staged = !self.selected_segments.is_empty();
         self.raw_buffer.clear();
         self.raw_is_t9 = false;
+        self.selected_segments.clear();
+        if had_staged {
+            self.invalidate_cand_cache();
+        }
         self.page_no = 0;
         self.highlighted_index = 0;
         self.partial_syls.clear();
@@ -9096,10 +9211,11 @@ impl BuiltinEngine {
 
         let lm = crate::lm_store::LmStore::global();
         let now_day = crate::evolution::today_epoch_day();
-        let seed_last = if self.is_traditional && !self.last_committed_word.is_empty() {
-            to_simplified_lookup_key(&self.last_committed_word)
+        let eff_last = self.effective_last_word();
+        let seed_last = if self.is_traditional && !eff_last.is_empty() {
+            to_simplified_lookup_key(eff_last)
         } else {
-            self.last_committed_word.clone()
+            eff_last.to_string()
         };
         let is_cn_num_char = |c: char| {
             matches!(
@@ -9617,8 +9733,25 @@ impl BuiltinEngine {
         if !clean_tail.starts_with(&syl_digits) {
             return false;
         }
-        let after = &clean_tail[syl_digits.len()..];
-        let after = after.strip_prefix('\'').unwrap_or(after);
+        let after_raw = &clean_tail[syl_digits.len()..];
+        let after_sep_pos = tail_offset + leading_seps + syl_digits.len();
+        let stripped_after_sep = after_raw.starts_with('\'');
+        let after = after_raw.strip_prefix('\'').unwrap_or(after_raw);
+        // D05: Adjust `typed_after` if any absorbed separator belonged to characters typed after the latest staged segment.
+        if let Some(last) = self.selected_segments.last_mut() {
+            let suffix_start = self.raw_buffer.len().saturating_sub(last.typed_after);
+            let mut absorbed_in_typed = 0usize;
+            for i in tail_offset..(tail_offset + leading_seps) {
+                if i >= suffix_start {
+                    absorbed_in_typed += 1;
+                }
+            }
+            if stripped_after_sep && after_sep_pos >= suffix_start {
+                absorbed_in_typed += 1;
+            }
+            last.typed_after = last.typed_after.saturating_sub(absorbed_in_typed);
+            last.t9_locks_after = last.t9_locks_after.saturating_add(1);
+        }
         let mut next_buf = String::with_capacity(self.raw_buffer.len() + 4);
         next_buf.push_str(&self.raw_buffer[..tail_offset]);
         next_buf.push_str(syl);
@@ -10461,7 +10594,7 @@ impl BuiltinEngine {
                     && k.emoji_suppressed_for_game == self.emoji_suppressed_for_game
                     && k.raw_buffer == self.raw_buffer
                     && k.active_app_key == self.active_app_key
-                    && k.last_committed_word == self.last_committed_word
+                    && k.last_committed_word == self.effective_last_word()
                     && k.recent_context == self.recent_context
                     && k.editor_context == self.editor_context
                 {
@@ -10484,7 +10617,7 @@ impl BuiltinEngine {
                 accent_mode: self.accent_mode,
                 emoji_suppressed_for_game: self.emoji_suppressed_for_game,
                 active_app_key: self.active_app_key.clone(),
-                last_committed_word: self.last_committed_word.clone(),
+                last_committed_word: self.effective_last_word().to_string(),
                 recent_context: self.recent_context.clone(),
                 editor_context: self.editor_context.clone(),
                 settings_fp,
@@ -11655,7 +11788,7 @@ impl BuiltinEngine {
             }
         }
 
-        if !self.raw_buffer.is_empty() {
+        if !self.raw_buffer.is_empty() || !self.selected_segments.is_empty() {
             let total_len = || -> usize {
                 merged_total_override.unwrap_or_else(|| self.build_all_candidates(settings).1.len())
             };
@@ -11666,23 +11799,76 @@ impl BuiltinEngine {
                     return (true, None);
                 }
                 0xFF08 => {
-                    // Backspace (in T9 mode, unlock a trailing locked syllable `ni'` back to its digits `64`!)
-                    if self.raw_is_t9 && self.is_t9_active(settings) && self.raw_buffer.ends_with('\'') {
-                        let without_sep = &self.raw_buffer[..self.raw_buffer.len() - 1];
-                        let seg_start = without_sep.rfind('\'').map(|i| i + 1).unwrap_or(0);
-                        let last_seg = &without_sep[seg_start..];
-                        if !last_seg.is_empty() && last_seg.bytes().all(|b| b.is_ascii_lowercase()) {
-                            let digits = pinyin_to_t9_digits(last_seg);
-                            self.raw_buffer.truncate(seg_start);
-                            self.raw_buffer.push_str(&digits);
+                    // D05 + R2-01: Unlock the last locked T9 syllable via `split_t9_locked_and_tail` (never `rfind('\'')`,
+                    // so manual T9 `'1'` separators after digits like `"hao'84'"` never mis-parse or corrupt `raw_buffer`!):
+                    // (a) `force_post_stage_t9_unlock` (`typed_after == 0 && t9_locks_after > 0`): unlock locked syllable ahead of `selected_segments.pop()`
+                    // (b) `allow_trailing_t9_unlock && tail.is_empty()`: unlock trailing locked syllable when no digits follow it.
+                    let (allow_trailing_t9_unlock, force_post_stage_t9_unlock) = self
+                        .selected_segments
+                        .last()
+                        .map(|last| {
+                            (
+                                last.t9_locks_after > 0 || last.typed_after > 0,
+                                last.typed_after == 0 && last.t9_locks_after > 0,
+                            )
+                        })
+                        .unwrap_or((true, false));
+                    if self.raw_is_t9 && self.is_t9_active(settings) {
+                        let (locked_syls, tail, tail_offset) =
+                            Self::split_t9_locked_and_tail(&self.raw_buffer);
+                        let should_unlock = force_post_stage_t9_unlock
+                            || (allow_trailing_t9_unlock && tail.is_empty());
+                        if should_unlock {
+                            if let Some(&last_syl) = locked_syls.last() {
+                                let seg_start = tail_offset - last_syl.len() - 1;
+                                let digits = pinyin_to_t9_digits(last_syl);
+                                let mut restored =
+                                    String::with_capacity(self.raw_buffer.len() + digits.len());
+                                restored.push_str(&self.raw_buffer[..seg_start]);
+                                restored.push_str(&digits);
+                                restored.push_str(tail);
+                                self.raw_buffer = restored;
+                                if let Some(last) = self.selected_segments.last_mut() {
+                                    last.t9_locks_after = last.t9_locks_after.saturating_sub(1);
+                                }
+                                self.page_no = 0;
+                                self.highlighted_index = 0;
+                                self.invalidate_cand_cache();
+                                return (true, None);
+                            } else if force_post_stage_t9_unlock {
+                                if let Some(last) = self.selected_segments.last_mut() {
+                                    last.t9_locks_after = 0;
+                                }
+                            }
+                        }
+                    }
+                    // Partial-selection Backspace undo: if no new chars were typed after locking the latest
+                    // prefix segment, pop that segment back into `raw_buffer` for immediate re-selection!
+                    if let Some(last) = self.selected_segments.last_mut() {
+                        if last.typed_after == 0 {
+                            let seg = self.selected_segments.pop().unwrap();
+                            self.raw_buffer.insert_str(0, &seg.consumed_raw);
+                            if seg.was_t9 {
+                                self.raw_is_t9 = true;
+                            }
                             self.page_no = 0;
                             self.highlighted_index = 0;
+                            self.invalidate_cand_cache();
                             return (true, None);
                         }
+                        last.typed_after -= 1;
                     }
                     self.raw_buffer.pop();
                     if self.raw_buffer.is_empty() {
-                        self.raw_is_t9 = false;
+                        if let Some(seg) = self.selected_segments.pop() {
+                            self.raw_buffer.insert_str(0, &seg.consumed_raw);
+                            if seg.was_t9 {
+                                self.raw_is_t9 = true;
+                            }
+                            self.invalidate_cand_cache();
+                        } else {
+                            self.raw_is_t9 = false;
+                        }
                     }
                     self.page_no = 0;
                     self.highlighted_index = 0;
@@ -11690,12 +11876,14 @@ impl BuiltinEngine {
                 }
                 0xFF0D => {
                     // Enter (default commit_raw; commit_first/clear handled in XingYuCore)
+                    // Preserve any already-selected Chinese prefix followed by remaining raw ASCII (`我的iphone`).
                     // PR04: Raw ASCII commit breaks previous Chinese/Japanese prediction & bigram chain!
-                    let raw = self.raw_buffer.clone();
+                    let mut raw = self.selected_prefix_text();
+                    raw.push_str(&self.raw_buffer);
                     self.clear();
                     self.last_committed_word.clear();
                     self.recent_context.clear();
-        self.editor_context.clear();
+                    self.editor_context.clear();
                     self.last_committed_learnable = false;
                     return (true, Some(raw));
                 }
@@ -11813,18 +12001,20 @@ impl BuiltinEngine {
                 if !self.raw_buffer.is_empty() && !self.raw_is_t9 {
                     return (true, None);
                 }
-                if self.raw_buffer.len() >= 48 {
+                if self.raw_buffer.len() >= 48 || self.total_raw_len() >= 64 {
                     return (true, None);
                 }
                 self.raw_is_t9 = true;
                 self.raw_buffer.push((keycode as u8) as char);
+                self.bump_typed_after_select();
                 self.page_no = 0;
                 self.highlighted_index = 0;
                 return (true, None);
             }
             if keycode == b'1' as i32 && self.raw_is_t9 && !self.raw_buffer.is_empty() {
-                if !self.raw_buffer.ends_with('\'') && self.raw_buffer.len() < 48 {
+                if !self.raw_buffer.ends_with('\'') && self.raw_buffer.len() < 48 && self.total_raw_len() < 64 {
                     self.raw_buffer.push('\'');
+                    self.bump_typed_after_select();
                     self.page_no = 0;
                     self.highlighted_index = 0;
                 }
@@ -11868,8 +12058,9 @@ impl BuiltinEngine {
                 if self.raw_is_t9 {
                     return (true, None);
                 }
-                if self.raw_buffer.len() < 256 {
+                if self.raw_buffer.len() < 256 && self.total_raw_len() < 256 {
                     self.raw_buffer.push(kp_ch);
+                    self.bump_typed_after_select();
                     self.page_no = 0;
                     self.highlighted_index = 0;
                 }
@@ -11931,10 +12122,11 @@ impl BuiltinEngine {
                     } else {
                         64
                     };
-                    if self.raw_buffer.len() >= max_buf_len {
+                    if self.raw_buffer.len() >= max_buf_len || self.total_raw_len() >= 256 {
                         return (true, None);
                     }
                     self.raw_buffer.push(ch);
+                    self.bump_typed_after_select();
                     self.page_no = 0;
                     self.highlighted_index = 0;
                     return (true, None);
@@ -12129,19 +12321,127 @@ impl BuiltinEngine {
                 .unwrap_or(crate::evolution::MAX_VALID_EPOCH_MS);
             let now_day = crate::evolution::epoch_day_from_ms(now_ms).max(1);
 
+            // Commercial partial-selection staging: hold partial prefix in preedit (do NOT commit or learn yet)
+            // so pressing Backspace cleanly restores the consumed pinyin for re-selection!
+            if !is_full_consume && chosen_kind != "raw_url" {
+                let skipped_top1_simp = if index > 0 {
+                    top1_info.as_ref().and_then(|(top1_text, top1_cons)| {
+                        let top1_simp = to_simplified_lookup_key(top1_text);
+                        if *top1_cons == consumed
+                            && top1_simp != out_simp
+                            && crate::evolution::is_safe_cjk_word(&top1_simp)
+                            && crate::evolution::is_safe_cjk_word(&out_simp)
+                        {
+                            Some(top1_simp)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                self.selected_segments.push(SelectedSegment {
+                    text: out,
+                    consumed_raw: raw_before[..consumed].to_string(),
+                    was_t9: self.raw_is_t9,
+                    can_evolve,
+                    can_learn_freq: !self.ephemeral_no_learn && settings.input.learn_freq,
+                    consumed_syls,
+                    out_simp,
+                    skipped_top1_simp,
+                    was_non_top1: index > 0,
+                    typed_after: 0,
+                    t9_locks_after: 0,
+                    origin_ms: now_ms,
+                });
+                self.raw_buffer.drain(..consumed);
+                self.page_no = 0;
+                self.highlighted_index = 0;
+                self.invalidate_cand_cache();
+                return None;
+            }
+
+            // Full consumption (final segment or single-step commit): flush any staged prefix segments
+            // together with the final selection in ONE atomic commit & unified learning update!
+            let staged = std::mem::take(&mut self.selected_segments);
+            if !staged.is_empty() {
+                // D06: Explicitly invalidate candidate cache even when ephemeral/raw_url skips learning!
+                self.invalidate_cand_cache();
+            }
+            let mut full_out = String::new();
+            let mut staged_all_evolve = !staged.is_empty();
+            let mut staged_syls: Vec<String> = Vec::new();
+            let mut staged_text_simp = String::new();
+            let mut staged_origin_ms: i64 = 0;
+            if !staged.is_empty() {
+                self.pending_retype = None;
+                for seg in &staged {
+                    full_out.push_str(&seg.text);
+                    if !seg.can_learn_freq {
+                        // D02: A staged segment marked non-learnable by forget/clear/ephemeral MUST NOT
+                        // resurrect into user_freq or form a post-tombstone bigram chain!
+                        staged_all_evolve = false;
+                        self.last_committed_word.clear();
+                        self.last_committed_ms = 0;
+                        self.recent_context.clear();
+                        self.editor_context.clear();
+                        self.last_committed_learnable = false;
+                        continue;
+                    }
+                    if seg.can_evolve
+                        && !self.ephemeral_no_learn
+                        && settings.input.learn_freq
+                        && settings.input.learn_new_word
+                        && !seg.consumed_syls.is_empty()
+                        && seg.consumed_syls.len() == seg.out_simp.chars().count()
+                    {
+                        let seg_py = seg.consumed_syls.join(" ");
+                        if seg.was_non_top1 {
+                            if let Some(ref top1_simp) = seg.skipped_top1_simp {
+                                let _ = self.record_learned_demotion(&seg_py, top1_simp, 1, now_day);
+                                let _ = self.clear_learned_demotion(&seg_py, &seg.out_simp);
+                                self.record_freq_delta(&seg.text, 1, settings.input.learn_freq);
+                            }
+                        } else {
+                            let _ = self.clear_learned_demotion(&seg_py, &seg.out_simp);
+                        }
+                        if crate::evolution::is_safe_cjk_word(&seg.out_simp) {
+                            if staged_origin_ms == 0 {
+                                staged_origin_ms = seg.origin_ms;
+                            }
+                            staged_syls.extend(seg.consumed_syls.iter().cloned());
+                            staged_text_simp.push_str(&seg.out_simp);
+                        } else {
+                            staged_all_evolve = false;
+                        }
+                    } else {
+                        staged_all_evolve = false;
+                    }
+                    self.record_external_commit_inner(
+                        &seg.text,
+                        settings.input.learn_freq,
+                        settings.input.learn_new_word,
+                        false,
+                    );
+                }
+            }
+            full_out.push_str(&out);
+
             // EVO02: Implicit negative feedback (non-Top-1 pick on same full-code span) & Backspace-retype correction
             if can_evolve && !consumed_syls.is_empty() && consumed_syls.len() == out_simp.chars().count() {
                 let py_key = consumed_syls.join(" ");
-                // 1. Check Backspace-undo + immediate retype correction
-                if let Some((ref pen_py, ref erased_word, pen_wall_ms)) = self.pending_retype.clone() {
-                    if wall_ms.saturating_sub(pen_wall_ms) <= 20_000 && pen_py == &py_key && erased_word != &out_simp {
-                        let _ = self.record_learned_demotion(&py_key, erased_word, 3, now_day);
-                        self.record_freq_delta(&out, 3, settings.input.learn_freq);
-                        if crate::evolution::is_safe_cjk_phrase(&out_simp) {
-                            let _ = self.record_learned_phrase(&py_key, &out_simp, 2, now_day);
+                // 1. Check Backspace-undo + immediate retype correction (only for clean single-step commits)
+                if staged.is_empty() {
+                    if let Some((ref pen_py, ref erased_word, pen_wall_ms)) = self.pending_retype.clone() {
+                        if wall_ms.saturating_sub(pen_wall_ms) <= 20_000 && pen_py == &py_key && erased_word != &out_simp {
+                            let _ = self.record_learned_demotion(&py_key, erased_word, 3, now_day);
+                            self.record_freq_delta(&out, 3, settings.input.learn_freq);
+                            if crate::evolution::is_safe_cjk_phrase(&out_simp) {
+                                let _ = self.record_learned_phrase(&py_key, &out_simp, 2, now_day);
+                            }
                         }
+                        self.pending_retype = None;
                     }
-                    self.pending_retype = None;
                 }
                 // 2. Non-Top-1 explicit selection over skipped Top-1 on the exact same span
                 if index > 0 {
@@ -12179,31 +12479,23 @@ impl BuiltinEngine {
                 self.record_external_commit_inner(&out, settings.input.learn_freq, settings.input.learn_new_word, false);
             }
 
-            // EVO03 + R24-08: Auto-Phrase Synthesis from multi-segment partial commits AND rapid sequential commits (<=10s),
+            // EVO03 + R24-08: Auto-Phrase Synthesis from multi-segment staged commits AND rapid sequential commits (<=10s),
             // stamping each synthesized phrase with the earliest contributing segment's commit timestamp (`origin_ts_ms`)!
             if can_evolve
                 && !consumed_syls.is_empty()
                 && consumed_syls.len() == out_simp.chars().count()
                 && crate::evolution::is_safe_cjk_word(&out_simp)
             {
-                if !is_full_consume {
-                    if self.partial_text.is_empty() {
-                        self.partial_origin_ms = now_ms;
-                    }
-                    self.partial_syls.extend(consumed_syls.iter().cloned());
-                    self.partial_text.push_str(&out_simp);
-                    self.last_commit_trace = None;
-                } else if !self.partial_text.is_empty() {
-                    self.partial_syls.extend(consumed_syls.iter().cloned());
-                    self.partial_text.push_str(&out_simp);
-                    let synth_word = std::mem::take(&mut self.partial_text);
-                    let synth_syls = std::mem::take(&mut self.partial_syls);
-                    let origin_ts = if self.partial_origin_ms > 0 {
-                        self.partial_origin_ms
+                if staged_all_evolve && !staged_text_simp.is_empty() {
+                    staged_syls.extend(consumed_syls.iter().cloned());
+                    staged_text_simp.push_str(&out_simp);
+                    let synth_word = staged_text_simp;
+                    let synth_syls = staged_syls;
+                    let origin_ts = if staged_origin_ms > 0 {
+                        staged_origin_ms
                     } else {
                         now_ms
                     };
-                    self.partial_origin_ms = 0;
                     let synth_py = synth_syls.join(" ");
                     if crate::evolution::is_safe_cjk_phrase(&synth_word) {
                         let _ = self.record_learned_phrase_with_origin(
@@ -12226,7 +12518,7 @@ impl BuiltinEngine {
                         at_wall_ms: wall_ms,
                         backspaces_seen: 0,
                     });
-                } else {
+                } else if staged.is_empty() {
                     // Check sequential commit synthesis within 10s (unclamped wall clock — `R26-26`!)
                     if !self.prev_commit_word.is_empty()
                         && wall_ms.saturating_sub(self.prev_commit_wall_ms) <= 10_000
@@ -12267,8 +12559,14 @@ impl BuiltinEngine {
                         at_wall_ms: wall_ms,
                         backspaces_seen: 0,
                     });
+                } else {
+                    self.prev_commit_syls.clear();
+                    self.prev_commit_word.clear();
+                    self.prev_commit_ms = 0;
+                    self.prev_commit_origin_ms = 0;
+                    self.last_commit_trace = None;
                 }
-            } else if is_full_consume {
+            } else {
                 self.partial_syls.clear();
                 self.partial_text.clear();
                 self.partial_origin_ms = 0;
@@ -12279,15 +12577,9 @@ impl BuiltinEngine {
                 self.last_commit_trace = None;
             }
 
-            if is_full_consume {
-                self.maybe_enqueue_async_flush();
-                self.clear();
-            } else {
-                self.raw_buffer.drain(..consumed);
-                self.page_no = 0;
-                self.highlighted_index = 0;
-            }
-            return Some(out);
+            self.maybe_enqueue_async_flush();
+            self.clear();
+            return Some(full_out);
         }
         None
     }
@@ -12599,6 +12891,7 @@ impl BuiltinEngine {
                     chaifen_active: false,
                     preedit: format!("变音字母{filter_hint}  (输字母筛选 / 1-9选字 / Esc取消)"),
                     raw_input: "/ac".into(),
+                    selected_prefix: String::new(),
                     cursor_pos: 0,
                     page_size: 9,
                     page_no: 0,
@@ -12642,6 +12935,7 @@ impl BuiltinEngine {
                     chaifen_active: false,
                     preedit: String::new(),
                     raw_input: String::new(),
+                    selected_prefix: String::new(),
                     cursor_pos: 0,
                     page_size: page_size as i32,
                     page_no: 0,
@@ -12755,10 +13049,16 @@ impl BuiltinEngine {
             (Vec::new(), -1)
         };
 
-        let final_preedit = if preedit.is_empty() {
+        let tail_preedit = if preedit.is_empty() {
             self.raw_buffer.clone()
         } else {
             preedit
+        };
+        let locked_prefix = self.selected_prefix_text();
+        let final_preedit = if locked_prefix.is_empty() {
+            tail_preedit
+        } else {
+            format!("{locked_prefix}{tail_preedit}")
         };
         let cursor_pos = final_preedit.len() as i32;
 
@@ -12788,6 +13088,7 @@ impl BuiltinEngine {
                 chaifen_active: self.chaifen_on,
                 preedit: final_preedit,
                 raw_input: self.raw_buffer.clone(),
+                selected_prefix: locked_prefix,
                 cursor_pos,
                 page_size: page_size as i32,
                 page_no: eff_page_no as i32,
@@ -12865,7 +13166,8 @@ mod tests {
             );
         }
 
-        // TEST01: Non-vacuous assertion for word-by-word partial commit ("womingtian" -> select "我" leaves "mingtian")
+        // TEST01: Commercial partial-selection staging ("womingtian" -> select "我" stages in preedit, leaves "mingtian",
+        // Backspace cleanly restores "womingtian" for re-selection, and finishing "明天" commits "我明天" atomically!)
         eng.clear();
         for ch in "womingtian".chars() {
             eng.process_key(ch as i32, 0, &s);
@@ -12880,8 +13182,34 @@ mod tests {
             panic!("expected native source for '我'");
         };
         let committed = eng.select_candidate_on_page(abs_idx, &s);
-        assert_eq!(committed.as_deref(), Some("我"));
+        assert_eq!(committed, None, "partial selection must stage in preedit instead of committing immediately");
         assert_eq!(eng.raw_input(), "mingtian");
+        let (staged_snap, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        assert!(
+            staged_snap.preedit.starts_with('我'),
+            "staged preedit must show locked '我' prefix, got {:?}",
+            staged_snap.preedit
+        );
+        // Backspace immediately pops '我' back into raw_input ("womingtian")
+        let (bs_handled, bs_commit) = eng.process_key(0xFF08, 0, &s);
+        assert!(bs_handled && bs_commit.is_none());
+        assert_eq!(eng.raw_input(), "womingtian");
+        assert!(!eng.has_selected_segments());
+        // Re-select '我' then finish '明天' -> atomic commit "我明天"
+        let (re_snap, re_src, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let re_idx = re_snap.candidates.iter().position(|c| c.text == "我").unwrap();
+        let CandidateSource::Rime(re_abs) = re_src[re_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(re_abs, &s), None);
+        let (tail_snap, tail_src, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let mt_idx = tail_snap
+            .candidates
+            .iter()
+            .position(|c| c.text == "明天")
+            .expect("tail 'mingtian' must contain '明天'");
+        let CandidateSource::Rime(mt_abs) = tail_src[mt_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(mt_abs, &s).as_deref(), Some("我明天"));
+        assert!(eng.raw_input().is_empty());
+        assert!(!eng.has_selected_segments());
 
         // QP01: Optimal DP segmentation ("yinguo" -> yin + guo, NOT ying + u + o)
         assert_eq!(segment_quanpin("yinguo"), vec!["yin", "guo"]);
@@ -13333,5 +13661,287 @@ mod tests {
         assert_ne!(en_normal.1.len(), en_ephem.1.len());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_selection_staging_backspace_reselect_and_edge_cases() {
+        let mut eng = test_engine();
+        let s = XingYuSettings::default();
+        let prefs = CandidatePrefStore::default();
+
+        // 1. Multi-segment selection ("jintiantianqizhenhao" -> "今天" -> "天气" -> Backspace x2 -> undo cleanly!)
+        for ch in "jintiantianqizhenhao".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (snap1, src1, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let jt_idx = snap1
+            .candidates
+            .iter()
+            .position(|c| c.text == "今天")
+            .expect("expected partial '今天'");
+        let CandidateSource::Rime(jt_abs) = src1[jt_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(jt_abs, &s), None);
+        assert_eq!(eng.raw_input(), "tianqizhenhao");
+        let (snap2, src2, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        assert!(snap2.preedit.starts_with("今天"), "preedit={:?}", snap2.preedit);
+        let tq_idx = snap2
+            .candidates
+            .iter()
+            .position(|c| c.text == "天气")
+            .expect("expected partial '天气'");
+        let CandidateSource::Rime(tq_abs) = src2[tq_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(tq_abs, &s), None);
+        assert_eq!(eng.raw_input(), "zhenhao");
+        let (snap3, _, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        assert!(snap3.preedit.starts_with("今天天气"), "preedit={:?}", snap3.preedit);
+
+        // Backspace #1 pops "天气" -> restores "tianqizhenhao" while keeping "今天"
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "tianqizhenhao");
+        assert_eq!(eng.selected_prefix_text(), "今天");
+        // Backspace #2 pops "今天" -> restores full "jintiantianqizhenhao"
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "jintiantianqizhenhao");
+        assert!(!eng.has_selected_segments());
+        // Undone selections MUST NOT have leaked into user_freq!
+        assert_eq!(eng.user_freq.get("今天").copied().unwrap_or(0), 0);
+        assert_eq!(eng.user_freq.get("天气").copied().unwrap_or(0), 0);
+        // Backspace #3 now deletes trailing 'o' normally
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "jintiantianqizhenha");
+
+        // 2. Typing extra characters AFTER locking a prefix: Backspace deletes newly typed chars FIRST, then pops segment!
+        eng.clear();
+        for ch in "jintianma".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp, sr, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let j_i = sp.candidates.iter().position(|c| c.text == "今天").unwrap();
+        let CandidateSource::Rime(j_abs) = sr[j_i] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(j_abs, &s), None);
+        assert_eq!(eng.raw_input(), "ma");
+        eng.process_key(b'n' as i32, 0, &s);
+        eng.process_key(b'e' as i32, 0, &s);
+        assert_eq!(eng.raw_input(), "mane");
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "man");
+        assert_eq!(eng.selected_prefix_text(), "今天");
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "ma");
+        assert_eq!(eng.selected_prefix_text(), "今天");
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "jintianma");
+        assert!(!eng.has_selected_segments());
+
+        // 3. Enter (commit_raw) preserves locked Chinese prefix + raw ASCII tail ("我的tianqi")
+        eng.clear();
+        for ch in "wodetianqi".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp_w, sr_w, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let wd_i = sp_w.candidates.iter().position(|c| c.text == "我的").unwrap();
+        let CandidateSource::Rime(wd_abs) = sr_w[wd_i] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(wd_abs, &s), None);
+        assert_eq!(eng.raw_input(), "tianqi");
+        let (ent_ok, ent_out) = eng.process_key(0xFF0D, 0, &s);
+        assert!(ent_ok);
+        assert_eq!(ent_out.as_deref(), Some("我的tianqi"));
+        assert!(!eng.is_composing());
+
+        // 4. Escape clears BOTH locked prefix and remaining raw buffer with zero commit!
+        eng.clear();
+        for ch in "womingtian".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp_e, sr_e, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let wo_i = sp_e.candidates.iter().position(|c| c.text == "我").unwrap();
+        let CandidateSource::Rime(wo_abs) = sr_e[wo_i] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(wo_abs, &s), None);
+        assert_eq!(eng.process_key(0xFF1B, 0, &s), (true, None));
+        assert!(!eng.is_composing());
+        assert!(!eng.has_selected_segments());
+        assert!(eng.raw_input().is_empty());
+    }
+
+    #[test]
+    fn partial_selection_blind_review_regressions_d02_d05_d06() {
+        let mut eng = test_engine();
+        let mut s = XingYuSettings::default();
+        let prefs = CandidatePrefStore::default();
+
+        // D02 + D06: Ephemeral staged prefix invalidates cand_cache, updates effective_last_word,
+        // and NEVER leaks into user_freq or last_committed_word even if ephemeral turns off before final commit!
+        eng.set_ephemeral_no_learn(true);
+        for ch in "wodetianqi".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let _ = eng.build_all_candidates(&s);
+        assert!(eng.cand_cache.borrow().is_some());
+        let (sp1, sr1, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let wd_idx = sp1.candidates.iter().position(|c| c.text == "我的").unwrap();
+        let CandidateSource::Rime(wd_abs) = sr1[wd_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(wd_abs, &s), None);
+        assert!(eng.cand_cache.borrow().is_none(), "D06: staging prefix must invalidate cand_cache");
+        assert_eq!(eng.effective_last_word(), "我的");
+        assert!(eng.last_committed_word.is_empty());
+        // Disable ephemeral mode mid-sentence (simulating focus/profile transition), then finish "天气"
+        eng.set_ephemeral_no_learn(false);
+        let (sp2, sr2, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        assert_eq!(sp2.selected_prefix, "我的");
+        let tq_idx = sp2.candidates.iter().position(|c| c.text == "天气").unwrap();
+        let CandidateSource::Rime(tq_abs) = sr2[tq_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(tq_abs, &s).as_deref(), Some("我的天气"));
+        assert_eq!(
+            eng.user_freq.get("我的").copied().unwrap_or(0),
+            0,
+            "D02: ephemeral staged prefix must NEVER learn on final commit"
+        );
+        assert!(
+            eng.user_bigrams.get("我的").is_none(),
+            "D02: non-learnable staged prefix must NOT form a bigram with following segment"
+        );
+        assert!(
+            !eng.evolution
+                .phrases
+                .get("wo de tian qi")
+                .map(|list| list.iter().any(|p| p.word == "我的天气"))
+                .unwrap_or(false),
+            "D02: non-learnable staged prefix must NOT synthesize an OOV phrase"
+        );
+        assert_eq!(eng.last_committed_word, "天气");
+
+        // D02b: Clearing volatile evolution session (clear/forget barrier) revokes learnability of staged segments
+        eng.clear();
+        for ch in "jintiantianqi".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp_c, sr_c, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let jt_i = sp_c.candidates.iter().position(|c| c.text == "今天").unwrap();
+        let CandidateSource::Rime(jt_abs) = sr_c[jt_i] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(jt_abs, &s), None);
+        eng.reset_volatile_evolution_session();
+        let (sp_c2, sr_c2, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let tq2_i = sp_c2.candidates.iter().position(|c| c.text == "天气").unwrap();
+        let CandidateSource::Rime(tq2_abs) = sr_c2[tq2_i] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(tq2_abs, &s).as_deref(), Some("今天天气"));
+        assert_eq!(
+            eng.user_freq.get("今天").copied().unwrap_or(0),
+            0,
+            "D02: reset_volatile_evolution_session must revoke staged segment learnability"
+        );
+
+        // D05: T9 partial stage + post-stage syllable lock (`"tian'74"`) + Backspace ordering!
+        eng.clear();
+        eng.set_continuous_candidates(true);
+        s.input.mobile_layout = "t9".into();
+        for ch in "64426842674".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        assert!(eng.raw_is_t9);
+        let (sp_t9, sr_t9, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let t9_ni = sp_t9
+            .candidates
+            .iter()
+            .position(|c| c.text == "你")
+            .unwrap_or_else(|| {
+                panic!(
+                    "T9 64426842674 must offer partial '你', got {:?}",
+                    sp_t9.candidates.iter().take(12).map(|c| &c.text).collect::<Vec<_>>()
+                )
+            });
+        let CandidateSource::Rime(t9_ni_abs) = sr_t9[t9_ni] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(t9_ni_abs, &s), None);
+        assert_eq!(eng.selected_prefix_text(), "你");
+        assert_eq!(eng.raw_input(), "426842674");
+        // Lock "hao" on remaining T9 digits -> "hao'842674"
+        assert!(eng.pick_t9_syllable("hao"));
+        assert_eq!(eng.raw_input(), "hao'842674");
+        // Backspace #1 MUST unlock "hao'" -> "426842674" while keeping "你" staged (NEVER "64hao'842674"!)
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "426842674");
+        assert_eq!(eng.selected_prefix_text(), "你");
+        // Backspace #2 now pops "你" -> restores full T9 digits "64426842674" cleanly!
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "64426842674");
+        assert!(!eng.has_selected_segments());
+
+        // R2-01: T9 manual `'1'` separator AFTER post-stage syllable lock (`"hao'84'"`) MUST NOT zero t9_locks_after or corrupt raw_buffer!
+        eng.clear();
+        for ch in "6442684".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp_r2, sr_r2, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let r2_ni = sp_r2.candidates.iter().position(|c| c.text == "你").unwrap();
+        let CandidateSource::Rime(r2_ni_abs) = sr_r2[r2_ni] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(r2_ni_abs, &s), None);
+        assert!(eng.pick_t9_syllable("hao"));
+        assert_eq!(eng.raw_input(), "hao'84");
+        assert_eq!(eng.process_key(b'1' as i32, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "hao'84'");
+        // BS #1 deletes typed trailing '\'' while keeping "hao'" locked and "你" staged
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "hao'84");
+        assert_eq!(eng.selected_prefix_text(), "你");
+        // BS #2 unlocks "hao'" -> "42684" (NEVER pops "你" into corrupt "64hao'84"!)
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "42684");
+        assert_eq!(eng.selected_prefix_text(), "你");
+        // BS #3 pops "你" -> "6442684"
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "6442684");
+        assert!(!eng.has_selected_segments());
+
+        // R2-01 case 2: Trailing '\'' already present BEFORE staging ("6442684'") -> stage "你" -> lock "hao" ("hao'84'")
+        eng.clear();
+        for ch in "64426841".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        assert_eq!(eng.raw_input(), "6442684'");
+        let (sp_r2b, sr_r2b, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let r2b_ni = sp_r2b.candidates.iter().position(|c| c.text == "你").unwrap();
+        let CandidateSource::Rime(r2b_ni_abs) = sr_r2b[r2b_ni] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(r2b_ni_abs, &s), None);
+        assert!(eng.pick_t9_syllable("hao"));
+        assert_eq!(eng.raw_input(), "hao'84'");
+        // BS #1 unlocks "hao'" preserving trailing '\'' -> "42684'" (NEVER corrupt "64hao'84'"!)
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "42684'");
+        assert_eq!(eng.selected_prefix_text(), "你");
+        // BS #2 pops "你" -> "6442684'"
+        assert_eq!(eng.process_key(0xFF08, 0, &s), (true, None));
+        assert_eq!(eng.raw_input(), "6442684'");
+        assert!(!eng.has_selected_segments());
+
+        // B4: Disabling learn_new_word mid-composition MUST prevent staged non-top1 demotion persistence!
+        eng.clear();
+        eng.set_continuous_candidates(false);
+        s.input.mobile_layout = "qwerty".into();
+        let prev_s = s.clone();
+        for ch in "wodetianqi".chars() {
+            eng.process_key(ch as i32, 0, &s);
+        }
+        let (sp_b4, sr_b4, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let b4_idx = sp_b4
+            .candidates
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, c)| c.text == "我的")
+            .map(|(i, _)| i)
+            .unwrap_or(1);
+        let CandidateSource::Rime(b4_abs) = sr_b4[b4_idx] else { panic!() };
+        assert_eq!(eng.select_candidate_on_page(b4_abs, &s), None);
+        s.input.learn_new_word = false;
+        eng.apply_settings_delta(&prev_s, &s);
+        let demotions_before = eng.evolution.demotions.len();
+        let (sp_b4_end, sr_b4_end, _) = eng.snapshot_with_sources(&s, &prefs, &[], &[], false, "");
+        let CandidateSource::Rime(end_abs) = sr_b4_end[0] else { panic!() };
+        assert!(eng.select_candidate_on_page(end_abs, &s).is_some());
+        assert_eq!(
+            eng.evolution.demotions.len(),
+            demotions_before,
+            "B4: disabling learn_new_word mid-composition must not record staged demotions"
+        );
+        let _ = sp_b4_end;
     }
 }

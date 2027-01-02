@@ -3053,7 +3053,7 @@ impl XingYuCore {
                 r.exit_accent_mode();
             }
             let raw = if use_builtin_ja {
-                self.builtin.raw_input()
+                format!("{}{}", self.builtin.selected_prefix_text(), self.builtin.raw_input())
             } else {
                 r.raw_input()
             };
@@ -3072,7 +3072,7 @@ impl XingYuCore {
             if self.builtin.is_accent_mode() {
                 self.builtin.exit_accent_mode();
             }
-            let raw = self.builtin.raw_input();
+            let raw = format!("{}{}", self.builtin.selected_prefix_text(), self.builtin.raw_input());
             if !raw.is_empty() {
                 if self.settings.hotkeys.shift_commit_ascii {
                     commit = Some(raw);
@@ -5230,16 +5230,38 @@ impl XingYuCore {
             }
         };
 
-        let chosen = sources.get(display_index).cloned();
+        let chosen = match sources.get(display_index).cloned() {
+            Some(c) => c,
+            None => return None,
+        };
         let out = match chosen {
-            Some(CandidateSource::Ai(text)) => {
-                if self.use_builtin_for_ja() || self.rime.is_none() {
-                    self.builtin.record_evolved_phrase_for_raw(&prev_raw, &text, &self.settings);
-                    self.builtin.record_external_commit(
-                        &text,
-                        self.settings.input.learn_freq,
-                        self.settings.input.learn_new_word,
-                    );
+            CandidateSource::Ai(text) => {
+                let use_builtin = self.use_builtin_for_ja() || self.rime.is_none();
+                let prefix = if use_builtin {
+                    self.builtin.selected_prefix_text()
+                } else {
+                    String::new()
+                };
+                let full_text = if prefix.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{prefix}{text}")
+                };
+                if use_builtin {
+                    let staged_learnable = self.builtin.staged_segments_all_learnable();
+                    if staged_learnable {
+                        if prefix.is_empty() {
+                            self.builtin.record_evolved_phrase_for_raw(&prev_raw, &text, &self.settings);
+                        }
+                        self.builtin.record_external_commit(
+                            &full_text,
+                            self.settings.input.learn_freq,
+                            self.settings.input.learn_new_word,
+                        );
+                    } else {
+                        self.builtin.reset_prediction_context();
+                        self.builtin.reset_volatile_evolution_session();
+                    }
                     self.builtin.clear();
                 } else if let Some(r) = self.rime.as_mut() {
                     r.clear();
@@ -5247,11 +5269,21 @@ impl XingYuCore {
                 self.last_was_digit = false;
                 self.ja_override = None;
                 self.clear_ai_state();
-                Some(text)
+                Some(full_text)
             }
-            Some(CandidateSource::CustomPhrase(text)) => {
+            CandidateSource::CustomPhrase(text) => {
                 // R4-07: Custom phrase expansions (which often contain phone numbers, addresses,
                 // emails, or tokens) NEVER enter user frequency or bigram learning!
+                let prefix = if self.rime.is_none() || self.use_builtin_for_ja() {
+                    self.builtin.selected_prefix_text()
+                } else {
+                    String::new()
+                };
+                let full_text = if prefix.is_empty() {
+                    text
+                } else {
+                    format!("{prefix}{text}")
+                };
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
                 }
@@ -5259,9 +5291,9 @@ impl XingYuCore {
                 self.last_was_digit = false;
                 self.ja_override = None;
                 self.clear_ai_state();
-                Some(text)
+                Some(full_text)
             }
-            Some(CandidateSource::Accent(text)) => {
+            CandidateSource::Accent(text) => {
                 if let Some(r) = self.rime.as_mut() {
                     r.exit_accent_mode();
                 } else {
@@ -5272,7 +5304,7 @@ impl XingYuCore {
                 self.clear_ai_state();
                 Some(text)
             }
-            Some(CandidateSource::SpecialOverlay(text)) => {
+            CandidateSource::SpecialOverlay(text) => {
                 let name_raw = match &self.special_mode {
                     special_modes::SpecialOverlayMode::Name { raw, .. } => Some(raw.clone()),
                     _ => None,
@@ -5293,8 +5325,18 @@ impl XingYuCore {
                 self.clear_ai_state();
                 Some(text)
             }
-            Some(CandidateSource::RawUrl(text)) => {
+            CandidateSource::RawUrl(text) => {
                 // R7-25: URL/email/numpad passthrough candidates NEVER enter Rime LevelDB or BuiltinEngine learning!
+                let prefix = if self.rime.is_none() || self.use_builtin_for_ja() {
+                    self.builtin.selected_prefix_text()
+                } else {
+                    String::new()
+                };
+                let full_text = if prefix.is_empty() {
+                    text
+                } else {
+                    format!("{prefix}{text}")
+                };
                 self.rime_raw_url = None;
                 if let Some(r) = self.rime.as_mut() {
                     r.clear();
@@ -5306,10 +5348,20 @@ impl XingYuCore {
                 self.last_was_digit = false;
                 self.ja_override = None;
                 self.clear_ai_state();
-                Some(text)
+                Some(full_text)
             }
-            Some(CandidateSource::Rime(native_idx)) => {
+            CandidateSource::Rime(native_idx) => {
                 let use_builtin = self.rime.is_none() || self.use_builtin_for_ja();
+                let prev_prefix = if use_builtin {
+                    self.builtin.selected_prefix_text()
+                } else {
+                    String::new()
+                };
+                let prev_ja_clause = if use_builtin {
+                    self.builtin.ja_active_clause_index()
+                } else {
+                    None
+                };
                 let commit = if use_builtin {
                     self.builtin.select_candidate_on_page(native_idx, &self.settings)
                 } else if let Some(r) = self.rime.as_mut() {
@@ -5318,16 +5370,32 @@ impl XingYuCore {
                     None
                 };
                 let after_raw = self.active_raw_input();
+                let after_prefix = if use_builtin {
+                    self.builtin.selected_prefix_text()
+                } else {
+                    String::new()
+                };
+                let after_ja_clause = if use_builtin {
+                    self.builtin.ja_active_clause_index()
+                } else {
+                    None
+                };
+                let mutated = commit.is_some()
+                    || after_raw != prev_raw
+                    || after_prefix != prev_prefix
+                    || after_ja_clause != prev_ja_clause;
+                if use_builtin && !mutated {
+                    return None;
+                }
                 if commit.is_some() {
                     self.last_was_digit = false;
                 }
-                if commit.is_some() || after_raw != prev_raw {
+                if mutated {
                     self.ja_override = None;
                     self.clear_ai_state();
                 }
                 commit
             }
-            None => None,
         };
         self.displayed_history.clear();
         self.bump_revision();
@@ -6011,10 +6079,20 @@ impl XingYuCore {
                                 clusters.last().copied()
                             };
                             if let Some(g) = picked {
-                                let out = g.to_string();
+                                let prefix = if use_builtin {
+                                    self.builtin.selected_prefix_text()
+                                } else {
+                                    String::new()
+                                };
+                                let out = if prefix.is_empty() {
+                                    g.to_string()
+                                } else {
+                                    format!("{prefix}{g}")
+                                };
                                 // R7-30: Inherit non-learning protection from raw URL/email/custom-phrase candidates
                                 // and clear prediction/evolution context so sensitive fragments never enter userdb!
                                 let skip_learn = snap.is_raw_passthrough
+                                    || (use_builtin && !self.builtin.staged_segments_all_learnable())
                                     || matches!(
                                         sources.get(hi),
                                         Some(CandidateSource::RawUrl(_))
@@ -6209,10 +6287,12 @@ impl XingYuCore {
                             let committed = self
                                 .select_displayed_candidate_at_revision(hi, Some(snap_rev))
                                 .unwrap_or_default();
-                            // If a partial candidate only consumed prefix, drain remaining syllables with top-1 too
+                            // If a partial candidate only staged a prefix (returning None while advancing raw_input),
+                            // drain remaining syllables with top-1 until final commit emits the entire assembled text!
                             let mut full_commit = committed;
                             let mut drain_guard = 0;
                             while !self.builtin.raw_input().is_empty() && drain_guard < 8 {
+                                let prev_len = self.builtin.raw_input().len();
                                 let d_rev = self.state_revision.load(Ordering::Acquire);
                                 let d_phrases = self.current_custom_phrases();
                                 let (d_snap, d_src, _) = self.builtin.snapshot_with_sources(
@@ -6231,10 +6311,15 @@ impl XingYuCore {
                                     self.select_displayed_candidate_at_revision(0, Some(d_rev))
                                 {
                                     full_commit.push_str(&part);
-                                } else {
+                                } else if self.builtin.raw_input().len() >= prev_len {
                                     break;
                                 }
                                 drain_guard += 1;
+                            }
+                            if self.builtin.has_selected_segments() || !self.builtin.raw_input().is_empty() {
+                                full_commit.push_str(&self.builtin.selected_prefix_text());
+                                full_commit.push_str(&self.builtin.raw_input());
+                                self.builtin.clear();
                             }
                             if let Some(mut punct) = self.builtin.map_punctuation_for_commit(ch) {
                                 if self.settings.input.symbol_pair_completion && !snap.is_ja_mode {
@@ -7050,6 +7135,7 @@ impl XingYuCore {
             cursor_pos: preedit.len() as i32,
             preedit,
             raw_input,
+            selected_prefix: String::new(),
             page_size: page_size as i32,
             page_no: cur_page as i32,
             is_last_page: end >= total,
@@ -7141,6 +7227,7 @@ impl XingYuCore {
             cursor_pos: u.raw.len() as i32,
             preedit: u.raw.clone(),
             raw_input: u.raw.clone(),
+            selected_prefix: String::new(),
             page_size: page_size as i32,
             page_no: cur_page as i32,
             is_last_page: end >= total,
@@ -10151,15 +10238,30 @@ mod grapheme_tests {
             "T9 locked 'ni'426' expected '你好', got {:?}",
             locked_snap.candidates
         );
-        // Partial commit '你' leaves '426'
+        // Partial pick '你' stays staged in preedit (no premature commit!), leaves '426',
+        // Backspace cleanly restores "ni'426", and completing '你'+'好' commits "你好" atomically!
         let idx_ni = locked_snap
             .candidates
             .iter()
             .position(|c| c.text == "你")
             .expect("T9 locked 'ni'426' should include partial candidate '你'");
         let commit_ni = core.select_displayed_candidate(idx_ni);
-        assert_eq!(commit_ni.as_deref(), Some("你"));
+        assert_eq!(commit_ni, None, "Partial T9 pick must stage in preedit instead of committing immediately");
         assert_eq!(core.active_raw_input(), "426");
+        let (_, staged_snap) = core.snapshot_atomic();
+        let staged_snap = staged_snap.unwrap();
+        assert!(staged_snap.preedit.starts_with('你'), "Staged preedit should start with '你', got {:?}", staged_snap.preedit);
+        // Pressing Backspace un-selects '你' back to "ni'426"
+        assert!(core.process_key_mapped(0xFF08, 0).0);
+        assert_eq!(core.active_raw_input(), "ni'426");
+        // Re-select '你' then '好' -> atomic commit "你好"
+        let (_, re_snap) = core.snapshot_atomic();
+        let re_idx_ni = re_snap.unwrap().candidates.iter().position(|c| c.text == "你").unwrap();
+        assert_eq!(core.select_displayed_candidate(re_idx_ni), None);
+        let (_, tail_snap) = core.snapshot_atomic();
+        let idx_hao = tail_snap.unwrap().candidates.iter().position(|c| c.text == "好").unwrap();
+        assert_eq!(core.select_displayed_candidate(idx_hao).as_deref(), Some("你好"));
+        assert_eq!(core.active_raw_input(), "");
 
         // Test Backspace unlocking a trailing locked syllable (`ni'` -> `64`)
         core.clear_composition_and_history();
@@ -16545,6 +16647,104 @@ mod grapheme_tests {
         core.focus_app("chrome.exe");
         assert!(!core.is_current_app_game());
         assert!(core.effective_emoji_enabled());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_selection_core_punct_bracket_shuangpin_and_custom_phrase() {
+        let dir = std::env::temp_dir().join(format!("xy_part_core_{}", uuid::Uuid::new_v4()));
+        let mut core = XingYuCore::open(&dir).unwrap();
+        core.settings.hotkeys.page_comma_period = false; // make ',' trigger smart punctuation auto-commit
+        core.settings.input.partial_commit_brackets = true;
+        core.settings.dict.custom_phrases.push(crate::settings::CustomPhraseEntry {
+            abbr: "mail".into(),
+            rank: 1,
+            text: "hi@example.com".into(),
+            enabled: true,
+            updated_at_ms: 0,
+        });
+
+        // 1. Smart punctuation auto-commit (',') drains locked prefix + remaining syllables cleanly!
+        for ch in "jintiantianqizhenhao".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev1, snap1) = core.snapshot_atomic();
+        let jt_idx = snap1.unwrap().candidates.iter().position(|c| c.text == "今天").unwrap();
+        assert_eq!(core.select_displayed_candidate_at_revision(jt_idx, Some(rev1)), None);
+        let (handled_p, commit_p) = core.process_key_mapped(b',' as i32, 0);
+        assert!(handled_p);
+        let committed_p = commit_p.expect("smart punct ',' must commit staged prefix + remaining + '，'");
+        assert!(
+            committed_p.starts_with("今天") && committed_p.ends_with('，'),
+            "expected '今天...，', got {committed_p:?}"
+        );
+        assert_eq!(core.active_raw_input(), "");
+        assert!(!core.builtin.has_selected_segments());
+
+        // 2. Custom phrase on remaining code preserves locked Chinese prefix ("我的hi@example.com")!
+        for ch in "wodemail".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev2, snap2) = core.snapshot_atomic();
+        let wd_idx = snap2.unwrap().candidates.iter().position(|c| c.text == "我的").unwrap();
+        assert_eq!(core.select_displayed_candidate_at_revision(wd_idx, Some(rev2)), None);
+        let (rev3, snap3) = core.snapshot_atomic();
+        let mail_idx = snap3
+            .unwrap()
+            .candidates
+            .iter()
+            .position(|c| c.text == "hi@example.com")
+            .expect("custom phrase 'hi@example.com' must match remaining 'mail'");
+        assert_eq!(
+            core.select_displayed_candidate_at_revision(mail_idx, Some(rev3)).as_deref(),
+            Some("我的hi@example.com")
+        );
+
+        // 3. Bracket `[` select-char preserves locked prefix!
+        for ch in "jintiantianqi".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev4, snap4) = core.snapshot_atomic();
+        let jt2_idx = snap4.unwrap().candidates.iter().position(|c| c.text == "今天").unwrap();
+        assert_eq!(core.select_displayed_candidate_at_revision(jt2_idx, Some(rev4)), None);
+        let (handled_br, commit_br) = core.process_key_mapped(b'[' as i32, 0);
+        assert!(handled_br);
+        let out_br = commit_br.expect("'[' must commit locked prefix + first char of remaining candidate");
+        assert!(out_br.starts_with("今天") && out_br.chars().count() == 3, "got {out_br:?}");
+
+        // 4. Shuangpin (Xiaohe: jb=jin, tm=tian, mk=ming, tm=tian) partial selection + Backspace restores full Shuangpin buffer!
+        core.settings.input.input_mode = "shuangpin".into();
+        core.settings.input.shuangpin_scheme = "xiaohe".into();
+        core.clear_composition_and_history();
+        for ch in "jbtmmktm".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev_sp, snap_sp) = core.snapshot_atomic();
+        let sp_jt = snap_sp.unwrap().candidates.iter().position(|c| c.text == "今天").unwrap();
+        assert_eq!(core.select_displayed_candidate_at_revision(sp_jt, Some(rev_sp)), None);
+        assert_eq!(core.active_raw_input(), "mktm");
+        // Backspace restores full Shuangpin "jbtmmktm"!
+        assert_eq!(core.process_key_mapped(0xFF08, 0), (true, None));
+        assert_eq!(core.active_raw_input(), "jbtmmktm");
+
+        // 5. D03: Shift tap (`shift_commit_ascii = true`) preserves `selected_prefix + raw_input`!
+        core.settings.input.input_mode = "quanpin".into();
+        core.settings.hotkeys.shift_commit_ascii = true;
+        core.clear_composition_and_history();
+        for ch in "wodetianqi".chars() {
+            core.process_key_mapped(ch as i32, 0);
+        }
+        let (rev_sh, snap_sh) = core.snapshot_atomic();
+        let sh_wd = snap_sh.unwrap().candidates.iter().position(|c| c.text == "我的").unwrap();
+        assert_eq!(core.select_displayed_candidate_at_revision(sh_wd, Some(rev_sh)), None);
+        let (_, snap_staged) = core.snapshot_atomic();
+        let snap_staged = snap_staged.unwrap();
+        assert_eq!(snap_staged.selected_prefix, "我的");
+        assert_eq!(snap_staged.raw_input, "tianqi");
+        let shift_commit = core.handle_cn_en_tap_inner();
+        assert_eq!(shift_commit.as_deref(), Some("我的tianqi"));
+        assert!(core.snapshot_atomic().1.unwrap().is_ascii_mode);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -964,6 +964,8 @@ class XingYuImeService : InputMethodService() {
         }
         val pressedFill = ensureKeyContrastColor(rawPressed, fgOpaque, towardWhite = !fgIsLight)
         val sld = android.graphics.drawable.StateListDrawable().apply {
+            setEnterFadeDuration(0)
+            setExitFadeDuration(0)
             addState(intArrayOf(android.R.attr.state_pressed), roundedRect(pressedFill, stroke, radiusDp))
             val normalDrawable: Drawable = if (normalFill == Color.TRANSPARENT && stroke == Color.TRANSPARENT) {
                 android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
@@ -973,6 +975,8 @@ class XingYuImeService : InputMethodService() {
             addState(android.util.StateSet.WILD_CARD, normalDrawable)
         }
         v.background = sld
+        v.foreground = null
+        v.stateListAnimator = null
         v.isClickable = true
         v.isSoundEffectsEnabled = false
         v.isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
@@ -991,7 +995,7 @@ class XingYuImeService : InputMethodService() {
         outerRoot.getLocationInWindow(rootLoc)
         val anchorTop = anchorLoc[1] - rootLoc[1]
         val popW = (anchor.width * 1.72f).toInt().coerceIn(dp(58), dp(84))
-        val popH = if (anchorTop >= dp(62)) dp(64) else maxOf(dp(52), anchorTop + dp(4))
+        val popH = if (anchorTop >= dp(62)) dp(64) else maxOf(dp(46), anchorTop + dp(4))
         val cx = (anchorLoc[0] - rootLoc[0]) + anchor.width / 2
         val minLeft = dp(4)
         val maxLeft = (outerRoot.width - popW - minLeft).coerceAtLeast(minLeft)
@@ -1255,7 +1259,7 @@ class XingYuImeService : InputMethodService() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
-            setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, 0)
+            setPadding(dp(4) + leftInsetPx, dp(1), dp(4) + rightInsetPx, 0)
         }
         // AND-P1-05 + AND16 + Android 15/16 HyperOS bottom IME chin fix:
         // Listen on outerRoot so edge-to-edge IME navigation bar (hide chevron ∨ + gesture pill + switcher)
@@ -1265,13 +1269,26 @@ class XingYuImeService : InputMethodService() {
             insets
         }
 
-        // Constant single-row 44dp top bar (matching iOS native keyboard: zero dual input box, zero key jump!)
+        // Snug single-row 38dp top bar flush at top edge (matching native iOS/Gboard candidate strip: zero wasted top gap!)
         topHeaderBar = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
+                dp(38)
             )
         }
+        // B2: Register full edge-to-edge gesture exclusion on `outerRoot` (including outer 4dp bezel padding)
+        // so Android 10-16 left/right edge Back gestures NEVER hijack candidate drag or far-right `⌄` taps!
+        val syncTopGestureExclusion = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (::outerRoot.isInitialized && outerRoot.width > 0 && topHeaderBar.height > 0) {
+                val exclH = (rootContainer.paddingTop + topHeaderBar.height).coerceAtLeast(dp(40))
+                ViewCompat.setSystemGestureExclusionRects(
+                    outerRoot,
+                    listOf(android.graphics.Rect(0, 0, outerRoot.width, exclH))
+                )
+            }
+        }
+        outerRoot.addOnLayoutChangeListener(syncTopGestureExclusion)
+        topHeaderBar.addOnLayoutChangeListener(syncTopGestureExclusion)
 
         toolbarRow = buildIdleToolbar()
         toolbarScroll = HorizontalScrollView(this).apply {
@@ -1279,7 +1296,7 @@ class XingYuImeService : InputMethodService() {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(44),
+                dp(38),
                 Gravity.CENTER_VERTICAL
             )
             addView(toolbarRow)
@@ -1290,7 +1307,7 @@ class XingYuImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1301,7 +1318,7 @@ class XingYuImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(6), dp(2), dp(6), dp(2))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1396,7 +1413,7 @@ class XingYuImeService : InputMethodService() {
             rightInsetPx = nextRight
             bottomInsetPx = nextBottom
             if (::rootContainer.isInitialized) {
-                rootContainer.setPadding(dp(4) + leftInsetPx, dp(4), dp(4) + rightInsetPx, 0)
+                rootContainer.setPadding(dp(4) + leftInsetPx, dp(1), dp(4) + rightInsetPx, 0)
             }
             applyBottomChinGeometry()
         }
@@ -2093,9 +2110,24 @@ class XingYuImeService : InputMethodService() {
         inlineAutofillHairline?.setBackgroundColor(hairlineColor)
         composingHairline?.setBackgroundColor(hairlineColor)
         expandedHeaderHairline?.setBackgroundColor(hairlineColor)
-        predictionHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
-        inlineAutofillHideBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
-        expandedCollapseBtn?.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 210))
+        val chevronColor = ColorUtils.setAlphaComponent(skin.textColor, 200)
+        predictionHideBtn?.let {
+            it.setTextColor(chevronColor)
+            applyCandidatePressBg(it, normalFill = Color.TRANSPARENT, fgColor = chevronColor, radiusDp = 8f)
+        }
+        inlineAutofillHideBtn?.let {
+            it.setTextColor(chevronColor)
+            applyCandidatePressBg(it, normalFill = Color.TRANSPARENT, fgColor = chevronColor, radiusDp = 8f)
+        }
+        expandedCollapseBtn?.let {
+            val c = ColorUtils.setAlphaComponent(skin.textColor, 210)
+            it.setTextColor(c)
+            applyCandidatePressBg(it, normalFill = Color.TRANSPARENT, fgColor = c, radiusDp = 8f)
+        }
+        if (::expandGridBtn.isInitialized) {
+            expandGridBtn.setTextColor(chevronColor)
+            applyCandidatePressBg(expandGridBtn, normalFill = Color.TRANSPARENT, fgColor = chevronColor, radiusDp = 8f)
+        }
         styleExpandedHeaderTabs()
         updateTopVoiceMicStyle()
         styleVoiceDictationHeader()
@@ -2124,7 +2156,7 @@ class XingYuImeService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(42)
+                dp(38)
             )
             setPadding(dp(6), dp(2), dp(6), dp(2))
         }
@@ -2134,10 +2166,10 @@ class XingYuImeService : InputMethodService() {
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             gravity = Gravity.CENTER
-            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setPadding(dp(10), dp(3), dp(10), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(36)
+                dp(32)
             ).apply {
                 marginEnd = dp(5)
             }
@@ -2276,7 +2308,7 @@ class XingYuImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(8), dp(4), dp(2), dp(4))
+            setPadding(dp(8), dp(2), dp(2), dp(2))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -2286,7 +2318,7 @@ class XingYuImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2), dp(2), dp(2), dp(2))
-            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
                 marginEnd = dp(8)
             }
         }
@@ -2314,7 +2346,7 @@ class XingYuImeService : InputMethodService() {
         bar.addView(seg)
 
         val hairline = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(0.5f).coerceAtLeast(1), dp(22))
+            layoutParams = LinearLayout.LayoutParams(dp(0.5f).coerceAtLeast(1), dp(20))
         }
         expandedHeaderHairline = hairline
         bar.addView(hairline)
@@ -2326,7 +2358,7 @@ class XingYuImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(0, dp(4), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
                 candidateGridExpanded = false
@@ -2370,6 +2402,7 @@ class XingYuImeService : InputMethodService() {
         }
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         }
         predictionStrip = LinearLayout(this).apply {
@@ -2397,7 +2430,7 @@ class XingYuImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(0, 0, 0, dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
                 requestHideSelf(0)
@@ -2464,7 +2497,7 @@ class XingYuImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             contentDescription = "收起键盘"
-            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
                 requestHideSelf(0)
@@ -3079,7 +3112,7 @@ class XingYuImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(10), dp(4), dp(8), dp(4))
+            setPadding(dp(10), dp(2), dp(8), dp(2))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -3092,7 +3125,7 @@ class XingYuImeService : InputMethodService() {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(32),
+                dp(30),
             )
         }
         voiceSegContainer = seg
@@ -3180,9 +3213,9 @@ class XingYuImeService : InputMethodService() {
 
         val cancelBtn = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             contentDescription = "取消语音听写"
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
             setOnClickListener {
                 performHaptic(it)
                 cancelVoiceOverlay()
@@ -3965,8 +3998,8 @@ class XingYuImeService : InputMethodService() {
 
         candidateScrollView = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(18))
+            isFillViewport = true
+            isHorizontalFadingEdgeEnabled = false
             minimumWidth = dp(120)
             layoutParams = LinearLayout.LayoutParams(
                 0,
@@ -4017,7 +4050,7 @@ class XingYuImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(0, 0, 0, dp(4))
-            layoutParams = LinearLayout.LayoutParams(dp(38), LinearLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 performHaptic(it)
                 candidateGridExpanded = !candidateGridExpanded
@@ -4263,13 +4296,11 @@ class XingYuImeService : InputMethodService() {
         updateQuickMenuToggleStyle()
         val wantExpLbl = if (candidateGridExpanded) "⌃" else "⌄"
         if (!expandGridBtn.text.contentEquals(wantExpLbl)) expandGridBtn.text = wantExpLbl
-        expandGridBtn.setTextColor(ColorUtils.setAlphaComponent(skin.textColor, 200))
-        expandGridBtn.background = null
 
         val prevRev = candidateBindRev
         candidateBindRev = currentRevision
         candidateBindSnap = s
-        val scrollKey = "${s.rawInput}#${s.pageNo}"
+        val scrollKey = "${s.selectedPrefix}#${s.rawInput}#${s.pageNo}"
         if (scrollKey != lastCandScrollKey) {
             lastCandScrollKey = scrollKey
             candidateScrollView.scrollTo(0, 0)
@@ -4284,11 +4315,13 @@ class XingYuImeService : InputMethodService() {
                 gravity = Gravity.CENTER
                 isSoundEffectsEnabled = false
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
-                setPadding(dp(11), dp(4), dp(11), dp(4))
+                setPadding(dp(11), 0, dp(11), 0)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    LinearLayout.LayoutParams.MATCH_PARENT
                 ).apply {
+                    topMargin = dp(3)
+                    bottomMargin = dp(3)
                     marginEnd = dp(2)
                 }
                 // AND01: Bind exact rendered (revision, word) on ACTION_DOWN so async AI rebind before ACTION_UP never commits wrong candidate!
@@ -4316,6 +4349,8 @@ class XingYuImeService : InputMethodService() {
                     slotState.downRev = -1L
                     slotState.downWord = null
                     if (ok) {
+                        it.isPressed = false
+                        it.jumpDrawablesToCurrentState()
                         performHaptic(it)
                         commitCandidateAt(slotIdx, candidateBindRev)
                     }
@@ -4352,6 +4387,8 @@ class XingYuImeService : InputMethodService() {
                 val label = if (showComment) "${cand.text} ${cand.comment}" else cand.text
                 if (revChanged || st.lastText != label) {
                     st.downValid = false
+                    if (tv.isPressed) tv.isPressed = false
+                    tv.jumpDrawablesToCurrentState()
                 }
                 if (tv.visibility != View.VISIBLE) tv.visibility = View.VISIBLE
                 if (st.lastText != label) {
@@ -4474,11 +4511,11 @@ class XingYuImeService : InputMethodService() {
             isSoundEffectsEnabled = false
             isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
             setTextColor(skin.hiliteText)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(3), dp(10), dp(3))
             applyCandidatePressBg(this, normalFill = skin.hiliteBg, stroke = skin.hiliteBorder, fgColor = skin.hiliteText, radiusDp = 14f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(32),
+                dp(30),
             ).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setMargins(dp(4), 0, dp(6), 0)
@@ -4533,9 +4570,9 @@ class XingYuImeService : InputMethodService() {
                 gravity = Gravity.CENTER
                 isSoundEffectsEnabled = false
                 isHapticFeedbackEnabled = !sensitiveField && hapticFeedbackEnabled
-                setPadding(dp(6), dp(5), dp(6), dp(5))
+                setPadding(dp(6), dp(2), dp(6), dp(2))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(dp(3), dp(1), dp(3), dp(1))
+                    setMargins(dp(3), 0, dp(3), 0)
                 }
                 if (isHighlighted && label.isNotEmpty()) {
                     setTextColor(skin.hiliteText)
@@ -4744,7 +4781,7 @@ class XingYuImeService : InputMethodService() {
                 setTextColor(skin.hiliteText)
                 gravity = Gravity.CENTER
                 applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.hiliteText, radiusDp = 7f)
-                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f)
                 setOnClickListener {
                     performHaptic(it)
                     commitDirectText(acc)
@@ -4766,7 +4803,7 @@ class XingYuImeService : InputMethodService() {
             setTextColor(skin.hiliteText)
             gravity = Gravity.CENTER
             applyCandidatePressBg(this, normalFill = Color.TRANSPARENT, fgColor = skin.hiliteText, radiusDp = 7f)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             setOnClickListener {
                 inlineAccentTarget = null
                 renderTopArea()
@@ -7436,14 +7473,33 @@ class XingYuImeService : InputMethodService() {
         }
     }
 
-    private fun commitCandidateAt(index: Int, expectedRev: Long = currentRevision): Boolean {
+    private fun commitCandidateAt(
+        index: Int,
+        expectedRev: Long = currentRevision,
+        allowPartialStage: Boolean = false,
+    ): Boolean {
         if (nativeHandle == 0L) return false
         mainHandler.removeCallbacks(aiPoller)
+        val prevSnap = currentSnapshot
+        val prevRaw = prevSnap?.rawInput ?: ""
+        val prevPrefix = prevSnap?.selectedPrefix ?: ""
+        val prevJaClause = prevSnap?.jaActiveClause ?: -1
         val raw = runCatching { XingYuNative.selectCandidate(nativeHandle, index, expectedRev) }.getOrNull() ?: return false
         val res = XingYuCoreHolder.parseKeyResult(raw)
         val applied = applyKeyResult(res)
-        // AND05: Selection succeeds ONLY when native handled it, produced a non-empty commit, AND editor accepted commitText!
-        return res.handled && !res.commit.isNullOrEmpty() && applied
+        if (!res.handled || !applied) return false
+        // AND05: Normal selection succeeds ONLY when native produced a non-empty commit AND editor accepted commitText;
+        // partial-selection flush (D01) also accepts staged prefix / JA clause advancement.
+        if (!res.commit.isNullOrEmpty()) return true
+        if (allowPartialStage) {
+            val after = currentSnapshot
+            return after?.isComposing == true && (
+                after.rawInput.length < prevRaw.length ||
+                after.selectedPrefix != prevPrefix ||
+                after.jaActiveClause != prevJaClause
+            )
+        }
+        return false
     }
 
     private fun tapStatusLangBtn() {
@@ -7497,9 +7553,9 @@ class XingYuImeService : InputMethodService() {
         // if host rejects commitText (or unreleased composing span blocks write), abort immediately instead of wiping preedit!
         if (cmd == 0 && !sensitiveField && shiftCommitAscii) {
             val snap = currentSnapshot
-            if (snap != null && snap.isComposing && snap.rawInput.isNotEmpty() && snap.rawInput != "/ac") {
+            if (snap != null && snap.isComposing && (snap.rawInput.isNotEmpty() || snap.selectedPrefix.isNotEmpty()) && snap.rawInput != "/ac") {
                 if (!ensureHostComposingReleased()) return false
-                if (safeIc { it.commitText(snap.rawInput, 1) } == true) {
+                if (safeIc { it.commitText(snap.selectedPrefix + snap.rawInput, 1) } == true) {
                     activeInlineComposing = ""
                     activeInlineComposingStart = -1
                 } else {
@@ -7560,24 +7616,32 @@ class XingYuImeService : InputMethodService() {
     }
 
     private fun flushComposingBeforeDirect(): Boolean {
-        // AND04 + AND05 + AND40: Loop strictly while rawInput shrinks AND editor accepts every commit;
+        // AND04 + AND05 + AND40 + D01: Loop strictly while composing shrinks/advances AND editor accepts every commit;
         // abort immediately on commitText failure or zero-candidate stall so suffix/punct never inserts out of order!
-        while (!sensitiveField && currentSnapshot?.isComposing == true) {
+        var guardCount = 0
+        while (!sensitiveField && currentSnapshot?.isComposing == true && guardCount < 16) {
             val snap = currentSnapshot ?: break
             val prevRaw = snap.rawInput
+            val prevPrefix = snap.selectedPrefix
+            val prevJaClause = snap.jaActiveClause
             if (snap.candidates.isEmpty()) {
                 return false
             }
             val hi = snap.highlightedIndex.coerceIn(0, snap.candidates.size - 1)
-            if (!commitCandidateAt(hi, currentRevision)) {
+            if (!commitCandidateAt(hi, currentRevision, allowPartialStage = true)) {
                 return false
             }
             val after = currentSnapshot
-            if (after?.isComposing == true && after.rawInput.length >= prevRaw.length) {
+            if (after?.isComposing == true &&
+                after.rawInput.length >= prevRaw.length &&
+                after.selectedPrefix == prevPrefix &&
+                after.jaActiveClause == prevJaClause
+            ) {
                 return false
             }
+            guardCount += 1
         }
-        return true
+        return !(currentSnapshot?.isComposing == true)
     }
 
     private fun commitDirectText(text: String) {

@@ -1132,6 +1132,7 @@ pub extern "C" fn xingyu_select_candidate_rev(
         } else {
             None
         };
+        let prev_rev = core.state_revision();
         let commit = if index >= 0 {
             core.select_displayed_candidate_at_revision(index as usize, req_rev)
         } else {
@@ -1139,7 +1140,7 @@ pub extern "C" fn xingyu_select_candidate_rev(
         };
         let (rev, snap) = core.snapshot_atomic();
         to_c_json(&KeyReply {
-            handled: commit.is_some(),
+            handled: commit.is_some() || (index >= 0 && rev != prev_rev),
             commit,
             revision: rev,
             shift_switch: matches!(core.settings.hotkeys.cn_en_switch.as_str(), "shift" | "lshift" | "rshift"),
@@ -6856,11 +6857,32 @@ mod ffi_round1_tests {
             !cont_cands.iter().any(|c| c == "包而可查" || c == "包而可"),
             "must NOT dump synthetic Viterbi prefix gibberish: {cont_cands:?}"
         );
-        // Select deep single-char candidate (e.g. `保` at index > 0) and confirm partial commit advances cleanly!
+        // Select deep single-char candidate (e.g. `保` at index > 0) and confirm:
+        // (a) D01: OOB index returns handled=false without bumping revision or wiping displayed_history;
+        // (b) D01: partial selection returns handled=true, commit=null, selected_prefix="保", rev > prev_rev;
+        // (c) Backspace restores full `baoerkechajin` for re-selection!
         let bao_idx = cont_cands.iter().position(|c| c == "保").expect("must contain 保");
-        let pick_bao = take_json(xingyu_select_candidate(h, bao_idx as c_int));
-        assert_eq!(pick_bao["commit"], "保");
+        let rev_before = cont_snap["revision"].as_u64().unwrap();
+        let oob_pick = take_json(xingyu_select_candidate_rev(h, 999, rev_before));
+        assert_eq!(oob_pick["handled"], false, "D01: OOB candidate index must report handled=false");
+        assert!(oob_pick["commit"].is_null());
+        assert_eq!(oob_pick["revision"].as_u64().unwrap(), rev_before);
+        let pick_bao = take_json(xingyu_select_candidate_rev(h, bao_idx as c_int, rev_before));
+        assert_eq!(pick_bao["handled"], true, "D01: valid partial stage must report handled=true");
+        assert!(pick_bao["revision"].as_u64().unwrap() > rev_before);
+        assert!(pick_bao["commit"].is_null(), "partial pick must stage in preedit instead of premature commit");
         assert_eq!(pick_bao["snapshot"]["is_composing"], true);
+        assert_eq!(pick_bao["snapshot"]["selected_prefix"], "保");
+        assert!(
+            pick_bao["snapshot"]["preedit"].as_str().unwrap_or("").starts_with("保"),
+            "staged preedit must start with 保, got {:?}",
+            pick_bao["snapshot"]["preedit"]
+        );
+        assert_eq!(pick_bao["snapshot"]["raw_input"], "erkechajin");
+        let bs_undo = take_json(xingyu_process_key(h, 0xFF08, 0));
+        assert_eq!(bs_undo["handled"], true);
+        assert!(bs_undo["commit"].is_null());
+        assert_eq!(bs_undo["snapshot"]["raw_input"], "baoerkechajin");
         let _ = xingyu_clear_composition(h);
         let zero_c = CString::new("0").unwrap();
         let _ = take_json(xingyu_candidate_action(
