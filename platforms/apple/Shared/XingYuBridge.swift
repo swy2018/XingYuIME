@@ -402,9 +402,47 @@ public struct ResolvedSkinPalette: Equatable {
         self.hiliteBorder = HexColor.swiftUI(skin.hiliteBorder)
         self.hiliteText = HexColor.swiftUI(skin.hiliteText)
         self.hiliteLabel = HexColor.swiftUI(skin.hiliteLabel)
+        // Derive keyboard shell & keycap surfaces directly from the active skin (compositing any #RRGGBBAA
+        // alpha over opaque panelBg) and enforce a WCAG AA >= 4.5 contrast floor against `skin.textColor`.
+        let blendRgb: ((Double, Double, Double), (Double, Double, Double), Double) -> (Double, Double, Double) = { a, b, t in
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+        }
+        let compositeOver: ((Double, Double, Double, Double), (Double, Double, Double)) -> (Double, Double, Double) = { fg, bg in
+            fg.3 < 1.0 ? blendRgb(bg, (fg.0, fg.1, fg.2), fg.3) : (fg.0, fg.1, fg.2)
+        }
+        let fallbackBase: (Double, Double, Double) = dark ? (0.08, 0.09, 0.11) : (1.0, 1.0, 1.0)
+        let pRgb = compositeOver(HexColor.rgba(from: skin.panelBg), fallbackBase)
+        let p2Rgb = compositeOver(HexColor.rgba(from: skin.panelBg2), pRgb)
+        let bRgb = compositeOver(HexColor.rgba(from: skin.panelBorder), pRgb)
+        let rawTextRgb = compositeOver(HexColor.rgba(from: skin.textColor), pRgb)
+        let lText = HexColor.relativeLuminance(r: rawTextRgb.0, g: rawTextRgb.1, b: rawTextRgb.2)
+        let ensureKeyContrast: ((Double, Double, Double), Bool) -> (Double, Double, Double) = { start, towardWhite in
+            let target: (Double, Double, Double) = towardWhite ? (1.0, 1.0, 1.0) : (0.0, 0.0, 0.0)
+            var cur = start
+            for _ in 0..<12 {
+                let lCur = HexColor.relativeLuminance(r: cur.0, g: cur.1, b: cur.2)
+                let cr = (max(lText, lCur) + 0.05) / (min(lText, lCur) + 0.05)
+                if cr >= 4.5 { return cur }
+                cur = blendRgb(cur, target, 0.28)
+            }
+            return cur
+        }
+        let shellRgb: (Double, Double, Double)
+        let capNormalRgb: (Double, Double, Double)
+        let capSpecialRgb: (Double, Double, Double)
+        if dark {
+            shellRgb = blendRgb(pRgb, (0.0, 0.0, 0.0), 0.25)
+            capNormalRgb = ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.22), false)
+            capSpecialRgb = ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.12), false)
+        } else {
+            let lightShellBase = blendRgb(p2Rgb, bRgb, 0.45)
+            shellRgb = blendRgb(lightShellBase, (0.76, 0.78, 0.81), 0.16)
+            capNormalRgb = ensureKeyContrast(blendRgb(pRgb, (1.0, 1.0, 1.0), 0.65), true)
+            let lightSpecBase = blendRgb(p2Rgb, bRgb, 0.78)
+            capSpecialRgb = ensureKeyContrast(blendRgb(lightSpecBase, (0.64, 0.67, 0.72), 0.20), true)
+        }
         // R16a: Composite translucent accentColor over actual keyboardShellBg so drawn primary key color
         // matches the exact opaque RGB used for WCAG contrast calculation!
-        let shellRgb: (Double, Double, Double) = dark ? (0.14, 0.14, 0.15) : (0.82, 0.835, 0.86)
         let (ar, ag, ab, aa) = HexColor.rgba(from: skin.accentColor)
         let effAr = aa < 1.0 ? (ar * aa + shellRgb.0 * (1.0 - aa)) : ar
         let effAg = aa < 1.0 ? (ag * aa + shellRgb.1 * (1.0 - aa)) : ag
@@ -423,12 +461,8 @@ public struct ResolvedSkinPalette: Equatable {
         self.pillBorder = HexColor.swiftUI(skin.pillBorder)
         self.pillHoverBg = HexColor.swiftUI(skin.pillHoverBg)
         self.keyboardShellBg = Color(.sRGB, red: shellRgb.0, green: shellRgb.1, blue: shellRgb.2, opacity: 1.0)
-        self.keyCapNormal = dark
-            ? Color(.sRGB, red: 0.36, green: 0.36, blue: 0.38, opacity: 1.0)
-            : Color.white
-        self.keyCapSpecial = dark
-            ? Color(.sRGB, red: 0.24, green: 0.24, blue: 0.26, opacity: 1.0)
-            : Color(.sRGB, red: 0.675, green: 0.70, blue: 0.745, opacity: 1.0)
+        self.keyCapNormal = Color(.sRGB, red: capNormalRgb.0, green: capNormalRgb.1, blue: capNormalRgb.2, opacity: 1.0)
+        self.keyCapSpecial = Color(.sRGB, red: capSpecialRgb.0, green: capSpecialRgb.1, blue: capSpecialRgb.2, opacity: 1.0)
     }
 
     public static func == (lhs: ResolvedSkinPalette, rhs: ResolvedSkinPalette) -> Bool {

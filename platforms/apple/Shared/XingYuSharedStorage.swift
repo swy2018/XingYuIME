@@ -345,6 +345,25 @@ public final class XingYuSharedStorage {
         }
     }
 
+    /// Unified missing-file check handling iOS/macOS `FileHandle` (`NSFileNoSuchFileError` = 4),
+    /// `Data`/`FileManager` (`NSFileReadNoSuchFileError` = 260), direct POSIX `ENOENT`, and `NSUnderlyingErrorKey`.
+    public static func isFileNotFoundError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let err = current, depth < 4 {
+            if err.domain == NSCocoaErrorDomain
+                && (err.code == NSFileNoSuchFileError || err.code == NSFileReadNoSuchFileError) {
+                return true
+            }
+            if err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT) {
+                return true
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
     /// APL01: Distinguish genuine missing directory (`ENOENT`) from real I/O enumeration failure (returns `nil`).
     private static func discoverExtraDictIds(in dirs: [URL], fm: FileManager) -> [String]? {
         var ids = officialExtraDictIds
@@ -358,10 +377,7 @@ public final class XingYuSharedStorage {
                     }
                 }
             } catch {
-                let nsErr = error as NSError
-                let isMissing = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoSuchFileError)
-                    || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT))
-                if !isMissing {
+                if !isFileNotFoundError(error) {
                     return nil
                 }
             }
@@ -855,26 +871,59 @@ public final class XingYuSharedStorage {
         return s
     }
 
-    /// B15B: Single-FD bounded read distinguishing missing (`ENOENT`) from I/O error or oversize.
+    /// B15B: Single-FD atomic POSIX bounded read distinguishing missing (`ENOENT`) from I/O error,
+    /// non-regular entry (symlink/FIFO/directory), or oversize — immune to iOS `FileHandle` Cocoa code 4 vs 260 quirks.
     private static func readBoundedFile(at url: URL, maxBytes: Int = maxSnapshotBytes) -> BoundedReadResult {
-        let fh: FileHandle
-        do {
-            fh = try FileHandle(forReadingFrom: url)
-        } catch {
-            let nsErr = error as NSError
-            if (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoSuchFileError)
-                || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT)) {
-                return .missing
+        var fd: Int32 = -1
+        var openErrno: Int32 = 0
+        url.path.withCString { cPath in
+            while true {
+                let res = Darwin.open(cPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                if res >= 0 {
+                    fd = res
+                    break
+                }
+                let err = errno
+                if err == EINTR { continue }
+                openErrno = err
+                break
             }
+        }
+        if fd < 0 {
+            return (openErrno == ENOENT) ? .missing : .failed
+        }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return .failed
         }
-        defer { try? fh.close() }
-        do {
-            let data = try fh.read(upToCount: maxBytes + 1) ?? Data()
-            guard data.count <= maxBytes else { return .failed }
-            return .ok(data)
-        } catch {
+        let cap = min(max(0, maxBytes), Int.max - 1)
+        if st.st_size > Int64(cap) {
             return .failed
+        }
+        var data = Data()
+        if st.st_size > 0 {
+            data.reserveCapacity(min(Int(st.st_size), cap))
+        }
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let remainingPlusOne = (cap + 1) - data.count
+            let want = min(buf.count, remainingPlusOne)
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, want)
+            }
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+                if data.count > cap {
+                    return .failed
+                }
+            } else if n == 0 {
+                return .ok(data)
+            } else {
+                if errno == EINTR { continue }
+                return .failed
+            }
         }
     }
 
